@@ -1,0 +1,42 @@
+mut var calls: int = 0
+
+function next(): int
+{
+    calls += 1
+    return calls
+}
+
+function pair(a: int = next(), b: int = next()): int => a * 10 + b
+
+function increment(mut value: int)
+{
+    value += 1
+}
+
+function factorial(n: int): int => n == 0 ? 1 : n * factorial(n - 1)
+
+function main()
+{
+    print(pair())
+    print(pair(b: next(), a: next()))
+    print(pair(a: 9))
+    mut var value := 4
+    increment(mut value)
+    print(value)
+    print(factorial(6))
+    mut var greeting := "hello"
+    var snapshot := (name: string) => "{greeting}, {name}!"
+    greeting = "changed"
+    print(snapshot("world"))
+    function local(n: int): int => n == 0 ? value : local(n - 1)
+    value = 99
+    print(local(3))
+    print("nested: {"{snapshot("nested")}"}")
+    var words := ["alpha", "β", "😀"]
+    print("joined: {words.join(",")}; length: {words[2].length}/{words[2].byteLength}")
+    print("raw interpolation stays text:")
+    print("""
+        {greeting}
+          indented
+        """)
+}

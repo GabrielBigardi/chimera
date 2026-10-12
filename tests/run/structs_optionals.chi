@@ -1,0 +1,33 @@
+struct Contact
+{
+    name: string
+    email: string?
+    phone: string?
+}
+
+function bestWayToReach(contact: Contact): string
+{
+    if (contact.email != null)
+    {
+        return "email {contact.email}"
+    }
+    var phone := contact.phone?.trim() ?? "(none)"
+    return "phone {phone}"
+}
+
+function main()
+{
+    var ada: Contact = { name: "Ada", email: "ada@example.com" }
+    var bob := Contact(name: "Bob", phone: " 555-0100 ")
+    var cy := Contact(name: "Cy")
+
+    for (person in [ada, bob, cy])
+    {
+        print("{person.name}: {bestWayToReach(person)}")
+    }
+
+    mut var nickname: string?
+    nickname ??= "Captain"
+    var shown := nickname ?? "none"
+    print("nickname: {shown}")
+}

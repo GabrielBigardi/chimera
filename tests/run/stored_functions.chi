@@ -1,0 +1,21 @@
+enum Failure impl Error
+{
+    Bad
+}
+
+function fail(): int => throw Failure.Bad
+
+function main()
+{
+    var callbacks: (() => int or Failure)[] = [fail]
+    try
+    {
+        print(callbacks[0]())
+    }
+    catch (error: Failure)
+    {
+        print(error.message)
+    }
+    var choose: (bool) => string = flag => flag ? "yes" : "no"
+    print(choose(true))
+}

@@ -1,0 +1,5 @@
+function main()
+{
+    var large := 1e39
+    print(large as f32)
+}

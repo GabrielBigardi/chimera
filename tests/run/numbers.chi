@@ -1,0 +1,25 @@
+var constantNaN: float = 0.0 / 0.0
+var ordered: bool = constantNaN < 0.0
+var constantByte: u8 = -0.5 as u8
+
+function main()
+{
+    var notANumber := 0.0 / 0.0
+    print(null == null)
+    print(ordered)
+    print(notANumber == notANumber)
+    print(notANumber >= 0.0)
+    print(notANumber)
+    print(1.0 / 0.0)
+    print(-1.0 / 0.0)
+    print(constantByte)
+    print(-0.5 as u8)
+    print(-128.9 as i8)
+    print(255 as u8 &+ 1)
+    var narrow: f32 = 0.1
+    print(narrow)
+    print(0.30000000000000004)
+    print(1e21)
+    print(1e-7)
+    print(0.000001)
+}

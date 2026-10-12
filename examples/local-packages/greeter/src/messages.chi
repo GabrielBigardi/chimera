@@ -1,0 +1,1 @@
+export function greet(name: string, punctuation: string = "!"): string => "Hello, {name}{punctuation}"

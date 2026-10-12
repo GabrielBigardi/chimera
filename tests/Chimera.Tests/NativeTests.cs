@@ -68,6 +68,21 @@ public sealed class NativeTests
     }
 
     [Theory]
+    [MemberData(nameof(Targets))]
+    public void ComplexNativeProgramsVerifyOnEveryTarget(string runtimeIdentifier)
+    {
+        using var temporary = new TemporaryDirectory();
+        foreach (var name in new[] { "functions_values", "value_collections", "function_errors" })
+        {
+            var source = Packages.ReadSource(Path.Combine(AppContext.BaseDirectory, "run", name + ".chi"));
+            var unit = new Parser(source).Parse();
+            var ir = LlvmBackend.EmitObject(unit, TargetPlatform.Get(runtimeIdentifier), Path.Combine(temporary.Path, name + ".o"), TestSupport.Release);
+            Assert.Contains("chi.main.main", ir);
+            if (!TestSupport.Release) { Assert.Contains("!DILocation(line:", ir); }
+        }
+    }
+
+    [Theory]
     [MemberData(nameof(CompileFailCases))]
     public async Task CompileFailuresMatchExactDiagnostics(string directory)
     {

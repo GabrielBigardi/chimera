@@ -1,0 +1,6 @@
+demo listens on port 8080
+checked one config
+config problem: 'eighty' isn't a valid port
+checked one config
+config problem: missing 'port'
+checked one config

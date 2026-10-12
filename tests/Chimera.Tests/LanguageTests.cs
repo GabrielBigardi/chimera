@@ -12,14 +12,14 @@ public sealed class LanguageTests
     {
         var source = new SourceText("main.chi", string.Join(newline, "function main()", "{", "    print(\"hello\")", "}"));
         var unit = new Parser(source).Parse();
-        Assert.Equal(new TextLiteral("hello"), Assert.IsType<PrintStatement>(Assert.Single(unit.Statements)).Value);
+        Assert.Equal("hello", PrintConstant(unit).Value);
     }
 
     [Fact]
     public void HandlesNestedCommentsAndMultilineCalls()
     {
         var unit = Parse("/* a /* nested */ comment */\nfunction main()\n{\nprint(\n\"ok\"\n)\n}");
-        Assert.Single(unit.Statements);
+        Assert.Single(unit.Main!.Body!.Statements);
     }
 
     [Theory]
@@ -31,7 +31,7 @@ public sealed class LanguageTests
     public void ParsesIntegerValuesWithoutPlatformSizedLong(string literal, long expected)
     {
         var unit = Parse($"function main()\n{{\nprint({literal})\n}}");
-        Assert.Equal(new IntegerLiteral(expected), Assert.IsType<PrintStatement>(Assert.Single(unit.Statements)).Value);
+        Assert.Equal(new System.Numerics.BigInteger(expected), PrintConstant(unit).Value);
     }
 
     [Theory]
@@ -50,8 +50,7 @@ public sealed class LanguageTests
     [InlineData("function main(): int\n{}", "CHI0023")]
     [InlineData("fn main()\n{}", "CHI0005")]
     [InlineData("let x = 1", "CHI0004")]
-    [InlineData("function main()\n{\nprint(\"{x}\")\n}", "CHI0098")]
-    [InlineData("function main()\n{\nvar x := 1\n}", "CHI0098")]
+    [InlineData("function main()\n{\nprint(\"{x}\")\n}", "CHI0099")]
     public void ReportsErrorsInsteadOfInventingUnsupportedBehavior(string source, string code) =>
         Assert.Equal(code, Assert.Throws<CompilationException>(() => Parse(source)).Diagnostic.Code);
 
@@ -59,7 +58,7 @@ public sealed class LanguageTests
     public void DecodesUnicodeAndNulEscapes()
     {
         var unit = Parse("function main()\n{\nprint(\"a\\0\\u{1F600}\\{b\\}\")\n}");
-        Assert.Equal(new TextLiteral("a\0😀{b}"), Assert.IsType<PrintStatement>(Assert.Single(unit.Statements)).Value);
+        Assert.Equal("a\0😀{b}", PrintConstant(unit).Value);
     }
 
     [Theory]
@@ -84,4 +83,7 @@ public sealed class LanguageTests
     }
 
     private static CompilationUnit Parse(string source) => new Parser(new SourceText("main.chi", source)).Parse();
+    private static ConstantValue PrintConstant(CompilationUnit unit) =>
+        Assert.IsType<BoundConstant>(Assert.Single(Assert.IsType<BoundBuiltin>(
+            Assert.IsType<BoundExpressionStatement>(Assert.Single(unit.Main!.Body!.Statements)).Expression).Arguments)).Constant;
 }

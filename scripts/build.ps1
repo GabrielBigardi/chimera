@@ -45,6 +45,7 @@ try {
         Copy-Item -LiteralPath $env:CHIMERA_RUNTIME_LIBRARY -Destination (Join-Path $publishPath $runtimeName)
         Copy-Item -LiteralPath (Join-Path $repoPath 'README.md') -Destination $publishPath
         Copy-Item -LiteralPath (Join-Path $repoPath 'chimera-spec.md') -Destination $publishPath
+        Copy-Item -LiteralPath (Join-Path $repoPath 'runtime/UNICODE-LICENSE.txt') -Destination $publishPath
         $executableName = if ($runtimeName.EndsWith('.lib')) { 'chi.exe' } else { 'chi' }
         $publishedCompiler = Join-Path $publishPath $executableName
         Invoke-Checked $publishedCompiler @('--version')
@@ -56,6 +57,15 @@ try {
             $output = & $publishedCompiler run tests/run/hello.chi -o $programPath
             if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -ne 'Hello, world!') {
                 throw 'Published compiler failed the native Hello, world! smoke test'
+            }
+            $packageProgram = Join-Path $buildPath $(if ($runtimeName.EndsWith('.lib')) { 'published-package.exe' } else { 'published-package' })
+            $output = & $publishedCompiler run examples/local-packages/application --release -o $packageProgram
+            if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -ne "Hello, Chimera!`nHello, world!") {
+                throw 'Published compiler failed the native local package smoke test'
+            }
+            $output = & $publishedCompiler test examples/local-packages/application --release
+            if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -notmatch '2 passed, 0 failed$') {
+                throw 'Published compiler failed the Chimera test runner smoke test'
             }
         } finally {
             $env:CHIMERA_RUNTIME_LIBRARY = $developmentRuntime

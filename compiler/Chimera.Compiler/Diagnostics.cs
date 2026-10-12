@@ -47,7 +47,8 @@ public sealed record Diagnostic(string Code, SourceSpan Span, string Message, st
     }
 }
 
-public sealed class CompilationException(Diagnostic diagnostic) : Exception(diagnostic.Message)
+public sealed class CompilationException(Diagnostic diagnostic, SourceText? source = null) : Exception(diagnostic.Message)
 {
     public Diagnostic Diagnostic { get; } = diagnostic;
+    public SourceText? Document { get; } = source;
 }

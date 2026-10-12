@@ -3,20 +3,41 @@
 Chimera compiles `.chi` source to native machine code through LLVM. Read the complete
 [language specification](chimera-spec.md) before changing the language.
 
-This repository currently implements **M0: build and test foundation**. The bootstrap
-compiler uses C# on .NET 10 and LLVMSharp.Interop 20.1.2 with the LLVM 20 C API. The
+The compiler implements variables, user functions, string interpolation, modules,
+local path packages, and Chimera `test` blocks. It uses C# on .NET 10,
+LLVMSharp.Interop 20.1.2 and the LLVM 20 C API. The
 runtime is C11. LLVM's major version is checked before code generation; Windows
 uses LLVM 20.1.8 and verifies downloaded archives against the official release's
 SHA-256 digest. Linux and macOS install the LLVM 20 packages, allowing patch updates
 within that major version.
 
-The M0 subset accepts one `function main()` (optionally returning `void` or `int`),
-literal `print`, `printError` and `panic` calls, and literal exit codes. It supports
-UTF-8, LF/CRLF, nested comments, escaped strings, signed 64-bit integers, digit
-separators, hexadecimal/binary/octal literals, and booleans. Recognized features
-beyond this subset report CHI0098; lexer and parser errors report CHI0099. Variables,
-user functions, interpolation, packages and Chimera `test` blocks are future work.
-This is not yet a complete implementation of the specification.
+Supported features include:
+
+- Immutable `var` and mutable `mut var`, type inference, sized numbers, checked
+  arithmetic, constant globals, tuples and destructuring, and lexical scopes.
+- Typed functions, recursion, expression bodies, default and named arguments,
+  `mut` parameters, local functions, and lambdas with immutable captured snapshots.
+- UTF-8 strings, nested interpolation, escaped and raw strings, Unicode casing,
+  built-in string/list/numeric methods, and value copies with copy-on-write lists.
+- `if`, loops, structs with automatic constructors, associated-value enums,
+  exhaustive `switch`, optionals, and concrete error types with inferred or explicit
+  contracts, `try`/`catch`/`finally`, and `?? throw`.
+- Module aliases and selective imports, exported declarations, `chimera.toml`
+  packages with local path dependencies, and executable or library builds.
+- `test` blocks, `assert`, `assertEqual`, and `assertThrows`; tests run in fresh
+  native processes, with filtering and failures isolated from later tests.
+
+This remains a partial implementation of the full specification. Classes,
+user-defined interfaces/methods, generics, maps/sets/fixed arrays, `is` patterns,
+`with`, JSON, concurrency, low-level C interop, `std.*` modules, formatting and
+documentation commands are future work. Unsupported features are diagnosed;
+CHI0098 identifies recognized features that have not been implemented.
+
+LLVM generates and optimizes native machine code. The C11 runtime provides
+allocation, reference counting, collection operations, UTF-8 I/O, errors and traps,
+as proposed in section 23.7. Clang links it statically into the executable. A compiled
+Chimera program needs neither LLVM nor .NET installed. Debug builds include source
+line information; Release builds optimize LLVM IR with the O2 pipeline.
 
 ## Build and test
 
@@ -55,7 +76,8 @@ The build script compiles and tests the C runtime, restores locked NuGet package
 builds the compiler with warnings treated as errors, and runs every xUnit test.
 There are no optional skips for a missing LLVM installation. `-Publish` also builds
 a compiler with a self-contained .NET runtime, includes the C runtime archive,
-and uses that published compiler to compile and run Hello, world! It writes
+and uses that published compiler to run Hello, world!, a local package, and its
+Chimera tests. It writes
 `artifacts/chi-<RID>.tar.gz`. LLVM, Clang and the platform C SDK are external
 prerequisites for the published compiler.
 
@@ -69,8 +91,52 @@ dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll build tests/run/hello.chi 
 ```
 
 `--target` currently supports object emission. Executable linking and execution use
-the host platform. The CLI's source-file argument and `-o` are bootstrap tooling;
-manifest-based commands from section 22 will arrive in later milestones.
+the host platform. `CHIMERA_AR` can override `llvm-ar` for library archive builds.
+
+## Packages and Chimera tests
+
+`chi new demo` creates `demo/chimera.toml` and `demo/src/main.chi`. In the package
+directory, `chi check`, `chi build`, `chi run`, and `chi test` find the nearest
+manifest. You can also pass a source file or a package directory explicitly.
+A source file inside a package loads that package and its dependencies.
+Packages without `main` build a static `.lib` or `.a` archive.
+
+Each `src/**/*.chi` file is a module: `src/models/contact.chi` becomes
+`models.contact`. Declarations are private to their module unless marked `export`.
+Use `import models.contact as contacts` or `import { Contact } from models.contact`.
+Modules may import each other; declarations are collected before bodies are checked.
+
+Add a local dependency with `chi add greeter --path ../greeter`, or edit the manifest:
+
+```toml
+[package]
+name = "demo"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+greeter = { path = "../greeter" }
+```
+
+Paths are relative to the manifest. `import greeter.messages` imports the dependency's
+`src/messages.chi`; only its exported declarations are accessible. Dependencies are
+compiled from source. Git and registry dependencies are not implemented.
+
+Try the [local package example](examples/local-packages/application/src/main.chi):
+
+```powershell
+dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll run examples/local-packages/application -- "Ada"
+dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll test examples/local-packages/application
+dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll test examples/local-packages/application --filter "copies"
+```
+
+`chi run -- args...` forwards arguments to `main(args: string[])`, including Unicode
+arguments on Windows. Ordinary builds exclude test bodies from type checking and
+code generation. Tests can use private declarations in their module, start with fresh
+globals, and run in declaration order within each module; module files are ordered by
+path. Dependency tests do not run as part of the application's tests. The runner prints
+`PASS`/`FAIL` and totals, and exits with 1 if any test fails. Each test has a 60-second
+timeout, configurable with `--timeout seconds`; captured output is shown for failures.
 
 ## Continuous integration
 
@@ -92,8 +158,14 @@ inspect COFF/ELF/Mach-O objects for all six targets, then link and execute progr
 on the native host. Release jobs test and upload the published compiler; every job
 uploads test reports, including failures.
 
-`tests/run` holds exact stdout/stderr/exit-code fixtures. `hello.chi` is Appendix B.1;
-`tests/compile-fail/top_level` is Appendix B.9.5 with its exact diagnostic.
-Unit tests also check the lexer/parser and deterministic malformed-input samples.
-As features land, add the corresponding specification examples and diagnostics
-to these suites, following section 23.9.
+`tests/run` holds exact stdout/stderr/exit-code fixtures, including Appendices B.1,
+B.2, B.3 and B.5. `tests/compile-fail` includes B.9.1–B.9.5 with exact diagnostics.
+Tests also cover scopes and type rules, malformed input, local dependency graphs,
+module cycles and visibility, Unicode arguments, closure snapshots, defaults and
+evaluation order, errors/finally, test isolation, filters and timeouts. Runtime tests
+check reference counting, copy-on-write and Unicode; test builds also check that
+native programs release their owned objects at normal exit.
+
+Unicode casing tables are pinned to Unicode 15.0.0 and checked in, so building needs
+no Unicode download or Python. See [the generator](scripts/generate-unicode.py) and
+[Unicode license](runtime/UNICODE-LICENSE.txt) when regenerating them.

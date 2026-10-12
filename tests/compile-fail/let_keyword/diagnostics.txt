@@ -1,0 +1,4 @@
+main.chi:3:5: error CHI0004: Chimera doesn't use `let`
+    3 |     let total = 0
+      |     ^^^
+  help: use `var total := 0` for a value that doesn't change, or `mut var total := 0` for one that does

@@ -1,0 +1,32 @@
+var greeting := "Hello"
+
+function square(myInt: int): int
+{
+    var result: int = myInt * myInt
+    return result
+}
+
+function cube(myInt: int): int => myInt * myInt * myInt
+
+function announce(message: string)
+{
+    print("{greeting}! {message}")
+}
+
+function logDone(task: string): void
+{
+    print("Something was done: {task}")
+}
+
+function main()
+{
+    var myInt: int = 4
+    var inferred := 4
+    mut var total := 0
+
+    total = total + square(myInt)
+    total += cube(inferred)
+
+    announce("total is {total}")
+    logDone("math")
+}

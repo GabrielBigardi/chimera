@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using Chimera.Compiler;
 
@@ -10,110 +11,105 @@ public static class Program
     public static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = new UTF8Encoding(false);
-        SourceText? source = null;
+        Console.Out.NewLine = "\n";
+        Console.Error.NewLine = "\n";
         try
         {
             if (args.Length == 0 || args[0] is "--help" or "-h")
             {
-                Console.WriteLine("Chimera M0\nusage: chi <check|build|run> <file.chi> [-o path] [--release]\n" +
-                    "       chi build <file.chi> --emit-object [--target RID]\n" +
+                Console.WriteLine("usage: chi <check|build|run|test> [file.chi|package] [--release]\n" +
+                    "       chi build [source] [-o path] [--emit-object] [--target RID]\n" +
+                    "       chi run [source] [-o path] [-- arguments...]\n" +
+                    "       chi test [source] [--filter text] [--timeout seconds]\n" +
+                    "       chi new <name>\n" +
+                    "       chi add <alias> --path <local-package>\n" +
                     "       chi --version\n" +
+                    "With no source argument, commands use the nearest chimera.toml.\n" +
                     "Set CHIMERA_LLVM_LIBRARY, CHIMERA_CLANG and CHIMERA_RUNTIME_LIBRARY for your toolchain.");
                 return 0;
             }
             if (args[0] == "--version")
             {
-                Console.WriteLine($"chi 0.1.0 (M0, {TargetPlatform.Host.RuntimeIdentifier}, LLVM {LlvmBackend.Version})");
+                Console.WriteLine($"chi 0.2.0 ({TargetPlatform.Host.RuntimeIdentifier}, LLVM {LlvmBackend.Version})");
                 return 0;
             }
-            if (args[0] is not ("check" or "build" or "run") || args.Length < 2)
+            if (args[0] == "new")
             {
-                throw new ArgumentException("use `chi check`, `chi build` or `chi run` followed by a .chi file");
+                if (args.Length != 2) { throw new ArgumentException("usage: chi new <name>"); }
+                Console.WriteLine($"Created {Packages.Create(args[1])}");
+                return 0;
             }
-            var sourcePath = args[1];
-            if (!string.Equals(Path.GetExtension(sourcePath), ".chi", StringComparison.Ordinal))
+            if (args[0] == "add")
             {
-                throw new ArgumentException("Chimera source files must use the .chi extension");
+                if (args.Length != 4 || args[2] != "--path") { throw new ArgumentException("usage: chi add <alias> --path <local-package>"); }
+                Packages.Add(args[1], args[3]);
+                Console.WriteLine($"Added {args[1]}");
+                return 0;
             }
+            var command = args[0];
+            if (command is not ("check" or "build" or "run" or "test")) { throw new ArgumentException($"unknown command {command}; use chi --help"); }
+            string? sourcePath = null;
             var outputPath = "";
             var target = TargetPlatform.Host;
             var release = false;
             var emitObject = false;
-            for (var i = 2; i < args.Length; i++)
+            var filter = "";
+            var timeout = 60.0;
+            string[] arguments = [];
+            for (var index = 1; index < args.Length; index++)
             {
-                switch (args[i])
+                string Next()
+                {
+                    if (index + 1 == args.Length) { throw new ArgumentException($"incomplete option {args[index]}"); }
+                    return args[++index];
+                }
+                switch (args[index])
                 {
                     case "--release": release = true; break;
                     case "--emit-object": emitObject = true; break;
-                    case "-o" when i + 1 < args.Length: outputPath = args[++i]; break;
-                    case "--target" when i + 1 < args.Length: target = TargetPlatform.Get(args[++i]); break;
-                    default: throw new ArgumentException($"unknown or incomplete option `{args[i]}`");
+                    case "-o": outputPath = Next(); break;
+                    case "--target": target = TargetPlatform.Get(Next()); break;
+                    case "--filter" when command == "test": filter = Next(); break;
+                    case "--timeout" when command == "test":
+                        if (!double.TryParse(Next(), NumberStyles.Float, CultureInfo.InvariantCulture, out timeout) || !double.IsFinite(timeout) || timeout <= 0 || timeout > 86400)
+                        { throw new ArgumentException("--timeout must be a number of seconds between 0 and 86400"); }
+                        break;
+                    case "--" when command == "run": arguments = args[(index + 1)..]; index = args.Length; break;
+                    default:
+                        if (args[index].StartsWith('-') || sourcePath is not null) { throw new ArgumentException($"unknown option or extra source {args[index]}"); }
+                        sourcePath = args[index];
+                        break;
                 }
             }
-            if (args[0] != "build" && (emitObject || target != TargetPlatform.Host))
-            {
-                throw new ArgumentException("--emit-object and --target are build options");
-            }
+            if (command != "build" && (emitObject || target != TargetPlatform.Host))
+            { throw new ArgumentException("--emit-object and --target are build options"); }
+            if (command is "check" or "test" && outputPath.Length != 0) { throw new ArgumentException("-o is a build or run option"); }
             if (target != TargetPlatform.Host && !emitObject)
-            {
-                throw new ArgumentException("cross-target builds currently require --emit-object; link and run on the target's native runner");
-            }
-            var bytes = await File.ReadAllBytesAsync(sourcePath);
-            if (bytes.AsSpan().StartsWith(new byte[] { 0xEF, 0xBB, 0xBF }))
-            {
-                throw new ArgumentException("Chimera source files must be UTF-8 without a byte-order mark");
-            }
-            source = new(sourcePath, new UTF8Encoding(false, true).GetString(bytes));
-            var unit = new Parser(source).Parse();
-            if (args[0] == "check")
-            {
-                return 0;
-            }
+            { throw new ArgumentException("cross-target builds require --emit-object; link and run on the target's native runner"); }
+            var input = Packages.Load(sourcePath);
+            var unit = input.Bind(requireMain: command == "run", includeTests: command == "test");
+            foreach (var diagnostic in unit.Diagnostics) { Console.Error.Write(diagnostic.Diagnostic.Format(diagnostic.Source)); }
+            if (command == "check") { return 0; }
+            if (command == "test") { return await RunTests(input, unit, filter, release, TimeSpan.FromSeconds(timeout)); }
+            var library = unit.Main is null;
             if (outputPath.Length == 0)
             {
-                outputPath = Path.Combine("build", Path.GetFileNameWithoutExtension(sourcePath) +
-                    (emitObject ? (OperatingSystem.IsWindows() ? ".obj" : ".o") : OperatingSystem.IsWindows() ? ".exe" : ""));
+                var extension = emitObject ? target.ObjectFormat == "COFF" ? ".obj" : ".o" :
+                    library ? OperatingSystem.IsWindows() ? ".lib" : ".a" : OperatingSystem.IsWindows() ? ".exe" : "";
+                outputPath = Path.Combine("build", (library && !emitObject && !OperatingSystem.IsWindows() ? "lib" : "") + input.Name + extension);
             }
             outputPath = Path.GetFullPath(outputPath);
-            if (string.Equals(outputPath, Path.GetFullPath(sourcePath), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-            {
-                throw new ArgumentException("the output path must differ from the source file");
-            }
-            if (emitObject)
-            {
-                LlvmBackend.EmitObject(unit, target, outputPath, release);
-                return 0;
-            }
-            var clang = Environment.GetEnvironmentVariable("CHIMERA_CLANG") ?? "clang";
-            var libraryName = OperatingSystem.IsWindows() ? "chimera_runtime.lib" : "libchimera_runtime.a";
-            var runtime = Environment.GetEnvironmentVariable("CHIMERA_RUNTIME_LIBRARY") ?? Path.Combine(AppContext.BaseDirectory, libraryName);
-            if (!File.Exists(runtime))
-            {
-                throw new FileNotFoundException("the C runtime library was not found; build it with CMake and set CHIMERA_RUNTIME_LIBRARY", runtime);
-            }
-            var objectPath = Path.Combine(Path.GetDirectoryName(outputPath)!, $".chi-{Guid.NewGuid():N}" +
-                (OperatingSystem.IsWindows() ? ".obj" : ".o"));
-            try
-            {
-                LlvmBackend.EmitObject(unit, target, objectPath, release);
-                string[] platformOptions = OperatingSystem.IsWindows() ?
-                    ["-fuse-ld=lld", "-Xlinker", "/subsystem:console"] : [];
-                var linkResult = await RunProcess(clang,
-                    [$"--target={target.Triple}", .. platformOptions, objectPath, Path.GetFullPath(runtime), "-o", outputPath], capture: true);
-                if (linkResult.ExitCode != 0)
-                {
-                    throw new InvalidOperationException($"clang failed to link the program:\n{linkResult.Error}{linkResult.Output}");
-                }
-            }
-            finally
-            {
-                if (File.Exists(objectPath)) { File.Delete(objectPath); }
-            }
-            return args[0] == "run" ? (await RunProcess(outputPath, [], capture: false)).ExitCode : 0;
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (input.Modules.Any(module => string.Equals(outputPath, Path.GetFullPath(module.Source.Path), comparison)) ||
+                input.ManifestPath is not null && string.Equals(outputPath, input.ManifestPath, comparison))
+            { throw new ArgumentException("the output path must differ from source files and the manifest"); }
+            if (emitObject) { LlvmBackend.EmitObject(unit, target, outputPath, release); return 0; }
+            await BuildNative(unit, outputPath, release, library);
+            return command == "run" ? (await RunProcess(outputPath, arguments, capture: false)).ExitCode : 0;
         }
         catch (CompilationException error)
         {
-            Console.Error.Write(error.Diagnostic.Format(source!));
+            Console.Error.Write(error.Diagnostic.Format(error.Document ?? new SourceText("<source>", "")));
             return 1;
         }
         catch (Exception error) when (error is ArgumentException or IOException or InvalidOperationException or
@@ -124,19 +120,105 @@ public static class Program
         }
     }
 
-    private static async Task<(int ExitCode, string Output, string Error)> RunProcess(string command, string[] arguments, bool capture)
+    private static async Task BuildNative(CompilationUnit unit, string outputPath, bool release, bool library = false, FunctionSymbol? test = null)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        var objectPath = Path.Combine(Path.GetDirectoryName(outputPath)!, $".chi-{Guid.NewGuid():N}" + (OperatingSystem.IsWindows() ? ".obj" : ".o"));
+        try
+        {
+            LlvmBackend.EmitObject(unit, TargetPlatform.Host, objectPath, release, test);
+            var clang = Environment.GetEnvironmentVariable("CHIMERA_CLANG") ?? "clang";
+            if (library)
+            {
+                var suffix = OperatingSystem.IsWindows() ? ".exe" : "";
+                var ar = Environment.GetEnvironmentVariable("CHIMERA_AR");
+                if (ar is null)
+                {
+                    var sibling = Path.Combine(Path.GetDirectoryName(clang) ?? "", "llvm-ar" + suffix);
+                    ar = File.Exists(sibling) ? sibling : "llvm-ar";
+                    if (Path.GetFileNameWithoutExtension(clang).StartsWith("clang-", StringComparison.Ordinal))
+                    {
+                        var versioned = Path.Combine(Path.GetDirectoryName(clang) ?? "", "llvm-ar-" + Path.GetFileNameWithoutExtension(clang)[6..] + suffix);
+                        if (File.Exists(versioned)) { ar = versioned; }
+                    }
+                }
+                // A new archive avoids retaining members from a previous build.
+                var archive = outputPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    var result = await RunProcess(ar, ["rcs", archive, objectPath], capture: true);
+                    if (result.ExitCode != 0) { throw new InvalidOperationException($"llvm-ar failed:\n{result.Error}{result.Output}"); }
+                    File.Move(archive, outputPath, overwrite: true);
+                }
+                finally { if (File.Exists(archive)) { File.Delete(archive); } }
+                return;
+            }
+            var runtime = Environment.GetEnvironmentVariable("CHIMERA_RUNTIME_LIBRARY") ??
+                Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "chimera_runtime.lib" : "libchimera_runtime.a");
+            if (!File.Exists(runtime)) { throw new FileNotFoundException("the C runtime library was not found; build it with CMake and set CHIMERA_RUNTIME_LIBRARY", runtime); }
+            string[] platformOptions = OperatingSystem.IsWindows() ? ["-fuse-ld=lld", "-Xlinker", "/subsystem:console", "-Xlinker", "shell32.lib"] : ["-lm"];
+            if (!release && OperatingSystem.IsWindows()) { platformOptions = [.. platformOptions, "-Xlinker", "/debug"]; }
+            var link = await RunProcess(clang, [$"--target={TargetPlatform.Host.Triple}", objectPath, Path.GetFullPath(runtime), .. platformOptions, "-o", outputPath], capture: true);
+            if (link.ExitCode != 0) { throw new InvalidOperationException($"clang failed to link the program:\n{link.Error}{link.Output}"); }
+        }
+        finally { if (File.Exists(objectPath)) { File.Delete(objectPath); } }
+    }
+
+    private static async Task<int> RunTests(PackageInput input, CompilationUnit unit, string filter, bool release, TimeSpan timeout)
+    {
+        var passed = 0; var failed = 0;
+        var directory = Path.Combine(input.Directory, "build", ".chi-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            foreach (var test in unit.Tests.Where(test => test.Test!.Name.Contains(filter, StringComparison.Ordinal)))
+            {
+                var executable = Path.Combine(directory, OperatingSystem.IsWindows() ? "test.exe" : "test");
+                await BuildNative(unit, executable, release, test: test);
+                var result = await RunProcess(executable, [], capture: true, timeout);
+                var success = result.ExitCode == 0;
+                if (success) { passed++; } else { failed++; }
+                Console.WriteLine($"{(success ? "PASS" : "FAIL")}  {test.Test!.Name}");
+                if (!success)
+                {
+                    var message = (result.Error + result.Output).TrimEnd('\r', '\n');
+                    if (message.Length == 0) { message = $"test process exited with code {result.ExitCode}"; }
+                    foreach (var line in message.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+                    { Console.WriteLine("      " + line); }
+                }
+            }
+            Console.WriteLine($"\n{passed} passed, {failed} failed");
+            return failed == 0 ? 0 : 1;
+        }
+        finally
+        {
+            var root = Path.GetFullPath(Path.Combine(input.Directory, "build")) + Path.DirectorySeparatorChar;
+            if (!Path.GetFullPath(directory).StartsWith(root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            { throw new InvalidOperationException("test directory escaped the package build directory"); }
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static async Task<(int ExitCode, string Output, string Error)> RunProcess(string command, string[] arguments, bool capture, TimeSpan? timeout = null)
     {
         var start = new ProcessStartInfo(command)
         {
-            UseShellExecute = false,
-            RedirectStandardOutput = capture,
-            RedirectStandardError = capture
+            UseShellExecute = false, RedirectStandardOutput = capture, RedirectStandardError = capture,
+            StandardOutputEncoding = capture ? Encoding.UTF8 : null, StandardErrorEncoding = capture ? Encoding.UTF8 : null
         };
         foreach (var argument in arguments) { start.ArgumentList.Add(argument); }
         using var process = Process.Start(start) ?? throw new InvalidOperationException($"could not start {command}");
         var output = capture ? process.StandardOutput.ReadToEndAsync() : Task.FromResult("");
         var error = capture ? process.StandardError.ReadToEndAsync() : Task.FromResult("");
-        await process.WaitForExitAsync();
+        using var cancellation = new CancellationTokenSource();
+        if (timeout is not null) { cancellation.CancelAfter(timeout.Value); }
+        try { await process.WaitForExitAsync(cancellation.Token); }
+        catch (OperationCanceledException)
+        {
+            process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync();
+            return (1, await output, $"test timed out after {timeout!.Value.TotalSeconds.ToString(CultureInfo.InvariantCulture)} seconds\n" + await error);
+        }
         return (process.ExitCode, await output, await error);
     }
 }

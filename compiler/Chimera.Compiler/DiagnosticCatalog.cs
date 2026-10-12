@@ -54,12 +54,12 @@ public static class DiagnosticCatalog
         Define("CHI0303", "a protected variable's lock is held across a call that can wait", "split the statement so the waiting call runs outside the lock"),
         Define("CHI0304", "another task can change this protected variable between its check and update", "put both statements inside `lock (name)`"),
         Define("CHI0400", "these error types can escape `main`", "catch them, or allow them to end the program"),
-        Define("CHI0098", "this feature isn't implemented in the M0 compiler", "use the documented M0 subset until the feature's milestone lands"),
+        Define("CHI0098", "this feature isn't implemented yet", "use the supported features documented in README.md"),
         Define("CHI0099", "this source has invalid syntax or an invalid literal", "use the syntax and literal forms in chimera-spec.md")
     ];
 
     public static DiagnosticDescriptor Get(string code) => All.Single(descriptor => descriptor.Code == code);
 
     private static DiagnosticDescriptor Define(string code, string message, string help) =>
-        new(code, code[3] switch { '3' => "warning", '4' => "note", _ => "error" }, message, help);
+        new(code, code[4] switch { '3' => "warning", '4' => "note", _ => "error" }, message, help);
 }

@@ -1,0 +1,4 @@
+main.chi:4:5: error CHI0003: `names` can't be changed because it was declared with `var`
+    4 |     names.push("Grace")
+      |     ^^^^^
+  help: declare it as `mut var names: string[] = ["Ada"]` to add items

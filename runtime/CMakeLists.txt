@@ -1,4 +1,4 @@
-add_library(chimera_runtime STATIC src/runtime.c src/startup.c)
+add_library(chimera_runtime STATIC src/runtime.c src/startup.c src/memory.c src/strings.c src/lists.c src/errors.c)
 target_include_directories(chimera_runtime PUBLIC include)
 set_target_properties(chimera_runtime PROPERTIES
     C_STANDARD 11
@@ -14,12 +14,20 @@ else()
 endif()
 
 if(BUILD_TESTING)
+    target_compile_definitions(chimera_runtime PRIVATE CHI_TEST_LIFETIME_CHECKS)
     add_executable(runtime_tests tests/runtime_tests.c)
     target_link_libraries(runtime_tests PRIVATE chimera_runtime)
     set_target_properties(runtime_tests PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES)
     add_test(NAME runtime_output COMMAND runtime_tests)
     set_tests_properties(runtime_output PROPERTIES
         PASS_REGULAR_EXPRESSION "9223372036854775807.*-9223372036854775808.*true.*false.*runtime OK")
+    add_executable(memory_tests tests/memory_tests.c)
+    target_link_libraries(memory_tests PRIVATE chimera_runtime)
+    if(UNIX)
+        target_link_libraries(memory_tests PRIVATE m)
+    endif()
+    set_target_properties(memory_tests PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES)
+    add_test(NAME runtime_memory COMMAND memory_tests)
 endif()
 
 install(TARGETS chimera_runtime ARCHIVE DESTINATION lib)

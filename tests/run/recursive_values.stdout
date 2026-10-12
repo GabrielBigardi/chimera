@@ -1,0 +1,3 @@
+Node(name: "root", children: [Node(name: "leaf", children: [])])
+root:leaf
+Next(value: 1, tail: Next(value: 2, tail: End))

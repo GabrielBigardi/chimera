@@ -1,0 +1,33 @@
+struct Node
+{
+    name: string
+    children: Node[]
+}
+
+enum Chain
+{
+    End
+    Next(value: int, tail: Chain)
+}
+
+function describe(node: Node): string
+{
+    mut var result := node.name
+    for (child in node.children)
+    {
+        result += ":{describe(child)}"
+    }
+    return result
+}
+
+function main()
+{
+    var leaf := Node("leaf", [])
+    var root := Node("root", [leaf])
+    print(root)
+    print(describe(root))
+    var chain := Chain.Next(1, .Next(2, .End))
+    print(chain)
+    assertEqual(root, Node("root", [Node("leaf", [])]))
+    assertEqual(chain, Chain.Next(1, .Next(2, .End)))
+}

@@ -1,0 +1,37 @@
+struct Item
+{
+    name: string
+    values: int[]
+}
+
+function main()
+{
+    mut var original := [Item("first", [1, 2]), Item("second", [3])]
+    var copy := original
+    original[0].values.push(4)
+    original[1].name = "edited"
+    print(copy)
+    print(original)
+    var numbers := [3, 1, 2, 1]
+    print(numbers.map(n => n * 2).filter(n => n > 2))
+    print(numbers.reduce(0, (sum, n) => sum + n))
+    print(numbers.sorted())
+    print(numbers.sortBy(n => -n))
+    print(numbers.find(n => n > 1))
+    print(numbers.get(10) ?? 99)
+    print("  Straße ΟΣ ΣΟ ΟΣ\u{301}  ".trim().toUpper())
+    print("ΟΣ ΣΟ ΟΣ\u{301}".toLower())
+    mut var total := 0
+    for (n in 1..=4)
+    {
+        total += n
+    }
+    for (n, index in numbers)
+    {
+        total += n + index
+    }
+    print(total)
+    print(int.parse("123") ?? 0)
+    print(float.parse("1.25") ?? 0.0)
+    print((1.25).format(1))
+}

@@ -1,0 +1,430 @@
+using System.Globalization;
+
+namespace Chimera.Compiler;
+
+internal sealed partial class NativeEmitter
+{
+    private Value EmitExpression(BoundExpression expression)
+    {
+        var before = F.Location;
+        SetDebugLocation(expression.Span);
+        try { return EmitExpressionCore(expression); }
+        finally { F.Location = before; }
+    }
+    private Value EmitExpressionCore(BoundExpression expression)
+    {
+        if (F.Dead) { return new("zeroinitializer", expression.Type); }
+        if (current.Overrides.TryGetValue(expression, out var overridden))
+        { RetainRaw(overridden.Ir, overridden.Type); return Own(overridden.Ir, overridden.Type); }
+        switch (expression)
+        {
+            case BoundConstant constant: return Own(Constant(constant.Constant), constant.Type);
+            case BoundVariable variable: return Read(VariablePlace(variable.Variable));
+            case BoundFunction callable: return EmitClosure(callable.Function);
+            case BoundConversion conversion: return EmitConversion(conversion);
+            case BoundUnary unary: return EmitUnary(unary);
+            case BoundBinary binary: return EmitBinary(binary);
+            case BoundConditional conditional:
+            {
+                var condition = EmitExpression(conditional.Condition);
+                var result = BranchValue(condition.Ir, conditional.Type, () => EmitExpression(conditional.Then), () => EmitExpression(conditional.Else));
+                Release(condition);
+                return result;
+            }
+            case BoundUnwrap unwrap:
+            {
+                var optional = EmitExpression(unwrap.Value);
+                var value = F.Value($"extractvalue {T(optional.Type)} {optional.Ir}, 1");
+                RetainRaw(value, unwrap.Type);
+                Release(optional);
+                return Own(value, unwrap.Type);
+            }
+            case BoundOptionalAccess access:
+            {
+                var anchorDepth = current.Anchors.Count;
+                var mutating = access.Access is BoundBuiltin { Name: "list.push" or "list.pop" or "list.insert" or "list.removeAt" or "list.clear" };
+                var place = mutating ? GetPlace(access.Receiver) : null;
+                var receiver = place is null ? EmitExpression(access.Receiver) : Read(place);
+                var flag = F.Value($"extractvalue {T(receiver.Type)} {receiver.Ir}, 0");
+                var result = BranchValue(flag, access.Type, () =>
+                {
+                    current.Overrides.Add(access.Receiver, receiver with { Owner = null });
+                    if (place is not null) { current.PlaceOverrides.Add(access.Receiver, place); }
+                    var value = EmitExpression(access.Access);
+                    current.Overrides.Remove(access.Receiver);
+                    if (place is not null) { current.PlaceOverrides.Remove(access.Receiver); }
+                    if (access.Type == Types.Void || access.Access.Type.Kind == TypeKind.Optional) { return value; }
+                    var filled = F.Value($"insertvalue {T(access.Type)} zeroinitializer, i1 true, 0");
+                    filled = F.Value($"insertvalue {T(access.Type)} {filled}, {T(value.Type)} {Take(value)}, 1");
+                    return Own(filled, access.Type);
+                }, () => new("zeroinitializer", access.Type));
+                Release(receiver);
+                ReleaseAnchors(anchorDepth);
+                return result;
+            }
+            case BoundField field:
+            {
+                var receiver = EmitExpression(field.Receiver);
+                var value = F.Value($"extractvalue {T(receiver.Type)} {receiver.Ir}, {field.Field.Index}");
+                RetainRaw(value, field.Type);
+                Release(receiver);
+                return Own(value, field.Type);
+            }
+            case BoundIndex index:
+            {
+                var receiver = EmitExpression(index.Receiver);
+                var at = EmitExpression(index.Index);
+                var address = RawCall("ptr", "chi_list_at", "ptr " + receiver.Ir, "i64 " + at.Ir);
+                var value = Read(new(address, index.Type));
+                Release(at); Release(receiver);
+                return value;
+            }
+            case BoundAggregate aggregate: return EmitAggregate(aggregate);
+            case BoundEnum enumeration: return EmitEnum(enumeration);
+            case BoundInterpolation interpolation:
+            {
+                Value result = Own(String(""), Types.String);
+                foreach (var part in interpolation.Parts)
+                {
+                    var value = EmitExpression(part);
+                    var text = ToText(value);
+                    var next = Own(RawCall("ptr", "chi_string_concat", "ptr " + result.Ir, "ptr " + text.Ir), Types.String);
+                    Release(value); Release(text); Release(result);
+                    result = next;
+                }
+                return result;
+            }
+            case BoundCall call: return EmitCall(call);
+            case BoundBuiltin builtin: return EmitBuiltin(builtin);
+            case BoundThrow thrown: return EmitThrow(thrown);
+            case BoundSwitch switched: return EmitSwitchValue(switched);
+            default: throw new InvalidOperationException("unsupported expression reached native lowering");
+        }
+    }
+    private Place VariablePlace(VariableSymbol variable) => variable.Global ?
+        new(Global(GlobalName(variable)), variable.Type) : current.Variables[variable];
+    private Place GetPlace(BoundExpression expression)
+    {
+        if (current.PlaceOverrides.TryGetValue(expression, out var selected)) { return selected; }
+        switch (expression)
+        {
+            case BoundVariable variable: return VariablePlace(variable.Variable);
+            case BoundUnwrap unwrap:
+            {
+                var optional = GetPlace(unwrap.Value);
+                return new(F.Value($"getelementptr {T(optional.Type)}, ptr {optional.Ir}, i32 0, i32 1"), unwrap.Type);
+            }
+            case BoundField field:
+            {
+                var receiver = GetPlace(field.Receiver);
+                return new(F.Value($"getelementptr {T(receiver.Type)}, ptr {receiver.Ir}, i32 0, i32 {field.Field.Index}"), field.Type);
+            }
+            case BoundIndex index:
+            {
+                var receiver = GetPlace(index.Receiver);
+                var at = EmitExpression(index.Index);
+                RawCall("void", "chi_list_unique", "ptr " + receiver.Ir);
+                var list = F.Value($"load ptr, ptr {receiver.Ir}");
+                var address = RawCall("ptr", "chi_list_at", "ptr " + list, "i64 " + at.Ir);
+                // Keep the selected buffer alive even if the right-hand side replaces the variable.
+                RetainRaw(list, receiver.Type);
+                current.Anchors.Add(Own(list, receiver.Type));
+                Release(at);
+                return new(address, index.Type);
+            }
+            default: throw new InvalidOperationException("invalid native place");
+        }
+    }
+    private Value EmitAggregate(BoundAggregate aggregate)
+    {
+        var values = new Value[aggregate.Values.Count];
+        foreach (var index in aggregate.EvaluationOrder ?? Enumerable.Range(0, values.Length).ToArray())
+        { values[index] = EmitExpression(aggregate.Values[index]); }
+        if (aggregate.Type.Kind == TypeKind.List)
+        {
+            var element = aggregate.Type.Element!;
+            var list = Own(RawCall("ptr", "chi_list_new", "i64 " + Size(element), "ptr " + RetainHelper(element), "ptr " + ReleaseHelper(element)), aggregate.Type);
+            foreach (var value in values)
+            { RawCall("void", "chi_list_push", "ptr " + list.Owner!, "ptr " + Address(value)); Release(value); }
+            return list with { Ir = F.Value($"load ptr, ptr {list.Owner}") };
+        }
+        var result = "zeroinitializer";
+        for (var index = 0; index < values.Length; index++)
+        { result = F.Value($"insertvalue {T(aggregate.Type)} {result}, {T(values[index].Type)} {Take(values[index])}, {index}"); }
+        return Own(result, aggregate.Type);
+    }
+    private Value EmitEnum(BoundEnum enumeration)
+    {
+        var values = new Value[enumeration.Values.Count];
+        foreach (var index in enumeration.EvaluationOrder ?? Enumerable.Range(0, values.Length).ToArray())
+        { values[index] = EmitExpression(enumeration.Values[index]); }
+        var payload = "null";
+        if (values.Length != 0)
+        {
+            var type = PayloadType(enumeration.Case);
+            payload = RawCall("ptr", "chi_alloc", "i64 " + Size(type), "ptr " + DestroyHelper(type));
+            var data = RawCall("ptr", "chi_data", "ptr " + payload);
+            var body = "zeroinitializer";
+            for (var index = 0; index < values.Length; index++)
+            { body = F.Value($"insertvalue {T(type)} {body}, {T(values[index].Type)} {Take(values[index])}, {index}"); }
+            F.Emit($"store {T(type)} {body}, ptr {data}");
+        }
+        var result = F.Value($"insertvalue {T(enumeration.Type)} zeroinitializer, i32 {enumeration.Case.Tag}, 0");
+        result = F.Value($"insertvalue {T(enumeration.Type)} {result}, ptr {payload}, 1");
+        return Own(result, enumeration.Type);
+    }
+    private Value EmitClosure(FunctionSymbol callable)
+    {
+        var environment = "null";
+        if (callable == current.Symbol && callable.Captures.Count > 0)
+        { environment = "%env"; RawCall("void", "chi_retain", "ptr " + environment); }
+        else if (callable.Captures.Count > 0)
+        {
+            var type = Types.Tuple(callable.Captures.Select(capture => capture.Copy.Type).ToArray());
+            environment = RawCall("ptr", "chi_alloc", "i64 " + Size(type), "ptr " + DestroyHelper(type));
+            var data = RawCall("ptr", "chi_data", "ptr " + environment);
+            var body = "zeroinitializer";
+            for (var index = 0; index < callable.Captures.Count; index++)
+            {
+                var captured = Read(VariablePlace(callable.Captures[index].Original));
+                body = F.Value($"insertvalue {T(type)} {body}, {T(captured.Type)} {Take(captured)}, {index}");
+            }
+            F.Emit($"store {T(type)} {body}, ptr {data}");
+        }
+        var result = F.Value($"insertvalue {{ ptr, ptr }} zeroinitializer, ptr {Global(callable.LinkName)}, 0");
+        result = F.Value($"insertvalue {{ ptr, ptr }} {result}, ptr {environment}, 1");
+        return Own(result, callable.Type);
+    }
+
+    private Value EmitCall(BoundCall call)
+    {
+        var anchorDepth = current.Anchors.Count;
+        var callee = EmitExpression(call.Callee);
+        var arguments = new Value?[call.Arguments.Count];
+        var places = new Place?[call.Arguments.Count];
+        foreach (var index in call.EvaluationOrder)
+        {
+            if (callee.Type.MutableParameters[index]) { places[index] = GetPlace(call.Arguments[index]!); }
+            else { arguments[index] = EmitExpression(call.Arguments[index]!); }
+        }
+        var code = F.Value($"extractvalue {{ ptr, ptr }} {callee.Ir}, 0");
+        var env = F.Value($"extractvalue {{ ptr, ptr }} {callee.Ir}, 1");
+        var values = new List<string> { "ptr " + env, "ptr " + current.Error };
+        for (var index = 0; index < arguments.Length; index++)
+        {
+            var mutable = callee.Type.MutableParameters[index];
+            var value = mutable ? places[index]?.Ir : arguments[index]?.Ir;
+            values.Add((mutable ? "ptr" : T(callee.Type.Elements[index])) + " " + (value ?? "zeroinitializer"));
+            values.Add("i1 " + (call.Arguments[index] is null ? "false" : "true"));
+        }
+        var instruction = $"call {T(call.Type)} {(call.Direct is { } direct ? Global(direct.LinkName) : code)}({string.Join(", ", values)})";
+        var result = call.Type == Types.Void ? "zeroinitializer" : F.Value(instruction);
+        if (call.Type == Types.Void) { F.Emit(instruction); }
+        CheckError(call.Span);
+        foreach (var argument in arguments) { if (argument is not null) { Release(argument); } }
+        Release(callee);
+        ReleaseAnchors(anchorDepth);
+        return Own(result, call.Type);
+    }
+    private void ReleaseAnchors(int depth)
+    {
+        for (var index = current.Anchors.Count - 1; index >= depth; index--) { Release(current.Anchors[index]); }
+        current.Anchors.RemoveRange(depth, current.Anchors.Count - depth);
+    }
+    private Value EmitConversion(BoundConversion conversion)
+    {
+        var value = EmitExpression(conversion.Value);
+        if (F.Dead) { return new("zeroinitializer", conversion.Type); }
+        var from = value.Type;
+        var to = conversion.Type;
+        if (Types.Same(from, to)) { return value; }
+        if (to.Kind == TypeKind.Optional)
+        {
+            if (from == Types.Null) { return new("zeroinitializer", to); }
+            if (from.Kind == TypeKind.Optional)
+            {
+                var flag = F.Value($"extractvalue {T(from)} {value.Ir}, 0");
+                var result = BranchValue(flag, to, () =>
+                {
+                    var inner = F.Value($"extractvalue {T(from)} {value.Ir}, 1");
+                    RetainRaw(inner, from.Element!);
+                    var converted = ConvertValue(Own(inner, from.Element!), to.Element!, conversion.Checked);
+                    var present = F.Value($"insertvalue {T(to)} zeroinitializer, i1 true, 0");
+                    return Own(F.Value($"insertvalue {T(to)} {present}, {T(to.Element!)} {Take(converted)}, 1"), to);
+                }, () => new("zeroinitializer", to));
+                Release(value);
+                return result;
+            }
+            var item = ConvertValue(value, to.Element!, conversion.Checked);
+            var filled = F.Value($"insertvalue {T(to)} zeroinitializer, i1 true, 0");
+            return Own(F.Value($"insertvalue {T(to)} {filled}, {T(to.Element!)} {Take(item)}, 1"), to);
+        }
+        return ConvertValue(value, to, conversion.Checked);
+    }
+    private Value ConvertValue(Value value, TypeSymbol to, bool check)
+    {
+        var from = value.Type;
+        if (Types.Same(from, to)) { return value; }
+        if (from == Types.Never || F.Dead) { return new("zeroinitializer", to); }
+        if (from.Kind == TypeKind.Float && to.Kind == TypeKind.Float)
+        {
+            var converted = F.Value($"{(to.Bits > from.Bits ? "fpext" : "fptrunc")} {T(from)} {value.Ir} to {T(to)}");
+            if (check && to.Bits < from.Bits)
+            {
+                var first = RawCall(T(from), "llvm.fabs.f" + from.Bits, T(from) + " " + value.Ir);
+                var last = RawCall(T(to), "llvm.fabs.f" + to.Bits, T(to) + " " + converted);
+                var finite = F.Value($"fcmp olt {T(from)} {first}, {FloatConstant(double.PositiveInfinity)}");
+                var overflow = F.Value($"fcmp oeq {T(to)} {last}, {FloatConstant(double.PositiveInfinity)}");
+                TrapIf(F.Value($"and i1 {finite}, {overflow}"), "numeric conversion out of range");
+            }
+            return new(converted, to);
+        }
+        if (from.Kind == TypeKind.Integer && to.Kind == TypeKind.Float)
+        { return new(F.Value($"{(from.Unsigned ? "uitofp" : "sitofp")} {T(from)} {value.Ir} to {T(to)}"), to); }
+        if (from.Kind == TypeKind.Float && to.Kind == TypeKind.Integer)
+        {
+            if (check)
+            {
+                var truncated = RawCall(T(from), "llvm.trunc.f" + from.Bits, T(from) + " " + value.Ir);
+                var lower = to.Unsigned ? 0.0 : -Math.Pow(2, to.Bits - 1);
+                var upper = Math.Pow(2, to.Unsigned ? to.Bits : to.Bits - 1);
+                var goodLow = F.Value($"fcmp oge {T(from)} {truncated}, {FloatConstant(lower)}");
+                var goodHigh = F.Value($"fcmp olt {T(from)} {truncated}, {FloatConstant(upper)}");
+                TrapIf(F.Value($"xor i1 {F.Value($"and i1 {goodLow}, {goodHigh}")}, true"), "numeric conversion out of range");
+            }
+            return new(F.Value($"{(to.Unsigned ? "fptoui" : "fptosi")} {T(from)} {value.Ir} to {T(to)}"), to);
+        }
+        if (from.Kind == TypeKind.Integer && to.Kind == TypeKind.Integer)
+        {
+            if (check)
+            {
+                if (!from.Unsigned && to.Unsigned) { TrapIf(F.Value($"icmp slt {T(from)} {value.Ir}, 0"), "numeric conversion out of range"); }
+                if (to.Bits < from.Bits || from.Unsigned && !to.Unsigned && to.Bits <= from.Bits)
+                {
+                    var maximum = (System.Numerics.BigInteger.One << (to.Unsigned ? to.Bits : to.Bits - 1)) - 1;
+                    TrapIf(F.Value($"icmp {(from.Unsigned ? "ugt" : "sgt")} {T(from)} {value.Ir}, {maximum}"), "numeric conversion out of range");
+                    if (!from.Unsigned && !to.Unsigned)
+                    {
+                        var minimum = -(System.Numerics.BigInteger.One << (to.Bits - 1));
+                        TrapIf(F.Value($"icmp slt {T(from)} {value.Ir}, {minimum}"), "numeric conversion out of range");
+                    }
+                }
+            }
+            var result = to.Bits == from.Bits ? value.Ir : F.Value($"{(to.Bits < from.Bits ? "trunc" : from.Unsigned ? "zext" : "sext")} {T(from)} {value.Ir} to {T(to)}");
+            return new(result, to);
+        }
+        throw new InvalidOperationException("invalid lowered conversion");
+    }
+    private static string FloatConstant(double value) => "0x" + unchecked((ulong)BitConverter.DoubleToInt64Bits(value)).ToString("X16", CultureInfo.InvariantCulture);
+    private Value EmitUnary(BoundUnary unary)
+    {
+        var operand = EmitExpression(unary.Operand);
+        if (unary.Operator == "+") { return operand; }
+        if (unary.Operator == "!") { return new(F.Value($"xor i1 {operand.Ir}, true"), Types.Bool); }
+        if (unary.Operator == "~") { return new(F.Value($"xor {T(operand.Type)} {operand.Ir}, -1"), operand.Type); }
+        if (operand.Type.Kind == TypeKind.Float) { return new(F.Value($"fneg {T(operand.Type)} {operand.Ir}"), operand.Type); }
+        return new(Arithmetic("0", operand.Ir, operand.Type, "-"), operand.Type);
+    }
+    private Value EmitBinary(BoundBinary binary)
+    {
+        var left = EmitExpression(binary.Left);
+        if (binary.Operator is "&&" or "||")
+        {
+            return BranchValue(left.Ir, Types.Bool,
+                () => binary.Operator == "&&" ? EmitExpression(binary.Right) : new("true", Types.Bool),
+                () => binary.Operator == "||" ? EmitExpression(binary.Right) : new("false", Types.Bool));
+        }
+        if (binary.Operator == "??")
+        {
+            var flag = F.Value($"extractvalue {T(left.Type)} {left.Ir}, 0");
+            var result = BranchValue(flag, binary.Type, () =>
+            {
+                var value = F.Value($"extractvalue {T(left.Type)} {left.Ir}, 1");
+                RetainRaw(value, left.Type.Element!);
+                var inner = Own(value, left.Type.Element!);
+                if (binary.Type.Kind != TypeKind.Optional) { return inner; }
+                var present = F.Value($"insertvalue {T(binary.Type)} zeroinitializer, i1 true, 0");
+                return Own(F.Value($"insertvalue {T(binary.Type)} {present}, {T(inner.Type)} {Take(inner)}, 1"), binary.Type);
+            }, () => EmitExpression(binary.Right));
+            Release(left);
+            return result;
+        }
+        var right = EmitExpression(binary.Right);
+        if (F.Dead) { return new("zeroinitializer", binary.Type); }
+        string output;
+        if (binary.Operator is "==" or "!=")
+        {
+            output = Equal(left.Ir, right.Ir, left.Type);
+            if (binary.Operator == "!=") { output = F.Value($"xor i1 {output}, true"); }
+        }
+        else if (binary.Operator is "<" or ">" or "<=" or ">=") { output = Compare(left.Ir, right.Ir, left.Type, binary.Operator); }
+        else if (binary.Type == Types.String) { output = RawCall("ptr", "chi_string_concat", "ptr " + left.Ir, "ptr " + right.Ir); }
+        else if (binary.Type == Types.Range)
+        {
+            output = F.Value($"insertvalue {T(Types.Range)} zeroinitializer, i64 {left.Ir}, 0");
+            output = F.Value($"insertvalue {T(Types.Range)} {output}, i64 {right.Ir}, 1");
+            output = F.Value($"insertvalue {T(Types.Range)} {output}, i1 {(binary.Operator == "..=" ? "true" : "false")}, 2");
+        }
+        else { output = Arithmetic(left.Ir, right.Ir, left.Type, binary.Operator, right.Type); }
+        Release(left); Release(right);
+        return Own(output, binary.Type);
+    }
+
+    private string Arithmetic(string left, string right, TypeSymbol type, string op, TypeSymbol? rightType = null)
+    {
+        if (type.Kind == TypeKind.Float)
+        {
+            var operation = op switch { "+" => "fadd", "-" => "fsub", "*" => "fmul", "/" => "fdiv", "%" => "frem", _ => throw new InvalidOperationException("invalid float operator") };
+            return F.Value($"{operation} {T(type)} {left}, {right}");
+        }
+        if (op is "+" or "-" or "*")
+        {
+            var operation = op == "+" ? "add" : op == "-" ? "sub" : "mul";
+            var intrinsic = $"llvm.{(type.Unsigned ? "u" : "s")}{operation}.with.overflow.i{type.Bits}";
+            var pairType = "{ " + T(type) + ", i1 }";
+            var pair = RawCall(pairType, intrinsic, T(type) + " " + left, T(type) + " " + right);
+            var overflow = F.Value($"extractvalue {pairType} {pair}, 1");
+            TrapIf(overflow, "integer overflow");
+            return F.Value($"extractvalue {pairType} {pair}, 0");
+        }
+        if (op is "/" or "%")
+        {
+            TrapIf(F.Value($"icmp eq {T(type)} {right}, 0"), "division by zero");
+            if (!type.Unsigned)
+            {
+                var minimum = -(System.Numerics.BigInteger.One << (type.Bits - 1));
+                var atMinimum = F.Value($"icmp eq {T(type)} {left}, {minimum}");
+                var negativeOne = F.Value($"icmp eq {T(type)} {right}, -1");
+                TrapIf(F.Value($"and i1 {atMinimum}, {negativeOne}"), "integer division overflow");
+            }
+            return F.Value($"{(type.Unsigned ? "u" : "s")}{(op == "/" ? "div" : "rem")} {T(type)} {left}, {right}");
+        }
+        if (op is "<<" or ">>")
+        {
+            rightType ??= type;
+            if (!rightType.Unsigned) { TrapIf(F.Value($"icmp slt {T(rightType)} {right}, 0"), "shift amount out of range"); }
+            TrapIf(F.Value($"icmp uge {T(rightType)} {right}, {type.Bits}"), "shift amount out of range");
+            var amount = rightType.Bits == type.Bits ? right : F.Value($"{(rightType.Bits > type.Bits ? "trunc" : "zext")} {T(rightType)} {right} to {T(type)}");
+            return F.Value($"{(op == "<<" ? "shl" : type.Unsigned ? "lshr" : "ashr")} {T(type)} {left}, {amount}");
+        }
+        var wrapping = op switch { "&+" => "add", "&-" => "sub", "&*" => "mul", "&" => "and", "|" => "or", "^" => "xor", _ => throw new InvalidOperationException("invalid integer operator") };
+        return F.Value($"{wrapping} {T(type)} {left}, {right}");
+    }
+    private string Compare(string left, string right, TypeSymbol type, string op)
+    {
+        var suffix = op switch { "<" => "lt", ">" => "gt", "<=" => "le", ">=" => "ge", _ => throw new InvalidOperationException("invalid comparison") };
+        if (type.Kind == TypeKind.Float) { return F.Value($"fcmp o{suffix} {T(type)} {left}, {right}"); }
+        if (type == Types.String)
+        {
+            var compared = RawCall("i32", "chi_string_compare", "ptr " + left, "ptr " + right);
+            return F.Value($"icmp s{suffix} i32 {compared}, 0");
+        }
+        if (type.Kind == TypeKind.Enum)
+        {
+            var first = F.Value($"extractvalue {T(type)} {left}, 0");
+            var second = F.Value($"extractvalue {T(type)} {right}, 0");
+            return F.Value($"icmp u{suffix} i32 {first}, {second}");
+        }
+        return F.Value($"icmp {(type.Unsigned ? "u" : "s")}{suffix} {T(type)} {left}, {right}");
+    }
+}

@@ -1,0 +1,42 @@
+struct Contact
+{
+    email: string?
+}
+
+mut var calls: int = 0
+function index(): int
+{
+    calls += 1
+    return 0
+}
+function bounds(): (low: int, high: int) => (1, 9)
+
+function main()
+{
+    var (low, high) := bounds()
+    var (text, _) := ("kept", "discarded")
+    print("{low} to {high}: {text}")
+    var range := bounds()
+    print(range.low + range.high)
+    var contact := Contact("email@example.com")
+    if (contact.email != null)
+    {
+        print(contact.email.toUpper())
+    }
+    var nullable: Contact? = Contact()
+    print(nullable?.email ?? "missing")
+    mut var lists: int[]?[] = [[1, 2], null]
+    var snapshot := lists
+    lists[index()]?.push(3)
+    print(lists)
+    print(snapshot)
+    print(calls)
+    var optionalNumber: i8? = 7
+    print(optionalNumber)
+    mut var missing: string?
+    missing ??= "filled"
+    if (missing != null)
+    {
+        print(missing.length)
+    }
+}

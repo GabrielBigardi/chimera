@@ -1,0 +1,45 @@
+enum Problem impl Error
+{
+    Bad(text: string)
+}
+
+mut var finalized: int = 0
+
+function fail(text: string): int or Problem => throw Problem.Bad(text)
+
+function work(n: int): int or Problem
+{
+    try
+    {
+        if (n < 0)
+        {
+            return fail("negative")
+        }
+        return n * 2
+    }
+    finally
+    {
+        finalized += 1
+    }
+}
+
+function main()
+{
+    print(work(3))
+    try
+    {
+        print([1, -1, 2].map(n => work(n)))
+    }
+    catch (error: Problem)
+    {
+        print(error)
+    }
+    finally
+    {
+        print("finally: {finalized}")
+    }
+    assertThrows(Problem.Bad("expected"), () => fail("expected"))
+    assertEqual(["a", "b"], ["a", "b"])
+    assert(true)
+    print("assertions passed")
+}

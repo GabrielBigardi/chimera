@@ -1,0 +1,453 @@
+#include "chi_runtime.h"
+
+#include <errno.h>
+#include <inttypes.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "unicode_case.h"
+
+static int in_ranges(uint32_t value, const code_range *ranges, size_t count)
+{
+    size_t low = 0;
+    while (low < count)
+    {
+        size_t middle = low + (count - low) / 2;
+        if (value < ranges[middle].first) { count = middle; }
+        else if (value > ranges[middle].last) { low = middle + 1; }
+        else { return 1; }
+    }
+    return 0;
+}
+
+static const case_map *case_mapping(uint32_t value, const case_map *table, size_t count)
+{
+    size_t low = 0;
+    while (low < count)
+    {
+        size_t middle = low + (count - low) / 2;
+        if (value < table[middle].code) { count = middle; }
+        else if (value > table[middle].code) { low = middle + 1; }
+        else { return table + middle; }
+    }
+    return NULL;
+}
+
+static uint32_t decode(const unsigned char *bytes, int64_t length, int64_t *offset)
+{
+    if (*offset >= length) { chi_trap("invalid UTF-8", 13); }
+    uint32_t value = bytes[(*offset)++];
+    if (value < 128) { return value; }
+    int count;
+    uint32_t minimum;
+    if (value >= 0xc2 && value <= 0xdf) { value &= 31; count = 1; minimum = 0x80; }
+    else if (value >= 0xe0 && value <= 0xef) { value &= 15; count = 2; minimum = 0x800; }
+    else if (value >= 0xf0 && value <= 0xf4) { value &= 7; count = 3; minimum = 0x10000; }
+    else { chi_trap("invalid UTF-8", 13); }
+    for (int i = 0; i < count; i++)
+    {
+        if (*offset >= length || (bytes[*offset] & 0xc0) != 0x80) { chi_trap("invalid UTF-8", 13); }
+        value = (value << 6) | (bytes[(*offset)++] & 63);
+    }
+    if (value < minimum || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff))
+    { chi_trap("invalid UTF-8", 13); }
+    return value;
+}
+
+static int64_t char_count(const char *bytes, int64_t length)
+{
+    int64_t offset = 0;
+    int64_t count = 0;
+    while (offset < length) { (void)decode((const unsigned char *)bytes, length, &offset); count++; }
+    return count;
+}
+
+static void append_scalar(char *buffer, int64_t *length, uint32_t value)
+{
+    if (value < 0x80) { buffer[(*length)++] = (char)value; }
+    else if (value < 0x800)
+    {
+        buffer[(*length)++] = (char)(0xc0 | (value >> 6));
+        buffer[(*length)++] = (char)(0x80 | (value & 63));
+    }
+    else if (value < 0x10000)
+    {
+        buffer[(*length)++] = (char)(0xe0 | (value >> 12));
+        buffer[(*length)++] = (char)(0x80 | ((value >> 6) & 63));
+        buffer[(*length)++] = (char)(0x80 | (value & 63));
+    }
+    else
+    {
+        buffer[(*length)++] = (char)(0xf0 | (value >> 18));
+        buffer[(*length)++] = (char)(0x80 | ((value >> 12) & 63));
+        buffer[(*length)++] = (char)(0x80 | ((value >> 6) & 63));
+        buffer[(*length)++] = (char)(0x80 | (value & 63));
+    }
+}
+
+chi_string *chi_string_case(chi_string *text, int32_t upper)
+{
+    if (text->char_length > (INT64_MAX - 1) / 12) { chi_trap("string size overflow", 20); }
+    char *buffer = malloc((size_t)text->char_length * 12 + 1);
+    if (!buffer) { chi_trap("out of memory", 13); }
+    int64_t offset = 0, length = 0;
+    int previous_cased = 0;
+    while (offset < text->byte_length)
+    {
+        uint32_t value = decode((const unsigned char *)text->bytes, text->byte_length, &offset);
+        if (!upper && value == 0x3a3 && previous_cased)
+        {
+            int64_t next = offset;
+            int followed_by_cased = 0;
+            while (next < text->byte_length)
+            {
+                uint32_t following = decode((const unsigned char *)text->bytes, text->byte_length, &next);
+                if (in_ranges(following, ignorable_ranges, sizeof(ignorable_ranges) / sizeof(code_range))) { continue; }
+                followed_by_cased = in_ranges(following, cased_ranges, sizeof(cased_ranges) / sizeof(code_range));
+                break;
+            }
+            append_scalar(buffer, &length, followed_by_cased ? 0x3c3 : 0x3c2);
+        }
+        else
+        {
+            const case_map *mapping = upper ? case_mapping(value, upper_map, sizeof(upper_map) / sizeof(case_map)) :
+                case_mapping(value, lower_map, sizeof(lower_map) / sizeof(case_map));
+            const uint32_t *values = upper ? upper_values : lower_values;
+            if (!mapping) { append_scalar(buffer, &length, value); }
+            else { for (uint32_t i = 0; i < mapping->length; i++) { append_scalar(buffer, &length, values[mapping->offset + i]); } }
+        }
+        if (!in_ranges(value, ignorable_ranges, sizeof(ignorable_ranges) / sizeof(code_range)))
+        { previous_cased = in_ranges(value, cased_ranges, sizeof(cased_ranges) / sizeof(code_range)); }
+    }
+    chi_string *result = chi_string_new(buffer, length);
+    free(buffer);
+    return result;
+}
+
+chi_string *chi_string_new(const char *bytes, int64_t length)
+{
+    if (length < 0 || length > INT64_MAX - 17) { chi_trap("string size overflow", 20); }
+    chi_string *text = chi_alloc(16 + length + 1, NULL);
+    text->byte_length = length;
+    text->char_length = char_count(bytes, length);
+    if (length > 0) { memcpy(text->bytes, bytes, (size_t)length); }
+    text->bytes[length] = 0;
+    return text;
+}
+
+chi_string *chi_string_concat(chi_string *left, chi_string *right)
+{
+    if (left->byte_length > INT64_MAX - 17 - right->byte_length) { chi_trap("string size overflow", 20); }
+    int64_t length = left->byte_length + right->byte_length;
+    chi_string *text = chi_alloc(16 + length + 1, NULL);
+    text->byte_length = length;
+    text->char_length = left->char_length + right->char_length;
+    memcpy(text->bytes, left->bytes, (size_t)left->byte_length);
+    memcpy(text->bytes + left->byte_length, right->bytes, (size_t)right->byte_length);
+    text->bytes[length] = 0;
+    return text;
+}
+
+chi_string *chi_string_quote(chi_string *text)
+{
+    if (text->byte_length > (INT64_MAX - 3) / 2) { chi_trap("string size overflow", 20); }
+    char *buffer = malloc((size_t)text->byte_length * 2 + 3);
+    if (!buffer) { chi_trap("out of memory", 13); }
+    int64_t length = 0;
+    buffer[length++] = '"';
+    for (int64_t i = 0; i < text->byte_length; i++)
+    {
+        char current = text->bytes[i];
+        char escaped = current == '\n' ? 'n' : current == '\r' ? 'r' : current == '\t' ? 't' : current == 0 ? '0' : current;
+        if (current == '"' || current == '\\' || current == '\n' || current == '\r' || current == '\t' || current == 0)
+        { buffer[length++] = '\\'; }
+        buffer[length++] = escaped;
+    }
+    buffer[length++] = '"';
+    chi_string *result = chi_string_new(buffer, length);
+    free(buffer);
+    return result;
+}
+
+chi_string *chi_int_string(int64_t value)
+{
+    char buffer[32];
+    int length = snprintf(buffer, sizeof(buffer), "%" PRId64, value);
+    return chi_string_new(buffer, length);
+}
+
+chi_string *chi_uint_string(uint64_t value)
+{
+    char buffer[32];
+    int length = snprintf(buffer, sizeof(buffer), "%" PRIu64, value);
+    return chi_string_new(buffer, length);
+}
+
+chi_string *chi_bool_string(int32_t value) { return chi_string_new(value ? "true" : "false", value ? 4 : 5); }
+
+chi_string *chi_char_string(uint32_t value)
+{
+    char bytes[4];
+    int length;
+    if (value < 0x80) { bytes[0] = (char)value; length = 1; }
+    else if (value < 0x800) { bytes[0] = (char)(0xc0 | (value >> 6)); bytes[1] = (char)(0x80 | (value & 63)); length = 2; }
+    else if (value < 0x10000 && !(value >= 0xd800 && value <= 0xdfff))
+    { bytes[0] = (char)(0xe0 | (value >> 12)); bytes[1] = (char)(0x80 | ((value >> 6) & 63)); bytes[2] = (char)(0x80 | (value & 63)); length = 3; }
+    else if (value <= 0x10ffff)
+    { bytes[0] = (char)(0xf0 | (value >> 18)); bytes[1] = (char)(0x80 | ((value >> 12) & 63)); bytes[2] = (char)(0x80 | ((value >> 6) & 63)); bytes[3] = (char)(0x80 | (value & 63)); length = 4; }
+    else { chi_trap("invalid Unicode scalar", 22); }
+    return chi_string_new(bytes, length);
+}
+
+chi_string *chi_float_string(double value, int32_t bits)
+{
+    if (isnan(value)) { return chi_string_new("NaN", 3); }
+    if (isinf(value)) { return chi_string_new(value < 0 ? "-Infinity" : "Infinity", value < 0 ? 9 : 8); }
+    char number[64];
+    int digits = bits == 32 ? 9 : 17;
+    for (int precision = 1; precision <= digits; precision++)
+    {
+        (void)snprintf(number, sizeof(number), "%.*g", precision, value);
+        double restored = strtod(number, NULL);
+        if (bits == 32 ? (float)restored == (float)value : restored == value) { break; }
+    }
+    char result[384];
+    char *exponent_text = strchr(number, 'e');
+    if (!exponent_text) { exponent_text = strchr(number, 'E'); }
+    if (exponent_text)
+    {
+        int exponent = atoi(exponent_text + 1);
+        *exponent_text = 0;
+        double magnitude = fabs(value);
+        if (magnitude >= 1e-6 && magnitude < 1e21)
+        {
+            const char *coefficient = number;
+            int offset = 0;
+            if (*coefficient == '-') { result[offset++] = '-'; coefficient++; }
+            char coefficient_digits[32];
+            int count = 0;
+            int point = -1;
+            for (; *coefficient; coefficient++)
+            {
+                if (*coefficient == '.') { point = count; }
+                else { coefficient_digits[count++] = *coefficient; }
+            }
+            if (point < 0) { point = count; }
+            point += exponent;
+            if (point <= 0)
+            {
+                result[offset++] = '0'; result[offset++] = '.';
+                for (int i = point; i < 0; i++) { result[offset++] = '0'; }
+                memcpy(result + offset, coefficient_digits, (size_t)count); offset += count;
+            }
+            else
+            {
+                for (int i = 0; i < count || i < point; i++)
+                {
+                    if (i == point) { result[offset++] = '.'; }
+                    result[offset++] = i < count ? coefficient_digits[i] : '0';
+                }
+            }
+            result[offset] = 0;
+        }
+        else { (void)snprintf(result, sizeof(result), "%se%+d", number, exponent); }
+    }
+    else { (void)snprintf(result, sizeof(result), "%s", number); }
+    if (!strchr(result, '.') && !strchr(result, 'e'))
+    {
+        size_t length = strlen(result);
+        result[length] = '.'; result[length + 1] = '0'; result[length + 2] = 0;
+    }
+    return chi_string_new(result, (int64_t)strlen(result));
+}
+
+chi_string *chi_float_format(double value, int64_t decimals)
+{
+    if (decimals < 0 || decimals > 100) { chi_trap("invalid decimal count", 21); }
+    int length = snprintf(NULL, 0, "%.*f", (int)decimals, value);
+    char *buffer = malloc((size_t)length + 1);
+    if (!buffer) { chi_trap("out of memory", 13); }
+    (void)snprintf(buffer, (size_t)length + 1, "%.*f", (int)decimals, value);
+    chi_string *result = chi_string_new(buffer, length);
+    free(buffer);
+    return result;
+}
+
+int32_t chi_string_compare(chi_string *left, chi_string *right)
+{
+    int64_t length = left->byte_length < right->byte_length ? left->byte_length : right->byte_length;
+    int compared = memcmp(left->bytes, right->bytes, (size_t)length);
+    if (compared) { return compared < 0 ? -1 : 1; }
+    return left->byte_length < right->byte_length ? -1 : left->byte_length > right->byte_length ? 1 : 0;
+}
+
+int64_t chi_string_length(chi_string *text, int32_t bytes) { return bytes ? text->byte_length : text->char_length; }
+void chi_print_string(chi_string *text, int32_t to_stderr) { chi_print_text(text->bytes, text->byte_length, to_stderr); }
+_Noreturn void chi_trap_string(chi_string *text) { chi_trap(text->bytes, text->byte_length); }
+
+static int64_t byte_offset(chi_string *text, int64_t index)
+{
+    if (index < 0 || index > text->char_length) { chi_trap("string slice out of range", 25); }
+    int64_t offset = 0;
+    for (int64_t i = 0; i < index; i++) { (void)decode((const unsigned char *)text->bytes, text->byte_length, &offset); }
+    return offset;
+}
+
+chi_string *chi_string_slice(chi_string *text, int64_t from, int64_t to)
+{
+    if (to == -1) { to = text->char_length; }
+    if (to < from) { chi_trap("string slice out of range", 25); }
+    int64_t first = byte_offset(text, from);
+    int64_t last = byte_offset(text, to);
+    return chi_string_new(text->bytes + first, last - first);
+}
+
+int64_t chi_string_index(chi_string *text, chi_string *part)
+{
+    int64_t offset = 0;
+    int64_t index = 0;
+    while (offset <= text->byte_length)
+    {
+        if (part->byte_length <= text->byte_length - offset &&
+            memcmp(text->bytes + offset, part->bytes, (size_t)part->byte_length) == 0) { return index; }
+        if (offset == text->byte_length) { break; }
+        (void)decode((const unsigned char *)text->bytes, text->byte_length, &offset);
+        index++;
+    }
+    return -1;
+}
+
+int32_t chi_string_contains(chi_string *text, chi_string *part, int32_t mode)
+{
+    if (part->byte_length > text->byte_length) { return 0; }
+    if (mode == 1) { return memcmp(text->bytes, part->bytes, (size_t)part->byte_length) == 0; }
+    if (mode == 2) { return memcmp(text->bytes + text->byte_length - part->byte_length, part->bytes, (size_t)part->byte_length) == 0; }
+    return chi_string_index(text, part) >= 0;
+}
+
+static int whitespace(uint32_t value)
+{
+    return (value >= 9 && value <= 13) || value == 0x20 || value == 0x85 || value == 0xa0 || value == 0x1680 ||
+        (value >= 0x2000 && value <= 0x200a) || value == 0x2028 || value == 0x2029 || value == 0x202f || value == 0x205f || value == 0x3000;
+}
+
+chi_string *chi_string_trim(chi_string *text, int32_t mode)
+{
+    int64_t first = 0;
+    int64_t last = text->byte_length;
+    int64_t offset = 0;
+    int leading = 1;
+    while (offset < text->byte_length)
+    {
+        int64_t previous = offset;
+        uint32_t value = decode((const unsigned char *)text->bytes, text->byte_length, &offset);
+        if (whitespace(value))
+        {
+            if (leading && mode != 2) { first = offset; }
+            if (mode != 1 && last == text->byte_length) { last = previous; }
+        }
+        else { leading = 0; last = text->byte_length; }
+    }
+    if (last < first) { last = first; }
+    return chi_string_new(text->bytes + first, last - first);
+}
+
+chi_string *chi_string_repeat(chi_string *text, int64_t count)
+{
+    if (count < 0) { chi_trap("negative repeat count", 21); }
+    if (text->byte_length == 0 || count == 0) { return chi_string_new("", 0); }
+    if (count > (INT64_MAX - 17) / text->byte_length) { chi_trap("string size overflow", 20); }
+    int64_t length = count * text->byte_length;
+    chi_string *result = chi_alloc(16 + length + 1, NULL);
+    result->byte_length = length;
+    result->char_length = count * text->char_length;
+    for (int64_t i = 0; i < count; i++) { memcpy(result->bytes + i * text->byte_length, text->bytes, (size_t)text->byte_length); }
+    result->bytes[length] = 0;
+    return result;
+}
+
+chi_list *chi_string_split(chi_string *text, chi_string *separator)
+{
+    chi_list *result = chi_list_new((int64_t)sizeof(chi_string *), chi_string_value_retain, chi_string_value_release);
+    int64_t start = 0;
+    int64_t offset = 0;
+    if (separator->byte_length == 0)
+    {
+        while (offset < text->byte_length)
+        {
+            start = offset;
+            (void)decode((const unsigned char *)text->bytes, text->byte_length, &offset);
+            chi_string *item = chi_string_new(text->bytes + start, offset - start);
+            chi_list_push(&result, &item); chi_release(item);
+        }
+        return result;
+    }
+    while (offset <= text->byte_length)
+    {
+        if (separator->byte_length <= text->byte_length - offset &&
+            memcmp(text->bytes + offset, separator->bytes, (size_t)separator->byte_length) == 0)
+        {
+            chi_string *item = chi_string_new(text->bytes + start, offset - start);
+            chi_list_push(&result, &item); chi_release(item);
+            offset += separator->byte_length; start = offset;
+        }
+        else if (offset == text->byte_length) { break; }
+        else { (void)decode((const unsigned char *)text->bytes, text->byte_length, &offset); }
+    }
+    chi_string *item = chi_string_new(text->bytes + start, text->byte_length - start);
+    chi_list_push(&result, &item); chi_release(item);
+    return result;
+}
+
+chi_string *chi_string_replace(chi_string *text, chi_string *old, chi_string *replacement)
+{
+    chi_list *parts = chi_string_split(text, old);
+    chi_string *result = old->byte_length == 0 ? chi_string_new(replacement->bytes, replacement->byte_length) : chi_string_new("", 0);
+    for (int64_t i = 0; i < parts->length; i++)
+    {
+        if (i > 0) { chi_string *next = chi_string_concat(result, replacement); chi_release(result); result = next; }
+        chi_string *next = chi_string_concat(result, *(chi_string **)chi_list_at(parts, i)); chi_release(result); result = next;
+    }
+    if (old->byte_length == 0) { chi_string *next = chi_string_concat(result, replacement); chi_release(result); result = next; }
+    chi_release(parts);
+    return result;
+}
+
+chi_list *chi_string_chars(chi_string *text, int32_t bytes)
+{
+    chi_list *result = chi_list_new(bytes ? 1 : 4, NULL, NULL);
+    int64_t offset = 0;
+    while (offset < text->byte_length)
+    {
+        if (bytes) { unsigned char value = (unsigned char)text->bytes[offset++]; chi_list_push(&result, &value); }
+        else { uint32_t value = decode((const unsigned char *)text->bytes, text->byte_length, &offset); chi_list_push(&result, &value); }
+    }
+    return result;
+}
+
+int32_t chi_int_parse(chi_string *text, int64_t *result)
+{
+    if (memchr(text->bytes, 0, (size_t)text->byte_length)) { return 0; }
+    errno = 0;
+    char *end;
+    long long value = strtoll(text->bytes, &end, 10);
+    if (errno || end == text->bytes) { return 0; }
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n' || *end == '\v' || *end == '\f') { end++; }
+    if (*end != 0) { return 0; }
+    *result = (int64_t)value;
+    return 1;
+}
+
+int32_t chi_float_parse(chi_string *text, double *result)
+{
+    if (memchr(text->bytes, 0, (size_t)text->byte_length)) { return 0; }
+    errno = 0;
+    char *end;
+    double value = strtod(text->bytes, &end);
+    if (errno || end == text->bytes) { return 0; }
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n' || *end == '\v' || *end == '\f') { end++; }
+    if (*end != 0) { return 0; }
+    *result = value;
+    return 1;
+}

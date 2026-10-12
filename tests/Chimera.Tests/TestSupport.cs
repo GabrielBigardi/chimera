@@ -42,6 +42,7 @@ internal static class TestSupport
             WorkingDirectory = workingDirectory ?? Environment.CurrentDirectory
         };
         foreach (var arg in args) { start.ArgumentList.Add(arg); }
+        start.Environment["CHIMERA_TEST_CHECK_LEAKS"] = "1";
         using var process = Process.Start(start) ?? throw new InvalidOperationException($"failed to start {command}");
         var output = process.StandardOutput.ReadToEndAsync();
         var error = process.StandardError.ReadToEndAsync();

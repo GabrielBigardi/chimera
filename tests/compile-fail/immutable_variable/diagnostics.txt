@@ -1,0 +1,4 @@
+main.chi:4:5: error CHI0002: `count` can't be changed because it was declared with `var`
+    4 |     count = 1
+      |     ^^^^^
+  help: declare it as `mut var count := 0` if it needs to change

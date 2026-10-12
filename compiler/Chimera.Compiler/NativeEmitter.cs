@@ -1,0 +1,355 @@
+using System.Globalization;
+using System.Numerics;
+using System.Text;
+
+namespace Chimera.Compiler;
+
+// The typed bound program lowers to LLVM control flow with explicit ownership
+// operations. LLVM verifies and optimizes this IR before emitting machine code.
+internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform target, bool release, FunctionSymbol? testEntry)
+{
+    private sealed class IrFunction(string name, string result, string parameters)
+    {
+        private int counter;
+        private readonly List<string> allocations = [];
+        private readonly List<string> instructions = [];
+        public bool Dead { get; private set; }
+        public string Label { get; private set; } = "start";
+        public int? Subprogram { get; set; }
+        public int? Location { get; set; }
+        public string Fresh(string prefix = "v") => prefix + counter++;
+        public string Value(string instruction)
+        {
+            var name = "%" + Fresh();
+            Emit(name + " = " + instruction);
+            return name;
+        }
+        public void Emit(string instruction)
+        {
+            if (Dead) { return; }
+            instructions.Add("  " + instruction + (Location is { } location ? $", !dbg !{location}" : ""));
+            if (instruction.StartsWith("ret ", StringComparison.Ordinal) || instruction == "unreachable" || instruction.StartsWith("br ", StringComparison.Ordinal)) { Dead = true; }
+        }
+        public string Slot(string type)
+        {
+            var slot = "%" + Fresh("slot");
+            allocations.Add($"  {slot} = alloca {type}");
+            allocations.Add($"  store {type} zeroinitializer, ptr {slot}");
+            return slot;
+        }
+        public void Mark(string label) { instructions.Add(label + ":"); Label = label; Dead = false; }
+        public void Branch(string label) => Emit("br label %" + label);
+        public void Branch(string condition, string then, string otherwise) => Emit($"br i1 {condition}, label %{then}, label %{otherwise}");
+        public override string ToString() => $"define {result} {Global(name)}({parameters})" + (Subprogram is { } subprogram ? $" !dbg !{subprogram}" : "") + " {\nentry:\n" +
+            string.Join('\n', allocations) + "\n  br label %start\nstart:\n" + string.Join('\n', instructions) + "\n}\n";
+    }
+    private sealed record Value(string Ir, TypeSymbol Type, string? Owner = null);
+    private sealed record Place(string Ir, TypeSymbol Type);
+    private sealed record Local(string Ir, TypeSymbol Type, bool Borrowed = false);
+    private sealed class FunctionContext(FunctionSymbol? symbol, IrFunction ir, string error)
+    {
+        public FunctionSymbol? Symbol { get; } = symbol;
+        public IrFunction Ir { get; } = ir;
+        public string Error { get; } = error;
+        public Dictionary<VariableSymbol, Place> Variables { get; } = [];
+        public List<List<Local>> Scopes { get; } = [[]];
+        public List<Place> Temps { get; } = [];
+        public List<Value> Anchors { get; } = [];
+        public List<LoopContext> Loops { get; } = [];
+        public List<ErrorHandler> Handlers { get; } = [];
+        public List<FinallyContext> Finalizers { get; } = [];
+        public Dictionary<BoundExpression, Value> Overrides { get; } = new(ReferenceEqualityComparer.Instance);
+        public Dictionary<BoundExpression, Place> PlaceOverrides { get; } = new(ReferenceEqualityComparer.Instance);
+    }
+    private sealed record LoopContext(string? Name, string Break, string Continue, int ScopeDepth);
+    private sealed record ErrorHandler(string Label, int ScopeDepth, int FinallyDepth, int TempDepth);
+    private sealed record FinallyContext(BoundBlock Body, int HandlerDepth, int ScopeDepth);
+    private FunctionContext current = null!;
+    private IrFunction F => current.Ir;
+    private int literalId;
+    private readonly List<string> globals = [];
+    private readonly List<string> functions = [];
+    private readonly Dictionary<string, string> declarations = [];
+    private readonly Dictionary<string, (TypeSymbol Type, int Id)> helperTypes = [];
+    private readonly Dictionary<TypeSymbol, string> structTypes = [];
+    private readonly Dictionary<string, string> literals = new(StringComparer.Ordinal);
+
+    public string Generate()
+    {
+        InitializeDebug();
+        foreach (var type in unit.DeclaredTypes.Where(type => type.Kind == TypeKind.Struct)) { _ = T(type); }
+        foreach (var variable in unit.Globals)
+        {
+            globals.Add($"{Global(GlobalName(variable))} = {(variable.Mutable ? "global" : "constant")} {T(variable.Type)} {Constant(variable.Constant!)}");
+        }
+        foreach (var function in unit.Functions.Where(function => testEntry is not null || !InTest(function))) { EmitFunction(function); }
+        if (testEntry is not null || unit.Main is not null) { EmitEntry(testEntry ?? unit.Main!); }
+        EmitFormatters();
+        for (var index = 0; index < helperTypes.Count; index++)
+        {
+            var helper = helperTypes.Values.ElementAt(index);
+            EmitTypeHelpers(helper.Type, helper.Id);
+        }
+        var definitions = structTypes.Select(pair => pair.Value + " = type { " + string.Join(", ", pair.Key.Fields.Select(field => T(field.Type))) + " }").ToArray();
+        return $"source_filename = \"{Escape(unit.Modules[0].Syntax.Source.Path)}\"\ntarget triple = \"{target.Triple}\"\n" +
+            string.Join('\n', definitions) + "\n" + string.Join('\n', globals) + "\n" +
+            string.Join('\n', declarations.Values) + "\n" + string.Join('\n', functions) + "\n" + DebugMetadata();
+    }
+    private static bool InTest(FunctionSymbol function) => function.Test is not null || function.Parent is not null && InTest(function.Parent);
+    private static string GlobalName(VariableSymbol variable) => $"chi.{variable.Module!.Syntax.Key}.{variable.Name}";
+    private static string Global(string name) => "@\"" + Escape(name) + "\"";
+    private static string Escape(string value) => string.Concat(Encoding.UTF8.GetBytes(value).Select(character =>
+        character is >= 32 and <= 126 && character is not (34 or 92) ? ((char)character).ToString() : "\\" + character.ToString("X2", CultureInfo.InvariantCulture)));
+    private string T(TypeSymbol type) => type.Kind switch
+    {
+        TypeKind.Void or TypeKind.Never => "void",
+        TypeKind.Boolean => "i1",
+        TypeKind.Integer or TypeKind.Character => "i" + type.Bits,
+        TypeKind.Float => type.Bits == 32 ? "float" : "double",
+        TypeKind.String or TypeKind.List or TypeKind.Error or TypeKind.Null => "ptr",
+        TypeKind.Optional => "{ i1, " + T(type.Element!) + " }",
+        TypeKind.Tuple => "{ " + string.Join(", ", type.Elements.Select(T)) + " }",
+        TypeKind.Struct => StructType(type),
+        TypeKind.Enum => "{ i32, ptr }",
+        TypeKind.Function => "{ ptr, ptr }",
+        TypeKind.Range => "{ i64, i64, i1 }",
+        _ => throw new InvalidOperationException("unsupported LLVM type")
+    };
+    private string StructType(TypeSymbol type)
+    {
+        if (!structTypes.TryGetValue(type, out var name)) { name = "%\"chi.type." + Escape(type.Module is null ? type.Name : type.Module.Syntax.Key + "." + type.Declaration!.Name) + "\""; structTypes.Add(type, name); }
+        return name;
+    }
+    private string Size(TypeSymbol type) => $"ptrtoint (ptr getelementptr ({T(type)}, ptr null, i32 1) to i64)";
+    private string RawCall(string result, string name, params string[] arguments)
+    {
+        var types = arguments.Select(argument => argument[..argument.IndexOf(' ')]).ToArray();
+        declarations.TryAdd(name, $"declare {result} {Global(name)}({string.Join(", ", types)})");
+        var call = $"call {result} {Global(name)}({string.Join(", ", arguments)})";
+        if (result == "void") { F.Emit(call); return "zeroinitializer"; }
+        return F.Value(call);
+    }
+    private string String(string value)
+    {
+        if (literals.TryGetValue(value, out var existing)) { return existing; }
+        var bytes = Encoding.UTF8.GetBytes(value + '\0');
+        var name = Global("chi.literal." + literalId++);
+        var characters = value.EnumerateRunes().Count();
+        globals.Add($"{name} = private constant {{ i64, ptr, i64, i64, [{bytes.Length} x i8] }} " +
+            $"{{ i64 -1, ptr null, i64 {bytes.Length - 1}, i64 {characters}, [{bytes.Length} x i8] c\"{string.Concat(bytes.Select(item => "\\" + item.ToString("X2", CultureInfo.InvariantCulture)))}\" }}, align 8");
+        literals.Add(value, name);
+        return name;
+    }
+    private string Constant(ConstantValue value)
+    {
+        if (value.Value is null) { return "zeroinitializer"; }
+        if (value.Value is BigInteger integer) { return integer.ToString(CultureInfo.InvariantCulture); }
+        if (value.Value is bool boolean) { return boolean ? "true" : "false"; }
+        if (value.Value is double floating) { return "0x" + unchecked((ulong)BitConverter.DoubleToInt64Bits(floating)).ToString("X16", CultureInfo.InvariantCulture); }
+        if (value.Value is string text) { return String(text); }
+        if (value.Value is ConstantValue optional) { return "{ i1 true, " + T(optional.Type) + " " + Constant(optional) + " }"; }
+        if (value.Value is EnumConstant enumeration)
+        {
+            var payload = "null";
+            if (enumeration.Fields.Count > 0)
+            {
+                var name = Global("chi.enum.constant." + literalId++);
+                var body = "{ " + string.Join(", ", enumeration.Fields.Select(field => T(field.Type))) + " }";
+                globals.Add($"{name} = private constant {{ i64, ptr, {body} }} {{ i64 -1, ptr null, {body} {{ " +
+                    string.Join(", ", enumeration.Fields.Select(field => T(field.Type) + " " + Constant(field))) + " } }");
+                payload = name;
+            }
+            return $"{{ i32 {enumeration.Case.Tag}, ptr {payload} }}";
+        }
+        var values = (ConstantValue[])value.Value;
+        if (value.Type.Kind == TypeKind.List)
+        {
+            var element = value.Type.Element!;
+            var dataName = Global("chi.list.data." + literalId++);
+            globals.Add($"{dataName} = private constant [{values.Length} x {T(element)}] [" + string.Join(", ", values.Select(item => T(element) + " " + Constant(item))) + "]");
+            var listName = Global("chi.list.constant." + literalId++);
+            globals.Add($"{listName} = private constant {{ i64, ptr, i64, i64, i64, ptr, ptr, ptr }} " +
+                $"{{ i64 -1, ptr null, i64 {values.Length}, i64 {values.Length}, i64 {Size(element)}, ptr {RetainHelper(element)}, ptr {ReleaseHelper(element)}, ptr {dataName} }}");
+            return listName;
+        }
+        return "{ " + string.Join(", ", values.Select(item => T(item.Type) + " " + Constant(item))) + " }";
+    }
+    private string Signature(FunctionSymbol function) => "ptr %env, ptr %error" +
+        string.Concat(function.Parameters.Select((parameter, index) => $", {(parameter.Mutable ? "ptr" : T(parameter.Type))} %p{index}, i1 %has{index}"));
+    private string CallableSignature(TypeSymbol type) => "ptr, ptr" + string.Concat(type.Elements.Select((parameter, index) => $", {(type.MutableParameters[index] ? "ptr" : T(parameter))}, i1"));
+
+    private void EmitFunction(FunctionSymbol symbol)
+    {
+        current = new(symbol, new(symbol.LinkName, T(symbol.ReturnType), Signature(symbol)), "%error");
+        BeginDebug(symbol);
+        foreach (var capture in symbol.Captures.Select((capture, index) => (capture, index)))
+        {
+            var data = RawCall("ptr", "chi_data", "ptr %env");
+            var environmentType = "{ " + string.Join(", ", symbol.Captures.Select(item => T(item.Copy.Type))) + " }";
+            var address = F.Value($"getelementptr {environmentType}, ptr {data}, i32 0, i32 {capture.index}");
+            current.Variables.Add(capture.capture.Copy, new(address, capture.capture.Copy.Type));
+        }
+        foreach (var (parameter, index) in symbol.Parameters.Select((parameter, index) => (parameter, index)))
+        {
+            if (parameter.Mutable) { current.Variables.Add(parameter, new("%p" + index, parameter.Type)); }
+            else
+            {
+                var address = AllocateLocal(parameter);
+                RetainRaw("%p" + index, parameter.Type);
+                F.Emit($"store {T(parameter.Type)} %p{index}, ptr {address}");
+            }
+        }
+        for (var index = 0; index < symbol.Defaults.Count; index++)
+        {
+            if (symbol.Defaults[index] is not { } expression) { continue; }
+            var compute = F.Fresh("default");
+            var ready = F.Fresh("provided");
+            F.Branch("%has" + index, ready, compute);
+            F.Mark(compute);
+            var value = EmitExpression(expression);
+            if (!F.Dead) { Store(current.Variables[symbol.Parameters[index]], value); F.Branch(ready); }
+            F.Mark(ready);
+        }
+        EmitBlock(symbol.Body!);
+        if (!F.Dead) { CleanupAll(); F.Emit(symbol.ReturnType == Types.Void ? "ret void" : $"ret {T(symbol.ReturnType)} zeroinitializer"); }
+        functions.Add(F.ToString());
+    }
+
+    private void EmitEntry(FunctionSymbol entry)
+    {
+        var ir = new IrFunction("chi_main", "i64", "");
+        var error = ir.Slot("ptr");
+        current = new(entry, ir, error);
+        var arguments = new List<Value>();
+        if (entry.Parameters.Count == 1) { arguments.Add(Own(RawCall("ptr", "chi_args"), entry.Parameters[0].Type)); }
+        var callArguments = new List<string> { "ptr null", "ptr " + error };
+        for (var index = 0; index < arguments.Count; index++) { callArguments.Add(T(arguments[index].Type) + " " + arguments[index].Ir); callArguments.Add("i1 true"); }
+        var call = $"call {T(entry.ReturnType)} {Global(entry.LinkName)}({string.Join(", ", callArguments)})";
+        var result = entry.ReturnType == Types.Void ? "0" : F.Value(call);
+        if (entry.ReturnType == Types.Void) { F.Emit(call); }
+        foreach (var argument in arguments) { Release(argument); }
+        var pending = F.Value($"load ptr, ptr {error}");
+        var failed = F.Fresh("failed");
+        var ready = F.Fresh("finished");
+        F.Branch(F.Value($"icmp ne ptr {pending}, null"), failed, ready);
+        F.Mark(failed);
+        RawCall("void", "chi_error_print", "ptr " + pending, "i32 " + (release ? "0" : "1"));
+        RawCall("void", "chi_release", "ptr " + pending);
+        CleanupGlobals();
+        CleanupAll();
+        F.Emit("ret i64 1");
+        F.Mark(ready);
+        CleanupGlobals();
+        CleanupAll();
+        F.Emit("ret i64 " + result);
+        functions.Add(F.ToString());
+    }
+    private void CleanupGlobals()
+    {
+        foreach (var variable in unit.Globals.Where(variable => variable.Mutable && NeedsRelease(variable.Type)))
+        {
+            var address = Global(GlobalName(variable));
+            ReleaseRaw(F.Value($"load {T(variable.Type)}, ptr {address}"), variable.Type);
+            F.Emit($"store {T(variable.Type)} zeroinitializer, ptr {address}");
+        }
+    }
+    private bool NeedsRelease(TypeSymbol type) => type.Heap || type.Kind is TypeKind.Enum or TypeKind.Function ||
+        type.Kind == TypeKind.Optional && NeedsRelease(type.Element!) ||
+        type.Kind == TypeKind.Struct && type.Fields.Any(field => NeedsRelease(field.Type)) ||
+        type.Kind == TypeKind.Tuple && type.Elements.Any(NeedsRelease);
+    private Value Own(string value, TypeSymbol type)
+    {
+        if (!NeedsRelease(type) || F.Dead) { return new(value, type); }
+        var slot = F.Slot(T(type));
+        F.Emit($"store {T(type)} {value}, ptr {slot}");
+        current.Temps.Add(new(slot, type));
+        return new(value, type, slot);
+    }
+    private string Take(Value value)
+    {
+        if (value.Owner is not null) { F.Emit($"store {T(value.Type)} zeroinitializer, ptr {value.Owner}"); }
+        return value.Ir;
+    }
+    private void Release(Value value)
+    {
+        if (value.Owner is null || F.Dead) { return; }
+        var stored = F.Value($"load {T(value.Type)}, ptr {value.Owner}");
+        ReleaseRaw(stored, value.Type);
+        F.Emit($"store {T(value.Type)} zeroinitializer, ptr {value.Owner}");
+    }
+    private string AllocateLocal(VariableSymbol variable)
+    {
+        var slot = F.Slot(T(variable.Type));
+        current.Variables[variable] = new(slot, variable.Type);
+        current.Scopes[^1].Add(new(slot, variable.Type));
+        return slot;
+    }
+    private void Store(Place place, Value value)
+    {
+        if (NeedsRelease(place.Type)) { ReleaseRaw(F.Value($"load {T(place.Type)}, ptr {place.Ir}"), place.Type); }
+        F.Emit($"store {T(place.Type)} {Take(value)}, ptr {place.Ir}");
+    }
+    private Value Read(Place place)
+    {
+        var value = F.Value($"load {T(place.Type)}, ptr {place.Ir}");
+        RetainRaw(value, place.Type);
+        return Own(value, place.Type);
+    }
+    private void CleanupScopes(int depth)
+    {
+        for (var index = current.Scopes.Count - 1; index >= depth; index--)
+        {
+            foreach (var local in current.Scopes[index].AsEnumerable().Reverse())
+            {
+                if (local.Borrowed || !NeedsRelease(local.Type)) { continue; }
+                ReleaseRaw(F.Value($"load {T(local.Type)}, ptr {local.Ir}"), local.Type);
+                F.Emit($"store {T(local.Type)} zeroinitializer, ptr {local.Ir}");
+            }
+        }
+    }
+    private void CleanupAll()
+    {
+        CleanupScopes(0);
+        foreach (var temp in current.Temps)
+        {
+            ReleaseRaw(F.Value($"load {T(temp.Type)}, ptr {temp.Ir}"), temp.Type);
+            F.Emit($"store {T(temp.Type)} zeroinitializer, ptr {temp.Ir}");
+        }
+    }
+    private string Address(Value value)
+    {
+        if (value.Owner is not null) { return value.Owner; }
+        var slot = F.Slot(T(value.Type));
+        F.Emit($"store {T(value.Type)} {value.Ir}, ptr {slot}");
+        return slot;
+    }
+    private Value BranchValue(string condition, TypeSymbol type, Func<Value> then, Func<Value> otherwise)
+    {
+        var yes = F.Fresh("yes");
+        var no = F.Fresh("no");
+        var end = F.Fresh("merge");
+        var slot = type.Kind is TypeKind.Void or TypeKind.Never ? null : F.Slot(T(type));
+        if (slot is not null && NeedsRelease(type)) { current.Temps.Add(new(slot, type)); }
+        var reachable = false;
+        F.Branch(condition, yes, no);
+        F.Mark(yes);
+        var first = then();
+        if (!F.Dead) { if (slot is not null) { F.Emit($"store {T(type)} {Take(first)}, ptr {slot}"); } reachable = true; F.Branch(end); }
+        F.Mark(no);
+        var second = otherwise();
+        if (!F.Dead) { if (slot is not null) { F.Emit($"store {T(type)} {Take(second)}, ptr {slot}"); } reachable = true; F.Branch(end); }
+        F.Mark(end);
+        if (!reachable) { F.Emit("unreachable"); return new("zeroinitializer", type); }
+        return slot is null ? new("zeroinitializer", type) : new(F.Value($"load {T(type)}, ptr {slot}"), type, NeedsRelease(type) ? slot : null);
+    }
+    private void TrapIf(string bad, string message)
+    {
+        var trapped = F.Fresh("trap");
+        var ready = F.Fresh("checked");
+        F.Branch(bad, trapped, ready);
+        F.Mark(trapped);
+        RawCall("void", "chi_trap_string", "ptr " + String(message));
+        F.Emit("unreachable");
+        F.Mark(ready);
+    }
+}

@@ -1,0 +1,5 @@
+function main()
+{
+    var names: string[] = ["Ada"]
+    names.push("Grace")
+}

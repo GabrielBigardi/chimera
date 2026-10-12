@@ -1,0 +1,75 @@
+namespace Chimera.Compiler;
+
+public sealed record ConstantValue(TypeSymbol Type, object? Value);
+public sealed record EnumConstant(EnumCaseSymbol Case, IReadOnlyList<ConstantValue> Fields);
+public abstract record BoundExpression(TypeSymbol Type, SourceSpan Span);
+public sealed record BoundConstant(ConstantValue Constant, SourceSpan Span) : BoundExpression(Constant.Type, Span);
+public sealed record BoundVariable(VariableSymbol Variable, SourceSpan Span) : BoundExpression(Variable.Type, Span);
+public sealed record BoundFunction(FunctionSymbol Function, SourceSpan Span) : BoundExpression(Function.Type, Span);
+public sealed record BoundConversion(BoundExpression Value, TypeSymbol Target, bool Checked, SourceSpan Span) : BoundExpression(Target, Span);
+public sealed record BoundUnary(string Operator, BoundExpression Operand, TypeSymbol ResultType, SourceSpan Span) : BoundExpression(ResultType, Span);
+public sealed record BoundBinary(BoundExpression Left, string Operator, BoundExpression Right, TypeSymbol ResultType, SourceSpan Span) : BoundExpression(ResultType, Span);
+public sealed record BoundConditional(BoundExpression Condition, BoundExpression Then, BoundExpression Else, TypeSymbol ResultType, SourceSpan Span) : BoundExpression(ResultType, Span);
+public sealed record BoundField(BoundExpression Receiver, FieldSymbol Field, SourceSpan Span) : BoundExpression(Field.Type, Span);
+public sealed record BoundIndex(BoundExpression Receiver, BoundExpression Index, SourceSpan Span) : BoundExpression(Receiver.Type.Element!, Span);
+public sealed record BoundUnwrap(BoundExpression Value, SourceSpan Span) : BoundExpression(Value.Type.Element!, Span);
+public sealed record BoundOptionalAccess(BoundExpression Receiver, BoundExpression Access, TypeSymbol ResultType, SourceSpan Span) : BoundExpression(ResultType, Span);
+public sealed record BoundCall(BoundExpression Callee, FunctionSymbol? Direct, IReadOnlyList<BoundExpression?> Arguments,
+    IReadOnlyList<int> EvaluationOrder, SourceSpan Span) : BoundExpression(Direct?.ReturnType ?? Callee.Type.Result!, Span);
+public sealed record BoundBuiltin(string Name, BoundExpression? Receiver, IReadOnlyList<BoundExpression> Arguments,
+    TypeSymbol ResultType, SourceSpan Span) : BoundExpression(ResultType, Span)
+{ public IReadOnlyList<int>? EvaluationOrder { get; init; } }
+public sealed record BoundInterpolation(IReadOnlyList<BoundExpression> Parts, SourceSpan Span) : BoundExpression(Types.String, Span);
+public sealed record BoundAggregate(IReadOnlyList<BoundExpression> Values, TypeSymbol ResultType, SourceSpan Span) : BoundExpression(ResultType, Span)
+{ public IReadOnlyList<int>? EvaluationOrder { get; init; } }
+public sealed record BoundEnum(EnumCaseSymbol Case, IReadOnlyList<BoundExpression> Values, SourceSpan Span) : BoundExpression(Case.Type, Span)
+{ public IReadOnlyList<int>? EvaluationOrder { get; init; } }
+public sealed record BoundThrow(BoundExpression Value, SourceSpan Span) : BoundExpression(Types.Never, Span);
+public sealed record BoundSwitch(BoundExpression Subject, IReadOnlyList<BoundArm> Arms, TypeSymbol ResultType, SourceSpan Span) : BoundExpression(ResultType, Span);
+
+public abstract record BoundStatement(SourceSpan Span);
+public sealed record BoundBlock(IReadOnlyList<BoundStatement> Statements, IReadOnlyList<VariableSymbol> Locals, SourceSpan Span) : BoundStatement(Span);
+public sealed record BoundVariableStatement(VariableSymbol Variable, BoundExpression Initializer, SourceSpan Span) : BoundStatement(Span);
+public sealed record BoundDestructure(IReadOnlyList<VariableSymbol?> Variables, BoundExpression Initializer, SourceSpan Span) : BoundStatement(Span);
+public sealed record BoundFunctionStatement(VariableSymbol Variable, FunctionSymbol Function, SourceSpan Span) : BoundStatement(Span);
+public sealed record BoundExpressionStatement(BoundExpression Expression, SourceSpan Span) : BoundStatement(Span);
+public sealed record BoundAssignment(BoundExpression Place, string Operator, BoundExpression Value, SourceSpan Span) : BoundStatement(Span);
+public sealed record BoundReturn(BoundExpression? Value, SourceSpan Span) : BoundStatement(Span);
+public sealed record BoundIf(BoundExpression Condition, BoundBlock Then, BoundStatement? Else, SourceSpan Span) : BoundStatement(Span);
+public sealed record BoundWhile(BoundExpression Condition, BoundBlock Body, bool IsDoWhile, string? Label, SourceSpan Span) : BoundStatement(Span);
+public sealed record BoundFor(VariableSymbol Variable, VariableSymbol? Index, BoundExpression Collection,
+    BoundBlock Body, string? Label, SourceSpan Span) : BoundStatement(Span);
+public sealed record BoundJump(bool IsBreak, string? Label, SourceSpan Span) : BoundStatement(Span);
+public sealed record BoundCatch(VariableSymbol? Variable, TypeSymbol Type, BoundBlock Body, SourceSpan Span);
+public sealed record BoundTry(BoundBlock Body, IReadOnlyList<BoundCatch> Catches, BoundBlock? Finally, SourceSpan Span) : BoundStatement(Span);
+public sealed record BoundSwitchStatement(BoundExpression Subject, IReadOnlyList<BoundArm> Arms, SourceSpan Span) : BoundStatement(Span);
+public sealed record BoundArm(IReadOnlyList<BoundPattern> Patterns, BoundExpression? Guard, BoundExpression? Value,
+    BoundStatement? Body, IReadOnlyList<VariableSymbol> Variables, SourceSpan Span);
+public abstract record BoundPattern(TypeSymbol Type, SourceSpan Span);
+public sealed record BoundBindingPattern(VariableSymbol? Variable, TypeSymbol SubjectType, SourceSpan Span) : BoundPattern(SubjectType, Span);
+public sealed record BoundLiteralPattern(ConstantValue Value, SourceSpan Span) : BoundPattern(Value.Type, Span);
+public sealed record BoundRangePattern(ConstantValue Start, ConstantValue End, bool Inclusive, SourceSpan Span) : BoundPattern(Start.Type, Span);
+public sealed record BoundCasePattern(EnumCaseSymbol Case, IReadOnlyList<BoundPattern> Fields, SourceSpan Span) : BoundPattern(Case.Type, Span);
+
+public sealed class CompilationUnit
+{
+    public IReadOnlyList<ModuleSymbol> Modules { get; }
+    public IReadOnlyList<FunctionSymbol> Functions { get; }
+    public IReadOnlyList<VariableSymbol> Globals { get; }
+    public IReadOnlyList<TypeSymbol> DeclaredTypes { get; }
+    public IReadOnlyList<DiagnosticWithSource> Diagnostics { get; }
+    public FunctionSymbol? Main { get; }
+    public IReadOnlyList<FunctionSymbol> Tests => Functions.Where(function => function.Test is not null).ToArray();
+    public CompilationUnit(IReadOnlyList<ModuleSyntax> modules, bool requireMain = true, bool includeTests = false)
+    {
+        var binder = new Binder(modules);
+        binder.Bind(requireMain, includeTests);
+        Modules = binder.Modules;
+        Functions = binder.Functions;
+        Globals = binder.Globals;
+        DeclaredTypes = binder.DeclaredTypes;
+        Diagnostics = binder.Diagnostics;
+        Main = binder.Main;
+    }
+}
+public sealed record DiagnosticWithSource(Diagnostic Diagnostic, SourceText Source);

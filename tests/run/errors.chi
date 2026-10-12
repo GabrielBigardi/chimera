@@ -1,0 +1,58 @@
+enum ConfigError impl Error
+{
+    Missing(key: string)
+    Invalid(key: string, value: string)
+}
+
+struct Config
+{
+    port: int
+    name: string
+}
+
+function readSetting(lines: string[], key: string): string or ConfigError
+{
+    for (line in lines)
+    {
+        if (line.startsWith("{key}="))
+        {
+            return line.slice(from: key.length + 1)
+        }
+    }
+    throw .Missing(key)
+}
+
+function parseConfig(text: string): Config
+{
+    var lines := text.split("\n")
+    var portText := readSetting(lines, "port")
+    var port := int.parse(portText) ?? throw ConfigError.Invalid(key: "port", value: portText)
+    var name := readSetting(lines, "name")
+    return { port, name }
+}
+
+function main()
+{
+    var inputs := ["port=8080\nname=demo", "port=eighty\nname=demo", "name=demo"]
+    for (text in inputs)
+    {
+        try
+        {
+            var config := parseConfig(text)
+            print("{config.name} listens on port {config.port}")
+        }
+        catch (error: ConfigError)
+        {
+            var reason := switch (error)
+            {
+                .Missing(key) => "missing '{key}'"
+                .Invalid(key, value) => "'{value}' isn't a valid {key}"
+            }
+            print("config problem: {reason}")
+        }
+        finally
+        {
+            print("checked one config")
+        }
+    }
+}

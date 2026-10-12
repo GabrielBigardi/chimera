@@ -1,0 +1,24 @@
+import greeter.messages
+
+function main(args: string[])
+{
+    var visitor := args.first ?? "world"
+    mut var names := ["Chimera"]
+    names.push(visitor)
+    var greetings := names.map(name => messages.greet(name, punctuation: "!"))
+    print(greetings.join("\n"))
+}
+
+test "local dependency and default argument"
+{
+    assertEqual(messages.greet("Chimera"), "Hello, Chimera!")
+}
+
+test "list copies keep their values"
+{
+    mut var names := ["Chimera"]
+    var snapshot := names
+    names.push("world")
+    assertEqual(snapshot, ["Chimera"])
+    assertEqual(names, ["Chimera", "world"])
+}

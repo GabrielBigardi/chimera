@@ -1,0 +1,12 @@
+12
+43
+95
+5
+720
+hello, world!
+5
+nested: hello, nested!
+joined: alpha,β,😀; length: 1/4
+raw interpolation stays text:
+{greeting}
+  indented

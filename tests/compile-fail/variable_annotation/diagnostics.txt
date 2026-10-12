@@ -1,0 +1,4 @@
+main.chi:3:15: error CHI0001: a `var` needs either a type or `:=`
+    3 |     var total = 0
+      |               ^
+  help: write `var total := 0` to let the compiler infer the type, or `var total: int = 0`
