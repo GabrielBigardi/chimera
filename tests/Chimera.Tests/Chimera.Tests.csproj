@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsTestProject>true</IsTestProject>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4">
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+    <ProjectReference Include="../../compiler/Chimera.Compiler/Chimera.Compiler.csproj" />
+    <ProjectReference Include="../../compiler/Chimera.Cli/Chimera.Cli.csproj" />
+    <None Include="../run/**/*" Link="run/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../compile-fail/**/*" Link="compile-fail/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../chimera-spec.md" Link="chimera-spec.md" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

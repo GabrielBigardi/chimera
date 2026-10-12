@@ -1,0 +1,9 @@
+**/bin/
+**/obj/
+build/
+artifacts/
+.tools/
+.vs/
+TestResults/
+*.user
+**/packages.*.lock.json

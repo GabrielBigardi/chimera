@@ -1,0 +1,4 @@
+main.chi:1:1: error CHI0006: code can't run outside a function
+    1 | print("starting")
+      | ^^^^^^^^^^^^^^^^^
+  help: move this line into `main`; nothing runs before `main` starts

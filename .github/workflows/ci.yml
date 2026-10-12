@@ -1,0 +1,109 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.platform.rid }} (${{ matrix.configuration }})
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Debug, Release]
+        platform:
+          - { runner: windows-2022, rid: win-x64, arch: x64 }
+          - { runner: windows-11-arm, rid: win-arm64, arch: arm64 }
+          - { runner: ubuntu-24.04, rid: linux-x64, arch: x64 }
+          - { runner: ubuntu-24.04-arm, rid: linux-arm64, arch: arm64 }
+          - { runner: macos-15-intel, rid: osx-x64, arch: x64 }
+          - { runner: macos-15, rid: osx-arm64, arch: arm64 }
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DOTNET_NOLOGO: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      CHIMERA_EXPECTED_RID: ${{ matrix.platform.rid }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install .NET 10
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+          architecture: ${{ matrix.platform.arch }}
+          cache: true
+          cache-dependency-path: '**/packages.lock.json'
+
+      - name: Cache Windows LLVM
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: .tools/llvm-20.1.8-${{ matrix.platform.arch }}
+          key: llvm-20.1.8-${{ matrix.platform.rid }}-${{ hashFiles('scripts/setup-llvm-windows.ps1') }}
+
+      - name: Install LLVM 20 on Windows
+        if: runner.os == 'Windows'
+        run: ./scripts/setup-llvm-windows.ps1 -Architecture '${{ matrix.platform.arch }}'
+
+      - name: Install LLVM 20 on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' | sudo tee /etc/apt/sources.list.d/llvm20.list
+          sudo apt-get update
+          sudo apt-get install -y clang-20 llvm-20 libllvm20 ninja-build
+          echo "CHIMERA_CLANG=$(command -v clang-20)" >> "$GITHUB_ENV"
+          llvm_library=$(dpkg -L libllvm20 | rg '/libLLVM[^/]*\.so' | head -n 1)
+          test -f "$llvm_library"
+          echo "CHIMERA_LLVM_LIBRARY=$llvm_library" >> "$GITHUB_ENV"
+
+      - name: Install LLVM 20 on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          set -euo pipefail
+          brew install llvm@20 ninja
+          llvm_prefix=$(brew --prefix llvm@20)
+          echo "CHIMERA_CLANG=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
+          echo "CHIMERA_LLVM_LIBRARY=$llvm_prefix/lib/libLLVM.dylib" >> "$GITHUB_ENV"
+
+      - name: Build and test compiler and runtime
+        run: |
+          $publish = '${{ matrix.configuration }}' -eq 'Release'
+          ./scripts/build.ps1 -Configuration '${{ matrix.configuration }}' -RuntimeIdentifier '${{ matrix.platform.rid }}' -Publish:$publish
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ matrix.platform.rid }}-${{ matrix.configuration }}
+          path: |
+            artifacts/test-results/${{ matrix.configuration }}/
+            build/${{ matrix.configuration }}/Testing/
+          if-no-files-found: warn
+
+      - name: Upload compiler
+        if: matrix.configuration == 'Release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: chi-${{ matrix.platform.rid }}
+          path: artifacts/chi-${{ matrix.platform.rid }}.tar.gz
+          if-no-files-found: error

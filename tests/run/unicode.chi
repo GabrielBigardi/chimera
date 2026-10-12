@@ -1,0 +1,6 @@
+function main()
+{
+    print("Chimera: Olá, 世界! \u{1F600}")
+    print("\{literal braces\}")
+    print("a\nb")
+}

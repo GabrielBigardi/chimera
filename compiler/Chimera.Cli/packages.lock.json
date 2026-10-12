@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net10.0": {
+      "libLLVM": {
+        "type": "Transitive",
+        "resolved": "20.1.2",
+        "contentHash": "fKGHH+a/z2amRo7WislrWZxAIJ+25QGDOEwIcEzacNYgu27nBFNv5gudQzPZjGKBD0EwEYmTuiFb7hz4KgiqVQ=="
+      },
+      "LLVMSharp.Interop": {
+        "type": "Transitive",
+        "resolved": "20.1.2",
+        "contentHash": "cHMef03EWJYxrKskQahCYUs4o9GPdChKb/mleQ/XoNkp9t31Ub9e0H/NdwsLvNluSF/9FgoRlvU/q4iOityIlA==",
+        "dependencies": {
+          "libLLVM": "20.1.2"
+        }
+      },
+      "chimera.compiler": {
+        "type": "Project",
+        "dependencies": {
+          "LLVMSharp.Interop": "[20.1.2, )"
+        }
+      }
+    }
+  }
+}

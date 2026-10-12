@@ -1,0 +1,6 @@
+print("starting")
+
+function main()
+{
+    print("running")
+}

@@ -1,0 +1,5 @@
+function main(): int
+{
+    print("finished")
+    return 7
+}

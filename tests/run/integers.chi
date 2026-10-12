@@ -1,0 +1,11 @@
+function main()
+{
+    print(9223372036854775807)
+    print(-9223372036854775808)
+    print(0xFF)
+    print(0b1010_0001)
+    print(0o755)
+    print(1_000_000)
+    print(true)
+    print(false)
+}

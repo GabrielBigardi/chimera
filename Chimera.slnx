@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/compiler/">
+    <Project Path="compiler/Chimera.Compiler/Chimera.Compiler.csproj" />
+    <Project Path="compiler/Chimera.Cli/Chimera.Cli.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Chimera.Tests/Chimera.Tests.csproj" />
+  </Folder>
+</Solution>
