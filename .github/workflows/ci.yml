@@ -53,9 +53,12 @@ jobs:
         with:
           path: .tools/llvm-20.1.8-${{ matrix.platform.arch }}
           key: llvm-20.1.8-${{ matrix.platform.rid }}-${{ hashFiles('scripts/setup-llvm-windows.ps1') }}
+          restore-keys: |
+            llvm-20.1.8-${{ matrix.platform.rid }}-
 
       - name: Install LLVM 20 on Windows
         if: runner.os == 'Windows'
+        timeout-minutes: 10
         run: ./scripts/setup-llvm-windows.ps1 -Architecture '${{ matrix.platform.arch }}'
 
       - name: Install LLVM 20 on Linux

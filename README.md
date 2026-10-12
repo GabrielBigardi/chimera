@@ -6,8 +6,9 @@ Chimera compiles `.chi` source to native machine code through LLVM. Read the com
 This repository currently implements **M0: build and test foundation**. The bootstrap
 compiler uses C# on .NET 10 and LLVMSharp.Interop 20.1.2 with the LLVM 20 C API. The
 runtime is C11. LLVM's major version is checked before code generation; Windows
-downloads use LLVM 20.1.8 and verify the official release's SHA-256 digest. Linux and
-macOS install the LLVM 20 packages, allowing patch updates within that major version.
+uses LLVM 20.1.8 and verifies downloaded archives against the official release's
+SHA-256 digest. Linux and macOS install the LLVM 20 packages, allowing patch updates
+within that major version.
 
 The M0 subset accepts one `function main()` (optionally returning `void` or `int`),
 literal `print`, `printError` and `panic` calls, and literal exit codes. It supports
@@ -25,7 +26,7 @@ Build Tools with the C++ tools and Windows SDK matching the target architecture.
 On macOS, install Xcode Command Line Tools. PowerShell 7 (`pwsh`) runs the build script
 on all three operating systems.
 
-On Windows, obtain the pinned toolchain without a system-wide LLVM installation:
+On Windows, configure the pinned toolchain:
 
 ```powershell
 ./scripts/setup-llvm-windows.ps1 -Architecture x64
@@ -35,6 +36,10 @@ On Windows, obtain the pinned toolchain without a system-wide LLVM installation:
 
 Use `arm64` and `win-arm64` on a native Windows ARM64 machine. Run the setup script
 and build script in the same PowerShell session so the toolchain variables persist.
+Setup reuses LLVM 20.1.8 from `Program Files/LLVM` or `PATH` when Clang, LLD and
+the C API DLL match the requested architecture. Otherwise it uses the verified
+repository cache or downloads the pinned archive with visible progress, a
+three-minute limit per attempt and one retry. CI limits the setup step to ten minutes.
 
 On Linux, install `clang-20`, `llvm-20`, `libllvm20` and `ninja-build` from
 [apt.llvm.org](https://apt.llvm.org/). On macOS, use `brew install llvm@20 ninja`.
