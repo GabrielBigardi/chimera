@@ -1,0 +1,148 @@
+/// Tasks with `spawn` and `await`, protected top-level variables, a channel pipeline and a
+/// shared class. Output is printed in a fixed order, whatever order the tasks finish in.
+
+import std.sync
+import std.time
+
+enum FetchError impl Error
+{
+    Timeout(url: string)
+}
+
+mut var bytesFetched := 0
+mut var largestPage := 0
+
+/// Pretends to download a page: waits, then reports its size.
+function fetch(url: string, milliseconds: int): int or FetchError
+{
+    time.sleep(milliseconds: milliseconds)
+    if (url.endsWith(".slow"))
+    {
+        throw .Timeout(url)
+    }
+    var size := url.length * 100
+    // Each statement is one safe step, so this addition is never lost.
+    bytesFetched += size
+    // A check followed by an update needs a lock around both.
+    lock (largestPage)
+    {
+        if (size > largestPage)
+        {
+            largestPage = size
+        }
+    }
+    return size
+}
+
+/// Counts events from many tasks. Each method call holds the object's own lock.
+shared class Tally
+{
+    mut counts: Map<string, int> = [:]
+
+    record(event: string)
+    {
+        counts[event] = (counts[event] ?? 0) + 1
+    }
+}
+
+function produce(output: sync.Channel<int>, count: int)
+{
+    for (value in 1..=count)
+    {
+        output.send(value)
+    }
+    output.close()
+}
+
+function square(input: sync.Channel<int>, output: sync.Channel<int>)
+{
+    while (true)
+    {
+        var value := input.receive()
+        if (value == null)
+        {
+            break
+        }
+        output.send(value * value)
+    }
+    output.close()
+}
+
+/// Starts tasks without awaiting them. A function always waits for its tasks before it
+/// returns, so the tally is complete when this call ends.
+function recordInBackground(tally: Tally, events: string[])
+{
+    for (event in events)
+    {
+        spawn tally.record(event)
+    }
+}
+
+function main()
+{
+    var start := time.now()
+    var urls := ["home.html", "about.html", "news.slow", "blog/archive.html"]
+    mut var downloads: Task<int>[] = []
+    for (url, i in urls)
+    {
+        downloads.push(spawn fetch(url, milliseconds: 200 - i * 50))
+    }
+    // Awaiting in the order the tasks started keeps the output in that order.
+    for (download, i in downloads)
+    {
+        try
+        {
+            print("{urls[i]}: {await download} bytes")
+        }
+        catch (error: FetchError)
+        {
+            print("{urls[i]}: failed, {error}")
+        }
+    }
+    print("fetched {bytesFetched} bytes; the largest page has {largestPage} bytes")
+    print("the downloads overlapped: {time.now().since(start).milliseconds < 450}")
+
+    var numbers: sync.Channel<int> = sync.Channel()
+    var squares: sync.Channel<int> = sync.Channel()
+    var producer := spawn produce(numbers, 6)
+    var squarer := spawn square(numbers, squares)
+    mut var received: int[] = []
+    while (true)
+    {
+        var value := squares.receive()
+        if (value == null)
+        {
+            break
+        }
+        received.push(value)
+    }
+    await producer
+    await squarer
+    print("squares through the pipeline: {received}, total {received.sum()}")
+
+    var tally := Tally()
+    recordInBackground(tally, ["open", "save", "open", "close", "open"])
+    print("events: {tally.counts}")
+}
+
+test "a failed task's error comes back at await"
+{
+    var task := spawn fetch("never.slow", milliseconds: 1)
+    try
+    {
+        await task
+        assert(false, "the task should have failed")
+    }
+    catch (error: FetchError)
+    {
+        assertEqual(error, FetchError.Timeout("never.slow"))
+    }
+}
+
+test "background tasks finish before their function returns"
+{
+    var tally := Tally()
+    recordInBackground(tally, ["x", "x", "y"])
+    assertEqual(tally.counts["x"], 2)
+    assertEqual(tally.counts["y"], 1)
+}

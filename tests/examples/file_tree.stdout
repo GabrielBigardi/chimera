@@ -1,0 +1,19 @@
+project/ (5400 bytes)
+  docs/ (4600 bytes)
+    guide.md (3400 bytes)
+    readme.md (1200 bytes)
+  src/ (800 bytes)
+    empty/ (0 bytes)
+    main.chi (800 bytes)
+path of the guide: /project/docs/guide.md
+the guide's parent is docs: true
+two entries with equal names are still different objects: true
+docs now holds 3 files and 5100 bytes
+scratch.txt still exists, its folder: gone
+sessions:
+  ada is working
+  grace is working
+  closing the session of grace
+  ada's session is still open here
+structs are copied: 1; classes are shared: 2
+  closing the session of ada

@@ -1,0 +1,71 @@
+/// Generic collections: a stack and an immutable search tree.
+
+/// A last-in, first-out collection.
+export struct Stack<T>
+{
+    private items: T[] = []
+
+    count: int => items.length
+
+    isEmpty: bool => items.isEmpty
+
+    mut push(item: T)
+    {
+        items.push(item)
+    }
+
+    mut pop(): T? => items.pop()
+
+    peek(): T? => items.last
+}
+
+/// A binary search tree. Inserting returns a new tree; the old one is unchanged.
+export enum SearchTree<T impl Comparable<T>>
+{
+    Empty
+    Node(left: SearchTree<T>, value: T, right: SearchTree<T>)
+
+    inserting(item: T): SearchTree<T> => switch (this)
+    {
+        .Empty => .Node(left: .Empty, value: item, right: .Empty)
+        .Node(left, value, right) when item < value => .Node(left: left.inserting(item), value: value, right: right)
+        .Node(left, value, right) when item > value => .Node(left: left, value: value, right: right.inserting(item))
+        _ => this
+    }
+
+    contains(item: T): bool => switch (this)
+    {
+        .Empty => false
+        .Node(left, value, right) => item == value || (item < value ? left.contains(item) : right.contains(item))
+    }
+
+    /// The values in ascending order.
+    values(): T[]
+    {
+        switch (this)
+        {
+            .Empty => return []
+            .Node(left, value, right) =>
+            {
+                mut var result := left.values()
+                result.push(value)
+                for (item in right.values())
+                {
+                    result.push(item)
+                }
+                return result
+            }
+        }
+    }
+}
+
+/// Builds a tree from a list.
+export function treeOf<T impl Comparable<T>>(items: T[]): SearchTree<T>
+{
+    mut var tree: SearchTree<T> = .Empty
+    for (item in items)
+    {
+        tree = tree.inserting(item)
+    }
+    return tree
+}

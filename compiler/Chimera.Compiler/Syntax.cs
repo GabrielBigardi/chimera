@@ -24,6 +24,8 @@ public abstract record TypeSyntax(SourceSpan Span) : SyntaxNode(Span);
 public sealed record NamedTypeSyntax(string Name, IReadOnlyList<TypeSyntax> Arguments, SourceSpan Span) : TypeSyntax(Span);
 public sealed record OptionalTypeSyntax(TypeSyntax Element, SourceSpan Span) : TypeSyntax(Span);
 public sealed record ListTypeSyntax(TypeSyntax Element, SourceSpan Span) : TypeSyntax(Span);
+public sealed record ArrayTypeSyntax(TypeSyntax Element, int Length, SourceSpan Span) : TypeSyntax(Span);
+public sealed record PointerTypeSyntax(TypeSyntax Element, SourceSpan Span) : TypeSyntax(Span);
 public sealed record TupleTypeSyntax(IReadOnlyList<(string? Name, TypeSyntax Type)> Elements, SourceSpan Span) : TypeSyntax(Span);
 public sealed record FunctionTypeSyntax(IReadOnlyList<TypeSyntax> Parameters, TypeSyntax Result,
     IReadOnlyList<TypeSyntax> Errors, SourceSpan Span) : TypeSyntax(Span);
@@ -33,24 +35,70 @@ public sealed record ModuleSyntax(SourceText Source, string Name, IReadOnlyList<
 {
     public string Key { get; init; } = Name;
     public bool EntryPackage { get; init; } = true;
+    public bool Standard { get; init; }
 }
 public sealed record ImportSyntax(string Module, string? Alias, IReadOnlyList<Token> Names, SourceSpan Span) : SyntaxNode(Span)
 {
     public string? ResolvedModule { get; init; }
 }
-public abstract record Declaration(string Name, bool Exported, SourceSpan Span) : SyntaxNode(Span);
+public sealed record AttributeSyntax(string Name, IReadOnlyList<Literal> Arguments, SourceSpan Span) : SyntaxNode(Span);
+public sealed record TypeParameterSyntax(string Name, IReadOnlyList<TypeSyntax> Constraints, SourceSpan Span) : SyntaxNode(Span);
+public abstract record Declaration(string Name, bool Exported, SourceSpan Span) : SyntaxNode(Span)
+{
+    public IReadOnlyList<AttributeSyntax> Attributes { get; init; } = [];
+}
 public sealed record VariableDeclaration(string Name, bool Mutable, TypeSyntax? Type, Expression? Initializer,
-    bool Exported, SourceSpan Span) : Declaration(Name, Exported, Span);
+    bool Exported, SourceSpan Span) : Declaration(Name, Exported, Span)
+{
+    public bool Private { get; init; }
+}
 public sealed record ParameterSyntax(string Name, TypeSyntax? Type, bool Mutable, Expression? Default, SourceSpan Span) : SyntaxNode(Span);
+public enum FunctionKind { Function, Method, Property, Constructor, Destructor }
 public sealed record FunctionDeclaration(string Name, IReadOnlyList<ParameterSyntax> Parameters,
     TypeSyntax? ReturnType, IReadOnlyList<TypeSyntax> Errors, BlockStatement? Body, Expression? ExpressionBody,
-    bool Exported, SourceSpan Span) : Declaration(Name, Exported, Span);
-public sealed record FieldSyntax(string Name, TypeSyntax Type, Expression? Default, SourceSpan Span) : SyntaxNode(Span);
+    bool Exported, SourceSpan Span) : Declaration(Name, Exported, Span)
+{
+    public IReadOnlyList<TypeParameterSyntax> TypeParameters { get; init; } = [];
+    public FunctionKind Kind { get; init; }
+    public bool Mutating { get; init; }
+    public bool Static { get; init; }
+    public bool Private { get; init; }
+}
+public sealed record FieldSyntax(string Name, TypeSyntax Type, Expression? Default, SourceSpan Span) : SyntaxNode(Span)
+{
+    public bool Private { get; init; }
+    public bool Mutable { get; init; }
+    public bool Weak { get; init; }
+}
 public sealed record StructDeclaration(string Name, IReadOnlyList<FieldSyntax> Fields, bool IsError,
-    bool Exported, SourceSpan Span) : Declaration(Name, Exported, Span);
-public sealed record EnumCaseSyntax(string Name, IReadOnlyList<FieldSyntax> Fields, SourceSpan Span) : SyntaxNode(Span);
+    bool Exported, SourceSpan Span) : Declaration(Name, Exported, Span)
+{
+    public IReadOnlyList<TypeParameterSyntax> TypeParameters { get; init; } = [];
+    public IReadOnlyList<TypeSyntax> Implements { get; init; } = [];
+    public IReadOnlyList<FunctionDeclaration> Members { get; init; } = [];
+    public IReadOnlyList<VariableDeclaration> Statics { get; init; } = [];
+    public bool IsClass { get; init; }
+    public bool IsShared { get; init; }
+}
+public sealed record EnumCaseSyntax(string Name, IReadOnlyList<FieldSyntax> Fields, SourceSpan Span) : SyntaxNode(Span)
+{
+    public Expression? RawValue { get; init; }
+}
 public sealed record EnumDeclaration(string Name, IReadOnlyList<EnumCaseSyntax> Cases, bool IsError,
-    bool Exported, SourceSpan Span) : Declaration(Name, Exported, Span);
+    bool Exported, SourceSpan Span) : Declaration(Name, Exported, Span)
+{
+    public IReadOnlyList<TypeParameterSyntax> TypeParameters { get; init; } = [];
+    public IReadOnlyList<TypeSyntax> Implements { get; init; } = [];
+    public TypeSyntax? RawType { get; init; }
+    public IReadOnlyList<FunctionDeclaration> Members { get; init; } = [];
+    public IReadOnlyList<VariableDeclaration> Statics { get; init; } = [];
+}
+public sealed record InterfaceDeclaration(string Name, IReadOnlyList<TypeParameterSyntax> TypeParameters,
+    IReadOnlyList<FunctionDeclaration> Members, IReadOnlyList<FieldSyntax> Properties, bool Exported, SourceSpan Span)
+    : Declaration(Name, Exported, Span);
+public sealed record ExtensionDeclaration(TypeSyntax Target, IReadOnlyList<TypeSyntax> Implements,
+    IReadOnlyList<FunctionDeclaration> Members, IReadOnlyList<VariableDeclaration> Statics, bool Exported, SourceSpan Span)
+    : Declaration("extension@" + Span.Start, Exported, Span);
 public sealed record TestDeclaration(string Name, BlockStatement Body, SourceSpan Span) : SyntaxNode(Span);
 
 public abstract record Statement(SourceSpan Span) : SyntaxNode(Span);
@@ -65,12 +113,17 @@ public sealed record IfStatement(Expression Condition, BlockStatement Then, Stat
 public sealed record WhileStatement(Expression Condition, BlockStatement Body, bool IsDoWhile,
     string? Label, SourceSpan Span) : Statement(Span);
 public sealed record ForStatement(string Name, string? IndexName, Expression Collection, BlockStatement Body,
-    string? Label, SourceSpan Span) : Statement(Span);
+    string? Label, SourceSpan Span) : Statement(Span)
+{
+    public IReadOnlyList<Token>? Names { get; init; }
+}
 public sealed record JumpStatement(bool IsBreak, string? Label, SourceSpan Span) : Statement(Span);
 public sealed record CatchSyntax(string? Name, TypeSyntax? Type, BlockStatement Body, SourceSpan Span) : SyntaxNode(Span);
 public sealed record TryStatement(BlockStatement Body, IReadOnlyList<CatchSyntax> Catches,
     BlockStatement? Finally, SourceSpan Span) : Statement(Span);
 public sealed record SwitchStatement(Expression Subject, IReadOnlyList<SwitchArmSyntax> Arms, SourceSpan Span) : Statement(Span);
+public sealed record LockStatement(IReadOnlyList<Token> Names, BlockStatement Body, SourceSpan Span) : Statement(Span);
+public sealed record UnsafeStatement(BlockStatement Body, SourceSpan Span) : Statement(Span);
 
 public abstract record Expression(SourceSpan Span) : SyntaxNode(Span);
 public sealed record LiteralExpression(Literal Value, SourceSpan Span) : Expression(Span);
@@ -87,10 +140,14 @@ public sealed record LambdaExpression(IReadOnlyList<ParameterSyntax> Parameters,
     BlockStatement? Body, Expression? ExpressionBody, SourceSpan Span) : Expression(Span);
 public sealed record InterpolationExpression(IReadOnlyList<Expression> Parts, SourceSpan Span) : Expression(Span);
 public sealed record ListExpression(IReadOnlyList<Expression> Elements, SourceSpan Span) : Expression(Span);
+public sealed record MapExpression(IReadOnlyList<(Expression Key, Expression Value)> Entries, SourceSpan Span) : Expression(Span);
 public sealed record TupleExpression(IReadOnlyList<Expression> Elements, SourceSpan Span) : Expression(Span);
 public sealed record ObjectExpression(IReadOnlyList<(Token Name, Expression Value)> Fields, SourceSpan Span) : Expression(Span);
+public sealed record WithExpression(Expression Value, ObjectExpression Changes, SourceSpan Span) : Expression(Span);
+public sealed record IsExpression(Expression Value, PatternSyntax Pattern, SourceSpan Span) : Expression(Span);
 public sealed record ThrowExpression(Expression Value, SourceSpan Span) : Expression(Span);
 public sealed record SwitchExpression(Expression Subject, IReadOnlyList<SwitchArmSyntax> Arms, SourceSpan Span) : Expression(Span);
+public sealed record TypeArgumentExpression(TypeSyntax Type, SourceSpan Span) : Expression(Span);
 public sealed record SwitchArmSyntax(IReadOnlyList<PatternSyntax> Patterns, Expression? Guard,
     Expression? Value, Statement? Body, SourceSpan Span) : SyntaxNode(Span);
 public abstract record PatternSyntax(SourceSpan Span) : SyntaxNode(Span);
@@ -99,3 +156,4 @@ public sealed record LiteralPattern(Literal Value, SourceSpan Span) : PatternSyn
 public sealed record RangePattern(Literal Start, Literal End, bool Inclusive, SourceSpan Span) : PatternSyntax(Span);
 public sealed record CasePattern(string? TypeName, string Name, IReadOnlyList<(string? Name, PatternSyntax Pattern)> Fields,
     SourceSpan Span) : PatternSyntax(Span);
+public sealed record TuplePattern(IReadOnlyList<PatternSyntax> Elements, SourceSpan Span) : PatternSyntax(Span);

@@ -2,7 +2,7 @@ namespace Chimera.Compiler;
 
 public sealed partial class Binder
 {
-    private IReadOnlyList<BoundArm> BindArms(TypeSymbol subject, IReadOnlyList<SwitchArmSyntax> syntax, bool expression, TypeSymbol? expected)
+    private IReadOnlyList<BoundArm> BindArms(TypeSymbol subject, IReadOnlyList<SwitchArmSyntax> syntax, bool expression, TypeSymbol? expected, SourceSpan keyword)
     {
         var arms = new List<BoundArm>();
         var covered = new HashSet<string>(StringComparer.Ordinal);
@@ -48,7 +48,7 @@ public sealed partial class Binder
             var help = missing.Length == 1 ? $"add an arm for \u0060{missing[0]}\u0060, or \u0060_\u0060 for everything else" :
                 missing.Length > 1 ? "add arms for " + string.Join(", ", missing.Select(name => $"\u0060{name}\u0060")) + ", or \u0060_\u0060 for everything else" :
                 "add a \u0060_\u0060 arm for the remaining values";
-            throw Error(arms[0].Span, $"this \u0060switch\u0060 doesn't handle every \u0060{Display(subject)}\u0060", help, "CHI0009");
+            throw Error(new(keyword.Start, 6), $"this \u0060switch\u0060 doesn't handle every \u0060{Display(subject)}\u0060", help, "CHI0009");
         }
         return arms;
     }
@@ -85,7 +85,7 @@ public sealed partial class Binder
             case CasePattern item:
             {
                 if (core.Kind != TypeKind.Enum) { throw Error(item.Span, "an enum case pattern needs an enum subject", "match a value of the enum type"); }
-                if (item.TypeName is not null && TryResolveTypeValue(new NameExpression(item.TypeName, item.Span)) != core)
+                if (item.TypeName is not null && TryResolveTypeValue(new NameExpression(item.TypeName, item.Span))?.Root != core.Root)
                 { throw Error(item.Span, "this enum case belongs to a different type", "use a case of the subject's type"); }
                 var enumCase = FindCase(core, item.Name, item.Span);
                 if (item.Fields.Count != enumCase.Fields.Count) { throw Error(item.Span, "enum case pattern has the wrong number of fields", "match every associated field"); }
@@ -99,10 +99,23 @@ public sealed partial class Binder
                 }
                 return new BoundCasePattern(enumCase, fields, item.Span);
             }
+            case TuplePattern tuple:
+            {
+                if (core.Kind != TypeKind.Tuple || core.Elements.Count != tuple.Elements.Count)
+                { throw Error(tuple.Span, "this tuple pattern doesn't match the value's type", "use one pattern per tuple element"); }
+                var elements = tuple.Elements.Select((element, index) => BindPattern(element, core.Elements[index], shared, bindings)).ToArray();
+                return new BoundTuplePattern(elements, core, tuple.Span);
+            }
             default: throw new InvalidOperationException("unknown pattern");
         }
     }
 
+    private static bool Irrefutable(BoundPattern pattern) => pattern switch
+    {
+        BoundBindingPattern { Type.Kind: not TypeKind.Optional } or BoundBindingPattern { Variable: null } => true,
+        BoundTuplePattern tuple => tuple.Elements.All(Irrefutable),
+        _ => false
+    };
     private static string? CoverageKey(BoundPattern pattern) => pattern switch
     {
         BoundBindingPattern { Variable: null } => "*",
@@ -110,7 +123,8 @@ public sealed partial class Binder
         BoundBindingPattern => "nonnull",
         BoundLiteralPattern { Value.Value: null } => "null",
         BoundLiteralPattern literal => "literal:" + literal.Value.Value,
-        BoundCasePattern item when item.Fields.All(field => field is BoundBindingPattern) => "case:" + item.Case.Name,
+        BoundCasePattern item when item.Fields.All(Irrefutable) => "case:" + item.Case.Name,
+        BoundTuplePattern tuple when tuple.Elements.All(Irrefutable) => "*",
         _ => null
     };
 }

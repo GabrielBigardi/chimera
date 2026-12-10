@@ -1,0 +1,178 @@
+interface Describable
+{
+    describe(): string
+
+    shout(): string => describe().toUpper()
+}
+
+enum Priority
+{
+    Low
+    Medium
+    High
+
+    label: string => switch (this)
+    {
+        .Low => "can wait"
+        .Medium => "soon"
+        .High => "now"
+    }
+}
+
+enum ExitCode: int
+{
+    Success = 0
+    Failure = 1
+    Usage = 64
+}
+
+struct Todo impl Describable, Comparable<Todo>
+{
+    title: string
+    priority: Priority = .Medium
+    private revision: int = 0
+
+    isUrgent: bool => priority == .High
+
+    describe(): string => "{title} ({priority.label})"
+
+    compareTo(other: Todo): int => title.length - other.title.length
+
+    static make(title: string): Todo => ({ title, priority: .High })
+
+    static var none: Todo = { title: "nothing" }
+}
+
+struct Temperature
+{
+    celsius: float
+
+    constructor(celsius: float)
+    {
+        if (celsius < -273.15)
+        {
+            panic("below absolute zero")
+        }
+        this.celsius = celsius
+    }
+}
+
+struct Pair<A, B>
+{
+    first: A
+    second: B
+
+    swapped(): Pair<B, A> => Pair(first: second, second: first)
+}
+
+enum Tree<T>
+{
+    Leaf(value: T)
+    Node(left: Tree<T>, right: Tree<T>)
+}
+
+function sum(tree: Tree<int>): int => switch (tree)
+{
+    .Leaf(v) => v
+    .Node(l, r) => sum(l) + sum(r)
+}
+
+function largest<T impl Comparable<T>>(items: T[]): T?
+{
+    mut var best: T? = null
+    for (item in items)
+    {
+        if (best == null || item > best)
+        {
+            best = item
+        }
+    }
+    return best
+}
+
+function printAll<T impl Describable>(items: T[], numbered: bool = true)
+{
+    for (item, i in items)
+    {
+        var bullet := numbered ? "{i + 1}." : "-"
+        print("{bullet} {item.describe()}")
+    }
+}
+
+function identity<T>(value: T): T => value
+
+extension string
+{
+    isBlank: bool => trim().isEmpty
+}
+
+extension int impl Describable
+{
+    describe(): string => "the number {this}"
+}
+
+function main()
+{
+    var todos: Todo[] = [{ title: "Write the parser" }, Todo.make("Ship"), { title: "Pick a logo", priority: .Low }]
+    printAll(todos)
+    printAll(todos, numbered: false)
+    print(todos[1].isUrgent)
+    print(todos[0].shout())
+    print(largest(todos)?.title ?? "none")
+    print(largest([3, 9, 2]) ?? 0)
+    var mixed: Describable[] = [todos[0], 42]
+    for (item in mixed)
+    {
+        print(item.describe())
+    }
+    print(mixed[1].shout())
+    print(Todo.none.title)
+    var t := Temperature(celsius: 21.5)
+    print(t.celsius)
+    var pair := Pair(first: "Ada", second: 36)
+    print(pair)
+    print(pair.swapped())
+    var tree: Tree<int> = .Node(left: .Leaf(value: 1), right: .Node(left: .Leaf(value: 2), right: .Leaf(value: 3)))
+    print(sum(tree))
+    print("   ".isBlank)
+    print(identity("same"))
+    print(ExitCode.Usage.rawValue)
+    print(ExitCode.fromRaw(1))
+    print(ExitCode.fromRaw(7))
+    var finished := todos[0] with { priority: .High }
+    print(finished)
+    mut var ages: Map<string, int> = ["Ada": 36, "Grace": 45]
+    ages["Linus"] = 28
+    ages["Ada"] += 1
+    print(ages)
+    print(ages["Ada"] ?? 0)
+    print(ages["Nobody"])
+    for ((name, age) in ages)
+    {
+        print("{name} is {age}")
+    }
+    print(ages.keys)
+    print(ages.remove("Grace"))
+    print(ages.length)
+    var tags: Set<string> = ["urgent", "home", "urgent"]
+    print(tags)
+    print(tags.contains("home"))
+    var other: Set<string> = ["home", "work"]
+    print(tags.union(other))
+    print(tags.intersection(other))
+    print(todos.toJson())
+    print(ages.toJson())
+    var rgb: u8[3] = [255, 128, 0]
+    print(rgb)
+    print(rgb[1])
+    var buffer: u8[4] = .filled(7)
+    print(buffer)
+    var point: (x: int, y: int) = (1, 2)
+    switch (point)
+    {
+        (0, _) => print("on the y axis")
+        (a, b) => print("at {a}, {b}")
+    }
+    var outcome := capture(() => int.parse("12") ?? 0)
+    print(outcome)
+}

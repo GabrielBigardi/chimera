@@ -1,0 +1,53 @@
+// Compiler bugs found while writing the examples, kept fixed.
+
+enum LookupError impl Error
+{
+    Missing(name: string)
+}
+
+var stopWords: Set<string> = ["a", "the", "a"]
+var ages: Map<string, int> = ["Ada": 36, "Grace": 45, "Ada": 37]
+var rgb: u8[3] = [255, 128, 0]
+mut var visited: Set<int> = [1, 2]
+
+function lookup(name: string): int or LookupError => ages[name] ?? throw .Missing(name)
+
+function slow(value: int): int or LookupError
+{
+    if (value < 0)
+    {
+        throw .Missing("negative")
+    }
+    return value * 2
+}
+
+function main()
+{
+    // A success after a failure in the same loop must not see the old error.
+    for (name in ["Nobody", "Ada", "Nobody", "Grace"])
+    {
+        print(capture(() => lookup(name)))
+    }
+
+    // Top-level maps, sets and arrays are constant data; changing a `mut var` copies it first.
+    print("{stopWords} {stopWords.contains("the")} {ages["Ada"] ?? 0} {rgb}")
+    visited.add(3)
+    visited.add(1)
+    print(visited)
+
+    // A numeric literal takes its type from the other operand or from the context.
+    var small: u8 = 1 + 1
+    var value: u32 = 7
+    print("{small} {0xFFFF_FFFF ^ value} {2.5 * 2}")
+
+    // `await` produces the spawned call's errors, so a `catch` around it is valid.
+    var task := spawn slow(-1)
+    try
+    {
+        print(await task)
+    }
+    catch (error: LookupError)
+    {
+        print("caught {error}")
+    }
+}

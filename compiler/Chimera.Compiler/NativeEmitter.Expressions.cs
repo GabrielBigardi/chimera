@@ -62,6 +62,38 @@ internal sealed partial class NativeEmitter
                 ReleaseAnchors(anchorDepth);
                 return result;
             }
+            case BoundField field when field.Receiver.Type.Kind == TypeKind.Class: return EmitClassField(field);
+            case BoundIndex index when index.Receiver.Type.Kind == TypeKind.Array:
+            {
+                var receiver = EmitExpression(index.Receiver);
+                var at = EmitExpression(index.Index);
+                var value = Read(new(ArrayElementAddress(Address(receiver), receiver.Type, at.Ir), index.Type));
+                Release(at); Release(receiver);
+                return value;
+            }
+            case BoundDefault value: return DefaultValue(value.Type);
+            case BoundNew created: return EmitNew(created);
+            case BoundIs test:
+            {
+                var value = EmitExpression(test.Value);
+                var result = Pattern(test.Pattern, value);
+                Release(value);
+                return new(result, Types.Bool);
+            }
+            case BoundWith with:
+            {
+                var value = EmitExpression(with.Value);
+                var result = Take(value);
+                foreach (var (field, change) in with.Changes)
+                {
+                    var replacement = EmitExpression(change);
+                    ReleaseRaw(F.Value($"extractvalue {T(with.Type)} {result}, {field.Index}"), field.Type);
+                    result = F.Value($"insertvalue {T(with.Type)} {result}, {T(field.Type)} {Take(replacement)}, {field.Index}");
+                }
+                return Own(result, with.Type);
+            }
+            case BoundSpawn spawned: return EmitSpawn(spawned);
+            case BoundAwait awaited: return EmitAwait(awaited);
             case BoundField field:
             {
                 var receiver = EmitExpression(field.Receiver);
@@ -114,10 +146,29 @@ internal sealed partial class NativeEmitter
                 var optional = GetPlace(unwrap.Value);
                 return new(F.Value($"getelementptr {T(optional.Type)}, ptr {optional.Ir}, i32 0, i32 1"), unwrap.Type);
             }
+            case BoundField field when field.Receiver.Type.Kind == TypeKind.Class:
+            {
+                var receiver = EmitExpression(field.Receiver);
+                current.Anchors.Add(receiver);
+                return new(ClassFieldAddress(receiver.Ir, field.Receiver.Type, field.Field.Index), field.Type);
+            }
             case BoundField field:
             {
                 var receiver = GetPlace(field.Receiver);
                 return new(F.Value($"getelementptr {T(receiver.Type)}, ptr {receiver.Ir}, i32 0, i32 {field.Field.Index}"), field.Type);
+            }
+            case BoundUnary { Operator: "*" } dereference:
+            {
+                var pointer = EmitExpression(dereference.Operand);
+                return new(pointer.Ir, dereference.Type);
+            }
+            case BoundIndex index when index.Receiver.Type.Kind == TypeKind.Array:
+            {
+                var receiver = GetPlace(index.Receiver);
+                var at = EmitExpression(index.Index);
+                var address = ArrayElementAddress(receiver.Ir, receiver.Type, at.Ir);
+                Release(at);
+                return new(address, index.Type);
             }
             case BoundIndex index:
             {
@@ -137,9 +188,15 @@ internal sealed partial class NativeEmitter
     }
     private Value EmitAggregate(BoundAggregate aggregate)
     {
+        if (aggregate.Type.Kind is TypeKind.Map or TypeKind.Set) { return EmitMapLiteral(aggregate); }
         var values = new Value[aggregate.Values.Count];
         foreach (var index in aggregate.EvaluationOrder ?? Enumerable.Range(0, values.Length).ToArray())
         { values[index] = EmitExpression(aggregate.Values[index]); }
+        if (aggregate.Type.Kind is TypeKind.Map or TypeKind.Set)
+        {
+            foreach (var value in values) { Release(value); }
+            return EmitMapLiteral(aggregate);
+        }
         if (aggregate.Type.Kind == TypeKind.List)
         {
             var element = aggregate.Type.Element!;
@@ -198,6 +255,9 @@ internal sealed partial class NativeEmitter
 
     private Value EmitCall(BoundCall call)
     {
+        if (call.Dispatch && call.Arguments[0]?.Type.Kind == TypeKind.Interface) { return DispatchCall(call); }
+        if (call.Direct?.ExternName is not null) { return ExternCall(call); }
+        if (call.Direct?.Intrinsic is not null) { return IntrinsicCall(call); }
         var anchorDepth = current.Anchors.Count;
         var callee = EmitExpression(call.Callee);
         var arguments = new Value?[call.Arguments.Count];
@@ -266,6 +326,11 @@ internal sealed partial class NativeEmitter
         var from = value.Type;
         if (Types.Same(from, to)) { return value; }
         if (from == Types.Never || F.Dead) { return new("zeroinitializer", to); }
+        if (to.Kind == TypeKind.Interface && from.Kind != TypeKind.Interface) { return BoxInterface(value, to); }
+        if (to == Types.Error && from.IsError) { return Own(ErrorBox(value), Types.Error); }
+        if (from.Kind == TypeKind.Pointer && to.Kind == TypeKind.Pointer) { return value with { Type = to }; }
+        if (from.Kind == TypeKind.Pointer) { return new(F.Value($"ptrtoint ptr {value.Ir} to i64"), to); }
+        if (to.Kind == TypeKind.Pointer) { return new(F.Value($"inttoptr i64 {value.Ir} to ptr"), to); }
         if (from.Kind == TypeKind.Float && to.Kind == TypeKind.Float)
         {
             var converted = F.Value($"{(to.Bits > from.Bits ? "fpext" : "fptrunc")} {T(from)} {value.Ir} to {T(to)}");
@@ -318,6 +383,16 @@ internal sealed partial class NativeEmitter
     private static string FloatConstant(double value) => "0x" + unchecked((ulong)BitConverter.DoubleToInt64Bits(value)).ToString("X16", CultureInfo.InvariantCulture);
     private Value EmitUnary(BoundUnary unary)
     {
+        if (unary.Operator == "&")
+        {
+            var place = GetPlace(unary.Operand);
+            return new(place.Ir, unary.Type);
+        }
+        if (unary.Operator == "*")
+        {
+            var pointer = EmitExpression(unary.Operand);
+            return Read(new(pointer.Ir, unary.Type));
+        }
         var operand = EmitExpression(unary.Operand);
         if (unary.Operator == "+") { return operand; }
         if (unary.Operator == "!") { return new(F.Value($"xor i1 {operand.Ir}, true"), Types.Bool); }
@@ -352,7 +427,25 @@ internal sealed partial class NativeEmitter
         var right = EmitExpression(binary.Right);
         if (F.Dead) { return new("zeroinitializer", binary.Type); }
         string output;
-        if (binary.Operator is "==" or "!=")
+        if (binary.Operator is "===" or "!==")
+        {
+            var first = left.Type.Kind == TypeKind.Optional ? F.Value($"extractvalue {T(left.Type)} {left.Ir}, 1") : left.Ir;
+            var second = right.Type.Kind == TypeKind.Optional ? F.Value($"extractvalue {T(right.Type)} {right.Ir}, 1") : right.Ir;
+            output = F.Value($"icmp {(binary.Operator == "===" ? "eq" : "ne")} ptr {first}, {second}");
+            Release(left); Release(right);
+            return new(output, Types.Bool);
+        }
+        if (binary.Type.Kind == TypeKind.Pointer)
+        {
+            var offset = binary.Operator == "-" ? F.Value($"sub i64 0, {right.Ir}") : right.Ir;
+            return new(F.Value($"getelementptr {T(binary.Type.Element!)}, ptr {left.Ir}, i64 {offset}"), binary.Type);
+        }
+        if (binary.Operator is "==" or "!=" && left.Type.Kind == TypeKind.Optional && (IsNull(binary.Left) || IsNull(binary.Right)))
+        {
+            var flag = F.Value($"extractvalue {T(left.Type)} {(IsNull(binary.Left) ? right.Ir : left.Ir)}, 0");
+            output = binary.Operator == "==" ? F.Value($"xor i1 {flag}, true") : flag;
+        }
+        else if (binary.Operator is "==" or "!=")
         {
             output = Equal(left.Ir, right.Ir, left.Type);
             if (binary.Operator == "!=") { output = F.Value($"xor i1 {output}, true"); }
@@ -410,9 +503,16 @@ internal sealed partial class NativeEmitter
         var wrapping = op switch { "&+" => "add", "&-" => "sub", "&*" => "mul", "&" => "and", "|" => "or", "^" => "xor", _ => throw new InvalidOperationException("invalid integer operator") };
         return F.Value($"{wrapping} {T(type)} {left}, {right}");
     }
+    private static bool IsNull(BoundExpression expression) =>
+        expression is BoundConstant { Constant.Value: null } or BoundConversion { Value: BoundConstant { Constant.Value: null } };
     private string Compare(string left, string right, TypeSymbol type, string op)
     {
         var suffix = op switch { "<" => "lt", ">" => "gt", "<=" => "le", ">=" => "ge", _ => throw new InvalidOperationException("invalid comparison") };
+        if (Override(type, "compareTo", 1) is { } compare && compare.ReturnType == Types.Int)
+        {
+            var result = CallMember(compare, new(left, type), new Value(right, type));
+            return F.Value($"icmp s{suffix} i64 {result.Ir}, 0");
+        }
         if (type.Kind == TypeKind.Float) { return F.Value($"fcmp o{suffix} {T(type)} {left}, {right}"); }
         if (type == Types.String)
         {
@@ -427,4 +527,46 @@ internal sealed partial class NativeEmitter
         }
         return F.Value($"icmp {(type.Unsigned ? "u" : "s")}{suffix} {T(type)} {left}, {right}");
     }
+    private Value DefaultValue(TypeSymbol type)
+    {
+        switch (type.Kind)
+        {
+            case TypeKind.String: return new(String(""), type);
+            case TypeKind.List: return NewList(type);
+            case TypeKind.Map: case TypeKind.Set: return Own(NewMap(type), type);
+            case TypeKind.Struct: case TypeKind.Tuple:
+            {
+                var fields = type.Kind == TypeKind.Struct ? type.Fields.Select(field => field.Type).ToArray() : type.Elements.ToArray();
+                var result = "zeroinitializer";
+                for (var index = 0; index < fields.Length; index++) { result = F.Value($"insertvalue {T(type)} {result}, {T(fields[index])} {Take(DefaultValue(fields[index]))}, {index}"); }
+                return Own(result, type);
+            }
+            case TypeKind.Array: return FilledArray(DefaultValue(type.Element!), type);
+            default: return new("zeroinitializer", type);
+        }
+    }
+    private string ErrorBox(Value value)
+    {
+        var message = ToText(value, errorName: true);
+        var payload = RawCall("ptr", "chi_alloc", "i64 " + Size(value.Type), "ptr " + DestroyHelper(value.Type));
+        var data = RawCall("ptr", "chi_data", "ptr " + payload);
+        F.Emit($"store {T(value.Type)} {Take(value)}, ptr {data}");
+        return RawCall("ptr", "chi_error_new", "i64 " + value.Type.Id, "ptr " + payload, "ptr " + Take(message));
+    }
+    // Standard-library functions implemented by the C runtime take Chimera values directly.
+    private Value IntrinsicCall(BoundCall call)
+    {
+        var target = call.Direct!;
+        var arguments = new Value[call.Arguments.Count];
+        foreach (var index in call.EvaluationOrder) { arguments[index] = EmitExpression(call.Arguments[index]!); }
+        var parameterTypes = target.Parameters.Select(parameter => IntrinsicType(parameter.Type)).ToArray();
+        var values = arguments.Select((argument, index) => parameterTypes[index] + " " + (argument.Type == Types.Bool ? F.Value($"zext i1 {argument.Ir} to i32") : argument.Ir)).ToArray();
+        var returnType = IntrinsicType(target.ReturnType);
+        var raw = RawCall(returnType, target.Intrinsic!, values);
+        foreach (var argument in arguments) { Release(argument); }
+        if (target.ReturnType == Types.Void) { return new("zeroinitializer", Types.Void); }
+        if (target.ReturnType == Types.Bool) { return new(F.Value($"icmp ne i32 {raw}, 0"), Types.Bool); }
+        return Own(raw, target.ReturnType);
+    }
+    private string IntrinsicType(TypeSymbol type) => type == Types.Bool ? "i32" : T(type);
 }

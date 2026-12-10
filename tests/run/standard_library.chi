@@ -1,0 +1,82 @@
+import std.env
+import std.fs
+import std.json
+import std.math
+import std.sync
+import std.time
+
+function produce(channel: sync.Channel<int>, count: int)
+{
+    for (value in 1..=count)
+    {
+        time.sleep(milliseconds: 1)
+        channel.send(value * value)
+    }
+    channel.close()
+}
+
+// The file closes when `file` goes away at the end of this function (14.4).
+function countLines(path: string): int
+{
+    var file := fs.open(path, .Read)
+    mut var lines := 0
+    while (file.readLine() != null)
+    {
+        lines += 1
+    }
+    return lines
+}
+
+function main()
+{
+    fs.write("notes.txt", "first\n")
+    fs.append("notes.txt", "second\n")
+    print(fs.read("notes.txt").trim().split("\n"))
+    print(fs.exists("notes.txt"))
+    print("lines: {countLines("notes.txt")}")
+    fs.delete("notes.txt")
+    print(fs.exists("notes.txt"))
+    try
+    {
+        print(fs.read("missing.txt"))
+    }
+    catch (error: fs.IoError)
+    {
+        print(error)
+    }
+
+    print(env.get("CHIMERA_SURELY_UNSET_VARIABLE") ?? "unset")
+    print(env.programPath.isEmpty)
+    print(math.sqrt(16.0))
+    print(math.pow(2.0, 10.0))
+    print(math.floor(math.pi * 100.0) / 100.0)
+
+    var start := time.now()
+    time.sleep(milliseconds: 5)
+    print(time.now().since(start).milliseconds >= 5)
+
+    var channel: sync.Channel<int> = sync.Channel()
+    var producer := spawn produce(channel, 4)
+    mut var total := 0
+    while (true)
+    {
+        var value := channel.receive()
+        if (value == null)
+        {
+            break
+        }
+        total += value
+    }
+    await producer
+    print("sum of squares: {total}")
+
+    var document := json.parse("""
+        {"name": "Ada", "languages": ["Chimera", "C#"], "active": true}
+        """)
+    print(json.format(document))
+    switch (document)
+    {
+        .Object(fields) => print(fields.keys)
+        _ => print("not an object")
+    }
+}

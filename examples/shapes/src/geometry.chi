@@ -1,0 +1,85 @@
+/// Shapes that know their own area and perimeter.
+
+import std.math
+
+/// Failures when building a shape.
+export enum GeometryError impl Error
+{
+    ImpossibleTriangle(a: float, b: float, c: float)
+    NotPositive(length: float)
+}
+
+/// Anything that has an area and a perimeter.
+export interface Shape
+{
+    name: string
+
+    area(): float
+
+    perimeter(): float
+
+    /// A one-line summary. Types may replace it.
+    describe(): string => "{name} with area {area().format(decimals: 2)} and perimeter {perimeter().format(decimals: 2)}"
+}
+
+export struct Circle impl Shape
+{
+    radius: float
+
+    name: string => "circle"
+
+    area(): float => math.pi * radius * radius
+
+    perimeter(): float => 2.0 * math.pi * radius
+}
+
+export struct Rectangle impl Shape
+{
+    width: float
+    height: float
+
+    name: string => width == height ? "square" : "rectangle"
+
+    area(): float => width * height
+
+    perimeter(): float => 2.0 * (width + height)
+}
+
+/// A triangle, checked when it is built: every side must be shorter than the other two together.
+export struct Triangle impl Shape
+{
+    a: float
+    b: float
+    c: float
+
+    constructor(a: float, b: float, c: float)
+    {
+        for (side in [a, b, c])
+        {
+            if (side <= 0.0)
+            {
+                throw GeometryError.NotPositive(length: side)
+            }
+        }
+        if (a + b <= c || a + c <= b || b + c <= a)
+        {
+            throw GeometryError.ImpossibleTriangle(a: a, b: b, c: c)
+        }
+        this.a = a
+        this.b = b
+        this.c = c
+    }
+
+    name: string => "triangle"
+
+    perimeter(): float => a + b + c
+
+    /// Heron's formula.
+    area(): float
+    {
+        var half := perimeter() / 2.0
+        return math.sqrt(half * (half - a) * (half - b) * (half - c))
+    }
+
+    describe(): string => "triangle with sides {a}, {b} and {c}"
+}

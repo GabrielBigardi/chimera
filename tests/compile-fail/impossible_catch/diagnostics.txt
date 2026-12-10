@@ -1,0 +1,4 @@
+main.chi:14:5: error CHI0011: nothing in this `try` block can throw `ParseError`
+   14 |     catch (error: ParseError)
+      |     ^^^^^
+  help: remove this `catch`; the code in the `try` block can't fail

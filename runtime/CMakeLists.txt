@@ -1,4 +1,9 @@
-add_library(chimera_runtime STATIC src/runtime.c src/startup.c src/memory.c src/strings.c src/lists.c src/errors.c)
+add_library(chimera_runtime STATIC src/runtime.c src/startup.c src/memory.c src/strings.c src/lists.c src/errors.c
+    src/maps.c src/objects.c src/tasks.c src/stdlib.c src/json.c)
+if(UNIX)
+    find_package(Threads REQUIRED)
+    target_link_libraries(chimera_runtime PUBLIC Threads::Threads m)
+endif()
 target_include_directories(chimera_runtime PUBLIC include)
 set_target_properties(chimera_runtime PROPERTIES
     C_STANDARD 11

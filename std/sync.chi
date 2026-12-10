@@ -1,0 +1,72 @@
+@intrinsic("chi_task_yield")
+function yieldTask()
+
+shared class ChannelState<T>
+{
+    mut items: T[] = []
+    mut closed: bool = false
+
+    put(value: T): bool
+    {
+        if (closed)
+        {
+            return false
+        }
+        items.push(value)
+        return true
+    }
+
+    take(): T?
+    {
+        if (items.isEmpty)
+        {
+            return null
+        }
+        return items.removeAt(0)
+    }
+
+    finished(): bool => closed && items.isEmpty
+
+    close()
+    {
+        closed = true
+    }
+}
+
+/// Passes values between tasks (17.8). Copies of a channel share the same queue.
+export struct Channel<T>
+{
+    private state: ChannelState<T> = ChannelState()
+
+    send(value: T)
+    {
+        if (!state.put(value))
+        {
+            panic("a value was sent on a closed channel")
+        }
+    }
+
+    /// The next value, waiting for one if needed; `null` once the channel is closed and empty.
+    receive(): T?
+    {
+        while (true)
+        {
+            var item := state.take()
+            if (item != null)
+            {
+                return item
+            }
+            if (state.finished())
+            {
+                return null
+            }
+            yieldTask()
+        }
+        return null
+    }
+
+    close()
+    {
+        state.close()
+    }
+}

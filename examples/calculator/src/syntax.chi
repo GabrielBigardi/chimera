@@ -1,0 +1,277 @@
+/// Turns text such as `2 * (3 + x)` into tokens, then into an expression tree.
+
+/// Problems with the text itself.
+export enum SyntaxError impl Error
+{
+    UnexpectedCharacter(character: char, column: int)
+    UnexpectedToken(found: string, column: int)
+    UnexpectedEnd
+
+    message: string => switch (this)
+    {
+        .UnexpectedCharacter(character, column) => "unexpected '{character}' at column {column}"
+        .UnexpectedToken(found, column) => "unexpected {found} at column {column}"
+        .UnexpectedEnd => "the expression ends too early"
+    }
+}
+
+export enum Operator
+{
+    Add
+    Subtract
+    Multiply
+    Divide
+    Power
+
+    symbol: string => switch (this)
+    {
+        .Add => "+"
+        .Subtract => "-"
+        .Multiply => "*"
+        .Divide => "/"
+        .Power => "^"
+    }
+
+    /// Higher numbers bind more tightly. Negation sits between `*` and `^`.
+    precedence: int => switch (this)
+    {
+        .Add or .Subtract => 1
+        .Multiply or .Divide => 2
+        .Power => 4
+    }
+}
+
+/// An expression tree. Cases that contain expressions are stored on the heap automatically.
+export enum Expression
+{
+    Number(value: float)
+    Variable(name: string)
+    Negate(operand: Expression)
+    Binary(operator: Operator, left: Expression, right: Expression)
+    Call(name: string, argument: Expression)
+
+    /// The expression as text, with only the parentheses it needs.
+    text: string => switch (this)
+    {
+        .Number(value) => value.toString()
+        .Variable(name) => name
+        .Negate(operand) => "-{operand.wrapped(3)}"
+        .Binary(.Power, left, right) => "{left.wrapped(5)} ^ {right.wrapped(3)}"
+        .Binary(operator, left, right) => "{left.wrapped(operator.precedence)} {operator.symbol} {right.wrapped(operator.precedence + 1)}"
+        .Call(name, argument) => "{name}({argument.text})"
+    }
+
+    /// The text, in parentheses when it binds less tightly than `minimum`.
+    wrapped(minimum: int): string => switch (this)
+    {
+        .Binary(operator, _, _) when operator.precedence < minimum => "({text})"
+        .Negate(_) when minimum > 3 => "({text})"
+        _ => text
+    }
+}
+
+enum Token
+{
+    Number(value: float)
+    Name(text: string)
+    Symbol(character: char)
+}
+
+struct Located
+{
+    token: Token
+    column: int
+}
+
+function isLetter(character: char): bool => character is 'a'..='z' || character is 'A'..='Z'
+
+function tokenize(text: string): Located[] or SyntaxError
+{
+    var characters := text.chars()
+    mut var tokens: Located[] = []
+    mut var index := 0
+    while (index < characters.length)
+    {
+        var character := characters[index]
+        var column := index + 1
+        switch (character)
+        {
+            ' ' => { }
+            '+' or '-' or '*' or '/' or '^' or '(' or ')' => tokens.push({ token: .Symbol(character), column })
+            '0'..='9' =>
+            {
+                var start := index
+                while (index + 1 < characters.length && (characters[index + 1] is '0'..='9' || characters[index + 1] == '.'))
+                {
+                    index += 1
+                }
+                var digits := text.slice(from: start, to: index + 1)
+                var value := float.parse(digits) ?? throw .UnexpectedToken(found: "'{digits}'", column: column)
+                tokens.push({ token: .Number(value), column })
+            }
+            'a'..='z' or 'A'..='Z' =>
+            {
+                var start := index
+                while (index + 1 < characters.length && isLetter(characters[index + 1]))
+                {
+                    index += 1
+                }
+                tokens.push({ token: .Name(text.slice(from: start, to: index + 1)), column })
+            }
+            _ => throw .UnexpectedCharacter(character, column)
+        }
+        index += 1
+    }
+    return tokens
+}
+
+/// A recursive-descent parser over the tokens.
+struct Parser
+{
+    tokens: Located[]
+    position: int = 0
+
+    current: Located? => tokens.get(position)
+
+    mut take(): Located or SyntaxError
+    {
+        var next := current ?? throw .UnexpectedEnd
+        position += 1
+        return next
+    }
+
+    mut accept(symbol: char): bool
+    {
+        if (current?.token == .Symbol(symbol))
+        {
+            position += 1
+            return true
+        }
+        return false
+    }
+
+    // expression := term (("+" | "-") term)*
+    mut expression(): Expression or SyntaxError
+    {
+        mut var left := term()
+        while (true)
+        {
+            if (accept('+'))
+            {
+                left = .Binary(operator: .Add, left: left, right: term())
+            }
+            else if (accept('-'))
+            {
+                left = .Binary(operator: .Subtract, left: left, right: term())
+            }
+            else
+            {
+                return left
+            }
+        }
+        return left
+    }
+
+    // term := unary (("*" | "/") unary)*
+    mut term(): Expression or SyntaxError
+    {
+        mut var left := unary()
+        while (true)
+        {
+            if (accept('*'))
+            {
+                left = .Binary(operator: .Multiply, left: left, right: unary())
+            }
+            else if (accept('/'))
+            {
+                left = .Binary(operator: .Divide, left: left, right: unary())
+            }
+            else
+            {
+                return left
+            }
+        }
+        return left
+    }
+
+    // unary := "-" unary | power, so `-x ^ 2` is `-(x ^ 2)`
+    mut unary(): Expression or SyntaxError
+    {
+        if (accept('-'))
+        {
+            return .Negate(operand: unary())
+        }
+        return power()
+    }
+
+    // power := primary ("^" unary)?, so `2 ^ 3 ^ 2` is `2 ^ (3 ^ 2)`
+    mut power(): Expression or SyntaxError
+    {
+        var base := primary()
+        if (accept('^'))
+        {
+            return .Binary(operator: .Power, left: base, right: unary())
+        }
+        return base
+    }
+
+    // primary := number | name ["(" expression ")"] | "(" expression ")"
+    mut primary(): Expression or SyntaxError
+    {
+        var next := take()
+        switch (next.token)
+        {
+            .Number(value) => return .Number(value)
+            .Name(name) =>
+            {
+                if (!accept('('))
+                {
+                    return .Variable(name)
+                }
+                var argument := expression()
+                expect(')')
+                return .Call(name: name, argument: argument)
+            }
+            .Symbol('(') =>
+            {
+                var inner := expression()
+                expect(')')
+                return inner
+            }
+            .Symbol(other) => throw .UnexpectedToken(found: "'{other}'", column: next.column)
+        }
+    }
+
+    mut expect(symbol: char): void or SyntaxError
+    {
+        if (!accept(symbol))
+        {
+            var found := current
+            if (found == null)
+            {
+                throw .UnexpectedEnd
+            }
+            throw .UnexpectedToken(found: describe(found.token), column: found.column)
+        }
+    }
+}
+
+function describe(token: Token): string => switch (token)
+{
+    .Number(value) => "number {value}"
+    .Name(text) => "name '{text}'"
+    .Symbol(character) => "'{character}'"
+}
+
+/// Parses a whole expression; any text left over is an error.
+export function parse(text: string): Expression or SyntaxError
+{
+    mut var parser := Parser(tokens: tokenize(text))
+    var result := parser.expression()
+    var rest := parser.current
+    if (rest != null)
+    {
+        throw .UnexpectedToken(found: describe(rest.token), column: rest.column)
+    }
+    return result
+}

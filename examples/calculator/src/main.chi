@@ -1,0 +1,75 @@
+/// An arithmetic calculator: tokens, a recursive-descent parser, an expression tree and an evaluator.
+
+import { parse, SyntaxError } from syntax
+import { evaluate, Environment } from evaluation
+
+/// Parses and evaluates `text`. It can fail with a `SyntaxError` or a `MathError`.
+function calculate(text: string, environment: Environment): float
+{
+    return evaluate(parse(text), environment)
+}
+
+function main(args: string[])
+{
+    var environment := Environment().defining("x", 4.0)
+    var inputs := args.isEmpty ? [
+        "1 + 2 * 3",
+        "(1 + 2) * 3",
+        "2 ^ 3 ^ 2",
+        "-x ^ 2 + sqrt(x)",
+        "2 * pi * 10",
+        "8 / (x - 4)",
+        "3 + * 4",
+        "radius * 2",
+        "cube(2)",
+        "7 $ 2",
+        "(1 + 2",
+    ] : args
+
+    for (input in inputs)
+    {
+        // `capture` keeps the error as a value instead of handling it right away.
+        var outcome := capture(() => calculate(input, environment))
+        switch (outcome)
+        {
+            .Success(value) => print("{input} = {value}")
+            .Failure(error) => print("{input}: {error.message}")
+        }
+    }
+
+    try
+    {
+        print("parsed: {parse("1 - (2 - 3) * -x ^ 2").text}")
+        print("parsed: {parse("(a + b) ^ (c + d)").text}")
+    }
+    catch (error: SyntaxError)
+    {
+        print("unexpected: {error.message}")
+    }
+}
+
+test "multiplication binds more tightly than addition"
+{
+    assertEqual(calculate("1 + 2 * 3", Environment()), 7.0)
+}
+
+test "powers group to the right"
+{
+    assertEqual(calculate("2 ^ 3 ^ 2", Environment()), 512.0)
+}
+
+test "printing keeps only the needed parentheses"
+{
+    assertEqual(parse("((1 + 2)) * 3 - (4 - 5)").text, "(1.0 + 2.0) * 3.0 - (4.0 - 5.0)")
+    assertEqual(parse("(-2) ^ 2").text, "(-2.0) ^ 2.0")
+}
+
+test "negation applies after powers"
+{
+    assertEqual(calculate("-2 ^ 2", Environment()), -4.0)
+}
+
+test "syntax errors report their column"
+{
+    assertThrows(SyntaxError.UnexpectedToken(found: "'*'", column: 5), () => parse("3 + * 4"))
+}

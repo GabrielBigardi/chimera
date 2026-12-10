@@ -1,0 +1,20 @@
+/// Saving and loading boards as JSON files.
+
+import std.fs
+import std.json
+import { Board } from board
+
+export function save(board: Board, path: string): void or fs.IoError
+{
+    fs.write(path, board.toJson())
+}
+
+/// The board saved at `path`, or an empty board when there is no file yet.
+export function load(path: string): Board or fs.IoError or json.JsonError
+{
+    if (!fs.exists(path))
+    {
+        return Board()
+    }
+    return Board.fromJson(fs.read(path))
+}

@@ -1,0 +1,4 @@
+function shout(name: string?): string
+{
+    return name.toUpper()
+}

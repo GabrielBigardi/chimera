@@ -1,0 +1,7 @@
+[{"title":"Write \"parser\"","priority":"Low","status":{"case":"Doing","progress":95},"assignee":"Ada","tags":["a","b"]},{"title":"Logo","priority":"High","status":{"case":"Open"},"assignee":null,"tags":[]}]
+Todo(title: "Ship", priority: High, status: Doing(progress: 3), assignee: null, tags: ["x"])
+true
+invalid JSON: missing field "title" at offset 19
+invalid JSON: unexpected text after the value at offset 14
+Object(fields: ["name": Text(value: "Ada"), "age": Number(value: 36.0), "tags": Array(items: [Bool(value: true), Null, Number(value: 1.5)])])
+{"name":"Ada","age":36.0,"tags":[true,null,1.5]}

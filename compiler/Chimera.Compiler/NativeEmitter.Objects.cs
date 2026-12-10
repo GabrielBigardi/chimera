@@ -1,0 +1,297 @@
+using System.Globalization;
+
+namespace Chimera.Compiler;
+
+// Classes, weak references, interface values with function tables, and C interop (13.4, 14, 19).
+internal sealed partial class NativeEmitter
+{
+    private Binder B => unit.Binder;
+    private readonly Dictionary<string, (TypeSymbol Type, string Raw)> classDestroys = new(StringComparer.Ordinal);
+    private readonly List<(TypeSymbol Type, string Raw)> classDestroyQueue = [];
+    private readonly Dictionary<string, string> vtableNames = new(StringComparer.Ordinal);
+    private readonly List<(VTable Table, string Name)> vtableQueue = [];
+    private int emittedFormatters, emittedHelpers, emittedClassDestroys, emittedVtables;
+
+    private bool EmitPendingHelpers()
+    {
+        var progress = false;
+        while (true)
+        {
+            if (emittedFormatters < formatters.Count) { EmitFormatter(formatters.Values.ElementAt(emittedFormatters++)); progress = true; continue; }
+            if (emittedHelpers < helperTypes.Count) { var helper = helperTypes.Values.ElementAt(emittedHelpers++); EmitTypeHelpers(helper.Type, helper.Id); progress = true; continue; }
+            if (emittedClassDestroys < classDestroyQueue.Count) { EmitClassDestroy(classDestroyQueue[emittedClassDestroys++]); progress = true; continue; }
+            if (emittedVtables < vtableQueue.Count) { EmitVTable(vtableQueue[emittedVtables++]); progress = true; continue; }
+            if (EmitPendingCollections() || EmitPendingJson() || EmitPendingDecoders() || EmitPendingTasks()) { progress = true; continue; }
+            return progress;
+        }
+    }
+
+    private string ClassType(TypeSymbol type)
+    {
+        if (classTypes.FirstOrDefault(pair => Types.Same(pair.Key, type)).Value is { } existing) { return existing; }
+        var name = "%\"chi.class." + Escape(TypeKey(type)) + "\"";
+        classTypes.Add(type, name);
+        return name;
+    }
+    private static string SizeOf(string llvmType) => $"ptrtoint (ptr getelementptr ({llvmType}, ptr null, i32 1) to i64)";
+    private string ClassFieldAddress(string instance, TypeSymbol type, int index)
+    {
+        var data = RawCall("ptr", "chi_data", "ptr " + instance);
+        return F.Value($"getelementptr {ClassType(type)}, ptr {data}, i32 0, i32 {index + 3}");
+    }
+    private string ClassDestroy(TypeSymbol type)
+    {
+        var key = TypeKey(type);
+        if (!classDestroys.TryGetValue(key, out var entry))
+        {
+            entry = (type, "chi.class.destroy." + key);
+            classDestroys.Add(key, entry);
+            classDestroyQueue.Add(entry);
+        }
+        return Global(entry.Raw);
+    }
+    // Runs the destructor, clears weak references to the object, then releases its fields (14.4, 14.5).
+    private void EmitClassDestroy((TypeSymbol Type, string Raw) item)
+    {
+        var type = item.Type;
+        current = new(null, new(item.Raw, "void", "ptr %object"), "null");
+        if (type.Destructor is { } destructor)
+        {
+            var slot = F.Slot("ptr");
+            F.Emit($"call void {Global(destructor.LinkName)}(ptr null, ptr {slot}, ptr %object, i1 true)");
+            RawCall("void", "chi_release", "ptr " + F.Value($"load ptr, ptr {slot}"));
+        }
+        RawCall("void", "chi_weak_clear", "ptr %object");
+        for (var index = 0; index < type.Fields.Count; index++)
+        {
+            if (!NeedsRelease(type.Fields[index].Type)) { continue; }
+            var address = ClassFieldAddress("%object", type, index);
+            F.Emit($"call void {ReleaseHelper(type.Fields[index].Type)}(ptr {address})");
+        }
+        F.Emit("ret void");
+        functions.Add(F.ToString());
+    }
+    private Value EmitNew(BoundNew created)
+    {
+        var type = created.Type;
+        var values = new Value[created.Values.Count];
+        foreach (var index in created.EvaluationOrder ?? Enumerable.Range(0, values.Length).ToArray()) { values[index] = EmitExpression(created.Values[index]); }
+        var instance = RawCall("ptr", "chi_alloc", "i64 " + SizeOf(ClassType(type)), "ptr " + ClassDestroy(type));
+        var owned = Own(instance, type);
+        for (var index = 0; index < values.Length; index++)
+        {
+            var address = ClassFieldAddress(instance, type, index);
+            var field = type.Fields[index];
+            F.Emit($"store {T(field.Type)} {(field.Weak ? Take(WeakValue(values[index])) : Take(values[index]))}, ptr {address}");
+        }
+        return owned;
+    }
+    // A weak field stores a reference to the object's weak cell, which the object clears when it is freed.
+    private Value WeakValue(Value strong)
+    {
+        var present = F.Value($"extractvalue {T(strong.Type)} {strong.Ir}, 0");
+        var target = F.Value($"extractvalue {T(strong.Type)} {strong.Ir}, 1");
+        var selected = F.Value($"select i1 {present}, ptr {target}, ptr null");
+        var cell = RawCall("ptr", "chi_weak_of", "ptr " + selected);
+        Release(strong);
+        var result = F.Value($"insertvalue {T(strong.Type)} zeroinitializer, i1 {present}, 0");
+        return Own(F.Value($"insertvalue {T(strong.Type)} {result}, ptr {cell}, 1"), strong.Type);
+    }
+    private Value WeakRead(string stored, TypeSymbol type)
+    {
+        var cell = F.Value($"extractvalue {T(type)} {stored}, 1");
+        var target = RawCall("ptr", "chi_weak_load", "ptr " + cell);
+        var present = F.Value($"icmp ne ptr {target}, null");
+        var result = F.Value($"insertvalue {T(type)} zeroinitializer, i1 {present}, 0");
+        return Own(F.Value($"insertvalue {T(type)} {result}, ptr {target}, 1"), type);
+    }
+    private Value EmitClassField(BoundField field)
+    {
+        var receiver = EmitExpression(field.Receiver);
+        var address = ClassFieldAddress(receiver.Ir, field.Receiver.Type, field.Field.Index);
+        Value value;
+        if (field.Field.Weak) { value = WeakRead(F.Value($"load {T(field.Type)}, ptr {address}"), field.Type); }
+        else { value = Read(new(address, field.Type)); }
+        Release(receiver);
+        return value;
+    }
+
+    // Interface values box the concrete value and point at its function table (13.4).
+    private Value BoxInterface(Value value, TypeSymbol contract)
+    {
+        var box = RawCall("ptr", "chi_alloc", "i64 " + Size(value.Type), "ptr " + DestroyHelper(value.Type));
+        var data = RawCall("ptr", "chi_data", "ptr " + box);
+        F.Emit($"store {T(value.Type)} {Take(value)}, ptr {data}");
+        var table = VTableName(value.Type, contract);
+        var result = F.Value($"insertvalue {{ ptr, ptr }} zeroinitializer, ptr {box}, 0");
+        return Own(F.Value($"insertvalue {{ ptr, ptr }} {result}, ptr {table}, 1"), contract);
+    }
+    private string VTableName(TypeSymbol type, TypeSymbol contract)
+    {
+        var key = Binder.TypeIdentity(type) + "|" + Binder.TypeIdentity(contract);
+        if (!vtableNames.TryGetValue(key, out var name))
+        {
+            name = Global("chi.vtable." + vtableNames.Count);
+            vtableNames.Add(key, name);
+            vtableQueue.Add((B.VTableFor(type, contract), name));
+        }
+        return name;
+    }
+    private static int InterfaceSlot(FunctionSymbol member)
+    {
+        var definition = member.OwnerType!.Definition ?? member.OwnerType;
+        var index = 0;
+        foreach (var item in definition.Methods.Values)
+        {
+            if (item.Name == member.Name) { return index; }
+            index++;
+        }
+        throw new InvalidOperationException("interface member not found");
+    }
+    private void EmitVTable((VTable Table, string Name) item)
+    {
+        var (table, name) = item;
+        var thunks = new List<string>();
+        var prefix = "chi.vtable.item." + vtableNames.Values.ToList().IndexOf(name);
+        current = new(null, new(prefix + ".format", "ptr", "ptr %box"), "null");
+        var data = RawCall("ptr", "chi_data", "ptr %box");
+        var text = ToText(new(F.Value($"load {T(table.Type)}, ptr {data}"), table.Type));
+        var result = Take(text);
+        CleanupAll();
+        F.Emit("ret ptr " + result);
+        functions.Add(F.ToString());
+        thunks.Add(Global(prefix + ".format"));
+        var definition = table.Interface.Definition ?? table.Interface;
+        var requirements = definition.Methods.Values.ToArray();
+        for (var index = 0; index < table.Entries.Count; index++)
+        {
+            var entry = table.Entries[index];
+            var requirement = requirements[index];
+            var thunk = prefix + "." + index;
+            thunks.Add(Global(thunk));
+            var target = entry.Method;
+            var parameters = target is null ? [] : target.Parameters.Skip(1).Select(parameter => parameter.Type).ToArray();
+            var returnType = target?.ReturnType ?? entry.Field!.Type;
+            var signature = "ptr %env, ptr %error" + string.Concat(parameters.Select((parameter, position) => $", {T(parameter)} %a{position}, i1 %h{position}"));
+            current = new(null, new(thunk, T(returnType), signature), "%error");
+            var self = RawCall("ptr", "chi_data", "ptr %env");
+            var arguments = string.Concat(parameters.Select((parameter, position) => $", {T(parameter)} %a{position}, i1 %h{position}"));
+            if (target is null)
+            {
+                var value = F.Value($"load {T(table.Type)}, ptr {self}");
+                Value field;
+                if (table.Type.Kind == TypeKind.Class) { field = Read(new(ClassFieldAddress(value, table.Type, entry.Field!.Index), entry.Field.Type)); }
+                else
+                {
+                    var raw = F.Value($"extractvalue {T(table.Type)} {value}, {entry.Field!.Index}");
+                    RetainRaw(raw, entry.Field.Type);
+                    field = new(raw, entry.Field.Type);
+                }
+                F.Emit($"ret {T(returnType)} {field.Ir}");
+            }
+            else if (target.OwnerType?.Kind == TypeKind.Interface)
+            {
+                var receiver = F.Value($"insertvalue {{ ptr, ptr }} zeroinitializer, ptr %env, 0");
+                receiver = F.Value($"insertvalue {{ ptr, ptr }} {receiver}, ptr {name}, 1");
+                var call = $"call {T(returnType)} {Global(target.LinkName)}(ptr null, ptr %error, {{ ptr, ptr }} {receiver}, i1 true{arguments})";
+                if (returnType == Types.Void) { F.Emit(call); F.Emit("ret void"); } else { F.Emit($"ret {T(returnType)} {F.Value(call)}"); }
+            }
+            else
+            {
+                var value = F.Value($"load {T(table.Type)}, ptr {self}");
+                var call = $"call {T(returnType)} {Global(target.LinkName)}(ptr null, ptr %error, {T(table.Type)} {value}, i1 true{arguments})";
+                if (returnType == Types.Void) { F.Emit(call); F.Emit("ret void"); } else { F.Emit($"ret {T(returnType)} {F.Value(call)}"); }
+            }
+            _ = requirement;
+            functions.Add(F.ToString());
+        }
+        globals.Add($"{name} = private constant [{thunks.Count} x ptr] [{string.Join(", ", thunks.Select(thunk => "ptr " + thunk))}]");
+    }
+    private Value DispatchCall(BoundCall call)
+    {
+        var receiver = EmitExpression(call.Arguments[0]!);
+        var arguments = new Value?[call.Arguments.Count];
+        foreach (var index in call.EvaluationOrder.Where(index => index > 0)) { arguments[index] = EmitExpression(call.Arguments[index]!); }
+        var box = F.Value($"extractvalue {{ ptr, ptr }} {receiver.Ir}, 0");
+        var table = F.Value($"extractvalue {{ ptr, ptr }} {receiver.Ir}, 1");
+        var slot = F.Value($"getelementptr ptr, ptr {table}, i64 {InterfaceSlot(call.Direct!) + 1}");
+        var code = F.Value($"load ptr, ptr {slot}");
+        var values = new List<string> { "ptr " + box, "ptr " + current.Error };
+        for (var index = 1; index < arguments.Length; index++)
+        {
+            values.Add($"{T(call.Arguments[index]?.Type ?? call.Direct!.Parameters[index].Type)} {arguments[index]?.Ir ?? "zeroinitializer"}");
+            values.Add("i1 " + (call.Arguments[index] is null ? "false" : "true"));
+        }
+        var instruction = $"call {T(call.Type)} {code}({string.Join(", ", values)})";
+        var result = call.Type == Types.Void ? "zeroinitializer" : F.Value(instruction);
+        if (call.Type == Types.Void) { F.Emit(instruction); }
+        CheckError(call.Span);
+        foreach (var argument in arguments) { if (argument is not null) { Release(argument); } }
+        Release(receiver);
+        return Own(result, call.Type);
+    }
+
+    // A user-declared member that replaces a generated one, such as `toString()` (11.9).
+    private FunctionSymbol? Override(TypeSymbol type, string name, int parameters)
+    {
+        if (type.Kind is not (TypeKind.Struct or TypeKind.Enum or TypeKind.Class)) { return null; }
+        var member = B.MemberFor(type, name);
+        if (member is null || member.OwnerType?.Kind == TypeKind.Interface || member.Parameters.Count != parameters + 1 || member.Generic) { return null; }
+        return member;
+    }
+    private Value CallMember(FunctionSymbol member, Value receiver, params Value[] arguments)
+    {
+        var slot = F.Slot("ptr");
+        F.Emit($"store ptr null, ptr {slot}");
+        var values = new List<string> { "ptr null", "ptr " + slot, $"{T(receiver.Type)} {receiver.Ir}", "i1 true" };
+        foreach (var argument in arguments) { values.Add($"{T(argument.Type)} {argument.Ir}"); values.Add("i1 true"); }
+        var result = F.Value($"call {T(member.ReturnType)} {Global(member.LinkName)}({string.Join(", ", values)})");
+        var error = F.Value($"load ptr, ptr {slot}");
+        TrapIf(F.Value($"icmp ne ptr {error}, null"), member.Name + " threw an error");
+        return Own(result, member.ReturnType);
+    }
+
+    // C interop (19.3, 19.4, 19.6).
+    private static string CType(TypeSymbol type) => type.Kind switch
+    {
+        TypeKind.Boolean => "i1 zeroext",
+        TypeKind.Integer when type.Bits < 32 => $"i{type.Bits} {(type.Unsigned ? "zeroext" : "signext")}",
+        TypeKind.Void => "void",
+        _ => TypeName(type)
+    };
+    private static string TypeName(TypeSymbol type) => type.Kind switch
+    {
+        TypeKind.Boolean => "i1",
+        TypeKind.Integer or TypeKind.Character => "i" + type.Bits,
+        TypeKind.Float => type.Bits == 32 ? "float" : "double",
+        TypeKind.Pointer => "ptr",
+        TypeKind.Void => "void",
+        _ => throw new InvalidOperationException("this type isn't C-compatible")
+    };
+    private Value ExternCall(BoundCall call)
+    {
+        var target = call.Direct!;
+        var arguments = new Value[call.Arguments.Count];
+        foreach (var index in call.EvaluationOrder) { arguments[index] = EmitExpression(call.Arguments[index]!); }
+        var parameterTypes = target.Parameters.Select(parameter => CType(parameter.Type)).ToArray();
+        var returnType = CType(target.ReturnType);
+        declarations.TryAdd(target.ExternName!, $"declare {returnType} {Global(target.ExternName!)}({string.Join(", ", parameterTypes)})");
+        var instruction = $"call {returnType} {Global(target.ExternName!)}({string.Join(", ", arguments.Select((argument, index) => parameterTypes[index] + " " + argument.Ir))})";
+        string result;
+        if (target.ReturnType == Types.Void) { F.Emit(instruction); result = "zeroinitializer"; } else { result = F.Value(instruction); }
+        foreach (var argument in arguments) { Release(argument); }
+        return new(result, call.Type);
+    }
+    private void EmitExport(FunctionSymbol function)
+    {
+        var parameters = function.Parameters.Select((parameter, index) => $"{CType(parameter.Type)} %c{index}").ToArray();
+        current = new(null, new(function.ExportName!, CType(function.ReturnType), string.Join(", ", parameters)), "null");
+        var slot = F.Slot("ptr");
+        var arguments = string.Concat(function.Parameters.Select((parameter, index) => $", {T(parameter.Type)} %c{index}, i1 true"));
+        var call = $"call {T(function.ReturnType)} {Global(function.LinkName)}(ptr null, ptr {slot}{arguments})";
+        if (function.ReturnType == Types.Void) { F.Emit(call); F.Emit("ret void"); }
+        else { F.Emit($"ret {T(function.ReturnType)} {F.Value(call)}"); }
+        functions.Add(F.ToString());
+    }
+    private static string Hex(long value) => value.ToString(CultureInfo.InvariantCulture);
+}

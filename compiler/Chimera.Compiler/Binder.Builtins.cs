@@ -48,6 +48,25 @@ public sealed partial class Binder
             if (values[1].Type.Kind != TypeKind.Function || values[1].Type.Elements.Count != 0) { throw Error(span, "the action must be a zero-argument function", "wrap the call in \u0060() => call()\u0060"); }
             return new BoundBuiltin(name, null, values, Types.Void, span) { EvaluationOrder = indexes };
         }
+        if (name is "sizeOf" or "alignOf")
+        {
+            if (arguments.Count != 1 || arguments[0].Name is not null || arguments[0].Mutable) { throw Error(span, $"\u0060{name}\u0060 takes one type", $"write \u0060{name}(TypeName)\u0060"); }
+            var type = ResolveType(TypeFromExpression(arguments[0].Value));
+            RequireValueType(type, arguments[0].Span);
+            if (type.Kind is TypeKind.TypeParameter or TypeKind.Interface) { throw Error(arguments[0].Span, $"\u0060{name}\u0060 needs a concrete type", "use a concrete type"); }
+            return new BoundBuiltin(name, null, [], Types.Int, span) { TypeArgument = type };
+        }
+        if (name == "capture")
+        {
+            if (arguments.Count != 1 || arguments[0].Mutable) { throw Error(span, "\u0060capture\u0060 takes one function", "write \u0060capture(() => call())\u0060"); }
+            var action = BindExpression(arguments[0].Value, Types.Function([], Types.Never));
+            if (action.Type.Kind != TypeKind.Function || action.Type.Elements.Count != 0) { throw Error(span, "the action must be a zero-argument function", "wrap the call in \u0060() => call()\u0060"); }
+            var result = action.Type.Result!;
+            if (result.Kind is TypeKind.Void or TypeKind.Never) { throw Error(span, "\u0060capture\u0060 needs an action that produces a value", "return a value from the action"); }
+            var outcome = OutcomeType ?? throw Error(span, "the standard library's \u0060Outcome\u0060 type is unavailable", "rebuild the compiler with its standard library");
+            var error = CaptureErrorType(action);
+            return new BoundBuiltin("capture", null, [action], Instantiate(outcome, [result, error]), span);
+        }
         if (name is "int.parse" or "float.parse")
         {
             var args = BuiltinArguments(["text"], [Types.String], arguments, span);
@@ -63,6 +82,46 @@ public sealed partial class Binder
             RequirePrintable(receiver.Type, span);
             if (arguments.Count != 0) { throw Error(span, "\u0060toString\u0060 takes no arguments", "remove the arguments"); }
             return new BoundBuiltin("toString", receiver, [], Types.String, span);
+        }
+        if (name == "toJson")
+        {
+            RequireJson(receiver.Type, span);
+            if (arguments.Count != 0) { throw Error(span, "\u0060toJson\u0060 takes no arguments", "remove the arguments"); }
+            return new BoundBuiltin("json.encode", receiver, [], Types.String, span);
+        }
+        if (receiver.Type.Kind == TypeKind.Map)
+        {
+            var key = receiver.Type.Elements[0];
+            var value = receiver.Type.Elements[1];
+            string[] names;
+            TypeSymbol?[] types;
+            TypeSymbol result;
+            switch (name)
+            {
+                case "get": names = ["key"]; types = [key]; result = Types.Optional(value); break;
+                case "containsKey": names = ["key"]; types = [key]; result = Types.Bool; break;
+                case "remove": names = ["key"]; types = [key]; result = Types.Optional(value); break;
+                case "clear": names = []; types = []; result = Types.Void; break;
+                default: throw Error(span, $"map has no method \u0060{name}\u0060", "use a map method listed in section 21.2");
+            }
+            return new BoundBuiltin("map." + name, receiver, BuiltinArguments(names, types, arguments, span), result, span) { EvaluationOrder = BuiltinOrder(names, arguments) };
+        }
+        if (receiver.Type.Kind == TypeKind.Set)
+        {
+            var element = receiver.Type.Element!;
+            string[] names;
+            TypeSymbol?[] types;
+            TypeSymbol result;
+            switch (name)
+            {
+                case "contains": names = ["value"]; types = [element]; result = Types.Bool; break;
+                case "add": names = ["value"]; types = [element]; result = Types.Void; break;
+                case "remove": names = ["value"]; types = [element]; result = Types.Bool; break;
+                case "clear": names = []; types = []; result = Types.Void; break;
+                case "union": case "intersection": case "difference": names = ["other"]; types = [receiver.Type]; result = receiver.Type; break;
+                default: throw Error(span, $"set has no method \u0060{name}\u0060", "use a set method listed in section 21.2");
+            }
+            return new BoundBuiltin("set." + name, receiver, BuiltinArguments(names, types, arguments, span), result, span) { EvaluationOrder = BuiltinOrder(names, arguments) };
         }
         if (receiver.Type == Types.String)
         {
@@ -161,6 +220,35 @@ public sealed partial class Binder
         }
         throw Error(span, $"\u0060{Display(receiver.Type)}\u0060 has no method \u0060{name}\u0060", "check the method name");
     }
+    // `capture` names the single error type its action can throw when every call in it declares its
+    // errors (16.10); otherwise the failure holds any `Error`. Inferred error sets aren't known yet.
+    private TypeSymbol CaptureErrorType(BoundExpression action)
+    {
+        IEnumerable<BoundExpression> nodes = action is BoundFunction { Function.Body: { } body } ? StatementNodes(body) : Nodes(action);
+        var errors = new HashSet<TypeSymbol>();
+        foreach (var node in nodes)
+        {
+            switch (node)
+            {
+                case BoundThrow thrown: errors.Add(thrown.Value.Type); break;
+                case BoundCall { Direct: { } target }:
+                    if (target.Contract is null && (target.Body is not null || target.Declaration?.Body is not null || target.Declaration?.ExpressionBody is not null || target.Lambda is not null)) { return Types.Error; }
+                    errors.UnionWith(target.Contract ?? []);
+                    break;
+                case BoundCall call: errors.UnionWith(call.Callee.Type.Errors); break;
+                case BoundBuiltin { Name: "json.decode" } when JsonErrorType is { } json: errors.Add(json); break;
+                case BoundSpawn or BoundAwait: return Types.Error;
+            }
+        }
+        return errors.Count == 1 && errors.First() != Types.Error ? errors.First() : Types.Error;
+    }
+    private TypeSyntax TypeFromExpression(Expression expression) => expression switch
+    {
+        NameExpression name => new NamedTypeSyntax(name.Name, [], name.Span),
+        MemberExpression { Receiver: { } receiver } member when TypeFromExpression(receiver) is NamedTypeSyntax inner => new NamedTypeSyntax(inner.Name + "." + member.Name, [], member.Span),
+        IndexExpression { Index: LiteralExpression { Value: IntegerLiteral length } } index => new ArrayTypeSyntax(TypeFromExpression(index.Receiver), (int)length.Value, index.Span),
+        _ => throw Error(expression.Span, "this argument must be a type", "write a type name")
+    };
 
     private IReadOnlyList<BoundExpression> BuiltinArguments(string[] names, TypeSymbol?[] types, IReadOnlyList<ArgumentSyntax> arguments,
         SourceSpan span, IReadOnlyList<BoundExpression?>? defaults = null)

@@ -1,0 +1,123 @@
+/// A board of tasks and the commands that change it.
+
+import { Task, Priority, Status, ParseError, parsePriority } from models.task
+
+export enum CommandError impl Error
+{
+    UnknownCommand(text: string)
+    MissingArgument(command: string, argument: string)
+    NotANumber(text: string)
+    NoSuchTask(id: int)
+
+    message: string => switch (this)
+    {
+        .UnknownCommand(text) => "unknown command '{text}'"
+        .MissingArgument(command, argument) => "'{command}' needs {argument}"
+        .NotANumber(text) => "'{text}' isn't a number"
+        .NoSuchTask(id) => "there's no task #{id}"
+    }
+}
+
+export enum Command
+{
+    Add(priority: Priority, title: string)
+    Start(id: int, progress: int)
+    Assign(id: int, person: string)
+    Tag(id: int, tag: string)
+    Finish(id: int)
+    List
+}
+
+export struct Board
+{
+    tasks: Task[] = []
+    nextId: int = 1
+
+    /// Unfinished tasks, most urgent first. Sorting is stable, so equal priorities keep their order.
+    pending: Task[] => tasks.filter(task => !task.isDone).sortBy(task => task.priority, descending: true)
+
+    mut add(title: string, priority: Priority): int
+    {
+        var id := nextId
+        tasks.push({ id, title, priority })
+        nextId += 1
+        return id
+    }
+
+    /// Replaces task `id` with a changed copy.
+    mut update(id: int, change: (Task) => Task): void or CommandError
+    {
+        for (task, index in tasks)
+        {
+            if (task.id == id)
+            {
+                tasks[index] = change(task)
+                return
+            }
+        }
+        throw .NoSuchTask(id)
+    }
+}
+
+/// Reads a command such as `add high Write the parser` or `start 2 40`.
+export function parseCommand(line: string): Command or CommandError or ParseError
+{
+    var words := line.trim().split(" ").filter(word => !word.isEmpty)
+    var name := words.first ?? ""
+    switch (name)
+    {
+        "add" =>
+        {
+            var priority := parsePriority(words.get(1) ?? "")
+            var title := words[2..<words.length].join(" ")
+            if (title.isEmpty)
+            {
+                throw CommandError.MissingArgument(command: name, argument: "a title")
+            }
+            return .Add(priority: priority, title: title)
+        }
+        "start" => return .Start(id: number(words, 1, name), progress: number(words, 2, name))
+        "assign" => return .Assign(id: number(words, 1, name), person: words.get(2) ?? throw CommandError.MissingArgument(command: name, argument: "a person"))
+        "tag" => return .Tag(id: number(words, 1, name), tag: words.get(2) ?? throw CommandError.MissingArgument(command: name, argument: "a tag"))
+        "done" => return .Finish(id: number(words, 1, name))
+        "list" => return .List
+        _ => throw CommandError.UnknownCommand(name)
+    }
+}
+
+function number(words: string[], index: int, command: string): int or CommandError
+{
+    var text := words.get(index) ?? throw .MissingArgument(command: command, argument: "a number")
+    return int.parse(text) ?? throw .NotANumber(text)
+}
+
+/// Applies a command to the board.
+export function run(mut board: Board, command: Command): void or CommandError
+{
+    switch (command)
+    {
+        .Add(priority, title) =>
+        {
+            var id := board.add(title, priority)
+            print("added #{id}")
+        }
+        .Start(id, progress) => board.update(id, task => task with { status: progress >= 100 ? .Done : .Doing(progress) })
+        .Assign(id, person) => board.update(id, task => task with { assignee: person })
+        .Tag(id, tag) => board.update(id, task =>
+        {
+            mut var changed := task
+            changed.tags.add(tag)
+            return changed
+        })
+        .Finish(id) => board.update(id, task => task with { status: .Done })
+        .List =>
+        {
+            for (task in board.pending)
+            {
+                print("  {task.describe()}")
+            }
+            var done := board.tasks.count(task => task.isDone)
+            print("  ({done} done)")
+        }
+    }
+}

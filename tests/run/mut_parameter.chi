@@ -1,0 +1,16 @@
+struct Todo
+{
+    title: string
+}
+
+function addTag(mut todo: Todo, tag: string)
+{
+    todo.title = "{todo.title} #{tag}"
+}
+
+function main()
+{
+    mut var draft: Todo = { title: "Ship v1.0" }
+    addTag(mut draft, "release")
+    print(draft.title)
+}

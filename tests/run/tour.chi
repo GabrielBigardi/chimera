@@ -1,0 +1,152 @@
+import std.fs
+
+/// Ordered from least to most urgent, so sorting by priority just works.
+enum Priority
+{
+    Low
+    Medium
+    High
+}
+
+enum Status
+{
+    Open
+    Doing(progress: int)
+    Done
+}
+
+enum ParseError impl Error
+{
+    Empty
+    Unknown(text: string)
+}
+
+interface Describable
+{
+    describe(): string
+}
+
+struct Todo impl Describable
+{
+    title: string
+    priority: Priority = .Medium
+    status: Status = .Open
+    assignee: string?
+
+    isDone: bool => status == .Done
+
+    describe(): string
+    {
+        var state := switch (status)
+        {
+            .Open => "not started"
+            .Doing(p) when p >= 90 => "almost done"
+            .Doing(p) => "{p}% done"
+            .Done => "finished"
+        }
+        var who := assignee ?? "nobody"
+        return "{title}: {state} ({who})"
+    }
+}
+
+var dataFile := "todos.json"
+var backupFile := "todos.backup.json"
+
+mut var saveCount := 0
+mut var backupsLeft := 3
+
+function parsePriority(text: string): Priority or ParseError
+{
+    var key := text.trim().toLower()
+    return switch (key)
+    {
+        "" => throw .Empty
+        "low" => .Low
+        "medium" => .Medium
+        "high" => .High
+        _ => throw .Unknown(key)
+    }
+}
+
+function printAll<T impl Describable>(items: T[], numbered: bool = true)
+{
+    for (item, i in items)
+    {
+        var bullet := numbered ? "{i + 1}." : "-"
+        print("{bullet} {item.describe()}")
+    }
+}
+
+function save(json: string)
+{
+    fs.write(dataFile, json)
+    saveCount += 1
+}
+
+function tryBackup(json: string): bool
+{
+    lock (backupsLeft)
+    {
+        if (backupsLeft == 0)
+        {
+            return false
+        }
+        backupsLeft -= 1
+    }
+    fs.write(backupFile, json)
+    return true
+}
+
+function main()
+{
+    mut var todos: Todo[] = [
+        { title: "Write the parser", status: .Doing(95), assignee: "Ada" },
+        { title: "Pick a logo" },
+    ]
+
+    var level := parsePriority("HIGH")
+    todos.push({ title: "Ship v1.0", priority: level })
+
+    try
+    {
+        var p := parsePriority("whenever")
+        print("Got {p}")
+    }
+    catch (error: ParseError)
+    {
+        switch (error)
+        {
+            .Unknown(text) => print("'{text}' isn't a priority")
+            .Empty => print("No priority given")
+        }
+    }
+
+    mut var draft := todos[0]
+    draft.title = "Rewrite the parser"
+    print("Draft: {draft.title}, original: {todos[0].title}")
+
+    var pending := todos
+        .filter(t => !t.isDone)
+        .sortBy(t => t.priority, descending: true)
+
+    printAll(pending)
+    var upNext := pending.first?.title ?? "nothing!"
+    print("Up next: {upNext}")
+
+    var json := todos.toJson()
+    var saving := spawn save(json)
+    var backup := spawn tryBackup(json)
+    await saving
+    var backedUp := await backup
+    print("Saved {saveCount} time(s), backup made: {backedUp}")
+}
+
+test "priorities ignore case and spaces"
+{
+    assert(parsePriority("  HiGh ") == .High)
+}
+
+test "nonsense is rejected"
+{
+    assertThrows(ParseError.Unknown("soon"), () => parsePriority("soon"))
+}

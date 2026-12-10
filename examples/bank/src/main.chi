@@ -1,0 +1,195 @@
+/// Errors and value semantics: explicit error contracts, `try`/`catch`/`finally`, `?? throw`,
+/// a checked constructor, `mut` parameters, and transfers that roll back for free because a
+/// failed transfer only ever changed a copy.
+
+enum BankError impl Error
+{
+    UnknownAccount(name: string)
+    InvalidAmount(cents: int)
+    InsufficientFunds(name: string, needed: int, available: int)
+    InvalidOwner
+
+    message: string => switch (this)
+    {
+        .UnknownAccount(name) => "there's no account for {name}"
+        .InvalidAmount(cents) => "{cents.money} isn't a valid amount"
+        .InsufficientFunds(name, needed, available) => "{name} needs {needed.money} but has {available.money}"
+        .InvalidOwner => "an account needs an owner"
+    }
+}
+
+extension int
+{
+    /// Cents written as dollars, such as `12.05`.
+    money: string => dollars(this)
+}
+
+function dollars(cents: int): string
+{
+    var sign := cents < 0 ? "-" : ""
+    var amount := cents.abs()
+    var remainder := amount % 100
+    return "{sign}{amount / 100}.{remainder < 10 ? "0" : ""}{remainder}"
+}
+
+struct Account
+{
+    owner: string
+    balance: int
+    private history: string[] = []
+
+    /// Every account starts with a named owner and a balance that isn't negative.
+    constructor(owner: string, balance: int = 0)
+    {
+        if (owner.trim().isEmpty)
+        {
+            throw BankError.InvalidOwner
+        }
+        if (balance < 0)
+        {
+            throw BankError.InvalidAmount(balance)
+        }
+        this.owner = owner
+        this.balance = balance
+    }
+
+    statement: string[] => history
+
+    mut deposit(cents: int): void or BankError
+    {
+        if (cents <= 0)
+        {
+            throw .InvalidAmount(cents)
+        }
+        balance += cents
+        history.push("+{cents.money}")
+    }
+
+    mut withdraw(cents: int): void or BankError
+    {
+        if (cents <= 0)
+        {
+            throw .InvalidAmount(cents)
+        }
+        if (cents > balance)
+        {
+            throw .InsufficientFunds(name: owner, needed: cents, available: balance)
+        }
+        balance -= cents
+        history.push("-{cents.money}")
+    }
+}
+
+struct Bank
+{
+    accounts: Map<string, Account> = [:]
+
+    mut open(owner: string, cents: int): void or BankError
+    {
+        accounts[owner] = Account(owner, balance: cents)
+    }
+
+    account(name: string): Account or BankError => accounts[name] ?? throw .UnknownAccount(name)
+
+    /// Moves money between accounts. Both steps happen on a copy of the bank, which replaces
+    /// this one only when both succeeded, so a failure leaves every balance as it was.
+    mut transfer(payerName: string, payeeName: string, cents: int): void or BankError
+    {
+        mut var draft := this
+        mut var payer := draft.account(payerName)
+        mut var payee := draft.account(payeeName)
+        payer.withdraw(cents)
+        payee.deposit(cents)
+        draft.accounts[payerName] = payer
+        draft.accounts[payeeName] = payee
+        this = draft
+    }
+
+    total: int => accounts.values.map(account => account.balance).sum()
+}
+
+/// Adds interest to the caller's own account: `mut` makes the change visible at the call site.
+function addInterest(mut account: Account, percent: int)
+{
+    var interest := account.balance * percent / 100
+    if (interest > 0)
+    {
+        account.deposit(interest)
+    }
+}
+
+function main()
+{
+    mut var bank := Bank()
+    try
+    {
+        bank.open("ada", 100_00)
+        bank.open("grace", 20_00)
+        bank.open("  ", 5_00)
+    }
+    catch (error: BankError)
+    {
+        print("couldn't open an account: {error.message}")
+    }
+
+    var transfers := [("ada", "grace", 30_00), ("grace", "ada", 99_00), ("ada", "linus", 10_00), ("ada", "grace", -5)]
+    for (transfer in transfers)
+    {
+        var (payer, payee, cents) := transfer
+        try
+        {
+            bank.transfer(payer, payee, cents)
+            print("moved {cents.money} from {payer} to {payee}")
+        }
+        catch (error: BankError)
+        {
+            print("refused: {error.message}")
+        }
+        finally
+        {
+            print("  total in the bank: {bank.total.money}")
+        }
+    }
+
+    try
+    {
+        mut var ada := bank.account("ada")
+        addInterest(mut ada, 5)
+        print("ada after interest: {ada.balance.money}, statement {ada.statement}")
+        print("the bank's copy is unchanged: {bank.account("ada").balance.money}")
+    }
+    catch (error: BankError)
+    {
+        print("unexpected: {error.message}")
+    }
+}
+
+test "withdrawing more than the balance fails and changes nothing"
+{
+    mut var account := Account("ada", balance: 10_00)
+    assertThrows(BankError.InsufficientFunds(name: "ada", needed: 20_00, available: 10_00), () =>
+    {
+        mut var copy := account
+        copy.withdraw(20_00)
+    })
+    assertEqual(account.balance, 10_00)
+}
+
+test "a failed transfer leaves both accounts alone"
+{
+    mut var bank := Bank()
+    bank.open("a", 5_00)
+    bank.open("b", 0)
+    assertThrows(BankError.UnknownAccount("c"), () =>
+    {
+        mut var copy := bank
+        copy.transfer("a", "c", 1_00)
+    })
+    assertEqual(bank.total, 5_00)
+}
+
+test "amounts print as dollars and cents"
+{
+    assertEqual(1205.money, "12.05")
+    assertEqual((-7).money, "-0.07")
+}

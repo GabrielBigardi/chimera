@@ -21,6 +21,8 @@ public static class Program
                     "       chi build [source] [-o path] [--emit-object] [--target RID]\n" +
                     "       chi run [source] [-o path] [-- arguments...]\n" +
                     "       chi test [source] [--filter text] [--timeout seconds]\n" +
+                    "       chi fmt [file.chi|package] [--check]\n" +
+                    "       chi doc [package] [-o directory]\n" +
                     "       chi new <name>\n" +
                     "       chi add <alias> --path <local-package>\n" +
                     "       chi --version\n" +
@@ -39,6 +41,8 @@ public static class Program
                 Console.WriteLine($"Created {Packages.Create(args[1])}");
                 return 0;
             }
+            if (args[0] == "fmt") { return FormatSources(args[1..]); }
+            if (args[0] == "doc") { return Document(args[1..]); }
             if (args[0] == "add")
             {
                 if (args.Length != 4 || args[2] != "--path") { throw new ArgumentException("usage: chi add <alias> --path <local-package>"); }
@@ -112,12 +116,66 @@ public static class Program
             Console.Error.Write(error.Diagnostic.Format(error.Document ?? new SourceText("<source>", "")));
             return 1;
         }
-        catch (Exception error) when (error is ArgumentException or IOException or InvalidOperationException or
+        catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException or InvalidOperationException or
             DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or Win32Exception or DecoderFallbackException)
         {
             Console.Error.WriteLine($"chi: {error.Message}");
             return 1;
         }
+    }
+
+    // `chi fmt` rewrites files in the canonical style; `--check` only reports files that would change.
+    private static int FormatSources(string[] args)
+    {
+        var check = args.Contains("--check");
+        var targets = args.Where(argument => argument != "--check").ToArray();
+        if (targets.Length > 1 || targets.Any(argument => argument.StartsWith('-'))) { throw new ArgumentException("usage: chi fmt [file.chi|package] [--check]"); }
+        IEnumerable<string> files;
+        if (targets.Length == 1 && File.Exists(targets[0])) { files = [Path.GetFullPath(targets[0])]; }
+        else
+        {
+            var manifest = Packages.FindManifest(Path.GetFullPath(targets.Length == 1 ? targets[0] : Environment.CurrentDirectory)) ??
+                throw new FileNotFoundException("no chimera.toml was found; pass a .chi file or a package directory");
+            files = Directory.EnumerateFiles(Path.Combine(Path.GetDirectoryName(manifest)!, "src"), "*.chi", SearchOption.AllDirectories).Order(StringComparer.Ordinal);
+        }
+        var changed = 0;
+        foreach (var file in files)
+        {
+            var original = Packages.ReadSource(file).Text;
+            var formatted = Formatter.Format(file, original);
+            if (formatted == File.ReadAllText(file).Replace("\r\n", "\n", StringComparison.Ordinal)) { continue; }
+            changed++;
+            if (check) { Console.WriteLine($"would reformat {Path.GetRelativePath(Environment.CurrentDirectory, file)}"); }
+            else
+            {
+                File.WriteAllText(file, formatted, new UTF8Encoding(false));
+                Console.WriteLine($"formatted {Path.GetRelativePath(Environment.CurrentDirectory, file)}");
+            }
+        }
+        return check && changed > 0 ? 1 : 0;
+    }
+
+    // `chi doc` writes Markdown documentation for the package's exported declarations.
+    private static int Document(string[] args)
+    {
+        string? output = null;
+        string? source = null;
+        for (var index = 0; index < args.Length; index++)
+        {
+            if (args[index] == "-o" && index + 1 < args.Length) { output = args[++index]; }
+            else if (!args[index].StartsWith('-') && source is null) { source = args[index]; }
+            else { throw new ArgumentException("usage: chi doc [package] [-o directory]"); }
+        }
+        var input = Packages.Load(source);
+        var directory = Path.GetFullPath(output ?? Path.Combine(input.Directory, "build", "doc"));
+        foreach (var (name, text) in Documentation.Generate(input))
+        {
+            Directory.CreateDirectory(directory);
+            var path = Path.Combine(directory, name);
+            File.WriteAllText(path, text, new UTF8Encoding(false));
+            Console.WriteLine($"wrote {Path.GetRelativePath(Environment.CurrentDirectory, path)}");
+        }
+        return 0;
     }
 
     private static async Task BuildNative(CompilationUnit unit, string outputPath, bool release, bool library = false, FunctionSymbol? test = null)
@@ -156,7 +214,7 @@ public static class Program
             var runtime = Environment.GetEnvironmentVariable("CHIMERA_RUNTIME_LIBRARY") ??
                 Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "chimera_runtime.lib" : "libchimera_runtime.a");
             if (!File.Exists(runtime)) { throw new FileNotFoundException("the C runtime library was not found; build it with CMake and set CHIMERA_RUNTIME_LIBRARY", runtime); }
-            string[] platformOptions = OperatingSystem.IsWindows() ? ["-fuse-ld=lld", "-Xlinker", "/subsystem:console", "-Xlinker", "shell32.lib"] : ["-lm"];
+            string[] platformOptions = OperatingSystem.IsWindows() ? ["-fuse-ld=lld", "-Xlinker", "/subsystem:console", "-Xlinker", "shell32.lib"] : ["-lm", "-pthread"];
             if (!release && OperatingSystem.IsWindows()) { platformOptions = [.. platformOptions, "-Xlinker", "/debug"]; }
             var link = await RunProcess(clang, [$"--target={TargetPlatform.Host.Triple}", objectPath, Path.GetFullPath(runtime), .. platformOptions, "-o", outputPath], capture: true);
             if (link.ExitCode != 0) { throw new InvalidOperationException($"clang failed to link the program:\n{link.Error}{link.Output}"); }
@@ -166,14 +224,15 @@ public static class Program
 
     private static async Task<int> RunTests(PackageInput input, CompilationUnit unit, string filter, bool release, TimeSpan timeout)
     {
-        var passed = 0; var failed = 0;
+        var passed = 0; var failed = 0; var count = 0;
         var directory = Path.Combine(input.Directory, "build", ".chi-tests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         try
         {
             foreach (var test in unit.Tests.Where(test => test.Test!.Name.Contains(filter, StringComparison.Ordinal)))
             {
-                var executable = Path.Combine(directory, OperatingSystem.IsWindows() ? "test.exe" : "test");
+                // Each test gets its own file: Windows can keep a program locked briefly after it exits.
+                var executable = Path.Combine(directory, $"test-{++count}" + (OperatingSystem.IsWindows() ? ".exe" : ""));
                 await BuildNative(unit, executable, release, test: test);
                 var result = await RunProcess(executable, [], capture: true, timeout);
                 var success = result.ExitCode == 0;
@@ -195,7 +254,27 @@ public static class Program
             var root = Path.GetFullPath(Path.Combine(input.Directory, "build")) + Path.DirectorySeparatorChar;
             if (!Path.GetFullPath(directory).StartsWith(root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
             { throw new InvalidOperationException("test directory escaped the package build directory"); }
-            Directory.Delete(directory, recursive: true);
+            await DeleteTestDirectory(directory);
+        }
+    }
+
+    // A test program that just exited can stay locked for a moment on Windows (an antivirus scan,
+    // for example), so removing the directory is retried; failing to remove it doesn't change the
+    // test results, so it's reported as a warning.
+    private static async Task DeleteTestDirectory(string directory)
+    {
+        for (var attempt = 1; Directory.Exists(directory); attempt++)
+        {
+            try { Directory.Delete(directory, recursive: true); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == 20)
+                {
+                    Console.Error.WriteLine($"chi: warning: couldn't remove {directory}: {error.Message}");
+                    return;
+                }
+                await Task.Delay(100 * Math.Min(attempt, 5));
+            }
         }
     }
 

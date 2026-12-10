@@ -1,0 +1,129 @@
+/// Classes are shared references: a file tree with `weak` links to parents, identity with `===`
+/// and destructors that run the moment the last reference goes away. Structs, by contrast,
+/// are copied.
+
+/// A file or a directory. Directories own their children; children only point back weakly,
+/// so there is no reference cycle to leak.
+class Entry
+{
+    name: string
+    size: int = 0
+    isDirectory: bool = false
+    mut children: Entry[] = []
+    weak mut parent: Entry?
+
+    /// Adds `child` here and returns it.
+    add(child: Entry): Entry
+    {
+        child.parent = this
+        children.push(child)
+        return child
+    }
+
+    path: string => (parent?.path ?? "") + "/" + name
+
+    totalSize: int => isDirectory ? children.map(child => child.totalSize).sum() : size
+}
+
+function directory(name: string): Entry => Entry(name: name, isDirectory: true)
+
+function file(name: string, size: int): Entry => Entry(name: name, size: size)
+
+function show(entry: Entry, depth: int = 0)
+{
+    var marker := entry.isDirectory ? "/" : ""
+    print("{"  ".repeat(depth)}{entry.name}{marker} ({entry.totalSize} bytes)")
+    for (child in entry.children.sortBy(child => child.name))
+    {
+        show(child, depth: depth + 1)
+    }
+}
+
+/// Builds a folder with one file and returns only the file. The folder's last strong
+/// reference disappears when this function returns.
+function orphanedFile(): Entry
+{
+    var folder := directory("tmp")
+    return folder.add(file("scratch.txt", 10))
+}
+
+/// Something that must be released: its destructor runs exactly when it is no longer used.
+class Session
+{
+    user: string
+
+    destructor()
+    {
+        print("  closing the session of {user}")
+    }
+}
+
+function work(session: Session)
+{
+    print("  {session.user} is working")
+}
+
+struct PointValue
+{
+    x: int
+}
+
+class PointObject
+{
+    mut x: int
+}
+
+function main()
+{
+    var root := directory("project")
+    var docs := root.add(directory("docs"))
+    docs.add(file("readme.md", 1200))
+    var guide := docs.add(file("guide.md", 3400))
+    var source := root.add(directory("src"))
+    source.add(file("main.chi", 800))
+    source.add(directory("empty"))
+    show(root)
+
+    print("path of the guide: {guide.path}")
+    print("the guide's parent is docs: {guide.parent === docs}")
+    print("two entries with equal names are still different objects: {file("a", 1) !== file("a", 1)}")
+
+    // Every reference sees the same object.
+    var alias := docs
+    alias.add(file("faq.md", 500))
+    print("docs now holds {docs.children.length} files and {docs.totalSize} bytes")
+
+    // A weak reference doesn't keep its object alive.
+    var lonely := orphanedFile()
+    print("{lonely.name} still exists, its folder: {lonely.parent?.name ?? "gone"}")
+
+    print("sessions:")
+    var session := Session(user: "ada")
+    work(session)
+    work(Session(user: "grace"))
+    print("  ada's session is still open here")
+
+    mut var first := PointValue(x: 1)
+    mut var copy := first
+    copy.x = 2
+    var object := PointObject(x: 1)
+    var sameObject := object
+    sameObject.x = 2
+    print("structs are copied: {first.x}; classes are shared: {object.x}")
+}
+
+test "children know their parents"
+{
+    var root := directory("r")
+    var child := root.add(file("f", 1))
+    assert(child.parent === root)
+    assertEqual(child.path, "/r/f")
+}
+
+test "a directory's size is the sum of its files"
+{
+    var root := directory("r")
+    root.add(file("a", 2))
+    root.add(directory("d")).add(file("b", 3))
+    assertEqual(root.totalSize, 5)
+}

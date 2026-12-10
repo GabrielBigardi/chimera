@@ -48,6 +48,8 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
     private sealed record Local(string Ir, TypeSymbol Type, bool Borrowed = false);
     private sealed class FunctionContext(FunctionSymbol? symbol, IrFunction ir, string error)
     {
+        public string? ScopeMarker { get; set; }
+        public string? SharedThis { get; set; }
         public FunctionSymbol? Symbol { get; } = symbol;
         public IrFunction Ir { get; } = ir;
         public string Error { get; } = error;
@@ -72,31 +74,43 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
     private readonly Dictionary<string, string> declarations = [];
     private readonly Dictionary<string, (TypeSymbol Type, int Id)> helperTypes = [];
     private readonly Dictionary<TypeSymbol, string> structTypes = [];
+    private readonly Dictionary<TypeSymbol, string> classTypes = [];
     private readonly Dictionary<string, string> literals = new(StringComparer.Ordinal);
 
     public string Generate()
     {
         InitializeDebug();
-        foreach (var type in unit.DeclaredTypes.Where(type => type.Kind == TypeKind.Struct)) { _ = T(type); }
+        foreach (var type in unit.DeclaredTypes.Where(type => type.Kind == TypeKind.Struct && !type.Generic)) { _ = T(type); }
         foreach (var variable in unit.Globals)
         {
             globals.Add($"{Global(GlobalName(variable))} = {(variable.Mutable ? "global" : "constant")} {T(variable.Type)} {Constant(variable.Constant!)}");
         }
-        foreach (var function in unit.Functions.Where(function => testEntry is not null || !InTest(function))) { EmitFunction(function); }
-        if (testEntry is not null || unit.Main is not null) { EmitEntry(testEntry ?? unit.Main!); }
-        EmitFormatters();
-        for (var index = 0; index < helperTypes.Count; index++)
+        var emitted = 0;
+        var entry = false;
+        bool progress;
+        do
         {
-            var helper = helperTypes.Values.ElementAt(index);
-            EmitTypeHelpers(helper.Type, helper.Id);
-        }
-        var definitions = structTypes.Select(pair => pair.Value + " = type { " + string.Join(", ", pair.Key.Fields.Select(field => T(field.Type))) + " }").ToArray();
+            progress = false;
+            for (; emitted < unit.Functions.Count; emitted++)
+            {
+                var function = unit.Functions[emitted];
+                progress = true;
+                if (function.Body is null || function.Generic || function.Abstract) { continue; }
+                if (testEntry is null && InTest(function)) { continue; }
+                EmitFunction(function);
+            }
+            if (!entry && (testEntry is not null || unit.Main is not null)) { EmitEntry(testEntry ?? unit.Main!); entry = true; progress = true; }
+            progress |= EmitPendingHelpers();
+        } while (progress);
+        foreach (var function in unit.Functions.Where(function => function.ExportName is not null && function.Body is not null)) { EmitExport(function); }
+        var definitions = structTypes.Select(pair => pair.Value + " = type " + ((pair.Key.Definition ?? pair.Key).Packed ? "<{ " : "{ ") + string.Join(", ", pair.Key.Fields.Select(field => T(field.Type))) + ((pair.Key.Definition ?? pair.Key).Packed ? " }>" : " }"))
+            .Concat(classTypes.Select(pair => pair.Value + " = type { ptr, ptr, i64" + string.Concat(pair.Key.Fields.Select(field => ", " + T(field.Type))) + " }")).ToArray();
         return $"source_filename = \"{Escape(unit.Modules[0].Syntax.Source.Path)}\"\ntarget triple = \"{target.Triple}\"\n" +
             string.Join('\n', definitions) + "\n" + string.Join('\n', globals) + "\n" +
             string.Join('\n', declarations.Values) + "\n" + string.Join('\n', functions) + "\n" + DebugMetadata();
     }
     private static bool InTest(FunctionSymbol function) => function.Test is not null || function.Parent is not null && InTest(function.Parent);
-    private static string GlobalName(VariableSymbol variable) => $"chi.{variable.Module!.Syntax.Key}.{variable.Name}";
+    private static string GlobalName(VariableSymbol variable) => variable.LinkName ?? $"chi.{variable.Module!.Syntax.Key}.{variable.Name}";
     private static string Global(string name) => "@\"" + Escape(name) + "\"";
     private static string Escape(string value) => string.Concat(Encoding.UTF8.GetBytes(value).Select(character =>
         character is >= 32 and <= 126 && character is not (34 or 92) ? ((char)character).ToString() : "\\" + character.ToString("X2", CultureInfo.InvariantCulture)));
@@ -106,7 +120,9 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         TypeKind.Boolean => "i1",
         TypeKind.Integer or TypeKind.Character => "i" + type.Bits,
         TypeKind.Float => type.Bits == 32 ? "float" : "double",
-        TypeKind.String or TypeKind.List or TypeKind.Error or TypeKind.Null => "ptr",
+        TypeKind.String or TypeKind.List or TypeKind.Error or TypeKind.Null or TypeKind.Map or TypeKind.Set or TypeKind.Class or TypeKind.Task or TypeKind.Pointer => "ptr",
+        TypeKind.Interface => "{ ptr, ptr }",
+        TypeKind.Array => $"[{type.Length} x {T(type.Element!)}]",
         TypeKind.Optional => "{ i1, " + T(type.Element!) + " }",
         TypeKind.Tuple => "{ " + string.Join(", ", type.Elements.Select(T)) + " }",
         TypeKind.Struct => StructType(type),
@@ -117,7 +133,9 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
     };
     private string StructType(TypeSymbol type)
     {
-        if (!structTypes.TryGetValue(type, out var name)) { name = "%\"chi.type." + Escape(type.Module is null ? type.Name : type.Module.Syntax.Key + "." + type.Declaration!.Name) + "\""; structTypes.Add(type, name); }
+        if (structTypes.FirstOrDefault(pair => Types.Same(pair.Key, type)).Value is { } existing) { return existing; }
+        var name = "%\"chi.type." + Escape(TypeKey(type)) + "\"";
+        structTypes.Add(type, name);
         return name;
     }
     private string Size(TypeSymbol type) => $"ptrtoint (ptr getelementptr ({T(type)}, ptr null, i32 1) to i64)";
@@ -162,6 +180,7 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             return $"{{ i32 {enumeration.Case.Tag}, ptr {payload} }}";
         }
         var values = (ConstantValue[])value.Value;
+        if (value.Type.Kind is TypeKind.Map or TypeKind.Set) { return MapConstant(value.Type, values); }
         if (value.Type.Kind == TypeKind.List)
         {
             var element = value.Type.Element!;
@@ -172,9 +191,42 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
                 $"{{ i64 -1, ptr null, i64 {values.Length}, i64 {values.Length}, i64 {Size(element)}, ptr {RetainHelper(element)}, ptr {ReleaseHelper(element)}, ptr {dataName} }}");
             return listName;
         }
+        if (value.Type.Kind == TypeKind.Array) { return "[" + string.Join(", ", values.Select(item => T(value.Type.Element!) + " " + Constant(item))) + "]"; }
         return "{ " + string.Join(", ", values.Select(item => T(item.Type) + " " + Constant(item))) + " }";
     }
-    private string Signature(FunctionSymbol function) => "ptr %env, ptr %error" +
+    // A constant map or set is immortal static data with no hash index; the runtime searches it
+    // linearly and makes an indexed copy before any change (see chi_map in chi_runtime.h).
+    private string MapConstant(TypeSymbol type, ConstantValue[] values)
+    {
+        var isMap = type.Kind == TypeKind.Map;
+        var keyType = isMap ? type.Elements[0] : type.Element!;
+        var valueType = isMap ? type.Elements[1] : null;
+        var keys = new List<ConstantValue>();
+        var items = new List<ConstantValue>();
+        for (var index = 0; index < values.Length; index += isMap ? 2 : 1)
+        {
+            var key = values[index];
+            var existing = keys.FindIndex(item => ConstantEvaluator.Format(item, true) == ConstantEvaluator.Format(key, true));
+            if (existing < 0) { keys.Add(key); if (isMap) { items.Add(values[index + 1]); } }
+            else if (isMap) { items[existing] = values[index + 1]; }
+        }
+        string Array(TypeSymbol element, List<ConstantValue> entries)
+        {
+            if (entries.Count == 0) { return "null"; }
+            var name = Global("chi.map.data." + literalId++);
+            globals.Add($"{name} = private constant [{entries.Count} x {T(element)}] [" + string.Join(", ", entries.Select(item => T(element) + " " + Constant(item))) + "]");
+            return name;
+        }
+        var keyArray = Array(keyType, keys);
+        var valueArray = valueType is null ? "null" : Array(valueType, items);
+        var mapName = Global("chi.map.constant." + literalId++);
+        globals.Add($"{mapName} = private constant {{ i64, ptr, i64, i64, i64, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, i64 }} " +
+            $"{{ i64 -1, ptr null, i64 {keys.Count}, i64 {keys.Count}, i64 {Size(keyType)}, i64 {(valueType is null ? "0" : Size(valueType))}, " +
+            $"ptr {RetainHelper(keyType)}, ptr {ReleaseHelper(keyType)}, ptr {(valueType is null ? "null" : RetainHelper(valueType))}, ptr {(valueType is null ? "null" : ReleaseHelper(valueType))}, " +
+            $"ptr {HashFunction(keyType)}, ptr {EqualFunction(keyType)}, ptr {keyArray}, ptr {valueArray}, ptr null, i64 0 }}");
+        return mapName;
+    }
+    private string Signature(FunctionSymbol function) => function.ExternName is not null ? string.Join(", ", function.Parameters.Select((parameter, index) => $"{CType(parameter.Type)} %p{index}")) : "ptr %env, ptr %error" +
         string.Concat(function.Parameters.Select((parameter, index) => $", {(parameter.Mutable ? "ptr" : T(parameter.Type))} %p{index}, i1 %has{index}"));
     private string CallableSignature(TypeSymbol type) => "ptr, ptr" + string.Concat(type.Elements.Select((parameter, index) => $", {(type.MutableParameters[index] ? "ptr" : T(parameter))}, i1"));
 
@@ -210,9 +262,34 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             if (!F.Dead) { Store(current.Variables[symbol.Parameters[index]], value); F.Branch(ready); }
             F.Mark(ready);
         }
+        if (symbol.Spawns && unit.Concurrent) { current.ScopeMarker = RawCall("i64", "chi_scope_enter"); }
+        if (SharedMethod(symbol))
+        {
+            // The caller keeps the object alive for the whole call, after the locals are released.
+            current.SharedThis = F.Value($"load ptr, ptr {current.Variables[symbol.Parameters[0]].Ir}");
+            RawCall("void", "chi_object_lock", "ptr " + current.SharedThis);
+        }
         EmitBlock(symbol.Body!);
-        if (!F.Dead) { CleanupAll(); F.Emit(symbol.ReturnType == Types.Void ? "ret void" : $"ret {T(symbol.ReturnType)} zeroinitializer"); }
+        if (!F.Dead) { CleanupAll(); EmitReturn(symbol.ReturnType == Types.Void ? null : "zeroinitializer"); }
         functions.Add(F.ToString());
+    }
+    private bool SharedMethod(FunctionSymbol symbol) => unit.Concurrent && symbol.HasThis && symbol.OwnerType is { Kind: TypeKind.Class, IsShared: true } && symbol.Kind != FunctionKind.Destructor;
+    // Every return leaves the function's task scope and releases a shared object's lock first (17.3, 14.6).
+    private void EmitReturn(string? value)
+    {
+        var symbol = current.Symbol!;
+        if (current.ScopeMarker is { } marker)
+        {
+            var failure = RawCall("ptr", "chi_scope_exit", "i64 " + marker);
+            var pending = F.Value($"load ptr, ptr {current.Error}");
+            var keep = F.Value($"icmp ne ptr {pending}, null");
+            var chosen = F.Value($"select i1 {keep}, ptr {pending}, ptr {failure}");
+            F.Emit($"store ptr {chosen}, ptr {current.Error}");
+            var drop = F.Value($"select i1 {keep}, ptr {failure}, ptr null");
+            RawCall("void", "chi_release", "ptr " + drop);
+        }
+        if (current.SharedThis is { } shared) { RawCall("void", "chi_object_unlock", "ptr " + shared); }
+        F.Emit(value is null ? "ret void" : $"ret {T(symbol.ReturnType)} {value}");
     }
 
     private void EmitEntry(FunctionSymbol entry)
@@ -253,7 +330,8 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             F.Emit($"store {T(variable.Type)} zeroinitializer, ptr {address}");
         }
     }
-    private bool NeedsRelease(TypeSymbol type) => type.Heap || type.Kind is TypeKind.Enum or TypeKind.Function ||
+    private bool NeedsRelease(TypeSymbol type) => type.Heap || type.Kind is TypeKind.Enum or TypeKind.Function or TypeKind.Interface ||
+        type.Kind == TypeKind.Array && NeedsRelease(type.Element!) ||
         type.Kind == TypeKind.Optional && NeedsRelease(type.Element!) ||
         type.Kind == TypeKind.Struct && type.Fields.Any(field => NeedsRelease(field.Type)) ||
         type.Kind == TypeKind.Tuple && type.Elements.Any(NeedsRelease);

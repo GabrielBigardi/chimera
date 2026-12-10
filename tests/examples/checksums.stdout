@@ -1,0 +1,10 @@
+43 bytes
+fnv-1a:   048fff90
+adler-32: 5bdc0fda
+crc-32:   414fa339
+header: 8 bytes, aligned to 1; Header(magic: 1128811858, version: 1, flags: 3, length: 43)
+masking keeps only the low byte: 44
+strlen from C: 43
+bytes 4 and 5 through a pointer: 113 117
+first letter upper-cased by C: 81
+changed through its address: 42

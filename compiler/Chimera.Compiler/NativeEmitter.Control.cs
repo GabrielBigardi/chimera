@@ -40,58 +40,27 @@ internal sealed partial class NativeEmitter
                 Release(value);
                 break;
             }
-            case BoundVariableStatement variable: Store(VariablePlace(variable.Variable), EmitExpression(variable.Initializer)); break;
+            case BoundVariableStatement variable: Protected([variable.Initializer], () => Store(VariablePlace(variable.Variable), EmitExpression(variable.Initializer))); break;
+            case BoundLock locked: Locked(() => EmitBlock(locked.Body)); break;
+            case BoundUnlock: RawCall("void", "chi_global_unlock"); break;
             case BoundFunctionStatement callable: Store(VariablePlace(callable.Variable), EmitClosure(callable.Function)); break;
-            case BoundExpressionStatement expression: Release(EmitExpression(expression.Expression)); break;
-            case BoundAssignment assignment:
-            {
-                var anchors = current.Anchors.Count;
-                var place = GetPlace(assignment.Place);
-                if (assignment.Operator == "??=")
-                {
-                    var original = F.Value($"load {T(place.Type)}, ptr {place.Ir}");
-                    var flag = F.Value($"extractvalue {T(place.Type)} {original}, 0");
-                    var filled = F.Fresh("filled"); var missing = F.Fresh("empty");
-                    F.Branch(flag, filled, missing);
-                    F.Mark(missing);
-                    var item = EmitExpression(assignment.Value);
-                    var present = F.Value($"insertvalue {T(place.Type)} zeroinitializer, i1 true, 0");
-                    var wrapped = F.Value($"insertvalue {T(place.Type)} {present}, {T(item.Type)} {Take(item)}, 1");
-                    Store(place, Own(wrapped, place.Type));
-                    F.Branch(filled);
-                    F.Mark(filled);
-                }
-                else
-                {
-                    var previous = assignment.Operator == "=" ? null : Read(place);
-                    var value = EmitExpression(assignment.Value);
-                    if (previous is not null)
-                    {
-                        var op = assignment.Operator[..^1];
-                        var combined = place.Type == Types.String ?
-                            RawCall("ptr", "chi_string_concat", "ptr " + previous.Ir, "ptr " + value.Ir) :
-                            Arithmetic(previous.Ir, value.Ir, place.Type, op);
-                        Release(previous); Release(value);
-                        value = Own(combined, place.Type);
-                    }
-                    Store(place, value);
-                }
-                ReleaseAnchors(anchors);
-                break;
-            }
+            case BoundExpressionStatement expression: Protected([expression.Expression], () => Release(EmitExpression(expression.Expression))); break;
+            case BoundAssignment assignment: Protected([assignment.Place, assignment.Value], () => EmitAssignment(assignment)); break;
             case BoundReturn returned:
             {
-                var value = returned.Value is null ? null : EmitExpression(returned.Value);
+                Value? value = null;
+                if (returned.Value is not null) { Protected([returned.Value], () => value = EmitExpression(returned.Value)); }
                 EmitFinalizers(0);
                 if (F.Dead) { break; }
                 var result = value is null ? null : Take(value);
                 CleanupAll();
-                F.Emit(result is null ? "ret void" : $"ret {T(current.Symbol!.ReturnType)} {result}");
+                EmitReturn(result);
                 break;
             }
             case BoundIf conditional:
             {
-                var condition = EmitExpression(conditional.Condition);
+                Value condition = null!;
+                Protected([conditional.Condition], () => condition = EmitExpression(conditional.Condition));
                 var then = F.Fresh("then"); var otherwise = F.Fresh("else"); var end = F.Fresh("if.end");
                 F.Branch(condition.Ir, then, otherwise);
                 F.Mark(then);
@@ -123,6 +92,73 @@ internal sealed partial class NativeEmitter
             default: throw new InvalidOperationException("unsupported native statement");
         }
     }
+    private void EmitAssignment(BoundAssignment assignment)
+    {
+        if (assignment.Place is BoundMapEntry entry) { EmitMapAssignment(entry, assignment); return; }
+        switch (assignment)
+        {
+            case { } :
+            {
+                var anchors = current.Anchors.Count;
+                var place = GetPlace(assignment.Place);
+                if (assignment.Operator == "??=")
+                {
+                    var original = F.Value($"load {T(place.Type)}, ptr {place.Ir}");
+                    var flag = F.Value($"extractvalue {T(place.Type)} {original}, 0");
+                    var filled = F.Fresh("filled"); var missing = F.Fresh("empty");
+                    F.Branch(flag, filled, missing);
+                    F.Mark(missing);
+                    var item = EmitExpression(assignment.Value);
+                    var present = F.Value($"insertvalue {T(place.Type)} zeroinitializer, i1 true, 0");
+                    var wrapped = Own(F.Value($"insertvalue {T(place.Type)} {present}, {T(item.Type)} {Take(item)}, 1"), place.Type);
+                    if (assignment.Place is BoundField { Field.Weak: true }) { wrapped = WeakValue(wrapped); }
+                    Store(place, wrapped);
+                    F.Branch(filled);
+                    F.Mark(filled);
+                }
+                else
+                {
+                    var previous = assignment.Operator == "=" ? null : assignment.Place is BoundField { Field.Weak: true } weak ? WeakRead(F.Value($"load {T(place.Type)}, ptr {place.Ir}"), place.Type) : Read(place);
+                    var value = EmitExpression(assignment.Value);
+                    if (previous is not null)
+                    {
+                        var op = assignment.Operator[..^1];
+                        var combined = place.Type == Types.String ?
+                            RawCall("ptr", "chi_string_concat", "ptr " + previous.Ir, "ptr " + value.Ir) :
+                            Arithmetic(previous.Ir, value.Ir, place.Type, op);
+                        Release(previous); Release(value);
+                        value = Own(combined, place.Type);
+                    }
+                    if (assignment.Place is BoundField { Field.Weak: true }) { value = WeakValue(value); }
+                    Store(place, value);
+                }
+                ReleaseAnchors(anchors);
+                break;
+            }
+        }
+    }
+    private void EmitMapAssignment(BoundMapEntry entry, BoundAssignment assignment)
+    {
+        var anchors = current.Anchors.Count;
+        var place = GetPlace(entry.Receiver);
+        var key = EmitExpression(entry.Key);
+        Value value;
+        if (assignment.Operator == "=") { value = EmitExpression(assignment.Value); }
+        else
+        {
+            var found = RawCall("ptr", "chi_map_find", "ptr " + F.Value($"load ptr, ptr {place.Ir}"), "ptr " + Address(key));
+            TrapIf(F.Value($"icmp eq ptr {found}, null"), "map key not found");
+            var previous = Read(new(found, entry.Type));
+            var change = EmitExpression(assignment.Value);
+            var op = assignment.Operator[..^1];
+            var combined = entry.Type == Types.String ? RawCall("ptr", "chi_string_concat", "ptr " + previous.Ir, "ptr " + change.Ir) : Arithmetic(previous.Ir, change.Ir, entry.Type, op);
+            Release(previous); Release(change);
+            value = Own(combined, entry.Type);
+        }
+        RawCall("void", "chi_map_put", "ptr " + place.Ir, "ptr " + Address(key), "ptr " + Address(value));
+        Release(key); Release(value);
+        ReleaseAnchors(anchors);
+    }
     private void EmitWhile(BoundWhile loop)
     {
         var check = F.Fresh("while.check"); var body = F.Fresh("while.body"); var end = F.Fresh("while.end");
@@ -148,6 +184,7 @@ internal sealed partial class NativeEmitter
         var cursor = F.Slot("i64");
         string limit;
         string inclusive = "false";
+        var kind = collection.Type.Kind;
         if (collection.Type == Types.Range)
         {
             var range = F.Value($"load {T(Types.Range)}, ptr {snapshot}");
@@ -158,7 +195,12 @@ internal sealed partial class NativeEmitter
         else
         {
             F.Emit($"store i64 0, ptr {cursor}");
-            limit = RawCall("i64", "chi_list_length", "ptr " + collection.Ir);
+            limit = kind switch
+            {
+                TypeKind.Array => collection.Type.Length.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                TypeKind.Map or TypeKind.Set => RawCall("i64", "chi_map_length", "ptr " + collection.Ir),
+                _ => RawCall("i64", "chi_list_length", "ptr " + collection.Ir)
+            };
         }
         var check = F.Fresh("for.check"); var body = F.Fresh("for.body"); var step = F.Fresh("for.step"); var end = F.Fresh("for.end");
         F.Branch(check);
@@ -174,12 +216,33 @@ internal sealed partial class NativeEmitter
         {
             Value element;
             if (collection.Type == Types.Range) { element = new(at, Types.Int); }
+            else if (kind == TypeKind.Array) { element = Read(new(F.Value($"getelementptr {T(collection.Type)}, ptr {snapshot}, i64 0, i64 {at}"), loop.Variable.Type)); }
+            else if (kind == TypeKind.Set) { element = Read(new(RawCall("ptr", "chi_map_key_at", "ptr " + F.Value($"load ptr, ptr {snapshot}"), "i64 " + at), loop.Variable.Type)); }
+            else if (kind == TypeKind.Map)
+            {
+                var map = F.Value($"load ptr, ptr {snapshot}");
+                var key = Read(new(RawCall("ptr", "chi_map_key_at", "ptr " + map, "i64 " + at), collection.Type.Elements[0]));
+                var value = Read(new(RawCall("ptr", "chi_map_value_at", "ptr " + map, "i64 " + at), collection.Type.Elements[1]));
+                var pair = F.Value($"insertvalue {T(loop.Variable.Type)} zeroinitializer, {T(key.Type)} {Take(key)}, 0");
+                element = Own(F.Value($"insertvalue {T(loop.Variable.Type)} {pair}, {T(value.Type)} {Take(value)}, 1"), loop.Variable.Type);
+            }
             else
             {
                 var list = F.Value($"load ptr, ptr {snapshot}");
                 element = Read(new(RawCall("ptr", "chi_list_at", "ptr " + list, "i64 " + at), loop.Variable.Type));
             }
             Store(VariablePlace(loop.Variable), element);
+            if (loop.Destructure is { } names)
+            {
+                var tuple = F.Value($"load {T(loop.Variable.Type)}, ptr {VariablePlace(loop.Variable).Ir}");
+                for (var position = 0; position < names.Count; position++)
+                {
+                    if (names[position] is not { } name) { continue; }
+                    var field = F.Value($"extractvalue {T(loop.Variable.Type)} {tuple}, {position}");
+                    RetainRaw(field, name.Type);
+                    Store(VariablePlace(name), Own(field, name.Type));
+                }
+            }
             if (loop.Index is not null) { Store(VariablePlace(loop.Index), new(F.Value($"load i64, ptr {index}"), Types.Int)); }
         });
         current.Loops.RemoveAt(current.Loops.Count - 1);
@@ -212,16 +275,7 @@ internal sealed partial class NativeEmitter
     private Value EmitThrow(BoundThrow thrown)
     {
         var value = EmitExpression(thrown.Value);
-        string error;
-        if (value.Type == Types.Error) { error = Take(value); }
-        else
-        {
-            var message = ToText(value, errorName: true);
-            var payload = RawCall("ptr", "chi_alloc", "i64 " + Size(value.Type), "ptr " + DestroyHelper(value.Type));
-            var data = RawCall("ptr", "chi_data", "ptr " + payload);
-            F.Emit($"store {T(value.Type)} {Take(value)}, ptr {data}");
-            error = RawCall("ptr", "chi_error_new", "i64 " + value.Type.Id, "ptr " + payload, "ptr " + Take(message));
-        }
+        var error = value.Type == Types.Error ? Take(value) : ErrorBox(value);
         F.Emit($"store ptr {error}, ptr {current.Error}");
         ErrorFrame(error, thrown.Span, true);
         PropagateError();
@@ -233,7 +287,7 @@ internal sealed partial class NativeEmitter
         var symbol = current.Symbol!;
         var (line, column, _) = symbol.Module.Syntax.Source.GetLine(span);
         RawCall("void", "chi_error_frame", "ptr " + error, "ptr " + String(symbol.Module.Syntax.Source.Path),
-            "i64 " + line, "i64 " + column, "ptr " + String(symbol.Declaration?.Name ?? symbol.Test?.Name ?? "lambda"), "i32 " + (thrown ? "1" : "0"));
+            "i64 " + line, "i64 " + column, "ptr " + String(symbol.Test?.Name ?? symbol.DisplayName), "i32 " + (thrown ? "1" : "0"));
     }
     private void CleanupTemps(int depth)
     {
@@ -258,7 +312,7 @@ internal sealed partial class NativeEmitter
         else
         {
             CleanupAll();
-            F.Emit(current.Symbol!.ReturnType == Types.Void ? "ret void" : $"ret {T(current.Symbol.ReturnType)} zeroinitializer");
+            EmitReturn(current.Symbol!.ReturnType == Types.Void ? null : "zeroinitializer");
         }
     }
     private void EmitFinalizers(int depth)

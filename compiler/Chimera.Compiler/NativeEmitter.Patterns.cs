@@ -49,6 +49,16 @@ internal sealed partial class NativeEmitter
                     return new(result, Types.Bool);
                 }, () => new("false", Types.Bool)).Ir;
             }
+            case BoundTuplePattern tuple:
+            {
+                var result = "true";
+                for (var index = 0; index < tuple.Elements.Count; index++)
+                {
+                    var element = F.Value($"extractvalue {T(value.Type)} {value.Ir}, {index}");
+                    result = F.Value($"and i1 {result}, {Pattern(tuple.Elements[index], new(element, value.Type.Elements[index]))}");
+                }
+                return result;
+            }
             default: throw new InvalidOperationException("unsupported native pattern");
         }
     }
@@ -103,7 +113,8 @@ internal sealed partial class NativeEmitter
     }
     private void EmitSwitchStatement(BoundSwitchStatement switched)
     {
-        var subject = EmitExpression(switched.Subject);
+        Value subject = null!;
+        Protected([switched.Subject], () => subject = EmitExpression(switched.Subject));
         var end = F.Fresh("switch.end");
         var reachable = false;
         foreach (var arm in switched.Arms)

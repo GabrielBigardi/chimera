@@ -1,0 +1,44 @@
+1. Write the parser (soon)
+2. Ship (now)
+3. Pick a logo (can wait)
+- Write the parser (soon)
+- Ship (now)
+- Pick a logo (can wait)
+true
+WRITE THE PARSER (SOON)
+Write the parser
+9
+Write the parser (soon)
+the number 42
+THE NUMBER 42
+nothing
+21.5
+Pair(first: "Ada", second: 36)
+Pair(first: 36, second: "Ada")
+6
+true
+same
+64
+Failure
+null
+Todo(title: "Write the parser", priority: High, revision: 0)
+["Ada": 37, "Grace": 45, "Linus": 28]
+37
+null
+Ada is 37
+Grace is 45
+Linus is 28
+["Ada", "Grace", "Linus"]
+45
+2
+["urgent", "home"]
+true
+["urgent", "home", "work"]
+["home"]
+[{"title":"Write the parser","priority":"Medium","revision":0},{"title":"Ship","priority":"High","revision":0},{"title":"Pick a logo","priority":"Low","revision":0}]
+{"Ada":37,"Linus":28}
+[255, 128, 0]
+128
+[7, 7, 7, 7]
+at 1, 2
+Success(value: 12)

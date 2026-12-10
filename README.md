@@ -3,9 +3,10 @@
 Chimera compiles `.chi` source to native machine code through LLVM. Read the complete
 [language specification](chimera-spec.md) before changing the language.
 
-The compiler implements variables, user functions, string interpolation, modules,
-local path packages, and Chimera `test` blocks. It uses C# on .NET 10,
-LLVMSharp.Interop 20.1.2 and the LLVM 20 C API. The
+The compiler implements the language described in the specification, from variables
+and functions through structs, enums, interfaces, generics, classes, errors and
+concurrency, plus modules, local packages, the `std` library and the `chi` tools.
+It uses C# on .NET 10, LLVMSharp.Interop 20.1.2 and the LLVM 20 C API. The
 runtime is C11. LLVM's major version is checked before code generation; Windows
 uses LLVM 20.1.8 and verifies downloaded archives against the official release's
 SHA-256 digest. Linux and macOS install the LLVM 20 packages, allowing patch updates
@@ -19,19 +20,44 @@ Supported features include:
   `mut` parameters, local functions, and lambdas with immutable captured snapshots.
 - UTF-8 strings, nested interpolation, escaped and raw strings, Unicode casing,
   built-in string/list/numeric methods, and value copies with copy-on-write lists.
-- `if`, loops, structs with automatic constructors, associated-value enums,
-  exhaustive `switch`, optionals, and concrete error types with inferred or explicit
-  contracts, `try`/`catch`/`finally`, and `?? throw`.
+- `if`, loops, labeled `break`/`continue`, structs and associated-value enums,
+  exhaustive `switch` with guards, `or` patterns, range and tuple patterns,
+  `is` patterns with narrowing, optionals, and `with` copies.
+- Methods and `mut` methods, computed properties, static functions and variables,
+  custom constructors, `private` members, enum members and raw values (`rawValue`,
+  `fromRaw`), and generated `==`, hashing, `toString()`, `toJson()` and `fromJson()`.
+- Interfaces with default members, interface values with dynamic dispatch, the
+  built-in `Comparable`, `Equatable` and `Hashable`, and `extension`s that add members
+  or interfaces to any type, including built-in types.
+- Generic functions, structs, enums and classes, checked once against their
+  constraints and specialized for each set of type arguments.
+- `Map<K, V>` and `Set<T>` (insertion-ordered), fixed-size arrays `T[N]`.
+- Classes with `mut` fields, `===`, `weak` references, `destructor`s and `shared class`.
+- Concrete error types with inferred or explicit contracts, `try`/`catch`/`finally`,
+  `?? throw`, and `capture` with `Outcome<T, E>`.
+- `spawn`, `await` and `Task<T>` with structured waiting, failed-task propagation,
+  protected top-level `mut var`s, `lock`, and deadlock detection.
+- `unsafe` blocks, pointers, `@extern("C")`, `@export("name")`, `@packed`,
+  `sizeOf`/`alignOf` and `cString`.
 - Module aliases and selective imports, exported declarations, `chimera.toml`
   packages with local path dependencies, and executable or library builds.
 - `test` blocks, `assert`, `assertEqual`, and `assertThrows`; tests run in fresh
   native processes, with filtering and failures isolated from later tests.
+- `chi fmt` (canonical style, `--check` for CI) and `chi doc` (Markdown from `///`).
 
-This remains a partial implementation of the full specification. Classes,
-user-defined interfaces/methods, generics, maps/sets/fixed arrays, `is` patterns,
-`with`, JSON, concurrency, low-level C interop, `std.*` modules, formatting and
-documentation commands are future work. Unsupported features are diagnosed;
-CHI0098 identifies recognized features that have not been implemented.
+The standard library lives in [`std/`](std) as Chimera source embedded in the compiler,
+on top of C runtime functions: `std.fs` (files, `File`, `IoError`), `std.io`
+(`readLine`), `std.time` (`now`, `sleep`, `Instant`, `Duration`), `std.env`
+(`get`, `programPath`), `std.process` (`exit`), `std.math`, `std.json` (`JsonValue`,
+`parse`, `format`, `JsonError`) and `std.sync` (`Channel<T>`). `Outcome` is always
+available. `std.http`, `std.c` and the language server (milestone M11) are future work;
+importing an unimplemented module reports CHI0098. Appendix D of the specification
+records the decisions this implementation made where the specification left a choice.
+
+Tasks run one at a time on their own operating-system threads: a task hands the
+runtime's baton to another only when it waits (`await`, a lock, `sleep`, I/O), so
+programs behave as they would on a single thread, each statement is one step, and
+reference counts need no atomic operations.
 
 LLVM generates and optimizes native machine code. The C11 runtime provides
 allocation, reference counting, collection operations, UTF-8 I/O, errors and traps,
@@ -92,6 +118,45 @@ dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll build tests/run/hello.chi 
 
 `--target` currently supports object emission. Executable linking and execution use
 the host platform. `CHIMERA_AR` can override `llvm-ar` for library archive builds.
+`CHIMERA_DUMP_IR=1` writes the generated LLVM IR beside the output, for debugging
+the compiler.
+
+Format and document a package with:
+
+```powershell
+dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll fmt examples/local-packages/application
+dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll fmt examples/local-packages/application --check
+dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll doc examples/local-packages/greeter
+```
+
+`chi fmt` only reformats source that compiles, and it refuses to write a file whose
+tokens would change. `chi doc` writes `build/doc/index.md` and one page per module.
+
+## Examples
+
+Each directory under [`examples/`](examples) is a package with doc comments and its own
+`test` blocks. The test suite builds and runs every example, compares its output with
+[`tests/examples`](tests/examples), runs its tests and checks that it is formatted.
+
+| Example | What it shows |
+| --- | --- |
+| [`shapes`](examples/shapes) | interfaces with default members, interface values, generic functions, a generic `Stack<T>` and search tree, extensions, a checked constructor |
+| [`calculator`](examples/calculator) | a tokenizer and recursive-descent parser, recursive enums, `switch` with guards and `or`, error contracts, `capture` with `Outcome` |
+| [`tasks`](examples/tasks) | a multi-module task tracker: commands, structs copied with `with`, `Set`, stable sorting, saving and loading with `toJson`/`fromJson` and `std.fs` |
+| [`word_count`](examples/word_count) | text statistics: maps, sets, constant sets, `reduce`, Unicode-aware strings, `main` returning an exit code |
+| [`concurrency`](examples/concurrency) | `spawn`/`await`, a failed task caught at `await`, protected globals and `lock`, a `Channel` pipeline, a `shared class`, structured waiting |
+| [`file_tree`](examples/file_tree) | classes as shared references, `weak` parent links, `===`, destructors that run at a predictable point, structs versus classes |
+| [`checksums`](examples/checksums) | wrapping arithmetic and bit operations (FNV-1a, Adler-32, CRC-32), a fixed-size table, `@packed`, pointers and C functions in `unsafe` |
+| [`bank`](examples/bank) | errors with explicit contracts, `try`/`catch`/`finally`, `?? throw`, `mut` parameters and transfers that roll back by changing a copy |
+| [`local-packages`](examples/local-packages) | a package that depends on a local library package |
+
+Run an example and its tests, from the repository root:
+
+```powershell
+dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll run examples/calculator
+dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll run examples/calculator -- "2 ^ 10" "1 / 0"
+dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll test examples/calculator
+```
 
 ## Packages and Chimera tests
 
@@ -158,11 +223,15 @@ inspect COFF/ELF/Mach-O objects for all six targets, then link and execute progr
 on the native host. Release jobs test and upload the published compiler; every job
 uploads test reports, including failures.
 
-`tests/run` holds exact stdout/stderr/exit-code fixtures, including Appendices B.1,
-B.2, B.3 and B.5. `tests/compile-fail` includes B.9.1–B.9.5 with exact diagnostics.
+`tests/run` holds exact stdout/stderr/exit-code fixtures, including the tour (section 2,
+also checked for its JSON files and test output) and Appendices B.1 to B.8, and runs
+each program in its own directory. `tests/compile-fail` includes B.9.1–B.9.9 with exact
+diagnostics; an `exitcode` file marks warning-only cases.
 Tests also cover scopes and type rules, malformed input, local dependency graphs,
 module cycles and visibility, Unicode arguments, closure snapshots, defaults and
-evaluation order, errors/finally, test isolation, filters and timeouts. Runtime tests
+evaluation order, errors/finally, test isolation, filters and timeouts, the
+diagnostics of every new feature, the standard library, JSON round trips, and the
+formatter (idempotent, and a no-op on every canonical test program). Runtime tests
 check reference counting, copy-on-write and Unicode; test builds also check that
 native programs release their owned objects at normal exit.
 

@@ -1,0 +1,18 @@
+enum ParseError impl Error
+{
+    Empty
+}
+
+function add(a: int, b: int): int => a + b
+
+function main()
+{
+    try
+    {
+        print(add(1, 2))
+    }
+    catch (error: ParseError)
+    {
+        print("never happens")
+    }
+}

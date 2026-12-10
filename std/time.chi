@@ -1,0 +1,31 @@
+/// A point in wall-clock time, counted in milliseconds since 1970-01-01 UTC.
+export struct Instant
+{
+    milliseconds: int
+
+    /// The time that passed between `earlier` and this instant.
+    since(earlier: Instant): Duration => Duration(milliseconds: milliseconds - earlier.milliseconds)
+}
+
+/// A length of time in milliseconds.
+export struct Duration
+{
+    milliseconds: int
+
+    seconds: float => milliseconds as float / 1000.0
+}
+
+@intrinsic("chi_time_now")
+function nowMilliseconds(): int
+
+@intrinsic("chi_time_sleep")
+function sleepMilliseconds(milliseconds: int)
+
+/// The current wall-clock time.
+export function now(): Instant => Instant(milliseconds: nowMilliseconds())
+
+/// Pauses the current task; other tasks keep running.
+export function sleep(milliseconds: int)
+{
+    sleepMilliseconds(milliseconds)
+}

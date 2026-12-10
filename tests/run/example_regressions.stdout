@@ -1,0 +1,8 @@
+Failure(error: Missing(name: "Nobody"))
+Success(value: 37)
+Failure(error: Missing(name: "Nobody"))
+Success(value: 45)
+["a", "the"] true 37 [255, 128, 0]
+[1, 2, 3]
+2 4294967288 5.0
+caught Missing(name: "negative")

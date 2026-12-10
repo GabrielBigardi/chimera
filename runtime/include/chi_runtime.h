@@ -29,6 +29,28 @@ typedef struct chi_list
     unsigned char *elements;
 } chi_list;
 
+typedef int64_t (*chi_hash_fn)(void *);
+typedef int32_t (*chi_equal_fn)(void *, void *);
+/* The compiler emits constant maps with this exact layout (NativeEmitter.Constant). */
+typedef struct chi_map
+{
+    chi_header header;
+    int64_t length;
+    int64_t capacity;
+    int64_t key_size;
+    int64_t value_size;
+    chi_value_fn retain_key;
+    chi_value_fn release_key;
+    chi_value_fn retain_value;
+    chi_value_fn release_value;
+    chi_hash_fn hash;
+    chi_equal_fn equal;
+    unsigned char *keys;
+    unsigned char *values;
+    int64_t *slots;
+    int64_t slot_count;
+} chi_map;
+
 void chi_runtime_init(void);
 void chi_print_text(const char *text, int64_t length, int32_t to_stderr);
 void chi_print_int(int64_t value, int32_t to_stderr);
@@ -87,5 +109,70 @@ void *chi_error_payload(void *error);
 chi_string *chi_error_message(void *error);
 void chi_error_frame(void *error, chi_string *file, int64_t line, int64_t column, chi_string *function, int32_t thrown);
 void chi_error_print(void *error, int32_t debug);
+
+chi_map *chi_map_new(int64_t key_size, int64_t value_size, chi_value_fn retain_key, chi_value_fn release_key,
+    chi_value_fn retain_value, chi_value_fn release_value, chi_hash_fn hash, chi_equal_fn equal);
+int64_t chi_map_length(chi_map *map);
+void *chi_map_key_at(chi_map *map, int64_t index);
+void *chi_map_value_at(chi_map *map, int64_t index);
+void chi_map_unique(chi_map **place);
+void *chi_map_find(chi_map *map, void *key);
+void chi_map_put(chi_map **place, void *key, void *value);
+int32_t chi_map_remove(chi_map **place, void *key, void *value);
+void chi_map_clear(chi_map **place);
+int32_t chi_map_equal(chi_map *left, chi_map *right, chi_equal_fn value_equal);
+int64_t chi_hash_int(int64_t value);
+int64_t chi_string_hash(chi_string *text);
+
+void *chi_weak_of(void *object);
+void *chi_weak_load(void *cell);
+void chi_weak_clear(void *object);
+int32_t chi_format_enter(void *object);
+void chi_format_leave(void *object);
+chi_string *chi_pointer_string(void *pointer);
+char *chi_string_bytes(chi_string *text);
+void *chi_list_data(chi_list *list);
+chi_string *chi_json_quote(chi_string *text);
+chi_string *chi_json_float(double value, int32_t bits);
+
+void *chi_task_spawn(void (*entry)(void *), void *arguments, int64_t result_size, chi_value_fn release_result);
+void *chi_task_arguments(void *task);
+void *chi_task_result(void *task);
+void chi_task_fail(void *task, void *error);
+void chi_task_await(void *task);
+void *chi_task_error(void *task);
+int64_t chi_scope_enter(void);
+void *chi_scope_exit(int64_t marker);
+void chi_global_lock(void);
+void chi_global_unlock(void);
+void chi_object_lock(void *object);
+void chi_object_unlock(void *object);
+void chi_blocking_begin(void);
+void chi_blocking_end(void);
+void chi_time_sleep(int64_t milliseconds);
+void chi_task_yield(void);
+
+void *chi_json_reader_new(chi_string *text);
+void chi_json_reader_free(void *reader);
+int32_t chi_json_failed(void *reader);
+void chi_json_fail(void *reader, chi_string *message);
+chi_string *chi_json_message(void *reader);
+int64_t chi_json_position(void *reader);
+void chi_json_seek(void *reader, int64_t position);
+int64_t chi_json_peek(void *reader);
+int32_t chi_json_read_null(void *reader);
+int32_t chi_json_read_bool(void *reader);
+double chi_json_read_float(void *reader);
+int64_t chi_json_read_int(void *reader, int64_t minimum, int64_t maximum, int32_t is_unsigned);
+int64_t chi_json_read_char(void *reader);
+chi_string *chi_json_read_string(void *reader);
+int32_t chi_json_begin_array(void *reader);
+int32_t chi_json_begin_object(void *reader);
+int32_t chi_json_next_item(void *reader, int64_t index);
+chi_string *chi_json_next_key(void *reader, int64_t index);
+int32_t chi_json_next_member(void *reader, int64_t index);
+chi_string *chi_json_member_key(void *reader);
+int32_t chi_json_skip(void *reader);
+int32_t chi_json_finish(void *reader);
 
 #endif

@@ -1,0 +1,16 @@
+skipped: ImpossibleTriangle(a: 1.0, b: 2.0, c: 8.0)
+skipped: NotPositive(length: -1.0)
+Shapes by area:
+1. circle with area 7.07 and perimeter 9.42
+2. rectangle with area 6.00 and perimeter 10.00
+3. triangle with sides 3.0, 4.0 and 5.0
+4. square with area 4.00 and perimeter 8.00
+total area: 23.07
+largest area: 7.07
+last name alphabetically: triangle
+undo rotate, 2 left
+undo fill, 1 left
+undo draw, 0 left
+tree values: [10, 20, 30, 50, 60, 70]
+contains 30: true, contains 35: false
+words: ["apple", "fig", "pear"]

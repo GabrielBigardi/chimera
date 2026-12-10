@@ -1,0 +1,11 @@
+mut var seatsLeft := 10
+
+function reserve(): bool
+{
+    if (seatsLeft == 0)
+    {
+        return false
+    }
+    seatsLeft -= 1
+    return true
+}

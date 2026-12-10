@@ -1,0 +1,8 @@
+home.html: 900 bytes
+about.html: 1000 bytes
+news.slow: failed, Timeout(url: "news.slow")
+blog/archive.html: 1700 bytes
+fetched 3600 bytes; the largest page has 1700 bytes
+the downloads overlapped: true
+squares through the pipeline: [1, 4, 9, 16, 25, 36], total 91
+events: ["open": 3, "save": 1, "close": 1]

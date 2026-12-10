@@ -1,0 +1,12 @@
+@intrinsic("chi_io_read_line")
+function readStandardLine(): string
+
+@intrinsic("chi_std_status")
+function status(): int
+
+/// The next line from standard input, or `null` at its end.
+export function readLine(): string?
+{
+    var line := readStandardLine()
+    return status() == 0 ? line : null
+}

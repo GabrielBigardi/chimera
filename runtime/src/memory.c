@@ -52,6 +52,8 @@ void chi_release(void *object)
     if (header->references < 0) { return; }
     if (--header->references == 0)
     {
+        /* Retains and releases of the object during its own destruction are ignored. */
+        header->references = -2;
         if (header->destroy) { header->destroy(object); }
         free(header);
 #ifdef CHI_TEST_LIFETIME_CHECKS

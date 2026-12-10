@@ -1,0 +1,57 @@
+export var pi := 3.141592653589793
+export var e := 2.718281828459045
+export var tau := 6.283185307179586
+
+@intrinsic("chi_math_sqrt")
+export function sqrt(value: float): float
+
+@intrinsic("chi_math_floor")
+export function floor(value: float): float
+
+@intrinsic("chi_math_ceil")
+export function ceil(value: float): float
+
+@intrinsic("chi_math_round")
+export function round(value: float): float
+
+@intrinsic("chi_math_trunc")
+export function trunc(value: float): float
+
+@intrinsic("chi_math_sin")
+export function sin(value: float): float
+
+@intrinsic("chi_math_cos")
+export function cos(value: float): float
+
+@intrinsic("chi_math_tan")
+export function tan(value: float): float
+
+@intrinsic("chi_math_asin")
+export function asin(value: float): float
+
+@intrinsic("chi_math_acos")
+export function acos(value: float): float
+
+@intrinsic("chi_math_atan")
+export function atan(value: float): float
+
+@intrinsic("chi_math_exp")
+export function exp(value: float): float
+
+@intrinsic("chi_math_log")
+export function log(value: float): float
+
+@intrinsic("chi_math_log10")
+export function log10(value: float): float
+
+@intrinsic("chi_math_log2")
+export function log2(value: float): float
+
+@intrinsic("chi_math_pow")
+export function pow(base: float, exponent: float): float
+
+@intrinsic("chi_math_atan2")
+export function atan2(y: float, x: float): float
+
+@intrinsic("chi_math_hypot")
+export function hypot(x: float, y: float): float

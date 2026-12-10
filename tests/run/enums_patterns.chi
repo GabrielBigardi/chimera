@@ -1,0 +1,40 @@
+enum Shape
+{
+    Circle(radius: float)
+    Rectangle(width: float, height: float)
+    Point
+}
+
+function area(shape: Shape): float => switch (shape)
+{
+    .Circle(r) => 3.14159 * r * r
+    .Rectangle(w, h) => w * h
+    .Point => 0.0
+}
+
+function sizeName(count: int): string => switch (count)
+{
+    0 => "none"
+    1..=9 => "a few"
+    10..<100 => "dozens"
+    _ => "lots"
+}
+
+function main()
+{
+    var shapes: Shape[] = [.Circle(radius: 1.0), .Rectangle(width: 2.0, height: 3.5), .Point]
+    for (shape in shapes)
+    {
+        print("area: {area(shape)}")
+    }
+
+    var big := shapes.filter(s => area(s) > 5.0)
+    print("big shapes: {big.length} ({sizeName(big.length)})")
+
+    if (shapes[0] is .Circle(radius) && radius < 2.0)
+    {
+        print("the first shape is a small circle")
+    }
+
+    print(shapes[1])
+}

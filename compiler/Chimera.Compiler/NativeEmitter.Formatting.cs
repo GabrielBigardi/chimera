@@ -5,7 +5,18 @@ internal sealed partial class NativeEmitter
     private readonly Dictionary<string, (TypeSymbol Type, bool Nested, bool ErrorName, string Name)> formatters = [];
     private Value ToText(Value value, bool nested = false, bool errorName = false)
     {
-        if (value.Type.Kind is not (TypeKind.List or TypeKind.Struct or TypeKind.Tuple or TypeKind.Enum or TypeKind.Optional))
+        if (errorName && Override(value.Type, "message", 0) is { Kind: FunctionKind.Property } message && message.ReturnType == Types.String)
+        { return CallMember(message, value); }
+        if (Override(value.Type, "toString", 0) is { } custom && custom.ReturnType == Types.String && !errorName)
+        { return CallMember(custom, value); }
+        if (value.Type.Kind == TypeKind.Interface)
+        {
+            var box = F.Value($"extractvalue {{ ptr, ptr }} {value.Ir}, 0");
+            var table = F.Value($"extractvalue {{ ptr, ptr }} {value.Ir}, 1");
+            var format = F.Value($"load ptr, ptr {table}");
+            return Own(F.Value($"call ptr {format}(ptr {box})"), Types.String);
+        }
+        if (value.Type.Kind is not (TypeKind.List or TypeKind.Struct or TypeKind.Tuple or TypeKind.Enum or TypeKind.Optional or TypeKind.Map or TypeKind.Set or TypeKind.Array or TypeKind.Class))
         { return ToTextCore(value, nested, errorName); }
         var key = TypeKey(value.Type) + ":" + nested + ":" + errorName;
         if (!formatters.TryGetValue(key, out var formatter))
@@ -15,18 +26,14 @@ internal sealed partial class NativeEmitter
         }
         return Own(F.Value($"call ptr {Global(formatter.Name)}({T(value.Type)} {value.Ir})"), Types.String);
     }
-    private void EmitFormatters()
+    private void EmitFormatter((TypeSymbol Type, bool Nested, bool ErrorName, string Name) formatter)
     {
-        for (var index = 0; index < formatters.Count; index++)
-        {
-            var formatter = formatters.Values.ElementAt(index);
-            current = new(null, new(formatter.Name, "ptr", T(formatter.Type) + " %value"), "null");
-            var text = ToTextCore(new("%value", formatter.Type), formatter.Nested, formatter.ErrorName);
-            var result = Take(text);
-            CleanupAll();
-            F.Emit("ret ptr " + result);
-            functions.Add(F.ToString());
-        }
+        current = new(null, new(formatter.Name, "ptr", T(formatter.Type) + " %value"), "null");
+        var text = ToTextCore(new("%value", formatter.Type), formatter.Nested, formatter.ErrorName);
+        var result = Take(text);
+        CleanupAll();
+        F.Emit("ret ptr " + result);
+        functions.Add(F.ToString());
     }
     private Value ToTextCore(Value value, bool nested, bool errorName)
     {
@@ -59,6 +66,36 @@ internal sealed partial class NativeEmitter
                     () => ToText(new(F.Value($"extractvalue {T(type)} {value.Ir}, 1"), type.Element!), nested, errorName),
                     () => Own(String("null"), Types.String));
             }
+            case TypeKind.Map: case TypeKind.Set: return MapText(value, nested);
+            case TypeKind.Array:
+            {
+                var result = Own(String("["), Types.String);
+                for (var index = 0; index < type.Length; index++)
+                {
+                    if (index > 0) { result = Append(result, Own(String(", "), Types.String)); }
+                    result = Append(result, ToText(new(F.Value($"extractvalue {T(type)} {value.Ir}, {index}"), type.Element!), true));
+                }
+                return Append(result, Own(String("]"), Types.String));
+            }
+            case TypeKind.Class:
+            {
+                var entered = RawCall("i32", "chi_format_enter", "ptr " + value.Ir);
+                return BranchValue(F.Value($"icmp ne i32 {entered}, 0"), Types.String, () =>
+                {
+                    var result = Own(String(type.Declaration!.Name + "("), Types.String);
+                    for (var index = 0; index < type.Fields.Count; index++)
+                    {
+                        if (index > 0) { result = Append(result, Own(String(", "), Types.String)); }
+                        result = Append(result, Own(String(type.Fields[index].Name + ": "), Types.String));
+                        if (type.Fields[index].Weak) { result = Append(result, Own(String("<weak>"), Types.String)); continue; }
+                        var field = F.Value($"load {T(type.Fields[index].Type)}, ptr {ClassFieldAddress(value.Ir, type, index)}");
+                        result = Append(result, ToText(new(field, type.Fields[index].Type), true));
+                    }
+                    RawCall("void", "chi_format_leave", "ptr " + value.Ir);
+                    return Append(result, Own(String(")"), Types.String));
+                }, () => Own(String("<cycle>"), Types.String));
+            }
+            case TypeKind.Pointer: return Own(RawCall("ptr", "chi_pointer_string", "ptr " + value.Ir), Types.String);
             case TypeKind.Struct:
             case TypeKind.Tuple:
             {

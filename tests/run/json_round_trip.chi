@@ -1,0 +1,57 @@
+import std.json
+
+enum Status
+{
+    Open
+    Doing(progress: int)
+    Done
+}
+
+enum Priority
+{
+    Low
+    High
+}
+
+struct Todo
+{
+    title: string
+    priority: Priority = .Low
+    status: Status = .Open
+    assignee: string?
+    tags: string[] = []
+}
+
+function main()
+{
+    var todos: Todo[] = [{ title: "Write \"parser\"", status: .Doing(95), assignee: "Ada", tags: ["a", "b"] }, { title: "Logo", priority: .High }]
+    var text := todos.toJson()
+    print(text)
+    var sample := """
+        {"title":"Ship","priority":"High","status":{"progress":3,"case":"Doing"},"assignee":null,"tags":["x"],"extra":[1,{"a":2}]}
+        """
+    var first := Todo.fromJson(sample)
+    print(first)
+    var again := Todo.fromJson(todos[0].toJson())
+    print(again == todos[0])
+    try
+    {
+        var broken := Todo.fromJson("\{\"priority\":\"High\"\}")
+        print(broken)
+    }
+    catch (error: json.JsonError)
+    {
+        print(error.message)
+    }
+    try
+    {
+        print(Todo.fromJson("\{\"title\":\"x\"\} trailing"))
+    }
+    catch (error: json.JsonError)
+    {
+        print(error.message)
+    }
+    var value := json.parse("\{\"name\": \"Ada\", \"age\": 36, \"tags\": [true, null, 1.5]\}")
+    print(value)
+    print(json.format(value))
+}

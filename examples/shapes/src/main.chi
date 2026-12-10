@@ -1,0 +1,102 @@
+/// Interfaces, generics and extensions working together.
+
+import geometry
+import { Stack, SearchTree, treeOf } from collections
+
+extension float
+{
+    /// Two decimal places, for printing.
+    rounded: string => format(decimals: 2)
+}
+
+/// The largest item of any ordered type.
+function largest<T impl Comparable<T>>(items: T[]): T?
+{
+    mut var best: T? = null
+    for (item in items)
+    {
+        if (best == null || item > best)
+        {
+            best = item
+        }
+    }
+    return best
+}
+
+function main()
+{
+    mut var shapes: geometry.Shape[] = [
+        geometry.Circle(radius: 1.5),
+        geometry.Rectangle(width: 3.0, height: 2.0),
+        geometry.Rectangle(width: 2.0, height: 2.0),
+    ]
+    for (sides in [(3.0, 4.0, 5.0), (1.0, 2.0, 8.0), (2.0, -1.0, 2.0)])
+    {
+        var (a, b, c) := sides
+        try
+        {
+            shapes.push(geometry.Triangle(a: a, b: b, c: c))
+        }
+        catch (error: geometry.GeometryError)
+        {
+            print("skipped: {error}")
+        }
+    }
+
+    print("Shapes by area:")
+    for (shape, i in shapes.sortBy(shape => shape.area(), descending: true))
+    {
+        print("{i + 1}. {shape.describe()}")
+    }
+    var total := shapes.map(shape => shape.area()).sum()
+    print("total area: {total.rounded}")
+
+    var areas := shapes.map(shape => shape.area())
+    print("largest area: {(largest(areas) ?? 0.0).rounded}")
+    print("last name alphabetically: {largest(shapes.map(shape => shape.name)) ?? "none"}")
+
+    mut var undo: Stack<string> = Stack()
+    for (action in ["draw", "fill", "rotate"])
+    {
+        undo.push(action)
+    }
+    while (!undo.isEmpty)
+    {
+        print("undo {undo.pop() ?? "?"}, {undo.count} left")
+    }
+
+    var tree := treeOf([50, 20, 70, 10, 30, 60, 20])
+    print("tree values: {tree.values()}")
+    print("contains 30: {tree.contains(30)}, contains 35: {tree.contains(35)}")
+    var words := treeOf(["pear", "apple", "fig"])
+    print("words: {words.values()}")
+}
+
+test "a square is a rectangle with equal sides"
+{
+    var square := geometry.Rectangle(width: 2.0, height: 2.0)
+    assertEqual(square.name, "square")
+    assertEqual(square.area(), 4.0)
+}
+
+test "impossible triangles are rejected"
+{
+    assertThrows(geometry.GeometryError.ImpossibleTriangle(a: 1.0, b: 1.0, c: 3.0), () => geometry.Triangle(a: 1.0, b: 1.0, c: 3.0))
+}
+
+test "the stack returns items in reverse order"
+{
+    mut var stack: Stack<int> = Stack()
+    stack.push(1)
+    stack.push(2)
+    assertEqual(stack.pop(), 2)
+    assertEqual(stack.peek(), 1)
+}
+
+test "inserting into a tree keeps the original"
+{
+    var small := treeOf([2, 1])
+    var bigger := small.inserting(3)
+    assertEqual(small.values(), [1, 2])
+    assertEqual(bigger.values(), [1, 2, 3])
+}

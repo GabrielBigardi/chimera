@@ -1,0 +1,119 @@
+/// Low-level code: wrapping arithmetic, bit operations, a fixed-size lookup table, a packed
+/// struct, pointers and calls into the C library. Every risky operation sits in `unsafe`.
+
+/// A file header laid out byte for byte, without padding.
+@packed
+struct Header
+{
+    magic: u32
+    version: u8
+    flags: u8
+    length: u16
+}
+
+@extern("C")
+function strlen(text: u8*): usize
+
+@extern("C")
+function toupper(character: i32): i32
+
+/// FNV-1a: XOR each byte in, then multiply. The multiplication wraps on purpose (`&*`).
+function fnv1a(bytes: u8[]): u32
+{
+    mut var hash: u32 = 2166136261
+    for (byte in bytes)
+    {
+        hash = (hash ^ byte) &* 16777619
+    }
+    return hash
+}
+
+/// Adler-32: two running sums modulo 65521, packed into one number.
+function adler32(bytes: u8[]): u32
+{
+    mut var low: u32 = 1
+    mut var high: u32 = 0
+    for (byte in bytes)
+    {
+        low = (low + byte) % 65521
+        high = (high + low) % 65521
+    }
+    return high << 16 | low
+}
+
+/// The 256-entry table behind CRC-32, stored inline in a fixed-size array.
+function crcTable(): u32[256]
+{
+    mut var table: u32[256] = .filled(0)
+    for (index in 0..<256)
+    {
+        mut var value := index as u32
+        for (_ in 0..<8)
+        {
+            value = value & 1 == 1 ? 0xEDB8_8320 ^ value >> 1 : value >> 1
+        }
+        table[index] = value
+    }
+    return table
+}
+
+function crc32(bytes: u8[], table: u32[256]): u32
+{
+    mut var crc: u32 = 0xFFFF_FFFF
+    for (byte in bytes)
+    {
+        crc = table[((crc ^ byte) & 0xFF) as int] ^ crc >> 8
+    }
+    return crc ^ 0xFFFF_FFFF
+}
+
+/// Eight hex digits, most significant first.
+function hex(value: u32): string
+{
+    var digits := "0123456789abcdef".chars()
+    mut var text := ""
+    for (shift in [28, 24, 20, 16, 12, 8, 4, 0])
+    {
+        text += digits[(value >> shift & 0xF) as int].toString()
+    }
+    return text
+}
+
+function main()
+{
+    var message := "The quick brown fox jumps over the lazy dog"
+    var bytes := message.bytes()
+    print("{bytes.length} bytes")
+    print("fnv-1a:   {hex(fnv1a(bytes))}")
+    print("adler-32: {hex(adler32(bytes))}")
+    print("crc-32:   {hex(crc32(bytes, crcTable()))}")
+
+    var header: Header = { magic: 0x4348_4D52, version: 1, flags: 0b0000_0011, length: bytes.length as u16 }
+    print("header: {sizeOf(Header)} bytes, aligned to {alignOf(Header)}; {header}")
+    print("masking keeps only the low byte: {(300 & 0xFF) as u8}")
+
+    unsafe
+    {
+        print("strlen from C: {strlen(message.cString)}")
+        var pointer := bytes.pointer
+        print("bytes 4 and 5 through a pointer: {pointer[4]} {(pointer + 5)[0]}")
+        print("first letter upper-cased by C: {toupper(pointer[4] as i32)}")
+        mut var counter: i32 = 41
+        var address := &counter
+        address[0] = address[0] + 1
+        print("changed through its address: {counter}")
+    }
+}
+
+test "known checksums of the empty input"
+{
+    var empty: u8[] = []
+    assertEqual(fnv1a(empty), 2166136261)
+    assertEqual(adler32(empty), 1)
+    assertEqual(crc32(empty, crcTable()), 0)
+}
+
+test "a packed header has no padding"
+{
+    assertEqual(sizeOf(Header), 8)
+}

@@ -1,0 +1,11 @@
+couldn't open an account: an account needs an owner
+moved 30.00 from ada to grace
+  total in the bank: 120.00
+refused: grace needs 99.00 but has 50.00
+  total in the bank: 120.00
+refused: there's no account for linus
+  total in the bank: 120.00
+refused: -0.05 isn't a valid amount
+  total in the bank: 120.00
+ada after interest: 73.50, statement ["-30.00", "+3.50"]
+the bank's copy is unchanged: 70.00

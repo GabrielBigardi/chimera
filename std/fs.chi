@@ -1,0 +1,158 @@
+/// Failures of file-system operations.
+export enum IoError impl Error
+{
+    NotFound(path: string)
+    PermissionDenied(path: string)
+    AlreadyExists(path: string)
+    Failed(path: string, reason: string)
+}
+
+/// How `open` opens a file.
+export enum FileMode
+{
+    Read
+    Write
+    Append
+}
+
+@intrinsic("chi_fs_read")
+function readText(path: string): string
+
+@intrinsic("chi_fs_write")
+function writeText(path: string, text: string): int
+
+@intrinsic("chi_fs_append")
+function appendText(path: string, text: string): int
+
+@intrinsic("chi_fs_exists")
+function fileExists(path: string): bool
+
+@intrinsic("chi_fs_delete")
+function deleteFile(path: string): int
+
+@intrinsic("chi_std_status")
+function status(): int
+
+@intrinsic("chi_std_message")
+function reason(): string
+
+@intrinsic("chi_file_open")
+function openHandle(path: string, mode: int): int
+
+@intrinsic("chi_file_read_line")
+function readHandleLine(handle: int): string
+
+@intrinsic("chi_file_write")
+function writeHandle(handle: int, text: string): int
+
+@intrinsic("chi_file_close")
+function closeHandle(handle: int)
+
+function failure(path: string, code: int): IoError => switch (code)
+{
+    1 => .NotFound(path)
+    2 => .PermissionDenied(path)
+    3 => .AlreadyExists(path)
+    _ => .Failed(path, reason())
+}
+
+/// Reads a whole UTF-8 text file.
+export function read(path: string): string or IoError
+{
+    var text := readText(path)
+    var code := status()
+    if (code != 0)
+    {
+        throw failure(path, code)
+    }
+    return text
+}
+
+/// Replaces the file's contents with `text`, creating the file if needed.
+export function write(path: string, text: string): void or IoError
+{
+    var code := writeText(path, text)
+    if (code != 0)
+    {
+        throw failure(path, code)
+    }
+}
+
+/// Adds `text` to the end of the file, creating the file if needed.
+export function append(path: string, text: string): void or IoError
+{
+    var code := appendText(path, text)
+    if (code != 0)
+    {
+        throw failure(path, code)
+    }
+}
+
+/// Whether a file exists and can be opened.
+export function exists(path: string): bool => fileExists(path)
+
+/// Deletes a file.
+export function delete(path: string): void or IoError
+{
+    var code := deleteFile(path)
+    if (code != 0)
+    {
+        throw failure(path, code)
+    }
+}
+
+/// An open file. It closes when the last reference to it goes away.
+export class File
+{
+    path: string
+    private handle: int
+
+    /// The next line without its line break, or `null` at the end of the file.
+    readLine(): string? or IoError
+    {
+        var line := readHandleLine(handle)
+        var code := status()
+        if (code == 5)
+        {
+            return null
+        }
+        if (code != 0)
+        {
+            throw failure(path, code)
+        }
+        return line
+    }
+
+    write(text: string): void or IoError
+    {
+        var code := writeHandle(handle, text)
+        if (code != 0)
+        {
+            throw failure(path, code)
+        }
+    }
+
+    destructor()
+    {
+        closeHandle(handle)
+    }
+
+    static open(path: string, mode: FileMode): File or IoError
+    {
+        var number := switch (mode)
+        {
+            .Read => 0
+            .Write => 1
+            .Append => 2
+        }
+        var handle := openHandle(path, number)
+        if (handle == 0)
+        {
+            throw failure(path, status())
+        }
+        return File(path: path, handle: handle)
+    }
+}
+
+/// Opens a file for reading, writing or appending.
+export function open(path: string, mode: FileMode): File or IoError => File.open(path, mode)
