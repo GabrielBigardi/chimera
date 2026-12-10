@@ -1,0 +1,465 @@
+using System.Text;
+
+namespace Chimera.Compiler;
+
+// `chi fmt` (22.4): one canonical style. Braces that open a scope go on their own lines, four
+// spaces per level, no semicolons at line ends, one space around binary operators and after
+// commas, one blank line between top-level declarations, imports first and sorted. Comments and
+// raw strings are kept as written. The result must lex to the same tokens as the input, so
+// formatting can never change what a program means.
+public static class Formatter
+{
+    private enum Kind { Word, Number, Text, Comment, Symbol, Newline }
+    private sealed record Piece(Kind Kind, string Text, bool SpaceBefore, bool Multiline = false);
+
+    private static readonly HashSet<string> ControlKeywords = ["if", "for", "while", "switch", "catch", "lock"];
+    private static readonly HashSet<string> BlockKeywords = ["else", "try", "finally", "do", "unsafe"];
+    private static readonly HashSet<string> BinaryOperators =
+    [
+        "+", "-", "*", "/", "%", "&+", "&-", "&*", "&", "|", "^", "<<", ">>", "==", "!=", "===", "!==", "<=", ">=", "<", ">",
+        "&&", "||", "??", "..<", "..=", "=", ":=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "??=", "=>"
+    ];
+    private static readonly string[] Operators =
+    [
+        "===", "!==", "<<=", ">>=", "??=", "..<", "..=", ":=", "=>", "&+", "&-", "&*", "==", "!=", "<=", ">=", "&&", "||",
+        "??", "?.", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="
+    ];
+
+    public static string Format(string path, string text)
+    {
+        text = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace("\t", "    ", StringComparison.Ordinal);
+        // Only valid source is formatted; syntax errors are reported as diagnostics.
+        _ = new Parser(new SourceText(path, text)).ParseModule(Path.GetFileNameWithoutExtension(path));
+        var pieces = Scan(text);
+        var formatted = Layout(pieces);
+        Verify(path, text, formatted);
+        return formatted;
+    }
+
+    // Formatting may only change layout: the real lexer must see the same tokens, apart from
+    // line breaks, semicolons and trailing commas.
+    private static void Verify(string path, string original, string formatted)
+    {
+        // Imports may be reordered: compare them as a sorted set, then the rest token by token.
+        static IEnumerable<string> Significant(string path, string text)
+        {
+            var tokens = new Lexer(new SourceText(path, text)).Lex();
+            var imports = new List<string>();
+            var start = 0;
+            while (true)
+            {
+                while (start < tokens.Count && tokens[start].Kind is TokenKind.Newline or TokenKind.Semicolon) { start++; }
+                if (start >= tokens.Count || tokens[start].Text != "import") { break; }
+                var end = start;
+                while (end < tokens.Count && tokens[end].Kind is not (TokenKind.Newline or TokenKind.Semicolon or TokenKind.End)) { end++; }
+                imports.Add(string.Join(" ", tokens.Skip(start).Take(end - start).Select(token => token.Text)));
+                start = end;
+            }
+            imports.Sort(StringComparer.Ordinal);
+            foreach (var item in imports) { yield return item; }
+            for (var index = start; index < tokens.Count; index++)
+            {
+                var token = tokens[index];
+                if (token.Kind is TokenKind.Newline or TokenKind.Semicolon or TokenKind.End) { continue; }
+                if (token.Text == "," && index + 1 < tokens.Count && tokens[index + 1].Kind == TokenKind.Newline) { continue; }
+                if (token.Text == ",")
+                {
+                    var next = index + 1;
+                    while (next < tokens.Count && tokens[next].Kind is TokenKind.Newline or TokenKind.Semicolon) { next++; }
+                    if (next < tokens.Count && tokens[next].Text is ")" or "]" or "}") { continue; }
+                }
+                yield return token.Kind == TokenKind.String && token.Pieces is { } parts
+                    ? string.Concat(parts.Select(part => part.Text ?? "{" + string.Join(" ", part.Tokens!.Select(item => item.Text)) + "}"))
+                    : token.Value ?? token.Text;
+            }
+        }
+        var before = Significant(path, original).ToArray();
+        string[] after;
+        try { after = Significant(path, formatted).ToArray(); }
+        catch (CompilationException) { after = []; }
+        if (!before.SequenceEqual(after))
+        {
+            var index = 0;
+            while (index < before.Length && index < after.Length && before[index] == after[index]) { index++; }
+            var near = index < before.Length ? before[index] : "the end of the file";
+            if (Environment.GetEnvironmentVariable("CHIMERA_FORMAT_DEBUG") == "1") { Console.Error.WriteLine(formatted); }
+            throw new InvalidOperationException($"{path}: the formatter couldn't keep this file's meaning near `{near}`; it was left unchanged");
+        }
+    }
+
+    private static List<Piece> Scan(string text)
+    {
+        var result = new List<Piece>();
+        var position = 0;
+        var space = false;
+        while (position < text.Length)
+        {
+            var current = text[position];
+            if (current is ' ' or '\r') { space = true; position++; continue; }
+            var start = position;
+            if (current == '\n') { result.Add(new(Kind.Newline, "\n", false)); position++; space = false; continue; }
+            if (text.AsSpan(position).StartsWith("//"))
+            {
+                while (position < text.Length && text[position] != '\n') { position++; }
+                result.Add(new(Kind.Comment, text[start..position].TrimEnd(), space));
+            }
+            else if (text.AsSpan(position).StartsWith("/*"))
+            {
+                var depth = 0;
+                while (position < text.Length)
+                {
+                    if (text.AsSpan(position).StartsWith("/*")) { depth++; position += 2; }
+                    else if (text.AsSpan(position).StartsWith("*/")) { depth--; position += 2; if (depth == 0) { break; } }
+                    else { position++; }
+                }
+                var comment = text[start..position];
+                result.Add(new(Kind.Comment, comment, space, comment.Contains('\n')));
+            }
+            else if (text.AsSpan(position).StartsWith("\"\"\""))
+            {
+                position += 3;
+                while (position < text.Length)
+                {
+                    var lineEnd = text.IndexOf('\n', position);
+                    if (lineEnd < 0) { lineEnd = text.Length; }
+                    var line = text[position..lineEnd];
+                    if (line.TrimStart().StartsWith("\"\"\"", StringComparison.Ordinal) && position > start + 3)
+                    {
+                        position += line.Length - line.TrimStart().Length + 3;
+                        break;
+                    }
+                    position = Math.Min(lineEnd + 1, text.Length);
+                }
+                result.Add(new(Kind.Text, text[start..position], space, true));
+            }
+            else if (current is '"' or '\'')
+            {
+                position = SkipString(text, position);
+                result.Add(new(Kind.Text, text[start..position], space));
+            }
+            else if (char.IsAsciiLetter(current) || current == '_')
+            {
+                while (position < text.Length && (char.IsAsciiLetterOrDigit(text[position]) || text[position] == '_')) { position++; }
+                result.Add(new(Kind.Word, text[start..position], space));
+            }
+            else if (char.IsAsciiDigit(current))
+            {
+                while (position < text.Length && (char.IsAsciiLetterOrDigit(text[position]) || text[position] == '_' ||
+                    text[position] == '.' && position + 1 < text.Length && char.IsAsciiDigit(text[position + 1]) ||
+                    text[position] is '+' or '-' && text[position - 1] is 'e' or 'E' && !text[start..position].StartsWith("0x", StringComparison.Ordinal)))
+                { position++; }
+                result.Add(new(Kind.Number, text[start..position], space));
+            }
+            else
+            {
+                var op = Operators.FirstOrDefault(item => text.AsSpan(position).StartsWith(item, StringComparison.Ordinal)) ?? current.ToString();
+                position += op.Length;
+                result.Add(new(Kind.Symbol, op, space));
+            }
+            space = false;
+        }
+        return result;
+    }
+    private static int SkipString(string text, int position)
+    {
+        var quote = text[position++];
+        while (position < text.Length && text[position] != quote && text[position] != '\n')
+        {
+            if (text[position] == '\\') { position += 2; continue; }
+            if (quote == '"' && text[position] == '{')
+            {
+                var depth = 1;
+                position++;
+                while (position < text.Length && depth > 0)
+                {
+                    if (text[position] is '"' or '\'') { position = SkipString(text, position); continue; }
+                    if (text[position] == '{') { depth++; }
+                    else if (text[position] == '}') { depth--; }
+                    position++;
+                }
+                continue;
+            }
+            position++;
+        }
+        return Math.Min(position + 1, text.Length);
+    }
+
+    private enum Group { Block, Literal, Paren, Bracket }
+
+    private static string Layout(List<Piece> pieces)
+    {
+        // Split into lines, deciding which braces open scopes and moving those onto their own lines.
+        var lines = new List<List<Piece>>();
+        var line = new List<Piece>();
+        var groups = new Stack<Group>();
+        var pendingBlock = false;
+        var forced = false;
+        void EndLine(bool force = false)
+        {
+            lines.Add(line);
+            line = [];
+            forced = force;
+        }
+        Piece? Previous() => line.Count > 0 ? line[^1] : lines.LastOrDefault(item => item.Count > 0)?.LastOrDefault();
+        for (var index = 0; index < pieces.Count; index++)
+        {
+            var piece = pieces[index];
+            var next = pieces.Skip(index + 1).FirstOrDefault(item => item.Kind != Kind.Newline);
+            switch (piece.Text)
+            {
+                case "\n" when piece.Kind == Kind.Newline:
+                    // A line already ended at a brace doesn't end again at its line break.
+                    if (line.Count == 0 && forced) { forced = false; continue; }
+                    EndLine();
+                    continue;
+                case ";" when piece.Kind == Kind.Symbol && (groups.Count == 0 || groups.Peek() is Group.Block or Group.Literal):
+                    if (line.Count > 0) { EndLine(true); }
+                    continue;
+                case "{" when piece.Kind == Kind.Symbol:
+                {
+                    var previous = Previous();
+                    var block = IsBlockBrace(previous, pendingBlock, groups);
+                    groups.Push(block ? Group.Block : Group.Literal);
+                    if (block)
+                    {
+                        var empty = next?.Text == "}" && !pieces.Skip(index + 1).TakeWhile(item => item.Text != "}").Any(item => item.Kind == Kind.Comment);
+                        // `_ => { }` keeps an empty arm on one line (9.3).
+                        if (line.Count > 0 && !(empty && previous?.Text == "=>")) { EndLine(); }
+                        if (empty)
+                        {
+                            line.Add(new(Kind.Symbol, "{ }", line.Count > 0));
+                            groups.Pop();
+                            index = pieces.IndexOf(next!, index + 1);
+                            var after = pieces.Skip(index + 1).FirstOrDefault(item => item.Kind != Kind.Newline);
+                            if (after is not null && after.Text is not (")" or "," or "]")) { EndLine(true); }
+                            continue;
+                        }
+                        line.Add(piece with { SpaceBefore = false });
+                        EndLine(true);
+                        pendingBlock = false;
+                        continue;
+                    }
+                    line.Add(piece);
+                    continue;
+                }
+                case "}" when piece.Kind == Kind.Symbol:
+                {
+                    var kind = groups.Count > 0 ? groups.Pop() : Group.Block;
+                    if (kind == Group.Block)
+                    {
+                        if (line.Count > 0) { EndLine(); }
+                        line.Add(piece with { SpaceBefore = false });
+                        if (next is not null && next.Text is not (")" or "," or "]")) { EndLine(true); }
+                        continue;
+                    }
+                    line.Add(piece);
+                    continue;
+                }
+                case "(" when piece.Kind == Kind.Symbol: groups.Push(Group.Paren); break;
+                case "[" when piece.Kind == Kind.Symbol: groups.Push(Group.Bracket); break;
+                case ")" or "]" when piece.Kind == Kind.Symbol && groups.Count > 0 && groups.Peek() is Group.Paren or Group.Bracket: groups.Pop(); break;
+            }
+            if (piece.Kind == Kind.Word && piece.Text is "struct" or "class" or "enum" or "interface" or "extension" or "function" or "test" ||
+                piece.Kind == Kind.Word && BlockKeywords.Contains(piece.Text) || piece.Kind == Kind.Word && ControlKeywords.Contains(piece.Text))
+            { pendingBlock = true; }
+            line.Add(piece);
+        }
+        if (line.Count > 0) { lines.Add(line); }
+        return Render(lines);
+    }
+
+    private static bool IsBlockBrace(Piece? previous, bool pendingBlock, Stack<Group> groups)
+    {
+        if (previous is null) { return true; }
+        if (previous.Text == "=>") { return true; }
+        if (previous.Kind == Kind.Word && BlockKeywords.Contains(previous.Text)) { return true; }
+        if (previous.Text is "{" or "}" || previous.Kind == Kind.Comment) { return groups.Count == 0 || groups.Peek() == Group.Block; }
+        if (previous.Text is "=" or ":=" or "(" or "," or ":" or "[" or "return" or "??" or "?" or "with") { return false; }
+        return pendingBlock && (groups.Count == 0 || groups.Peek() == Group.Block);
+    }
+
+    // Each bracket remembers the indentation of the line that opened it: lines inside are one level
+    // deeper, the closing line goes back to it, and a scope brace lines up with its statement.
+    private static string Render(List<List<Piece>> lines)
+    {
+        var output = new List<string>();
+        var stack = new Stack<(bool Block, bool Switch, int Indent)>();
+        var statementIndent = 0;
+        var previousEndsOperator = false;
+        var previousHasSwitch = false;
+        var topLevelEnded = false;
+        foreach (var items in lines)
+        {
+            if (items.Count == 0)
+            {
+                if (output.Count > 0 && output[^1].Length != 0 && !output[^1].EndsWith('{')) { output.Add(""); }
+                continue;
+            }
+            var pieces = items.ToList();
+            if (pieces.Count > 1 && pieces[^1].Text == "," && stack.Count > 0 && stack.Peek().Block) { pieces.RemoveAt(pieces.Count - 1); }
+            var first = pieces[0];
+            var closing = first.Kind == Kind.Symbol && first.Text is "}" or ")" or "]";
+            var blockBrace = pieces.Count == 1 && first.Text is "{" or "{ }";
+            int indent;
+            if (closing) { indent = stack.Count > 0 ? stack.Peek().Indent : 0; }
+            else if (blockBrace) { indent = statementIndent; }
+            else
+            {
+                var baseIndent = stack.Count == 0 ? 0 : stack.Peek().Indent + 1;
+                var inSwitch = stack.Count > 0 && stack.Peek().Switch;
+                var armStart = inSwitch && first.Text == "." && HasArmArrow(pieces);
+                var continuation = !armStart && (previousEndsOperator || first.Text is "." or "?." ||
+                    first.Kind == Kind.Symbol && BinaryOperators.Contains(first.Text) && first.Text is not ("=" or ":=" or "=>"));
+                indent = baseIndent + (continuation && (stack.Count == 0 || stack.Peek().Block) ? 1 : 0);
+                if (!continuation) { statementIndent = indent; }
+            }
+            var exportsVariable = first.Text == "export" && pieces.Count > 1 && pieces[1].Text is "var" or "mut";
+            var startsDeclaration = stack.Count == 0 && !closing && first.Kind == Kind.Word && !exportsVariable && first.Text is "function" or "struct" or "class" or "shared" or "enum" or "interface" or "extension" or "test" or "export" ||
+                stack.Count == 0 && (first.Text == "@" || first.Kind == Kind.Comment);
+            // Comments and attributes stay attached to the declaration below them.
+            var previousIsPreamble = output.Count > 0 && (output[^1].StartsWith('@') || output[^1].StartsWith("//", StringComparison.Ordinal) || output[^1].StartsWith("/*", StringComparison.Ordinal));
+            if (stack.Count == 0 && (topLevelEnded || startsDeclaration && !previousIsPreamble) && !closing && output.Count > 0 && output[^1].Length != 0 &&
+                !output[^1].StartsWith("import ", StringComparison.Ordinal) | first.Text != "import")
+            { output.Add(""); }
+            if (output.Count > 0 && output[^1].Length == 0 && (closing || output.Count > 1 && output[^2].EndsWith('{'))) { output.RemoveAt(output.Count - 1); }
+            var text = new StringBuilder(new string(' ', Math.Max(0, indent) * 4));
+            var angles = TypeArgumentBrackets(pieces);
+            for (var index = 0; index < pieces.Count; index++)
+            {
+                if (index > 0 && Space(pieces, index, angles)) { text.Append(' '); }
+                text.Append(pieces[index].Text);
+            }
+            output.Add(text.ToString().TrimEnd());
+            foreach (var piece in pieces)
+            {
+                if (piece.Kind != Kind.Symbol) { continue; }
+                switch (piece.Text)
+                {
+                    case "{": stack.Push((blockBrace, blockBrace && previousHasSwitch, indent)); break;
+                    case "(": case "[": stack.Push((false, false, indent)); break;
+                    case "}" or ")" or "]": if (stack.Count > 0) { stack.Pop(); } break;
+                }
+            }
+            var last = pieces[^1];
+            previousEndsOperator = last.Kind == Kind.Symbol && !angles.Contains(pieces.Count - 1) && (BinaryOperators.Contains(last.Text) || last.Text is "." or "?." or ":" || last.Text == "?" && last.SpaceBefore) ||
+                last.Kind == Kind.Word && last.Text is "as" or "is" or "in";
+            if (!blockBrace) { previousHasSwitch = pieces.Any(piece => piece.Kind == Kind.Word && piece.Text == "switch"); }
+            topLevelEnded = stack.Count == 0 && closing && first.Text == "}";
+        }
+        while (output.Count > 0 && output[^1].Length == 0) { output.RemoveAt(output.Count - 1); }
+        while (output.Count > 0 && output[0].Length == 0) { output.RemoveAt(0); }
+        return SortImports(output) + "\n";
+    }
+    // Inside a switch, a line starting with `.` begins a new arm when it has `=>` or `when` outside brackets (9.4).
+    private static bool HasArmArrow(List<Piece> pieces)
+    {
+        var depth = 0;
+        foreach (var piece in pieces)
+        {
+            if (piece.Text is "(" or "[") { depth++; }
+            else if (piece.Text is ")" or "]") { depth--; }
+            else if (depth == 0 && piece.Text is "=>" or "when") { return true; }
+        }
+        return false;
+    }
+
+    private static string SortImports(List<string> lines)
+    {
+        var imports = lines.TakeWhile(line => line.StartsWith("import ", StringComparison.Ordinal)).ToList();
+        if (imports.Count < 2) { return string.Join('\n', lines); }
+        imports.Sort(StringComparer.Ordinal);
+        return string.Join('\n', imports.Concat(lines.Skip(imports.Count)));
+    }
+
+    // One space around binary operators and after commas; none inside brackets or before calls.
+    // Finds the `<` and `>` that enclose type arguments, as in `Map<string, int>` or `largest<T impl A>(`.
+    private static HashSet<int> TypeArgumentBrackets(List<Piece> pieces)
+    {
+        var result = new HashSet<int>();
+        var open = new Stack<int>();
+        for (var index = 0; index < pieces.Count; index++)
+        {
+            var piece = pieces[index];
+            if (piece.Text == "<" && index > 0 && pieces[index - 1].Kind == Kind.Word && !piece.SpaceBefore) { open.Push(index); continue; }
+            if (piece.Text is ">" or ">>" && open.Count > 0)
+            {
+                for (var count = piece.Text.Length; count > 0 && open.Count > 0; count--) { result.Add(open.Pop()); }
+                result.Add(index);
+                continue;
+            }
+            if (open.Count > 0 && !(piece.Kind is Kind.Word or Kind.Number || piece.Text is "," or "." or "?" or "[" or "]" or "*" or "(" or ")" or "=>" or "&" or ":"))
+            { open.Clear(); }
+        }
+        return result;
+    }
+    private static bool Space(List<Piece> pieces, int index, HashSet<int> angles)
+    {
+        if (angles.Contains(index)) { return false; }
+        if (angles.Contains(index - 1)) { return pieces[index - 1].Text != "<" && pieces[index].Kind is Kind.Word or Kind.Text or Kind.Number && pieces[index].SpaceBefore || pieces[index].Text is "=" or ":=" or "{" or "or" or "=>"; }
+        var left = pieces[index - 1];
+        var right = pieces[index];
+        if (right.Kind == Kind.Comment) { return true; }
+        if (left.Text is "(" or "[" or "." or "?." or "@" or "!" or "~" or "..<" or "..=") { return false; }
+        if (right.Text == "." && right.SpaceBefore) { return true; }
+        if (right.Text is ")" or "]" or "," or "." or "?." or "..<" or "..=") { return false; }
+        if (right.Text == "*" && IsPointerSuffix(pieces, index)) { return false; }
+        if (left.Text == "*" && IsPointerSuffix(pieces, index - 1)) { return right.Text is not ("?" or "[" or "*"); }
+        if (right.Text == "[" && left.Text == ">" && !left.SpaceBefore) { return false; }
+        if (right.Text == ";") { return false; }
+        if (left.Text == ",") { return true; }
+        if (left.Text == "?" && !left.SpaceBefore) { return right.SpaceBefore; }
+        if (right.Text == "(")
+        {
+            if (left.Kind == Kind.Word && ControlKeywords.Contains(left.Text)) { return true; }
+            if (left.Kind == Kind.Word && left.Text is "return" or "throw" or "await" or "spawn" or "in" or "as" or "is" or "and" or "or" or "when" or "else" or "var" or "from" or "import") { return true; }
+            if (left.Kind == Kind.Symbol && BinaryOperators.Contains(left.Text)) { return true; }
+            if (left.Text is "?" or ":" or "{") { return true; }
+            return false;
+        }
+        if (right.Text == "[") { return left.Kind is not (Kind.Word or Kind.Text) && left.Text is not (")" or "]" or "?") || left.Text == "?" && left.SpaceBefore || left.Kind == Kind.Word && left.Text is "in" or "return" or "throw" or "await"; }
+        if (right.Text == ":") { return right.SpaceBefore || IsTernaryColon(pieces, index); }
+        if (left.Text == ":") { return true; }
+        if (right.Text == "{" || left.Text == "{") { return true; }
+        if (right.Text == "}") { return true; }
+        if (right.Text is "?" && right.SpaceBefore is false) { return false; }
+        if (left.Text == "?" && !left.SpaceBefore) { return right.Kind is Kind.Word or Kind.Number or Kind.Text && right.SpaceBefore; }
+        if (IsUnary(pieces, index - 1)) { return false; }
+        if (right.Kind == Kind.Symbol && right.Text is "-" or "*" or "&" && IsUnary(pieces, index)) { return true; }
+        if (right.Kind == Kind.Symbol && (BinaryOperators.Contains(right.Text) || right.Text == "?")) { return true; }
+        if (left.Kind == Kind.Symbol && (BinaryOperators.Contains(left.Text) || left.Text == "?")) { return true; }
+        if (left.Text == "@") { return false; }
+        if (right.Text == "*" && !right.SpaceBefore) { return false; }
+        return left.Kind is Kind.Word or Kind.Number or Kind.Text || left.Text is ")" or "]" or "}" or "{ }" ? right.Kind is Kind.Word or Kind.Number or Kind.Text || right.Text == "{ }" : right.SpaceBefore;
+    }
+    // `T*` in a type: written against the type name and followed by the end of the type.
+    private static bool IsPointerSuffix(List<Piece> pieces, int index)
+    {
+        if (index == 0 || pieces[index].SpaceBefore) { return false; }
+        var left = pieces[index - 1];
+        if (left.Kind != Kind.Word && left.Text is not (">" or "]" or "*" or "?")) { return false; }
+        if (index + 1 >= pieces.Count) { return true; }
+        return pieces[index + 1].Text is ")" or "," or "=" or ">" or "?" or "[" or "*" or "{" or ":=" || pieces[index + 1].Kind == Kind.Comment;
+    }
+    private static bool IsUnary(List<Piece> pieces, int index)
+    {
+        var piece = pieces[index];
+        if (piece.Kind != Kind.Symbol || piece.Text is not ("-" or "+" or "!" or "~" or "&" or "*")) { return false; }
+        if (index == 0) { return true; }
+        var before = pieces[index - 1];
+        if (piece.Text == "*" && before.Kind == Kind.Word && !pieces[index].SpaceBefore && (index + 1 >= pieces.Count || !pieces[index + 1].SpaceBefore && pieces[index + 1].Kind != Kind.Word)) { return false; }
+        return before.Kind == Kind.Symbol && before.Text is not (")" or "]" or "}") || before.Kind == Kind.Word && before.Text is "return" or "throw" or "in" or "await" or "spawn" or "when" or "or" or "is";
+    }
+    private static bool IsTernaryColon(List<Piece> pieces, int index)
+    {
+        var depth = 0;
+        for (var position = index - 1; position >= 0; position--)
+        {
+            var text = pieces[position].Text;
+            if (text is ")" or "]" or "}") { depth++; }
+            else if (text is "(" or "[" or "{") { if (depth == 0) { return false; } depth--; }
+            else if (depth == 0 && text == "?" && pieces[position].SpaceBefore) { return true; }
+            else if (depth == 0 && text == ",") { return false; }
+        }
+        return false;
+    }
+}

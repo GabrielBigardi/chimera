@@ -1,0 +1,74 @@
+using Chimera.Compiler;
+using Xunit;
+
+namespace Chimera.Tests;
+
+public sealed class ToolTests
+{
+    public static IEnumerable<object[]> CanonicalPrograms => Directory.GetFiles(Path.Combine(AppContext.BaseDirectory, "run"), "*.chi")
+        .Where(file => Path.GetFileName(file) != "tuples_optionals.chi").Order(StringComparer.Ordinal).Select(file => new object[] { file });
+
+    // Programs already in the canonical style (22.4) must come out of the formatter unchanged.
+    [Theory]
+    [MemberData(nameof(CanonicalPrograms))]
+    public void FormattingCanonicalProgramsChangesNothing(string path)
+    {
+        var text = TestSupport.ReadOptional(path);
+        Assert.Equal(text, Formatter.Format(path, text));
+    }
+
+    [Fact]
+    public void FormattingIsCanonicalAndIdempotent()
+    {
+        const string messy = "import std.time\nimport std.fs\nstruct Point { x: int; y: int\n  scaled(by: int): Point => Point(x: x*by, y: y*by) }\n" +
+            "enum Color { Red\n  Green,\n Blue, }\nfunction main() {\n  var p:=Point(x:1,y:2)   ;\n  if (p.x>0) { print(\"positive\") } else { print(\"not\") }\n" +
+            "  var label := switch(p.x) {\n    0 => \"zero\",\n    _ => \"other\",\n  }\n  var items:int[]=[1,2,3]\n  for (item,i in items) {\n" +
+            "      print(\"{i}: {item}\")   // keep this comment\n  }\n  var c: Color = .Red\n  print(c == .Green ? label : \"no\")\n" +
+            "  time.sleep(milliseconds: 1)\n  print(fs.exists(\"nothing\"))\n}\n";
+        const string expected = "import std.fs\nimport std.time\n\nstruct Point\n{\n    x: int\n    y: int\n    scaled(by: int): Point => Point(x: x * by, y: y * by)\n}\n\n" +
+            "enum Color\n{\n    Red\n    Green\n    Blue\n}\n\nfunction main()\n{\n    var p := Point(x: 1, y: 2)\n    if (p.x > 0)\n    {\n        print(\"positive\")\n    }\n" +
+            "    else\n    {\n        print(\"not\")\n    }\n    var label := switch (p.x)\n    {\n        0 => \"zero\"\n        _ => \"other\"\n    }\n" +
+            "    var items: int[] = [1, 2, 3]\n    for (item, i in items)\n    {\n        print(\"{i}: {item}\") // keep this comment\n    }\n" +
+            "    var c: Color = .Red\n    print(c == .Green ? label : \"no\")\n    time.sleep(milliseconds: 1)\n    print(fs.exists(\"nothing\"))\n}\n";
+        var formatted = Formatter.Format("main.chi", messy);
+        Assert.Equal(expected, formatted);
+        Assert.Equal(formatted, Formatter.Format("main.chi", formatted));
+    }
+
+    [Fact]
+    public async Task FormatCheckReportsFilesThatWouldChange()
+    {
+        using var temporary = new TemporaryDirectory();
+        var path = Path.Combine(temporary.Path, "main.chi");
+        await File.WriteAllTextAsync(path, "function main() {\nprint(1)\n}\n");
+        var check = await TestSupport.Cli(["fmt", path, "--check"]);
+        Assert.Equal(1, check.ExitCode);
+        var format = await TestSupport.Cli(["fmt", path]);
+        Assert.Equal(0, format.ExitCode);
+        Assert.Equal("function main()\n{\n    print(1)\n}\n", await File.ReadAllTextAsync(path));
+        Assert.Equal(0, (await TestSupport.Cli(["fmt", path, "--check"])).ExitCode);
+    }
+
+    [Fact]
+    public async Task DocumentationListsExportedDeclarationsWithTheirComments()
+    {
+        using var temporary = new TemporaryDirectory();
+        var package = Path.Combine(temporary.Path, "shapes");
+        Directory.CreateDirectory(Path.Combine(package, "src"));
+        await File.WriteAllTextAsync(Path.Combine(package, "chimera.toml"), "[package]\nname = \"shapes\"\nversion = \"0.1.0\"\nedition = \"2026\"\n");
+        await File.WriteAllTextAsync(Path.Combine(package, "src", "geometry.chi"),
+            "/// Shapes and their areas.\n\n/// A rectangle.\nexport struct Rectangle\n{\n    /// The width.\n    width: float\n    height: float\n    private secret: int = 0\n\n" +
+            "    /// Width times height.\n    area: float => width * height\n}\n\nfunction hidden(): int => 1\n\n/// Builds a square.\nexport function square(side: float): Rectangle => Rectangle(width: side, height: side)\n");
+        var result = await TestSupport.Cli(["doc", package, "-o", Path.Combine(temporary.Path, "doc")]);
+        Assert.True(result.ExitCode == 0, result.Error);
+        var page = await File.ReadAllTextAsync(Path.Combine(temporary.Path, "doc", "geometry.md"));
+        Assert.Contains("# Module `geometry`\n\nShapes and their areas.", page);
+        Assert.Contains("## `export struct Rectangle`\n\nA rectangle.", page);
+        Assert.Contains("- `width: float`: The width.", page);
+        Assert.Contains("- `area: float`: Width times height.", page);
+        Assert.Contains("## `export function square(side: float): Rectangle`\n\nBuilds a square.", page);
+        Assert.DoesNotContain("secret", page);
+        Assert.DoesNotContain("hidden", page);
+        Assert.Contains("[`geometry`](geometry.md) — Shapes and their areas.", await File.ReadAllTextAsync(Path.Combine(temporary.Path, "doc", "index.md")));
+    }
+}

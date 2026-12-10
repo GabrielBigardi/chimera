@@ -21,6 +21,8 @@ public static class Program
                     "       chi build [source] [-o path] [--emit-object] [--target RID]\n" +
                     "       chi run [source] [-o path] [-- arguments...]\n" +
                     "       chi test [source] [--filter text] [--timeout seconds]\n" +
+                    "       chi fmt [file.chi|package] [--check]\n" +
+                    "       chi doc [package] [-o directory]\n" +
                     "       chi new <name>\n" +
                     "       chi add <alias> --path <local-package>\n" +
                     "       chi --version\n" +
@@ -39,6 +41,8 @@ public static class Program
                 Console.WriteLine($"Created {Packages.Create(args[1])}");
                 return 0;
             }
+            if (args[0] == "fmt") { return FormatSources(args[1..]); }
+            if (args[0] == "doc") { return Document(args[1..]); }
             if (args[0] == "add")
             {
                 if (args.Length != 4 || args[2] != "--path") { throw new ArgumentException("usage: chi add <alias> --path <local-package>"); }
@@ -118,6 +122,60 @@ public static class Program
             Console.Error.WriteLine($"chi: {error.Message}");
             return 1;
         }
+    }
+
+    // `chi fmt` rewrites files in the canonical style; `--check` only reports files that would change.
+    private static int FormatSources(string[] args)
+    {
+        var check = args.Contains("--check");
+        var targets = args.Where(argument => argument != "--check").ToArray();
+        if (targets.Length > 1 || targets.Any(argument => argument.StartsWith('-'))) { throw new ArgumentException("usage: chi fmt [file.chi|package] [--check]"); }
+        IEnumerable<string> files;
+        if (targets.Length == 1 && File.Exists(targets[0])) { files = [Path.GetFullPath(targets[0])]; }
+        else
+        {
+            var manifest = Packages.FindManifest(Path.GetFullPath(targets.Length == 1 ? targets[0] : Environment.CurrentDirectory)) ??
+                throw new FileNotFoundException("no chimera.toml was found; pass a .chi file or a package directory");
+            files = Directory.EnumerateFiles(Path.Combine(Path.GetDirectoryName(manifest)!, "src"), "*.chi", SearchOption.AllDirectories).Order(StringComparer.Ordinal);
+        }
+        var changed = 0;
+        foreach (var file in files)
+        {
+            var original = Packages.ReadSource(file).Text;
+            var formatted = Formatter.Format(file, original);
+            if (formatted == File.ReadAllText(file).Replace("\r\n", "\n", StringComparison.Ordinal)) { continue; }
+            changed++;
+            if (check) { Console.WriteLine($"would reformat {Path.GetRelativePath(Environment.CurrentDirectory, file)}"); }
+            else
+            {
+                File.WriteAllText(file, formatted, new UTF8Encoding(false));
+                Console.WriteLine($"formatted {Path.GetRelativePath(Environment.CurrentDirectory, file)}");
+            }
+        }
+        return check && changed > 0 ? 1 : 0;
+    }
+
+    // `chi doc` writes Markdown documentation for the package's exported declarations.
+    private static int Document(string[] args)
+    {
+        string? output = null;
+        string? source = null;
+        for (var index = 0; index < args.Length; index++)
+        {
+            if (args[index] == "-o" && index + 1 < args.Length) { output = args[++index]; }
+            else if (!args[index].StartsWith('-') && source is null) { source = args[index]; }
+            else { throw new ArgumentException("usage: chi doc [package] [-o directory]"); }
+        }
+        var input = Packages.Load(source);
+        var directory = Path.GetFullPath(output ?? Path.Combine(input.Directory, "build", "doc"));
+        foreach (var (name, text) in Documentation.Generate(input))
+        {
+            Directory.CreateDirectory(directory);
+            var path = Path.Combine(directory, name);
+            File.WriteAllText(path, text, new UTF8Encoding(false));
+            Console.WriteLine($"wrote {Path.GetRelativePath(Environment.CurrentDirectory, path)}");
+        }
+        return 0;
     }
 
     private static async Task BuildNative(CompilationUnit unit, string outputPath, bool release, bool library = false, FunctionSymbol? test = null)
