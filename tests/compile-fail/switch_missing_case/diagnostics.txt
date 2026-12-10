@@ -1,0 +1,4 @@
+main.chi:8:43: error CHI0009: this `switch` doesn't handle every `Status`
+    8 | function label(status: Status): string => switch (status)
+      |                                           ^^^^^^
+  help: add an arm for `.Doing(progress)`, or `_` for everything else

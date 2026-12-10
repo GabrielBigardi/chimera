@@ -1,0 +1,146 @@
+/// A failure to read JSON text.
+export enum JsonError impl Error
+{
+    Invalid(reason: string)
+
+    message: string => switch (this)
+    {
+        .Invalid(reason) => "invalid JSON: {reason}"
+    }
+}
+
+/// JSON of any shape.
+export enum JsonValue
+{
+    Null
+    Bool(value: bool)
+    Number(value: float)
+    Text(value: string)
+    Array(items: JsonValue[])
+    Object(fields: Map<string, JsonValue>)
+}
+
+@intrinsic("chi_json_reader_new")
+function newReader(text: string): int
+
+@intrinsic("chi_json_reader_free")
+function freeReader(reader: int)
+
+@intrinsic("chi_json_peek")
+function peek(reader: int): int
+
+@intrinsic("chi_json_read_null")
+function readNull(reader: int): bool
+
+@intrinsic("chi_json_read_bool")
+function readBool(reader: int): bool
+
+@intrinsic("chi_json_read_float")
+function readNumber(reader: int): float
+
+@intrinsic("chi_json_read_string")
+function readText(reader: int): string
+
+@intrinsic("chi_json_begin_array")
+function beginArray(reader: int): bool
+
+@intrinsic("chi_json_begin_object")
+function beginObject(reader: int): bool
+
+@intrinsic("chi_json_next_item")
+function nextItem(reader: int, index: int): bool
+
+@intrinsic("chi_json_next_member")
+function nextMember(reader: int, index: int): bool
+
+@intrinsic("chi_json_member_key")
+function memberKey(reader: int): string
+
+@intrinsic("chi_json_finish")
+function finish(reader: int): bool
+
+@intrinsic("chi_json_failed")
+function failed(reader: int): bool
+
+@intrinsic("chi_json_fail")
+function fail(reader: int, message: string)
+
+@intrinsic("chi_json_message")
+function problem(reader: int): string
+
+@intrinsic("chi_json_quote")
+function quote(text: string): string
+
+function readValue(reader: int): JsonValue
+{
+    var kind := peek(reader)
+    if (kind == 0)
+    {
+        readNull(reader)
+        return .Null
+    }
+    if (kind == 1)
+    {
+        return .Bool(readBool(reader))
+    }
+    if (kind == 2)
+    {
+        return .Number(readNumber(reader))
+    }
+    if (kind == 3)
+    {
+        return .Text(readText(reader))
+    }
+    if (kind == 4)
+    {
+        beginArray(reader)
+        mut var items: JsonValue[] = []
+        mut var index := 0
+        while (!failed(reader) && nextItem(reader, index))
+        {
+            items.push(readValue(reader))
+            index += 1
+        }
+        return .Array(items)
+    }
+    if (kind == 5)
+    {
+        beginObject(reader)
+        mut var fields: Map<string, JsonValue> = [:]
+        mut var index := 0
+        while (!failed(reader) && nextMember(reader, index))
+        {
+            fields[memberKey(reader)] = readValue(reader)
+            index += 1
+        }
+        return .Object(fields)
+    }
+    fail(reader, "expected a value")
+    return .Null
+}
+
+/// Reads JSON text of any shape.
+export function parse(text: string): JsonValue or JsonError
+{
+    var reader := newReader(text)
+    var value := readValue(reader)
+    if (!finish(reader))
+    {
+        var reason := problem(reader)
+        freeReader(reader)
+        throw .Invalid(reason)
+    }
+    freeReader(reader)
+    return value
+}
+
+/// Writes a value as compact JSON text.
+export function format(value: JsonValue): string => switch (value)
+{
+    .Null => "null"
+    .Bool(flag) => flag ? "true" : "false"
+    .Number(number) => number.toString()
+    .Text(text) => quote(text)
+    .Array(items) => "[" + items.map(item => format(item)).join(",") + "]"
+    .Object(fields) => "\{" + fields.keys.map(key => quote(key) + ":" + format(fields[key] ?? .Null)).join(",") + "\}"
+}

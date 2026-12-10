@@ -41,6 +41,8 @@ public static unsafe class LlvmBackend
         _ = Version;
         using var context = LLVMContextRef.Create();
         var text = new NativeEmitter(unit, target, release, testEntry).Generate();
+        // CHIMERA_DUMP_IR writes the generated LLVM IR beside the output, for debugging the compiler.
+        if (Environment.GetEnvironmentVariable("CHIMERA_DUMP_IR") == "1") { File.WriteAllText(Path.ChangeExtension(outputPath, ".ll"), text); }
         // LLVMParseIRInContext takes ownership of the buffer, including on failure.
         var bytes = Encoding.UTF8.GetBytes(text);
         var bufferName = Encoding.UTF8.GetBytes("chimera\0");

@@ -58,7 +58,8 @@ public sealed class NativeTests
         var build = await TestSupport.Cli(["build", sourcePath, "-o", executable, .. TestSupport.BuildOptions]);
         Assert.True(build.ExitCode == 0, build.Error);
         Assert.Equal("", build.Output);
-        var result = await TestSupport.Run(executable, []);
+        // Programs may create files (the tour writes JSON), so they run in their own directory.
+        var result = await TestSupport.Run(executable, [], temporary.Path);
         var prefix = Path.ChangeExtension(sourcePath, null);
         var exitCodeText = TestSupport.ReadOptional(prefix + ".exitcode");
         var expectedExitCode = exitCodeText.Length == 0 ? 0 : int.Parse(exitCodeText, System.Globalization.CultureInfo.InvariantCulture);
@@ -72,7 +73,7 @@ public sealed class NativeTests
     public void ComplexNativeProgramsVerifyOnEveryTarget(string runtimeIdentifier)
     {
         using var temporary = new TemporaryDirectory();
-        foreach (var name in new[] { "functions_values", "value_collections", "function_errors" })
+        foreach (var name in new[] { "functions_values", "value_collections", "function_errors", "language_features", "classes", "concurrency", "standard_library", "json_round_trip", "c_interop", "tour" })
         {
             var source = Packages.ReadSource(Path.Combine(AppContext.BaseDirectory, "run", name + ".chi"));
             var unit = new Parser(source).Parse();
@@ -87,7 +88,8 @@ public sealed class NativeTests
     public async Task CompileFailuresMatchExactDiagnostics(string directory)
     {
         var result = await TestSupport.Cli(["check", "main.chi"], directory);
-        Assert.Equal(1, result.ExitCode);
+        var exitCode = TestSupport.ReadOptional(Path.Combine(directory, "exitcode")).Trim();
+        Assert.Equal(exitCode.Length == 0 ? 1 : int.Parse(exitCode, System.Globalization.CultureInfo.InvariantCulture), result.ExitCode);
         Assert.Equal("", result.Output);
         Assert.Equal(TestSupport.ReadOptional(Path.Combine(directory, "diagnostics.txt")), result.Error);
     }

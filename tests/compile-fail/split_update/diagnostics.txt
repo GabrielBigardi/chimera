@@ -1,0 +1,4 @@
+main.chi:9:5: warning CHI0304: `seatsLeft` is checked on line 5 and changed on line 9, and another task could change it in between
+    9 |     seatsLeft -= 1
+      |     ^^^^^^^^^
+  help: put both inside `lock (seatsLeft)`

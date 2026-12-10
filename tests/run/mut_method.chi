@@ -1,0 +1,17 @@
+struct Counter
+{
+    value: int = 0
+
+    mut increment()
+    {
+        value += 1
+    }
+}
+
+function main()
+{
+    mut var counter := Counter()
+    counter.increment()
+    counter.increment()
+    print(counter.value)
+}

@@ -6,4 +6,8 @@
     <PackageReference Include="LLVMSharp.Interop" Version="20.1.2" />
     <PackageReference Include="Tomlyn" Version="0.19.0" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- The standard library is Chimera source compiled with every program that imports it. -->
+    <EmbeddedResource Include="../../std/*.chi" LogicalName="std.%(Filename).chi" />
+  </ItemGroup>
 </Project>

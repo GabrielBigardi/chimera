@@ -1,0 +1,34 @@
+@packed
+struct PacketHeader
+{
+    version: u8
+    flags: u8
+    length: u16
+}
+
+@extern("C")
+function puts(text: u8*): i32
+
+function fnv1a(bytes: u8[]): u32
+{
+    mut var hash: u32 = 2166136261
+    for (b in bytes)
+    {
+        hash = (hash ^ b) &* 16777619
+    }
+    return hash
+}
+
+function main()
+{
+    var header: PacketHeader = { version: 1, flags: 0b0000_0001, length: 512 }
+    print("header: {sizeOf(PacketHeader)} bytes, version {header.version}")
+
+    var hash := fnv1a("hello".bytes())
+    print("hash: {hash}")
+
+    unsafe
+    {
+        puts("printed by C".cString)
+    }
+}

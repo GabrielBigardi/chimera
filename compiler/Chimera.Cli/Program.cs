@@ -156,7 +156,7 @@ public static class Program
             var runtime = Environment.GetEnvironmentVariable("CHIMERA_RUNTIME_LIBRARY") ??
                 Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "chimera_runtime.lib" : "libchimera_runtime.a");
             if (!File.Exists(runtime)) { throw new FileNotFoundException("the C runtime library was not found; build it with CMake and set CHIMERA_RUNTIME_LIBRARY", runtime); }
-            string[] platformOptions = OperatingSystem.IsWindows() ? ["-fuse-ld=lld", "-Xlinker", "/subsystem:console", "-Xlinker", "shell32.lib"] : ["-lm"];
+            string[] platformOptions = OperatingSystem.IsWindows() ? ["-fuse-ld=lld", "-Xlinker", "/subsystem:console", "-Xlinker", "shell32.lib"] : ["-lm", "-pthread"];
             if (!release && OperatingSystem.IsWindows()) { platformOptions = [.. platformOptions, "-Xlinker", "/debug"]; }
             var link = await RunProcess(clang, [$"--target={TargetPlatform.Host.Triple}", objectPath, Path.GetFullPath(runtime), .. platformOptions, "-o", outputPath], capture: true);
             if (link.ExitCode != 0) { throw new InvalidOperationException($"clang failed to link the program:\n{link.Error}{link.Output}"); }

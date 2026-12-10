@@ -13,16 +13,26 @@ public sealed partial class Binder
                 name.All(char.IsAsciiLetterOrDigit);
             if (!correct) { Report(source, "CHI0300", span, $"name \u0060{name}\u0060 breaks Chimera's naming convention", pascal ? "use PascalCase" : "use camelCase"); }
         }
-        foreach (var item in Modules)
+        foreach (var item in Modules.Where(item => !item.Syntax.Standard))
         {
             var source = item.Syntax.Source;
             if (item.Name.Split('.').Any(part => part.Length == 0 || !char.IsAsciiLetterLower(part[0]) || part.Any(character => !char.IsAsciiLetterLower(character) && !char.IsAsciiDigit(character) && character != '_')))
             { Report(source, "CHI0300", new(0, 0), $"module name \u0060{item.Name}\u0060 breaks Chimera's naming convention", "use lowercase file and directory names, joining words with underscores"); }
             foreach (var declaration in item.Syntax.Declarations)
             {
-                Name(source, declaration.Name, declaration.Span, declaration is StructDeclaration or EnumDeclaration);
+                if (declaration is not ExtensionDeclaration)
+                { Name(source, declaration.Name, declaration.Span, declaration is StructDeclaration or EnumDeclaration or InterfaceDeclaration); }
+                IEnumerable<FunctionDeclaration> members = declaration switch
+                {
+                    StructDeclaration type => type.Members, EnumDeclaration type => type.Members, InterfaceDeclaration type => type.Members,
+                    ExtensionDeclaration type => type.Members, _ => []
+                };
+                foreach (var member in members.Where(member => member.Kind is FunctionKind.Method or FunctionKind.Property)) { Name(source, member.Name, member.Span, false); }
                 if (declaration is StructDeclaration structure)
-                { foreach (var field in structure.Fields) { Name(source, field.Name, field.Span, false); } }
+                {
+                    foreach (var field in structure.Fields) { Name(source, field.Name, field.Span, false); }
+                    foreach (var variable in structure.Statics) { Name(source, variable.Name, variable.Span, false); }
+                }
                 if (declaration is EnumDeclaration enumeration)
                 {
                     foreach (var value in enumeration.Cases)
@@ -39,7 +49,7 @@ public sealed partial class Binder
                 { Report(source, "CHI0301", import.Span, $"import \u0060{import.Module}\u0060 isn't used", "remove the unused import"); }
             }
         }
-        foreach (var variable in variables.Where(variable => !variable.Captured))
+        foreach (var variable in variables.Where(variable => !variable.Captured && !variable.IsThis && variable.Module?.Syntax.Standard != true && variable.Name != "(tuple)"))
         {
             var source = variable.Module!.Syntax.Source;
             if (!variable.Global) { Name(source, variable.Name, variable.Span, false); }

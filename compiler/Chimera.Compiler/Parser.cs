@@ -7,7 +7,7 @@ namespace Chimera.Compiler;
 public sealed class Parser
 {
     private readonly SourceText source;
-    private readonly IReadOnlyList<Token> tokens;
+    private readonly List<Token> tokens;
     private int position;
     private int expressionNesting;
     private int recursion;
@@ -28,7 +28,7 @@ public sealed class Parser
         ["&&", "||", "??", "*", "/", "%", "==", "!=", "===", "!==", "<", ">", "<=", ">=", "|", "^", "?", ":", "as", "is"];
 
     public Parser(SourceText source) : this(source, new Lexer(source).Lex()) { }
-    private Parser(SourceText source, IReadOnlyList<Token> tokens) { this.source = source; this.tokens = tokens; }
+    private Parser(SourceText source, IReadOnlyList<Token> tokens) { this.source = source; this.tokens = tokens.ToList(); }
 
     public CompilationUnit Parse(bool requireMain = true, bool includeTests = false) => new([ParseModule("main")], requireMain, includeTests);
 
@@ -41,13 +41,16 @@ public sealed class Parser
         while (Current.Kind != TokenKind.End)
         {
             RejectForeignKeyword();
+            var attributes = ParseAttributes();
             if (At("import"))
             {
                 if (declarations.Count != 0 || tests.Count != 0) { throw Error(Current.Span, "imports must come before declarations", "move this import to the start of the file"); }
+                if (attributes.Count != 0) { throw Error(attributes[0].Span, "attributes can't be applied to imports", "remove the attribute"); }
                 imports.Add(ParseImport());
             }
             else if (At("test") && Peek(1).Kind == TokenKind.String)
             {
+                if (attributes.Count != 0) { throw Error(attributes[0].Span, "attributes can't be applied to tests", "remove the attribute"); }
                 var start = Take();
                 var testName = Take();
                 if (testName.Pieces is not null) { throw Error(testName.Span, "a test name must be constant text", "use a string without interpolation"); }
@@ -56,14 +59,13 @@ public sealed class Parser
             else
             {
                 var exported = Match("export");
-                if (At("function")) { declarations.Add(ParseFunction(exported)); }
-                else if (At("var") || At("mut")) { declarations.Add(ParseVariable(exported)); }
-                else if (At("struct")) { declarations.Add(ParseStruct(exported)); }
-                else if (At("enum")) { declarations.Add(ParseEnum(exported)); }
-                else if (At("class") || At("interface") || At("extension") || At("shared") || At("@"))
-                {
-                    throw Unsupported(Current, "this declaration");
-                }
+                Declaration declaration;
+                if (At("function")) { declaration = ParseFunction(exported); }
+                else if (At("var") || At("mut")) { declaration = ParseVariable(exported); }
+                else if (At("struct") || At("class") || At("shared")) { declaration = ParseStruct(exported); }
+                else if (At("enum")) { declaration = ParseEnum(exported); }
+                else if (At("interface")) { declaration = ParseInterface(exported); }
+                else if (At("extension")) { declaration = ParseExtension(exported); }
                 else
                 {
                     var start = Current.Span.Start;
@@ -71,10 +73,40 @@ public sealed class Parser
                     throw Error(new(start, (end < 0 ? source.Text.Length : end) - start),
                         "code can't run outside a function", "move this line into \u0060main\u0060; nothing runs before \u0060main\u0060 starts", "CHI0006");
                 }
+                declarations.Add(declaration with { Attributes = attributes });
             }
             EndStatement();
         }
         return new(source, name, imports, declarations, tests);
+    }
+
+    private IReadOnlyList<AttributeSyntax> ParseAttributes()
+    {
+        var attributes = new List<AttributeSyntax>();
+        while (At("@"))
+        {
+            var start = Take();
+            var name = Identifier();
+            var arguments = new List<Literal>();
+            if (Match("("))
+            {
+                if (!At(")"))
+                {
+                    do
+                    {
+                        var negative = Match("-");
+                        var literal = ReadLiteral(Take());
+                        if (negative && literal is IntegerLiteral integer) { literal = new IntegerLiteral(-integer.Value); }
+                        arguments.Add(literal);
+                    } while (Match(","));
+                }
+                Expect(")");
+            }
+            attributes.Add(new(name.Text, arguments, new(start.Span.Start, name.Span.Start + name.Span.Length - start.Span.Start)));
+            if (Current.Kind is not (TokenKind.Newline or TokenKind.Semicolon)) { throw Error(Current.Span, "an attribute goes on its own line", "put the declaration on the next line"); }
+            SkipLines();
+        }
+        return attributes;
     }
 
     private ImportSyntax ParseImport()
@@ -84,7 +116,7 @@ public sealed class Parser
         if (Match("{"))
         {
             SkipLines();
-            do { names.Add(Identifier()); SkipLines(); } while (Match(",") && !At("}"));
+            do { names.Add(Identifier()); SkipLines(); } while (MoreItems("}"));
             Expect("}");
             Expect("from");
         }
@@ -121,19 +153,58 @@ public sealed class Parser
     {
         Expect("function");
         var name = Identifier();
-        if (At("<")) { throw Unsupported(Current, "generic function declarations"); }
+        var typeParameters = ParseTypeParameters();
         var parameters = ParseParameters();
         TypeSyntax? returnType = null;
         var errors = new List<TypeSyntax>();
         if (Match(":")) { returnType = ParseType(functionReturn: true); while (Match("or")) { errors.Add(ParseType()); } }
         if (At("throws")) { RejectForeignKeyword(); }
-        SkipLines();
-        if (Match("=>"))
+        var (body, expression) = ParseBody();
+        return new(name.Text, parameters, returnType, errors, body, expression, exported, name.Span) { TypeParameters = typeParameters };
+    }
+
+    private (BlockStatement? Body, Expression? Expression) ParseBody()
+    {
+        if (At("=>") || Current.Kind == TokenKind.Newline && NextAfterLines("=>"))
         {
             SkipLines();
-            return new(name.Text, parameters, returnType, errors, null, ParseExpression(), exported, name.Span);
+            Take();
+            SkipLines();
+            if (At("{") && Peek(1).Kind == TokenKind.Identifier && (Peek(2).Text is "," or "}" || Peek(2).Text == ":" && Peek(3).Text is not ("for" or "while" or "do")))
+            {
+                throw Error(Current.Span, "an object literal right after \u0060=>\u0060 needs parentheses", "wrap it in parentheses: \u0060=> ({ field: value })\u0060", "CHI0028");
+            }
+            return (null, ParseExpression());
         }
-        return new(name.Text, parameters, returnType, errors, ParseBlock(), null, exported, name.Span);
+        if (At("{") || Current.Kind == TokenKind.Newline && NextAfterLines("{")) { return (ParseBlock(), null); }
+        return (null, null);
+    }
+
+    private IReadOnlyList<TypeParameterSyntax> ParseTypeParameters()
+    {
+        var result = new List<TypeParameterSyntax>();
+        if (!Match("<")) { return result; }
+        do
+        {
+            var name = Identifier();
+            var constraints = new List<TypeSyntax>();
+            if (Match("impl")) { do { constraints.Add(ParseType()); } while (Match("&")); }
+            result.Add(new(name.Text, constraints, name.Span));
+        } while (Match(","));
+        ExpectGreater();
+        return result;
+    }
+
+    private void ExpectGreater()
+    {
+        if (Match(">")) { return; }
+        if (Current.Text is ">>" or ">=" or ">>=")
+        {
+            var token = Current;
+            tokens[position] = token with { Text = token.Text[1..], Span = new(token.Span.Start + 1, token.Span.Length - 1) };
+            return;
+        }
+        Expect(">");
     }
 
     private IReadOnlyList<ParameterSyntax> ParseParameters(bool lambda = false)
@@ -155,7 +226,7 @@ public sealed class Parser
                 var value = Match("=") ? ParseExpression() : null;
                 parameters.Add(new(name.Text, type, mutable, value, name.Span));
                 SkipLines();
-            } while (Match(",") && !At(")"));
+            } while (MoreItems(")"));
         }
         Expect(")");
         expressionNesting--;
@@ -164,39 +235,109 @@ public sealed class Parser
 
     private StructDeclaration ParseStruct(bool exported)
     {
-        Expect("struct");
+        var start = Current;
+        var shared = Match("shared");
+        var isClass = Match("class");
+        if (shared && !isClass) { throw Error(start.Span, "only classes can be shared", "write \u0060shared class\u0060"); }
+        if (!isClass) { Expect("struct"); }
         var name = Identifier();
-        var isError = ParseImplements();
+        var typeParameters = ParseTypeParameters();
+        var implements = ParseImplements();
         SkipLines();
         Expect("{");
         var fields = new List<FieldSyntax>();
+        var members = new List<FunctionDeclaration>();
+        var statics = new List<VariableDeclaration>();
         SkipLines();
         while (!At("}"))
         {
-            var field = Identifier();
-            if (At("(")) { throw Unsupported(field, "user-defined methods"); }
-            Expect(":");
-            var type = ParseType();
-            if (At("=>")) { throw Unsupported(field, "computed properties"); }
-            var value = Match("=") ? ParseExpression() : null;
-            fields.Add(new(field.Text, type, value, field.Span));
+            if (Current.Kind == TokenKind.End) { throw Error(Current.Span, "type body isn't closed", "add \u0060}\u0060"); }
+            ParseMember(fields, members, statics, isClass, abstractMethods: false);
             EndStatement();
         }
         Expect("}");
-        return new(name.Text, fields, isError, exported, name.Span);
+        return new(name.Text, fields, implements.Any(IsErrorInterface), exported, name.Span)
+        { TypeParameters = typeParameters, Implements = implements, Members = members, Statics = statics, IsClass = isClass, IsShared = shared };
+    }
+
+    private void ParseMember(List<FieldSyntax>? fields, List<FunctionDeclaration> members, List<VariableDeclaration> statics, bool isClass, bool abstractMethods)
+    {
+        RejectForeignKeyword();
+        var attributes = ParseAttributes();
+        var isPrivate = Match("private");
+        var isStatic = Match("static");
+        if (At("var") || At("mut") && Peek(1).Text == "var")
+        {
+            if (!isStatic) { throw Error(Current.Span, "fields don't use \u0060var\u0060", "write \u0060name: Type\u0060 for a field, or \u0060static var\u0060 for a type-level variable"); }
+            statics.Add(ParseVariable() with { Private = isPrivate, Attributes = attributes });
+            return;
+        }
+        if (At("constructor") || At("destructor"))
+        {
+            var token = Take();
+            if (isStatic) { throw Error(token.Span, $"a {token.Text} can't be static", "remove \u0060static\u0060"); }
+            var parameters = ParseParameters();
+            if (token.Text == "destructor" && parameters.Count != 0) { throw Error(token.Span, "a destructor takes no parameters", "write \u0060destructor()\u0060"); }
+            var body = ParseBlock();
+            members.Add(new FunctionDeclaration(token.Text, parameters, null, [], body, null, false, token.Span)
+            { Kind = token.Text == "constructor" ? FunctionKind.Constructor : FunctionKind.Destructor, Private = isPrivate, Attributes = attributes });
+            return;
+        }
+        var weak = Match("weak");
+        var mutable = Match("mut");
+        var name = Identifier();
+        if (At("(") || At("<"))
+        {
+            if (weak) { throw Error(name.Span, "only fields can be weak", "remove \u0060weak\u0060"); }
+            var typeParameters = ParseTypeParameters();
+            var parameters = ParseParameters();
+            TypeSyntax? returnType = null;
+            var errors = new List<TypeSyntax>();
+            if (Match(":")) { returnType = ParseType(functionReturn: true); while (Match("or")) { errors.Add(ParseType()); } }
+            var (body, expression) = ParseBody();
+            if (body is null && expression is null && !abstractMethods) { throw Error(name.Span, "this method needs a body", "add a block or \u0060=> expression\u0060"); }
+            members.Add(new FunctionDeclaration(name.Text, parameters, returnType, errors, body, expression, false, name.Span)
+            { Kind = FunctionKind.Method, Mutating = mutable, Static = isStatic, Private = isPrivate, TypeParameters = typeParameters, Attributes = attributes });
+            return;
+        }
+        Expect(":");
+        var type = ParseType();
+        if (Match("=>"))
+        {
+            if (weak || mutable) { throw Error(name.Span, "a computed property can't be weak or mutable", "remove the modifier"); }
+            SkipLines();
+            var value = ParseExpression();
+            members.Add(new FunctionDeclaration(name.Text, [], type, [], null, value, false, name.Span)
+            { Kind = FunctionKind.Property, Private = isPrivate, Static = isStatic, Attributes = attributes });
+            return;
+        }
+        if (isStatic) { throw Error(name.Span, "type-level variables are declared with \u0060static var\u0060", "write \u0060static var name: Type = value\u0060"); }
+        if (fields is null)
+        {
+            if (abstractMethods) { members.Add(new FunctionDeclaration(name.Text, [], type, [], null, null, false, name.Span) { Kind = FunctionKind.Property }); return; }
+            throw Error(name.Span, "this declaration can't add stored fields", "use a computed property, \u0060name: Type => expression\u0060");
+        }
+        if (mutable && !isClass) { throw Error(name.Span, "struct fields don't use \u0060mut\u0060", "a struct field can change when the struct value can; use \u0060mut\u0060 fields in classes"); }
+        if (weak && !isClass) { throw Error(name.Span, "only class fields can be weak", "use a class, or remove \u0060weak\u0060"); }
+        Expression? defaultValue = null;
+        if (Match("=")) { SkipLines(); defaultValue = ParseExpression(); }
+        fields.Add(new(name.Text, type, defaultValue, name.Span) { Private = isPrivate, Mutable = mutable, Weak = weak });
     }
 
     private EnumDeclaration ParseEnum(bool exported)
     {
         Expect("enum");
         var name = Identifier();
-        var isError = ParseImplements();
+        var typeParameters = ParseTypeParameters();
+        TypeSyntax? rawType = Match(":") ? ParseType() : null;
+        var implements = ParseImplements();
         SkipLines();
         Expect("{");
         SkipLines();
         var cases = new List<EnumCaseSyntax>();
-        while (!At("}"))
+        while (!At("}") && !IsEnumMember())
         {
+            if (Current.Kind == TokenKind.End) { throw Error(Current.Span, "enum body isn't closed", "add \u0060}\u0060"); }
             var item = Identifier();
             var fields = new List<FieldSyntax>();
             if (Match("("))
@@ -212,25 +353,102 @@ public sealed class Parser
                         Expect(":");
                         fields.Add(new(field.Text, ParseType(), null, field.Span));
                         SkipLines();
-                    } while (Match(",") && !At(")"));
+                    } while (MoreItems(")"));
                 }
                 Expect(")");
                 expressionNesting--;
             }
-            cases.Add(new(item.Text, fields, item.Span));
+            Expression? raw = null;
+            if (Match("=")) { SkipLines(); raw = ParseExpression(); }
+            cases.Add(new(item.Text, fields, item.Span) { RawValue = raw });
             Match(",");
             EndStatement();
         }
+        var members = new List<FunctionDeclaration>();
+        var statics = new List<VariableDeclaration>();
+        while (!At("}"))
+        {
+            if (Current.Kind == TokenKind.End) { throw Error(Current.Span, "enum body isn't closed", "add \u0060}\u0060"); }
+            ParseMember(null, members, statics, false, abstractMethods: false);
+            EndStatement();
+        }
         Expect("}");
-        return new(name.Text, cases, isError, exported, name.Span);
+        return new(name.Text, cases, implements.Any(IsErrorInterface), exported, name.Span)
+        { TypeParameters = typeParameters, Implements = implements, RawType = rawType, Members = members, Statics = statics };
     }
 
-    private bool ParseImplements()
+    // A member has a return type, `=>` or a block after its name; a case has none of these (12.4).
+    private bool IsEnumMember()
     {
-        if (!Match("impl")) { return false; }
-        if (!Match("Error")) { throw Unsupported(Current, "user-defined interfaces"); }
-        return true;
+        if (Current.Text is "@" or "private" or "static" or "mut" or "constructor" or "destructor") { return true; }
+        if (Current.Kind != TokenKind.Identifier) { return false; }
+        if (Peek(1).Text is ":" or "<" or "=>") { return true; }
+        if (Peek(1).Text != "(") { return false; }
+        var index = position + 1;
+        var depth = 0;
+        for (; index < tokens.Count; index++)
+        {
+            if (tokens[index].Text == "(") { depth++; }
+            if (tokens[index].Text == ")" && --depth == 0) { break; }
+        }
+        index++;
+        if (index < tokens.Count && tokens[index].Text is ":" or "=>") { return true; }
+        while (index < tokens.Count && tokens[index].Kind == TokenKind.Newline) { index++; }
+        return index < tokens.Count && tokens[index].Text == "{";
     }
+
+    private InterfaceDeclaration ParseInterface(bool exported)
+    {
+        Expect("interface");
+        var name = Identifier();
+        var typeParameters = ParseTypeParameters();
+        SkipLines();
+        Expect("{");
+        SkipLines();
+        var members = new List<FunctionDeclaration>();
+        var statics = new List<VariableDeclaration>();
+        while (!At("}"))
+        {
+            if (Current.Kind == TokenKind.End) { throw Error(Current.Span, "interface body isn't closed", "add \u0060}\u0060"); }
+            ParseMember(null, members, statics, false, abstractMethods: true);
+            EndStatement();
+        }
+        Expect("}");
+        if (statics.Count != 0) { throw Error(statics[0].Span, "interfaces can't declare variables", "move the variable into an implementing type"); }
+        var properties = members.Where(member => member.Kind == FunctionKind.Property && member.ExpressionBody is null)
+            .Select(member => new FieldSyntax(member.Name, member.ReturnType!, null, member.Span)).ToArray();
+        return new(name.Text, typeParameters, members.Where(member => member.Kind != FunctionKind.Property || member.ExpressionBody is not null).ToArray(),
+            properties, exported, name.Span);
+    }
+
+    private ExtensionDeclaration ParseExtension(bool exported)
+    {
+        var start = Expect("extension");
+        var target = ParseType();
+        var implements = ParseImplements();
+        SkipLines();
+        Expect("{");
+        SkipLines();
+        var members = new List<FunctionDeclaration>();
+        var statics = new List<VariableDeclaration>();
+        while (!At("}"))
+        {
+            if (Current.Kind == TokenKind.End) { throw Error(Current.Span, "extension body isn't closed", "add \u0060}\u0060"); }
+            ParseMember(null, members, statics, false, abstractMethods: false);
+            EndStatement();
+        }
+        Expect("}");
+        return new(target, implements, members, statics, exported, start.Span);
+    }
+
+    private IReadOnlyList<TypeSyntax> ParseImplements()
+    {
+        var result = new List<TypeSyntax>();
+        if (!Match("impl")) { return result; }
+        do { result.Add(ParseType()); } while (Match(","));
+        return result;
+    }
+    private static bool IsErrorInterface(TypeSyntax type) => type is NamedTypeSyntax { Name: "Error", Arguments.Count: 0 };
 
     private int typeDepth;
     private TypeSyntax ParseType(bool functionReturn = false)
@@ -256,7 +474,7 @@ public sealed class Parser
                     if (Current.Kind == TokenKind.Identifier && Peek(1).Text == ":") { label = Take().Text; Take(); }
                     elements.Add((label, ParseType()));
                     SkipLines();
-                } while (Match(",") && !At(")"));
+                } while (MoreItems(")"));
             }
             Expect(")");
             var arrow = position;
@@ -302,17 +520,23 @@ public sealed class Parser
             if (Match("<"))
             {
                 do { arguments.Add(ParseType()); } while (Match(","));
-                Expect(">");
+                ExpectGreater();
             }
             type = new NamedTypeSyntax(name, arguments, start);
         }
         while (true)
         {
             if (Match("?")) { type = new OptionalTypeSyntax(type, type.Span); }
-            else if (Match("["))
+            else if (At("*") && Previous.Span.Start + Previous.Span.Length == Current.Span.Start) { Take(); type = new PointerTypeSyntax(type, type.Span); }
+            else if (At("[") && (Peek(1).Text == "]" || Peek(1).Kind == TokenKind.Integer && Peek(2).Text == "]"))
             {
-                if (!Match("]")) { throw Unsupported(Current, "fixed-size array types"); }
-                type = new ListTypeSyntax(type, type.Span);
+                Take();
+                if (Match("]")) { type = new ListTypeSyntax(type, type.Span); continue; }
+                var count = Take();
+                Expect("]");
+                if (ReadLiteral(count) is not IntegerLiteral { Value: var length } || length < 0 || length > int.MaxValue)
+                { throw Error(count.Span, "a fixed-size array needs a non-negative length", "write a length such as \u0060u8[64]\u0060"); }
+                type = new ArrayTypeSyntax(type, (int)length, type.Span);
             }
             else { return type; }
         }
@@ -351,7 +575,7 @@ public sealed class Parser
                 var mutable = Match("mut");
                 Expect("var"); Expect("(");
                 var names = new List<Token>();
-                do { SkipLines(); names.Add(Identifier()); SkipLines(); } while (Match(",") && !At(")"));
+                do { SkipLines(); names.Add(Identifier()); SkipLines(); } while (MoreItems(")"));
                 Expect(")"); Expect(":="); SkipLines();
                 if (names.Count < 2) { throw Error(start.Span, "tuple destructuring needs at least two names", "declare one variable directly"); }
                 return new DestructureStatement(names, mutable, ParseExpression(), start.Span);
@@ -376,7 +600,17 @@ public sealed class Parser
         if (Match("for"))
         {
             Expect("(");
-            var name = Identifier();
+            List<Token>? names = null;
+            Token name;
+            if (Match("("))
+            {
+                names = [];
+                do { SkipLines(); names.Add(Identifier()); SkipLines(); } while (MoreItems(")"));
+                Expect(")");
+                if (names.Count < 2) { throw Error(start.Span, "tuple destructuring needs at least two names", "use one loop variable"); }
+                name = names[0];
+            }
+            else { name = Identifier(); }
             var index = Match(",") ? Identifier().Text : null;
             Expect("in");
             expressionNesting++;
@@ -384,8 +618,17 @@ public sealed class Parser
             SkipLines();
             Expect(")");
             expressionNesting--;
-            return new ForStatement(name.Text, index, collection, ParseBlock(), label, start.Span);
+            return new ForStatement(names is null ? name.Text : "(tuple)", index, collection, ParseBlock(), label, start.Span) { Names = names };
         }
+        if (Match("lock"))
+        {
+            Expect("(");
+            var names = new List<Token>();
+            do { SkipLines(); names.Add(Identifier()); SkipLines(); } while (Match(","));
+            Expect(")");
+            return new LockStatement(names, ParseBlock(), start.Span);
+        }
+        if (Match("unsafe")) { return new UnsafeStatement(ParseBlock(), start.Span); }
         if (Match("break") || Match("continue"))
         {
             var isBreak = Previous.Text == "break";
@@ -466,7 +709,7 @@ public sealed class Parser
         if (expressionNesting > 0) { SkipLines(); }
         Expression left;
         if (minimum == 0 && IsLambda()) { left = ParseLambda(); }
-        else if (Current.Text is "-" or "!" or "~" or "+")
+        else if (Current.Text is "-" or "!" or "~" or "+" or "await" or "spawn" or "&" or "*")
         {
             var op = Take();
             SkipLines();
@@ -478,7 +721,18 @@ public sealed class Parser
         while (true)
         {
             ContinueExpressionLine();
+            if (At("is") && minimum <= 5)
+            {
+                var test = Take();
+                SkipLines();
+                left = new IsExpression(left, ParsePattern(), test.Span);
+                continue;
+            }
             if (!Precedence.TryGetValue(Current.Text, out var precedence) || precedence < minimum) { break; }
+            if (At("<") && left is NameExpression or MemberExpression && LooksLikeTypeArguments())
+            {
+                throw Error(Current.Span, "explicit type arguments aren't allowed in expressions", "let the compiler infer them, or annotate the variable", "CHI0033");
+            }
             var op = Take();
             SkipLines();
             if (op.Text == "as") { left = new CastExpression(left, ParseType(), op.Span); continue; }
@@ -499,6 +753,24 @@ public sealed class Parser
         }
         recursion--;
         return left;
+    }
+
+    private bool LooksLikeTypeArguments()
+    {
+        var depth = 0;
+        for (var index = position; index < tokens.Count; index++)
+        {
+            var text = tokens[index].Text;
+            if (text == "<") { depth++; continue; }
+            if (text is ">" or ">>")
+            {
+                depth -= text.Length;
+                if (depth <= 0) { return depth == 0 && index + 1 < tokens.Count && tokens[index + 1].Text == "("; }
+                continue;
+            }
+            if (tokens[index].Kind != TokenKind.Identifier && text is not ("," or "." or "?" or "[" or "]" or "*")) { return false; }
+        }
+        return false;
     }
 
     private Expression ParsePrimary()
@@ -537,36 +809,62 @@ public sealed class Parser
         {
             expressionNesting++;
             SkipLines();
+            if (Match(":"))
+            {
+                SkipLines();
+                Expect("]");
+                expressionNesting--;
+                return new MapExpression([], token.Span);
+            }
             var elements = new List<Expression>();
-            if (!At("]")) { do { elements.Add(ParseExpression()); SkipLines(); } while (Match(",") && !At("]")); }
-            Expect("]");
-            expressionNesting--;
-            return new ListExpression(elements, token.Span);
-        }
-        if (Match("{"))
-        {
-            expressionNesting++;
-            var fields = new List<(Token Name, Expression Value)>();
-            SkipLines();
-            if (!At("}"))
+            var entries = new List<(Expression Key, Expression Value)>();
+            if (!At("]"))
             {
                 do
                 {
                     SkipLines();
-                    var name = Identifier();
-                    var value = Match(":") ? ParseExpression() : new NameExpression(name.Text, name.Span);
-                    fields.Add((name, value));
+                    var item = ParseExpression();
                     SkipLines();
-                } while (Match(",") && !At("}"));
+                    if (entries.Count > 0 || elements.Count == 0 && At(":"))
+                    {
+                        Expect(":");
+                        SkipLines();
+                        entries.Add((item, ParseExpression()));
+                    }
+                    else { elements.Add(item); }
+                    SkipLines();
+                } while (MoreItems("]"));
             }
-            Expect("}");
+            Expect("]");
             expressionNesting--;
-            return new ObjectExpression(fields, token.Span);
+            return entries.Count > 0 ? new MapExpression(entries, token.Span) : new ListExpression(elements, token.Span);
         }
+        if (Match("{")) { return ParseObjectLiteral(token); }
         if (Match(".")) { var name = Identifier(); return new MemberExpression(null, name.Text, false, token.Span); }
         if (Match("switch")) { return new SwitchExpression(Parenthesized(), ParseSwitchArms(true), token.Span); }
         if (token.Kind == TokenKind.Identifier) { Take(); return new NameExpression(token.Text, token.Span); }
         throw Error(token.Span, $"expected an expression, found \u0060{token.Text}\u0060", "check the expression syntax in chimera-spec.md");
+    }
+
+    private ObjectExpression ParseObjectLiteral(Token token)
+    {
+        expressionNesting++;
+        var fields = new List<(Token Name, Expression Value)>();
+        SkipLines();
+        if (!At("}"))
+        {
+            do
+            {
+                SkipLines();
+                var name = Identifier();
+                var value = Match(":") ? ParseExpression() : new NameExpression(name.Text, name.Span);
+                fields.Add((name, value));
+                SkipLines();
+            } while (MoreItems("}"));
+        }
+        Expect("}");
+        expressionNesting--;
+        return new ObjectExpression(fields, token.Span);
     }
 
     private Expression ParsePostfix(Expression expression)
@@ -591,7 +889,7 @@ public sealed class Parser
                         if (Current.Kind == TokenKind.Identifier && Peek(1).Text == ":") { name = Take().Text; Take(); }
                         args.Add(new(name, mutable, ParseExpression(), start));
                         SkipLines();
-                    } while (Match(",") && !At(")"));
+                    } while (MoreItems(")"));
                 }
                 Expect(")");
                 expressionNesting--;
@@ -602,6 +900,12 @@ public sealed class Parser
                 var optional = Previous.Text == "?.";
                 var name = Identifier();
                 expression = new MemberExpression(expression, name.Text, optional, expression.Span);
+            }
+            else if (At("with") && Peek(1).Text == "{")
+            {
+                var with = Take();
+                Take();
+                expression = new WithExpression(expression, ParseObjectLiteral(Previous), with.Span);
             }
             else if (Match("["))
             {
@@ -646,6 +950,10 @@ public sealed class Parser
         var result = Match(":") ? ParseType(functionReturn: true) : null;
         Expect("=>");
         SkipLines();
+        if (At("{") && Peek(1).Kind == TokenKind.Identifier && (Peek(2).Text is "," || Peek(2).Text == ":" && Peek(3).Text is not ("for" or "while" or "do")))
+        {
+            throw Error(Current.Span, "an object literal right after \u0060=>\u0060 needs parentheses", "wrap it in parentheses: \u0060value => ({ field: value })\u0060", "CHI0028");
+        }
         return At("{") ? new(parameters, result, ParseBlock(), null, start) : new(parameters, result, null, ParseExpression(), start);
     }
 
@@ -684,6 +992,14 @@ public sealed class Parser
     {
         var start = Current;
         if (Match(".")) { return ParseCasePattern(null, start.Span); }
+        if (Match("("))
+        {
+            var elements = new List<PatternSyntax>();
+            do { SkipLines(); elements.Add(ParsePattern()); SkipLines(); } while (MoreItems(")"));
+            Expect(")");
+            if (elements.Count < 2) { throw Error(start.Span, "a tuple pattern needs at least two elements", "match the value directly"); }
+            return new TuplePattern(elements, start.Span);
+        }
         if (Current.Kind == TokenKind.Identifier && Current.Text is not ("true" or "false" or "null"))
         {
             var name = Take();
@@ -839,6 +1155,13 @@ public sealed class Parser
     {
         if (!At(text)) { throw Error(Current.Span, $"expected \u0060{text}\u0060, found \u0060{Current.Text}\u0060", "check the syntax in chimera-spec.md"); }
         return Take();
+    }
+    // A comma may be followed by a line break, and a trailing comma may end a list (7.9).
+    private bool MoreItems(string close)
+    {
+        if (!Match(",")) { return false; }
+        SkipLines();
+        return !At(close);
     }
     private void SkipLines() { while (Current.Kind is TokenKind.Newline or TokenKind.Semicolon) { position++; } }
     private bool NextAfterLines(params string[] texts)

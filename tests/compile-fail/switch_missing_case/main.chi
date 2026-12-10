@@ -1,0 +1,12 @@
+enum Status
+{
+    Open
+    Doing(progress: int)
+    Done
+}
+
+function label(status: Status): string => switch (status)
+{
+    .Open => "open"
+    .Done => "done"
+}

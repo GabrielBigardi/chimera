@@ -23,6 +23,31 @@ public sealed class SemanticTests
     [InlineData("enum Failure impl Error\n{\nBad\n}\nfunction fail(): int => throw Failure.Bad\nfunction main()\n{\nvar callbacks := [fail]\n}", "CHI0026")]
     [InlineData("enum Failure impl Error\n{\nBad\n}\nfunction main()\n{\ntry\n{\nprint(1)\n}\ncatch (error: Failure)\n{}\n}", "CHI0011")]
     [InlineData("function clear(mut value: string?): bool\n{\nvalue = null\nreturn true\n}\nfunction main()\n{\nmut var value: string? = \"text\"\nif (value != null && clear(mut value))\n{\nprint(value.length)\n}\n}", "CHI0014")]
+    [InlineData("struct P\n{\nx: int\n}\nfunction main()\n{\nvar a := P(x: 1)\nprint(a === a)\n}", "CHI0016")]
+    [InlineData("class Box\n{\nmut value: int = 0\n}\nfunction use(box: Box)\n{\n}\nfunction main()\n{\nvar task := spawn use(Box())\nawait task\n}", "CHI0017")]
+    [InlineData("function work(): int => 1\nfunction start(): Task<int>\n{\nreturn spawn work()\n}\nfunction main()\n{\n}", "CHI0018")]
+    [InlineData("mut var total := 0\nfunction work(): int => 1\nfunction main()\n{\nvar task := spawn work()\nlock (total)\n{\ntotal += await task\n}\n}", "CHI0019")]
+    [InlineData("mut var total := 0\nfunction work(): int => 1\nfunction main()\n{\nvar task := spawn work()\ntotal += await task\n}", "CHI0019")]
+    [InlineData("struct T\n{\ntitle: string\n}\nfunction main()\n{\nvar make := (t: string): T => { title: t }\n}", "CHI0028")]
+    [InlineData("struct T\n{\ntitle: string\n}\nfunction make(t: string): T => { title: t }\nfunction main()\n{\n}", "CHI0028")]
+    [InlineData("function main()\n{\nmut var x := 1\nvar p := &x\n}", "CHI0031")]
+    [InlineData("@extern(\"C\")\nfunction abs(value: i32): i32\nfunction main()\n{\nprint(abs(-1))\n}", "CHI0031")]
+    [InlineData("function id<T>(value: T): T => value\nfunction main()\n{\nprint(id<int>(1))\n}", "CHI0033")]
+    [InlineData("class Box\n{\nvalue: int\n}\nmut var box: Box? = null\nfunction main()\n{\n}", "CHI0035")]
+    [InlineData("struct Node\n{\nnext: Node?\n}\nfunction main()\n{\n}", "CHI0036")]
+    [InlineData("interface Named\n{\nname(): string\n}\nstruct P impl Named\n{\nx: int\n}\nfunction main()\n{\n}", "CHI0037")]
+    [InlineData("enum Bad impl Error\n{\nOops\n}\n@export(\"risky\")\nfunction risky(): i32\n{\nthrow Bad.Oops\n}\nfunction main()\n{\n}", "CHI0038")]
+    [InlineData("enum Bad impl Error\n{\nOops\n}\ninterface Saver\n{\nsave(): void\n}\nstruct S impl Saver\n{\nsave()\n{\nthrow Bad.Oops\n}\n}\nfunction main()\n{\n}", "CHI0013")]
+    [InlineData("enum Bad impl Error\n{\nOops\n}\nclass C\n{\ndestructor()\n{\nthrow Bad.Oops\n}\n}\nfunction main()\n{\n}", "CHI0013")]
+    [InlineData("struct T\n{\na: int\nconstructor(x: int)\n{\nif (x > 0)\n{\nthis.a = x\n}\n}\n}\nfunction main()\n{\n}", "CHI0024")]
+    [InlineData("struct C\n{\nv: int = 0\nmut bump()\n{\nv += 1\n}\n}\nfunction main()\n{\nvar c := C()\nc.bump()\n}", "CHI0003")]
+    [InlineData("struct C\n{\nv: int = 0\nbump()\n{\nv += 1\n}\n}\nfunction main()\n{\n}", "CHI0002")]
+    [InlineData("class C\n{\nv: int = 0\n}\nfunction main()\n{\nvar c := C()\nc.v = 2\n}", "CHI0002")]
+    [InlineData("enum E\n{\nA\n}\nfunction main()\n{\nvar x := .A\n}", "CHI0027")]
+    [InlineData("struct C\n{\nprivate v: int = 0\n}\nfunction main()\n{\nprint(C().v)\n}", "CHI0099")]
+    [InlineData("function largest<T impl Comparable<T>>(items: T[]): T? => items.first\nstruct P\n{\nx: int\n}\nfunction main()\n{\nprint(largest([P(x: 1)]))\n}", "CHI0099")]
+    [InlineData("function main()\n{\nvar m: Map<float, int> = [:]\n}", "CHI0099")]
+    [InlineData("@frobnicate\nstruct P\n{\nx: int\n}\nfunction main()\n{\n}", "CHI0099")]
     public void RejectsProgramsThatBreakValueAndFunctionRules(string text, string code)
     {
         var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", text)).Parse());
@@ -37,6 +62,23 @@ public sealed class SemanticTests
         Assert.Contains(unit.Diagnostics, diagnostic => diagnostic.Diagnostic.Code == "CHI0300");
         Assert.Contains(unit.Diagnostics, diagnostic => diagnostic.Diagnostic.Code == "CHI0302");
         Assert.All(unit.Diagnostics, diagnostic => Assert.Equal("warning", DiagnosticCatalog.Get(diagnostic.Diagnostic.Code).Severity));
+    }
+
+    [Fact]
+    public void ChangingAnObjectUsesTheVariableThatHoldsIt()
+    {
+        var unit = new Parser(new SourceText("main.chi", "class C\n{\nmut x: int = 0\n}\nfunction main()\n{\nvar c := C()\nc.x = 1\n}")).Parse();
+        Assert.DoesNotContain(unit.Diagnostics, diagnostic => diagnostic.Diagnostic.Code == "CHI0302");
+    }
+
+    [Fact]
+    public void CaptureNamesTheSingleDeclaredErrorType()
+    {
+        var unit = new Parser(new SourceText("main.chi", "enum E impl Error\n{\nBad\n}\nfunction f(): int or E => throw .Bad\n" +
+            "function g(): int => f()\nfunction main()\n{\nvar a := capture(() => f())\nvar b := capture(() => g())\nprint(\"{a} {b}\")\n}")).Parse();
+        var main = unit.Functions.Single(function => function.Name == "main");
+        var types = main.Body!.Statements.OfType<BoundVariableStatement>().Select(statement => Types.Display(statement.Variable.Type)).ToArray();
+        Assert.Equal(["Outcome<int, E>", "Outcome<int, Error>"], types);
     }
 
     [Fact]

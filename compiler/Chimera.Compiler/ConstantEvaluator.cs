@@ -159,7 +159,10 @@ internal static class ConstantEvaluator
         var values = (ConstantValue[])value.Value;
         return value.Type.Kind switch
         {
-            TypeKind.List => "[" + string.Join(", ", values.Select(item => Format(item, true))) + "]",
+            TypeKind.List or TypeKind.Array => "[" + string.Join(", ", values.Select(item => Format(item, true))) + "]",
+            TypeKind.Set => "[" + string.Join(", ", values.Select(item => Format(item, true)).Distinct()) + "]",
+            TypeKind.Map when values.Length == 0 => "[:]",
+            TypeKind.Map => "[" + string.Join(", ", values.Chunk(2).GroupBy(pair => Format(pair[0], true)).Select(group => group.Key + ": " + Format(group.Last()[1], true))) + "]",
             TypeKind.Tuple => "(" + string.Join(", ", values.Select(item => Format(item, true))) + ")",
             TypeKind.Struct => value.Type.Declaration!.Name + "(" + string.Join(", ", values.Select((item, index) => value.Type.Fields[index].Name + ": " + Format(item, true))) + ")",
             _ => throw new InvalidOperationException("constant can't be printed")

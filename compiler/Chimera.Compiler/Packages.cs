@@ -83,6 +83,7 @@ public static partial class Packages
             {
                 var imports = syntax.Imports.Select(import =>
                 {
+                    if (import.Module == "std" || import.Module.StartsWith("std.", StringComparison.Ordinal)) { return import with { ResolvedModule = import.Module }; }
                     // An exact module in this package takes precedence over a dependency prefix.
                     if (node.Modules.Any(module => module.Name == import.Module)) { return import with { ResolvedModule = node.Key(import.Module) }; }
                     var firstDot = import.Module.IndexOf('.');

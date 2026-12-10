@@ -1,0 +1,4 @@
+main.chi:3:12: error CHI0014: `name` might be `null`
+    3 |     return name.toUpper()
+      |            ^^^^
+  help: use `name?.toUpper() ?? ""`, or check `if (name != null)` first

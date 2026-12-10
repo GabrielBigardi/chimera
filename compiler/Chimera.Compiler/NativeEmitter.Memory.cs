@@ -11,11 +11,13 @@ internal sealed partial class NativeEmitter
     }
     private static string TypeKey(TypeSymbol type) => type.Kind switch
     {
-        TypeKind.Struct or TypeKind.Enum => type.Kind + ":" + type.Module!.Syntax.Key + "." + type.Declaration!.Name,
-        TypeKind.Optional or TypeKind.List => type.Kind + ":" + TypeKey(type.Element!),
-        TypeKind.Tuple => "tuple:" + string.Join(";", type.Elements.Select(TypeKey)),
+        TypeKind.Struct or TypeKind.Enum or TypeKind.Class or TypeKind.Interface when type.Declaration is not null =>
+            type.Kind + ":" + type.Module!.Syntax.Key + "." + type.Declaration.Name + (type.Arguments.Count > 0 ? "<" + string.Join(",", type.Arguments.Select(TypeKey)) + ">" : ""),
+        TypeKind.Optional or TypeKind.List or TypeKind.Set or TypeKind.Task or TypeKind.Pointer => type.Kind + ":" + TypeKey(type.Element!),
+        TypeKind.Array => "array" + type.Length + ":" + TypeKey(type.Element!),
+        TypeKind.Tuple or TypeKind.Map => type.Kind + ":" + string.Join(";", type.Elements.Select(TypeKey)),
         TypeKind.Function => "function:" + string.Join(";", type.Elements.Select(TypeKey)) + "=>" + TypeKey(type.Result!),
-        _ => type.Kind + ":" + type.Name
+        _ => type.Kind + ":" + type.Name + (type.Arguments.Count > 0 ? "<" + string.Join(",", type.Arguments.Select(TypeKey)) + ">" : "")
     };
     private string RetainHelper(TypeSymbol type) => NeedsRelease(type) ? Global("chi.retain." + Helper(type)) : "null";
     private string ReleaseHelper(TypeSymbol type) => NeedsRelease(type) ? Global("chi.release." + Helper(type)) : "null";
@@ -59,10 +61,15 @@ internal sealed partial class NativeEmitter
             RawCall("void", operation, "ptr " + F.Value($"load ptr, ptr {address}"));
             return;
         }
-        if (type.Kind is TypeKind.Enum or TypeKind.Function)
+        if (type.Kind is TypeKind.Enum or TypeKind.Function or TypeKind.Interface)
         {
-            var field = F.Value($"getelementptr {T(type)}, ptr {address}, i32 0, i32 1");
+            var field = F.Value($"getelementptr {T(type)}, ptr {address}, i32 0, i32 {(type.Kind == TypeKind.Interface ? 0 : 1)}");
             RawCall("void", operation, "ptr " + F.Value($"load ptr, ptr {field}"));
+            return;
+        }
+        if (type.Kind == TypeKind.Array)
+        {
+            EachArrayElement(address, type, element => F.Emit($"call void {(retain ? RetainHelper(type.Element!) : ReleaseHelper(type.Element!))}(ptr {element})"));
             return;
         }
         if (type.Kind == TypeKind.Optional)
@@ -92,6 +99,7 @@ internal sealed partial class NativeEmitter
         if (type == Types.Null) { return "true"; }
         if (type.Kind is TypeKind.Boolean or TypeKind.Integer or TypeKind.Character)
         { return F.Value($"icmp eq {T(type)} {left}, {right}"); }
+        if (type.Kind is TypeKind.Pointer or TypeKind.Class) { return F.Value($"icmp eq ptr {left}, {right}"); }
         if (type.Kind == TypeKind.Float) { return F.Value($"fcmp oeq {T(type)} {left}, {right}"); }
         var first = F.Slot(T(type)); var second = F.Slot(T(type));
         F.Emit($"store {T(type)} {left}, ptr {first}"); F.Emit($"store {T(type)} {right}, ptr {second}");
@@ -173,6 +181,19 @@ internal sealed partial class NativeEmitter
                 F.Mark(end);
                 return new(F.Value($"load i1, ptr {result}"), Types.Bool);
             }, () => new("false", Types.Bool)).Ir;
+        }
+        if (type.Kind is TypeKind.Map or TypeKind.Set) { return MapEqual(left, right, type); }
+        if (type.Kind is TypeKind.Pointer or TypeKind.Class) { return Equal(left, right, type); }
+        if (type.Kind == TypeKind.Array)
+        {
+            var result = "true";
+            for (var index = 0; index < type.Length; index++)
+            {
+                var first = F.Value($"extractvalue {T(type)} {left}, {index}");
+                var second = F.Value($"extractvalue {T(type)} {right}, {index}");
+                result = F.Value($"and i1 {result}, {Equal(first, second, type.Element!)}");
+            }
+            return result;
         }
         if (type.Kind is TypeKind.Struct or TypeKind.Tuple)
         {

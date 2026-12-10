@@ -1,0 +1,8 @@
+import std.json
+
+/// The result of `capture`: either the action's value or the error it threw (16.10).
+export enum Outcome<T, E>
+{
+    Success(value: T)
+    Failure(error: E)
+}

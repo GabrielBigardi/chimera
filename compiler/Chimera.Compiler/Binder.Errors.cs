@@ -2,7 +2,19 @@ namespace Chimera.Compiler;
 
 public sealed partial class Binder
 {
-    private readonly List<(BoundTry Statement, SourceText Source)> tries = [];
+    private readonly List<(BoundTry Statement, SourceText Source, FunctionSymbol? Owner)> tries = [];
+    // Errors of the calls spawned in the function being analyzed; `await` can produce them (17.5).
+    private HashSet<TypeSymbol> spawnErrors = [];
+    private HashSet<TypeSymbol> SpawnErrors(FunctionSymbol? callable)
+    {
+        var result = new HashSet<TypeSymbol>();
+        if (callable?.Body is null) { return result; }
+        var previous = spawnErrors;
+        spawnErrors = [];
+        foreach (var spawned in StatementNodes(callable.Body).OfType<BoundSpawn>()) { CollectErrors(spawned.Call, result, []); }
+        spawnErrors = previous;
+        return result;
+    }
 
     private BoundTry BindTry(TryStatement syntax)
     {
@@ -23,7 +35,7 @@ public sealed partial class Binder
         var finallyBlock = syntax.Finally is null ? null : BindBlock(syntax.Finally);
         narrowed.RemoveWhere(place => place.Root.Mutable);
         var result = new BoundTry(body, catches, finallyBlock, syntax.Span);
-        tries.Add((result, module.Syntax.Source));
+        tries.Add((result, module.Syntax.Source, function));
         return result;
     }
 
@@ -37,6 +49,7 @@ public sealed partial class Binder
             {
                 var errors = new HashSet<TypeSymbol>();
                 var parameters = new HashSet<VariableSymbol>();
+                spawnErrors = SpawnErrors(callable);
                 CollectErrors(callable.Body!, errors, parameters);
                 foreach (var value in callable.Defaults) { if (value is not null) { CollectErrors(value, errors, parameters); } }
                 foreach (var type in errors) { changed |= callable.Errors.Add(type); }
@@ -53,8 +66,38 @@ public sealed partial class Binder
                     "add the error type to the \u0060or\u0060 contract, or catch it", "CHI0013");
             }
         }
-        foreach (var (guarded, source) in tries)
+        foreach (var callable in Functions.Where(callable => callable.Errors.Count > 0 && (callable.ExportName is not null || callable.Kind == FunctionKind.Destructor)).ToArray())
         {
+            module = callable.Module;
+            if (callable.ExportName is not null)
+            { throw Error(callable.Span, $"\u0060{callable.Name}\u0060 is exported to C but can throw {string.Join(", ", callable.Errors.Select(Display).Order(StringComparer.Ordinal))}", "catch the errors inside the exported function", "CHI0038"); }
+            throw Error(callable.Span, "a destructor can't throw", "catch the errors inside the destructor", "CHI0013");
+        }
+        foreach (var type in DeclaredTypes.Concat(Modules.SelectMany(item => item.Extensions).Where(extension => extension.Target is not null).Select(extension => extension.Target!)).Distinct().ToArray())
+        {
+            var contracts = type.Interfaces.Concat(extensionInterfaces.GetValueOrDefault(type) ?? []).ToArray();
+            foreach (var contract in contracts)
+            {
+                var definition = contract.Definition ?? contract;
+                var map = Substitution(definition.TypeParameters, contract.Arguments);
+                foreach (var requirement in definition.Methods.Values)
+                {
+                    var implementation = FindImplementation(type, requirement.Name, null);
+                    if (implementation is null) { continue; }
+                    var allowed = (requirement.Contract ?? []).Select(error => Substitute(error, map)).ToHashSet();
+                    var thrown = implementation.Contract ?? implementation.Errors.ToArray();
+                    if (allowed.Contains(Types.Error)) { continue; }
+                    var extra = thrown.Where(error => !allowed.Contains(error)).ToArray();
+                    if (extra.Length == 0) { continue; }
+                    module = implementation.Module;
+                    throw Error(implementation.Span, $"\u0060{implementation.Name}\u0060 can throw {string.Join(", ", extra.Select(Display).Order(StringComparer.Ordinal))}, which \u0060{Display(contract)}\u0060 doesn't declare",
+                        $"declare it on the interface member with \u0060or {Display(extra[0])}\u0060, or catch it", "CHI0013");
+                }
+            }
+        }
+        foreach (var (guarded, source, owner) in tries)
+        {
+            spawnErrors = SpawnErrors(owner);
             var remaining = new HashSet<TypeSymbol>();
             CollectErrors(guarded.Body, remaining, []);
             foreach (var handler in guarded.Catches)
@@ -109,6 +152,7 @@ public sealed partial class Binder
             case BoundWhile loop: CollectErrors(loop.Condition, errors, parameters); CollectErrors(loop.Body, errors, parameters); break;
             case BoundFor loop: CollectErrors(loop.Collection, errors, parameters); CollectErrors(loop.Body, errors, parameters); break;
             case BoundSwitchStatement switched: CollectErrors(switched.Subject, errors, parameters); CollectArmErrors(switched.Arms, errors, parameters); break;
+            case BoundLock locked: CollectErrors(locked.Body, errors, parameters); break;
             case BoundTry guarded:
             {
                 var inner = new HashSet<TypeSymbol>();
@@ -152,6 +196,7 @@ public sealed partial class Binder
                 break;
             }
             case BoundBuiltin builtin:
+                if (builtin.Name == "json.decode" && JsonErrorType is { } jsonError) { errors.Add(jsonError); }
                 if (builtin.Receiver is not null) { CollectErrors(builtin.Receiver, errors, parameters); }
                 foreach (var argument in builtin.Arguments) { CollectErrors(argument, errors, parameters); }
                 if (builtin.Name.StartsWith("list.", StringComparison.Ordinal))
@@ -169,6 +214,13 @@ public sealed partial class Binder
             case BoundAggregate aggregate: foreach (var value in aggregate.Values) { CollectErrors(value, errors, parameters); } break;
             case BoundEnum enumeration: foreach (var value in enumeration.Values) { CollectErrors(value, errors, parameters); } break;
             case BoundSwitch switched: CollectErrors(switched.Subject, errors, parameters); CollectArmErrors(switched.Arms, errors, parameters); break;
+            // A spawned call's errors reach the spawner through `await`, or when it finishes (17.5).
+            case BoundSpawn spawned: CollectErrors(spawned.Call, errors, parameters); break;
+            case BoundAwait awaited: CollectErrors(awaited.Task, errors, parameters); errors.UnionWith(spawnErrors); break;
+            case BoundNew created: foreach (var value in created.Values) { CollectErrors(value, errors, parameters); } break;
+            case BoundIs test: CollectErrors(test.Value, errors, parameters); break;
+            case BoundWith with: CollectErrors(with.Value, errors, parameters); foreach (var change in with.Changes) { CollectErrors(change.Value, errors, parameters); } break;
+            case BoundMapEntry entry: CollectErrors(entry.Receiver, errors, parameters); CollectErrors(entry.Key, errors, parameters); break;
         }
     }
     private void CollectCallbackErrors(BoundExpression value, HashSet<TypeSymbol> errors, HashSet<VariableSymbol> parameters)

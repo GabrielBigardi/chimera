@@ -4,7 +4,75 @@ internal sealed partial class NativeEmitter
 {
     private Value EmitBuiltin(BoundBuiltin builtin)
     {
-        if (builtin.Name.StartsWith("list.", StringComparison.Ordinal)) { return EmitListBuiltin(builtin); }
+        if (builtin.Name.StartsWith("list.", StringComparison.Ordinal) && builtin.Name != "list.pointer") { return EmitListBuiltin(builtin); }
+        if (builtin.Name.StartsWith("map.", StringComparison.Ordinal) || builtin.Name.StartsWith("set.", StringComparison.Ordinal)) { return EmitMapBuiltin(builtin, builtin.Name[4..]); }
+        switch (builtin.Name)
+        {
+            case "sizeOf": return new(Size(builtin.TypeArgument!), Types.Int);
+            case "alignOf": return new($"ptrtoint (ptr getelementptr ({{ i1, {T(builtin.TypeArgument!)} }}, ptr null, i32 0, i32 1) to i64)", Types.Int);
+            case "enum.fromRaw":
+            {
+                var raw = EmitExpression(builtin.Arguments[0]);
+                var type = builtin.TypeArgument!;
+                var slot = F.Slot(T(builtin.Type));
+                var end = F.Fresh("raw.end");
+                foreach (var item in type.Cases)
+                {
+                    var hit = F.Fresh("raw.hit"); var next = F.Fresh("raw.next");
+                    F.Branch(F.Value($"icmp eq {T(raw.Type)} {raw.Ir}, {item.RawValue}"), hit, next);
+                    F.Mark(hit);
+                    var value = F.Value($"insertvalue {T(type)} zeroinitializer, i32 {item.Tag}, 0");
+                    F.Emit($"store {T(builtin.Type)} {F.Value($"insertvalue {T(builtin.Type)} {F.Value($"insertvalue {T(builtin.Type)} zeroinitializer, i1 true, 0")}, {T(type)} {value}, 1")}, ptr {slot}");
+                    F.Branch(end);
+                    F.Mark(next);
+                }
+                F.Branch(end);
+                F.Mark(end);
+                return new(F.Value($"load {T(builtin.Type)}, ptr {slot}"), builtin.Type);
+            }
+            case "enum.rawValue":
+            {
+                var value = EmitExpression(builtin.Receiver!);
+                var type = value.Type;
+                var table = Global("chi.raw." + literalId++);
+                globals.Add($"{table} = private constant [{type.Cases.Count} x {T(type.RawType!)}] [{string.Join(", ", type.Cases.Select(item => T(type.RawType!) + " " + item.RawValue))}]");
+                var tag = F.Value($"extractvalue {T(type)} {value.Ir}, 0");
+                var loaded = F.Value($"load {T(type.RawType!)}, ptr {F.Value($"getelementptr {T(type.RawType!)}, ptr {table}, i32 {tag}")}");
+                Release(value);
+                return new(loaded, type.RawType!);
+            }
+            case "json.encode":
+            {
+                var value = EmitExpression(builtin.Receiver!);
+                var text = JsonText(value);
+                Release(value);
+                return text;
+            }
+            case "string.cString":
+            {
+                var value = EmitExpression(builtin.Receiver!);
+                // The bytes stay valid until the function's temporaries are released (19.3).
+                return new(RawCall("ptr", "chi_string_bytes", "ptr " + value.Ir), builtin.Type);
+            }
+            case "list.pointer":
+            {
+                var value = EmitExpression(builtin.Receiver!);
+                return new(RawCall("ptr", "chi_list_data", "ptr " + value.Ir), builtin.Type);
+            }
+            case "array.filled": return FilledArray(EmitExpression(builtin.Arguments[0]), builtin.Type);
+            case "json.decode": return EmitJsonDecode(builtin);
+            case "capture": return EmitCapture(builtin);
+            case "compare":
+            {
+                var left = EmitExpression(builtin.Receiver!);
+                var right = EmitExpression(builtin.Arguments[0]);
+                var less = Compare(left.Ir, right.Ir, left.Type, "<");
+                var greater = Compare(left.Ir, right.Ir, left.Type, ">");
+                var ordering = F.Value($"select i1 {less}, i64 -1, i64 {F.Value($"select i1 {greater}, i64 1, i64 0")}");
+                Release(left); Release(right);
+                return new(ordering, Types.Int);
+            }
+        }
         var receiver = builtin.Receiver is null ? null : EmitExpression(builtin.Receiver);
         var arguments = new Value[builtin.Arguments.Count];
         foreach (var index in builtin.EvaluationOrder ?? Enumerable.Range(0, arguments.Length).ToArray())
@@ -146,6 +214,8 @@ internal sealed partial class NativeEmitter
     private void EmitAssertThrows(Value expected, Value action, SourceSpan span)
     {
         var slot = F.Slot("ptr");
+        // The slot is reused when this runs in a loop, so it starts empty for every call.
+        F.Emit($"store ptr null, ptr {slot}");
         var code = F.Value($"extractvalue {{ ptr, ptr }} {action.Ir}, 0");
         var environment = F.Value($"extractvalue {{ ptr, ptr }} {action.Ir}, 1");
         var instruction = $"call {T(action.Type.Result!)} {code}(ptr {environment}, ptr {slot})";
@@ -184,5 +254,47 @@ internal sealed partial class NativeEmitter
         FailAssertion(span, message);
         F.Mark(end);
         Release(error);
+    }
+    private Value EmitCapture(BoundBuiltin builtin)
+    {
+        var action = EmitExpression(builtin.Arguments[0]);
+        var outcome = builtin.Type;
+        var success = outcome.Cases[0];
+        var failure = outcome.Cases[1];
+        var slot = F.Slot("ptr");
+        // The slot is reused when this runs in a loop, so it starts empty for every call.
+        F.Emit($"store ptr null, ptr {slot}");
+        var code = F.Value($"extractvalue {{ ptr, ptr }} {action.Ir}, 0");
+        var environment = F.Value($"extractvalue {{ ptr, ptr }} {action.Ir}, 1");
+        var resultType = action.Type.Result!;
+        var value = Own(F.Value($"call {T(resultType)} {code}(ptr {environment}, ptr {slot})"), resultType);
+        var error = F.Value($"load ptr, ptr {slot}");
+        var result = BranchValue(F.Value($"icmp ne ptr {error}, null"), outcome, () =>
+        {
+            var errorType = failure.Fields[0].Type;
+            Value payload;
+            if (errorType == Types.Error) { payload = Own(error, Types.Error); }
+            else
+            {
+                payload = Read(new(RawCall("ptr", "chi_error_payload", "ptr " + error), errorType));
+                RawCall("void", "chi_release", "ptr " + error);
+            }
+            return MakeCase(failure, payload);
+        }, () =>
+        {
+            RetainRaw(value.Ir, resultType);
+            return MakeCase(success, Own(value.Ir, resultType));
+        });
+        Release(value);
+        Release(action);
+        return result;
+    }
+    private Value MakeCase(EnumCaseSymbol item, Value field)
+    {
+        var type = PayloadType(item);
+        var payload = RawCall("ptr", "chi_alloc", "i64 " + Size(type), "ptr " + DestroyHelper(type));
+        F.Emit($"store {T(type)} {F.Value($"insertvalue {T(type)} zeroinitializer, {T(field.Type)} {Take(field)}, 0")}, ptr {RawCall("ptr", "chi_data", "ptr " + payload)}");
+        var result = F.Value($"insertvalue {T(item.Type)} zeroinitializer, i32 {item.Tag}, 0");
+        return Own(F.Value($"insertvalue {T(item.Type)} {result}, ptr {payload}, 1"), item.Type);
     }
 }

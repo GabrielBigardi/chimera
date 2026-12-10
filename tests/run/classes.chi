@@ -1,0 +1,64 @@
+class TreeNode
+{
+    name: string
+    mut children: TreeNode[] = []
+    weak mut parent: TreeNode?
+
+    addChild(child: TreeNode)
+    {
+        child.parent = this
+        children.push(child)
+    }
+
+    path: string => (parent?.path ?? "") + "/" + name
+}
+
+shared class Counter
+{
+    mut value: int = 0
+
+    increment()
+    {
+        value += 1
+    }
+}
+
+class Connection
+{
+    name: string
+
+    destructor()
+    {
+        print("closing {name}")
+    }
+}
+
+function useConnection()
+{
+    var connection := Connection(name: "db")
+    print("using {connection.name}")
+}
+
+function main()
+{
+    var root := TreeNode(name: "root")
+    var docs := TreeNode(name: "docs")
+    root.addChild(docs)
+    print(docs.path)
+    print(docs.parent === root)
+
+    var counter := Counter()
+    mut var tasks: Task<void>[] = []
+    for (_ in 0..<100)
+    {
+        tasks.push(spawn counter.increment())
+    }
+    for (task in tasks)
+    {
+        await task
+    }
+    print(counter.value)
+
+    useConnection()
+    print("after")
+}
