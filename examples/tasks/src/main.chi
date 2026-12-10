@@ -1,0 +1,95 @@
+/// A small task tracker: commands change a board of tasks, which is saved as JSON and loaded again.
+
+import std.fs
+import std.json
+import storage
+import { Board, CommandError, parseCommand, run } from board
+import { ParseError, Priority, parsePriority } from models.task
+
+function main(args: string[])
+{
+    var path := "tasks.json"
+    var script := args.isEmpty ? [
+        "add high Write the parser",
+        "add low Pick a logo",
+        "add medium Write the tests",
+        "start 1 95",
+        "assign 1 Ada",
+        "tag 1 compiler",
+        "tag 1 urgent",
+        "done 3",
+        "list",
+        "add whenever Learn Chimera",
+        "start 7 10",
+        "launch rockets",
+        "assign 2",
+        "start two 10",
+    ] : args
+
+    try
+    {
+        mut var board := storage.load(path)
+        for (line in script)
+        {
+            print("> {line}")
+            try
+            {
+                run(mut board, parseCommand(line))
+            }
+            catch (error: CommandError)
+            {
+                print("  ! {error.message}")
+            }
+            catch (error: ParseError)
+            {
+                print("  ! {error.message}")
+            }
+        }
+
+        storage.save(board, path)
+        var reloaded := storage.load(path)
+        print("saved and reloaded {reloaded.tasks.length} tasks; unchanged: {reloaded == board}")
+        fs.delete(path)
+    }
+    catch (error: fs.IoError)
+    {
+        print("file problem: {error}")
+    }
+    catch (error: json.JsonError)
+    {
+        print("bad file: {error.message}")
+    }
+}
+
+test "priorities ignore case and spaces"
+{
+    assertEqual(parsePriority("  HiGh "), Priority.High)
+}
+
+test "unknown priorities are rejected"
+{
+    assertThrows(ParseError.Unknown("soon"), () => parsePriority("soon"))
+}
+
+test "commands change only the task they name"
+{
+    mut var board := Board()
+    board.add("first", .Low)
+    board.add("second", .High)
+    run(mut board, parseCommand("done 1"))
+    assertEqual(board.pending.map(task => task.title), ["second"])
+    // A lambda captures a read-only copy, so it changes a copy of its own.
+    assertThrows(CommandError.NoSuchTask(9), () =>
+    {
+        mut var copy := board
+        copy.update(9, task => task)
+    })
+}
+
+test "a board survives a JSON round trip"
+{
+    mut var board := Board()
+    board.add("Ship it", .High)
+    run(mut board, parseCommand("tag 1 release"))
+    assertEqual(Board.fromJson(board.toJson()), board)
+}

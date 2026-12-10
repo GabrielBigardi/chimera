@@ -1,0 +1,10 @@
+35 words, 23 different, 11 stop words skipped
+most common:
+  fox  ### 3
+  dog  ### 3
+  café ### 3
+longest word: included (8 letters)
+beyond ASCII: café has 4 letters in 5 bytes
+beyond ASCII: über has 4 letters in 5 bytes
+beyond ASCII: straße has 6 letters in 7 bytes
+top letters: e 14, o 13, a 10, d 10, t 8

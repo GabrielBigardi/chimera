@@ -1,0 +1,126 @@
+/// Word and letter statistics for a text: maps, sets, stable sorting and Unicode-aware strings.
+/// Pass a file name to count its words, or run it as is to use the built-in sample.
+
+import std.fs
+
+var sample := """
+    The quick brown fox jumps over the lazy dog. The dog sleeps, and the fox runs.
+    Über Straße und Café: Chimera counts Unicode words too, CAFÉ included.
+    A fox, a dog, a café; the end.
+    """
+
+var stopWords: Set<string> = ["a", "an", "and", "the", "und", "too"]
+
+/// A word and how often it appears.
+struct Count
+{
+    word: string
+    times: int
+}
+
+/// Letters, digits and anything beyond ASCII (such as `ß` or `é`) belong to words.
+function isWordCharacter(character: char): bool =>
+    character is 'a'..='z' || character is 'A'..='Z' || character is '0'..='9' || character >= '\u{C0}'
+
+/// Splits text into lowercase words; everything else separates them.
+function words(text: string): string[]
+{
+    mut var result: string[] = []
+    mut var current := ""
+    for (character in text.chars())
+    {
+        if (isWordCharacter(character))
+        {
+            current += character.toString()
+        }
+        else if (!current.isEmpty)
+        {
+            result.push(current.toLower())
+            current = ""
+        }
+    }
+    if (!current.isEmpty)
+    {
+        result.push(current.toLower())
+    }
+    return result
+}
+
+/// How often each item appears, most frequent first. Sorting is stable, so ties keep the
+/// order in which their words first appeared.
+function frequencies(items: string[]): Count[]
+{
+    mut var counts: Map<string, int> = [:]
+    for (item in items)
+    {
+        counts[item] = (counts[item] ?? 0) + 1
+    }
+    mut var result: Count[] = []
+    for ((word, times) in counts)
+    {
+        result.push({ word, times })
+    }
+    return result.sortBy(count => count.times, descending: true)
+}
+
+function padded(text: string, width: int): string => text + " ".repeat((width - text.length).max(0))
+
+function main(args: string[]): int
+{
+    try
+    {
+        report(args.isEmpty ? sample : fs.read(args[0]))
+        return 0
+    }
+    catch (error: fs.IoError)
+    {
+        printError("can't read the text: {error}")
+        return 1
+    }
+}
+
+function report(text: string)
+{
+    var all := words(text)
+    var counted := all.filter(word => !stopWords.contains(word))
+    mut var seen: Set<string> = []
+    for (word in all)
+    {
+        seen.add(word)
+    }
+    print("{all.length} words, {seen.length} different, {all.length - counted.length} stop words skipped")
+
+    print("most common:")
+    var top := frequencies(counted).filter(count => count.times > 1)
+    var width := top.map(count => count.word.length).max() ?? 0
+    for (count in top)
+    {
+        print("  {padded(count.word, width)} {"#".repeat(count.times)} {count.times}")
+    }
+
+    var longest := all.reduce("", (best, word) => word.length > best.length ? word : best)
+    print("longest word: {longest} ({longest.length} letters)")
+    for (word in frequencies(all.filter(word => word.byteLength > word.length)))
+    {
+        print("beyond ASCII: {word.word} has {word.word.length} letters in {word.word.byteLength} bytes")
+    }
+
+    var letters := frequencies(text.toLower().chars().filter(character => character is 'a'..='z').map(character => character.toString()))
+    print("top letters: " + letters[0..<letters.length.min(5)].map(count => "{count.word} {count.times}").join(", "))
+}
+
+test "words ignore punctuation and case"
+{
+    assertEqual(words("Hello, WORLD! It's 2026."), ["hello", "world", "it", "s", "2026"])
+}
+
+test "words keep letters beyond ASCII"
+{
+    assertEqual(words("Straße, CAFÉ"), ["straße", "café"])
+}
+
+test "ties keep the order of first appearance"
+{
+    var counts := frequencies(["b", "a", "b", "a", "c"])
+    assertEqual(counts.map(count => count.word), ["b", "a", "c"])
+}

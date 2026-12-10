@@ -1,0 +1,26 @@
+> add high Write the parser
+added #1
+> add low Pick a logo
+added #2
+> add medium Write the tests
+added #3
+> start 1 95
+> assign 1 Ada
+> tag 1 compiler
+> tag 1 urgent
+> done 3
+> list
+  #1 Write the parser: almost done (Ada) [compiler, urgent]
+  #2 Pick a logo: not started (nobody)
+  (1 done)
+> add whenever Learn Chimera
+  ! 'whenever' isn't a priority
+> start 7 10
+  ! there's no task #7
+> launch rockets
+  ! unknown command 'launch'
+> assign 2
+  ! 'assign' needs a person
+> start two 10
+  ! 'two' isn't a number
+saved and reloaded 3 tasks; unchanged: true

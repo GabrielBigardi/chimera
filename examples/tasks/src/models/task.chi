@@ -1,0 +1,89 @@
+/// The task model: priorities, progress and the task itself.
+
+/// Ordered from least to most urgent, so sorting by priority just works.
+export enum Priority
+{
+    Low
+    Medium
+    High
+}
+
+export enum Status
+{
+    Open
+    Doing(progress: int)
+    Done
+}
+
+export enum ParseError impl Error
+{
+    Empty
+    Unknown(text: string)
+
+    message: string => switch (this)
+    {
+        .Empty => "no priority given"
+        .Unknown(text) => "'{text}' isn't a priority"
+    }
+}
+
+/// Anything that can describe itself in one line.
+export interface Describable
+{
+    describe(): string
+}
+
+export struct Task impl Describable
+{
+    id: int
+    title: string
+    priority: Priority = .Medium
+    status: Status = .Open
+    assignee: string?
+    tags: Set<string> = []
+
+    isDone: bool => status == .Done
+
+    describe(): string
+    {
+        var state := switch (status)
+        {
+            .Open => "not started"
+            .Doing(p) when p >= 90 => "almost done"
+            .Doing(p) => "{p}% done"
+            .Done => "finished"
+        }
+        var who := assignee ?? "nobody"
+        var labels := tags.isEmpty ? "" : " [" + tagList().join(", ") + "]"
+        return "#{id} {title}: {state} ({who}){labels}"
+    }
+
+    /// Tags in alphabetical order, for stable output.
+    tagList(): string[] => tags.toList().sorted()
+}
+
+extension Set<string>
+{
+    toList(): string[]
+    {
+        mut var items: string[] = []
+        for (item in this)
+        {
+            items.push(item)
+        }
+        return items
+    }
+}
+
+export function parsePriority(text: string): Priority or ParseError
+{
+    var key := text.trim().toLower()
+    return switch (key)
+    {
+        "" => throw .Empty
+        "low" => .Low
+        "medium" => .Medium
+        "high" => .High
+        _ => throw .Unknown(key)
+    }
+}

@@ -1,0 +1,13 @@
+1 + 2 * 3 = 7.0
+(1 + 2) * 3 = 9.0
+2 ^ 3 ^ 2 = 512.0
+-x ^ 2 + sqrt(x) = -14.0
+2 * pi * 10 = 62.83185307179586
+8 / (x - 4): division by zero
+3 + * 4: unexpected '*' at column 5
+radius * 2: 'radius' isn't defined
+cube(2): there's no function called 'cube'
+7 $ 2: unexpected '$' at column 3
+(1 + 2: the expression ends too early
+parsed: 1.0 - (2.0 - 3.0) * -x ^ 2.0
+parsed: (a + b) ^ (c + d)

@@ -1,0 +1,59 @@
+/// Evaluates expression trees.
+
+import std.math
+import { Expression, Operator } from syntax
+
+/// Problems that only show up when calculating.
+export enum MathError impl Error
+{
+    DivisionByZero
+    UnknownVariable(name: string)
+    UnknownFunction(name: string)
+
+    message: string => switch (this)
+    {
+        .DivisionByZero => "division by zero"
+        .UnknownVariable(name) => "'{name}' isn't defined"
+        .UnknownFunction(name) => "there's no function called '{name}'"
+    }
+}
+
+/// Values that names in expressions can refer to.
+export struct Environment
+{
+    variables: Map<string, float> = ["pi": math.pi, "e": math.e]
+
+    defining(name: string, value: float): Environment
+    {
+        mut var copy := this
+        copy.variables[name] = value
+        return copy
+    }
+}
+
+export function evaluate(expression: Expression, environment: Environment): float or MathError => switch (expression)
+{
+    .Number(value) => value
+    .Variable(name) => environment.variables[name] ?? throw .UnknownVariable(name)
+    .Negate(operand) => -evaluate(operand, environment)
+    .Binary(operator, left, right) => apply(operator, evaluate(left, environment), evaluate(right, environment))
+    .Call(name, argument) => call(name, evaluate(argument, environment))
+}
+
+function apply(operator: Operator, left: float, right: float): float or MathError => switch (operator)
+{
+    .Add => left + right
+    .Subtract => left - right
+    .Multiply => left * right
+    .Divide => right == 0.0 ? throw .DivisionByZero : left / right
+    .Power => math.pow(left, right)
+}
+
+function call(name: string, argument: float): float or MathError => switch (name)
+{
+    "sqrt" => math.sqrt(argument)
+    "abs" => argument.abs()
+    "floor" => math.floor(argument)
+    "sin" => math.sin(argument)
+    _ => throw .UnknownFunction(name)
+}
