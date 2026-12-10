@@ -60,13 +60,14 @@ public sealed class PackageAndTestTests
             "test \"trap\"\n{\npanic(\"deliberate\")\n}\n" +
             "test \"fresh\"\n{\nassertEqual(count, 0)\n}\n");
         var result = await TestSupport.Cli(["test", .. TestSupport.BuildOptions], temp.Path);
-        Assert.Equal(1, result.ExitCode);
+        Assert.True(result.ExitCode == 1, $"exit code {result.ExitCode}\n{result.Output}{result.Error}");
         Assert.Equal("", result.Error);
         Assert.Contains("PASS  first\nFAIL  trap\n", result.Output);
         Assert.Contains("deliberate", result.Output);
         Assert.EndsWith("PASS  fresh\n\n2 passed, 1 failed\n", result.Output);
         var filtered = await TestSupport.Cli(["test", "--filter", "fresh", .. TestSupport.BuildOptions], temp.Path);
-        Assert.Equal(0, filtered.ExitCode);
+        Assert.True(filtered.ExitCode == 0, $"exit code {filtered.ExitCode}\n{filtered.Output}{filtered.Error}");
+        Assert.Equal("", filtered.Error);
         Assert.Equal("PASS  fresh\n\n1 passed, 0 failed\n", filtered.Output);
         Assert.Empty(Directory.GetDirectories(Path.Combine(temp.Path, "build"), ".chi-tests-*"));
     }

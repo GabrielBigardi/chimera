@@ -116,7 +116,7 @@ public static class Program
             Console.Error.Write(error.Diagnostic.Format(error.Document ?? new SourceText("<source>", "")));
             return 1;
         }
-        catch (Exception error) when (error is ArgumentException or IOException or InvalidOperationException or
+        catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException or InvalidOperationException or
             DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or Win32Exception or DecoderFallbackException)
         {
             Console.Error.WriteLine($"chi: {error.Message}");
@@ -224,14 +224,15 @@ public static class Program
 
     private static async Task<int> RunTests(PackageInput input, CompilationUnit unit, string filter, bool release, TimeSpan timeout)
     {
-        var passed = 0; var failed = 0;
+        var passed = 0; var failed = 0; var count = 0;
         var directory = Path.Combine(input.Directory, "build", ".chi-tests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         try
         {
             foreach (var test in unit.Tests.Where(test => test.Test!.Name.Contains(filter, StringComparison.Ordinal)))
             {
-                var executable = Path.Combine(directory, OperatingSystem.IsWindows() ? "test.exe" : "test");
+                // Each test gets its own file: Windows can keep a program locked briefly after it exits.
+                var executable = Path.Combine(directory, $"test-{++count}" + (OperatingSystem.IsWindows() ? ".exe" : ""));
                 await BuildNative(unit, executable, release, test: test);
                 var result = await RunProcess(executable, [], capture: true, timeout);
                 var success = result.ExitCode == 0;
@@ -253,7 +254,27 @@ public static class Program
             var root = Path.GetFullPath(Path.Combine(input.Directory, "build")) + Path.DirectorySeparatorChar;
             if (!Path.GetFullPath(directory).StartsWith(root, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
             { throw new InvalidOperationException("test directory escaped the package build directory"); }
-            Directory.Delete(directory, recursive: true);
+            await DeleteTestDirectory(directory);
+        }
+    }
+
+    // A test program that just exited can stay locked for a moment on Windows (an antivirus scan,
+    // for example), so removing the directory is retried; failing to remove it doesn't change the
+    // test results, so it's reported as a warning.
+    private static async Task DeleteTestDirectory(string directory)
+    {
+        for (var attempt = 1; Directory.Exists(directory); attempt++)
+        {
+            try { Directory.Delete(directory, recursive: true); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == 20)
+                {
+                    Console.Error.WriteLine($"chi: warning: couldn't remove {directory}: {error.Message}");
+                    return;
+                }
+                await Task.Delay(100 * Math.Min(attempt, 5));
+            }
         }
     }
 
