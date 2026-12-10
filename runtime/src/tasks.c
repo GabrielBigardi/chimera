@@ -1,0 +1,368 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "chi_runtime.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* Tasks (17.7). Each task runs on its own operating-system thread with a large reserved stack,
+   but only the task holding the scheduler's baton executes Chimera code. A task gives the baton
+   away only when it waits (await, a lock, sleep or blocking I/O), so programs behave exactly as on
+   a single thread, values need no atomic reference counts, and each statement is one step. */
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+typedef SRWLOCK chi_mutex;
+typedef CONDITION_VARIABLE chi_condition;
+static void mutex_lock(chi_mutex *mutex) { AcquireSRWLockExclusive(mutex); }
+static void mutex_unlock(chi_mutex *mutex) { ReleaseSRWLockExclusive(mutex); }
+static void condition_init(chi_condition *condition) { InitializeConditionVariable(condition); }
+static void condition_wait(chi_condition *condition, chi_mutex *mutex) { (void)SleepConditionVariableSRW(condition, mutex, INFINITE, 0); }
+static void condition_signal(chi_condition *condition) { WakeConditionVariable(condition); }
+static void condition_destroy(chi_condition *condition) { (void)condition; }
+static void sleep_milliseconds(int64_t milliseconds) { Sleep(milliseconds > 0xFFFFFFF0LL ? 0xFFFFFFF0UL : (DWORD)milliseconds); }
+static chi_mutex scheduler = SRWLOCK_INIT;
+#else
+#include <pthread.h>
+#include <time.h>
+#include <errno.h>
+typedef pthread_mutex_t chi_mutex;
+typedef pthread_cond_t chi_condition;
+static void mutex_lock(chi_mutex *mutex) { (void)pthread_mutex_lock(mutex); }
+static void mutex_unlock(chi_mutex *mutex) { (void)pthread_mutex_unlock(mutex); }
+static void condition_init(chi_condition *condition) { (void)pthread_cond_init(condition, NULL); }
+static void condition_wait(chi_condition *condition, chi_mutex *mutex) { (void)pthread_cond_wait(condition, mutex); }
+static void condition_signal(chi_condition *condition) { (void)pthread_cond_signal(condition); }
+static void condition_destroy(chi_condition *condition) { (void)pthread_cond_destroy(condition); }
+static void sleep_milliseconds(int64_t milliseconds)
+{
+    struct timespec delay = { (time_t)(milliseconds / 1000), (long)(milliseconds % 1000) * 1000000L };
+    while (nanosleep(&delay, &delay) != 0 && errno == EINTR) { }
+}
+static chi_mutex scheduler = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+typedef struct chi_task chi_task;
+struct chi_task
+{
+    chi_header header;
+    chi_task *next;
+    void (*entry)(chi_task *);
+    void *arguments;
+    void *error;
+    unsigned char *result;
+    chi_value_fn release_result;
+    int32_t done;
+    int32_t observed;
+    chi_condition wake;
+    chi_task **waiters;
+    int64_t waiter_count, waiter_capacity;
+    chi_task **children;
+    int64_t child_count, child_capacity;
+};
+
+typedef struct chi_task_lock
+{
+    chi_task *owner;
+    int64_t depth;
+    chi_task *head, *tail;
+} chi_task_lock;
+
+static chi_task main_task;
+static int initialized;
+static chi_task *running;
+static chi_task *ready_head, *ready_tail;
+static int64_t external_waits;
+static int64_t blocked_tasks;
+static chi_task_lock global_lock;
+#if defined(_MSC_VER) && !defined(__clang__)
+static __declspec(thread) chi_task *current_task;
+#else
+static _Thread_local chi_task *current_task;
+#endif
+
+static chi_task *self(void)
+{
+    if (!current_task) { current_task = &main_task; }
+    return current_task;
+}
+static void ensure_initialized(void)
+{
+    if (initialized) { return; }
+    initialized = 1;
+    condition_init(&main_task.wake);
+    running = self();
+}
+static void push_ready(chi_task *task)
+{
+    task->next = NULL;
+    if (ready_tail) { ready_tail->next = task; } else { ready_head = task; }
+    ready_tail = task;
+}
+static chi_task *pop_ready(void)
+{
+    chi_task *task = ready_head;
+    if (task) { ready_head = task->next; if (!ready_head) { ready_tail = NULL; } task->next = NULL; }
+    return task;
+}
+/* The caller stops running: hand the baton to the next ready task (scheduler locked). */
+static void give_baton(void)
+{
+    chi_task *next = pop_ready();
+    running = next;
+    if (next) { condition_signal(&next->wake); return; }
+    if (external_waits == 0 && blocked_tasks > 0)
+    {
+        mutex_unlock(&scheduler);
+        chi_trap("deadlock: every task is waiting for another one", 47);
+    }
+}
+static void wait_baton(chi_task *task)
+{
+    while (running != task) { condition_wait(&task->wake, &scheduler); }
+}
+static void take_baton(chi_task *task)
+{
+    if (!running) { running = task; return; }
+    push_ready(task);
+    wait_baton(task);
+}
+
+static void destroy_task(void *object)
+{
+    chi_task *task = object;
+    if (task->result && !task->error && task->release_result) { task->release_result(task->result); }
+    free(task->result);
+    chi_release(task->error);
+    chi_release(task->arguments);
+    free(task->waiters);
+    free(task->children);
+    condition_destroy(&task->wake);
+}
+
+static void finish(chi_task *task)
+{
+    mutex_lock(&scheduler);
+    task->done = 1;
+    for (int64_t i = 0; i < task->waiter_count; i++) { push_ready(task->waiters[i]); blocked_tasks--; }
+    task->waiter_count = 0;
+    give_baton();
+    mutex_unlock(&scheduler);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI thread_main(LPVOID parameter)
+#else
+static void *thread_main(void *parameter)
+#endif
+{
+    chi_task *task = parameter;
+    current_task = task;
+    mutex_lock(&scheduler);
+    wait_baton(task);
+    mutex_unlock(&scheduler);
+    task->entry(task);
+    finish(task);
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+void *chi_task_spawn(void (*entry)(void *), void *arguments, int64_t result_size, chi_value_fn release_result)
+{
+    ensure_initialized();
+    chi_task *task = chi_alloc((int64_t)(sizeof(chi_task) - sizeof(chi_header)), destroy_task);
+    task->entry = (void (*)(chi_task *))entry;
+    task->arguments = arguments;
+    task->release_result = release_result;
+    if (result_size > 0)
+    {
+        task->result = calloc(1, (size_t)result_size);
+        if (!task->result) { chi_trap("out of memory", 13); }
+    }
+    condition_init(&task->wake);
+    chi_task *parent = self();
+    if (parent->child_count == parent->child_capacity)
+    {
+        int64_t capacity = parent->child_capacity < 8 ? 8 : parent->child_capacity * 2;
+        chi_task **children = realloc(parent->children, (size_t)capacity * sizeof(chi_task *));
+        if (!children) { chi_trap("out of memory", 13); }
+        parent->children = children;
+        parent->child_capacity = capacity;
+    }
+    chi_retain(task);
+    parent->children[parent->child_count++] = task;
+    mutex_lock(&scheduler);
+    push_ready(task);
+#ifdef _WIN32
+    HANDLE thread = CreateThread(NULL, 8u << 20, thread_main, task, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!thread) { mutex_unlock(&scheduler); chi_trap("could not start a task", 22); }
+    CloseHandle(thread);
+#else
+    pthread_attr_t attributes;
+    pthread_t thread;
+    (void)pthread_attr_init(&attributes);
+    (void)pthread_attr_setstacksize(&attributes, (size_t)8 << 20);
+    (void)pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    int failed = pthread_create(&thread, &attributes, thread_main, task);
+    (void)pthread_attr_destroy(&attributes);
+    if (failed) { mutex_unlock(&scheduler); chi_trap("could not start a task", 22); }
+#endif
+    mutex_unlock(&scheduler);
+    return task;
+}
+
+void *chi_task_arguments(void *task) { return ((chi_task *)task)->arguments; }
+void *chi_task_result(void *task) { return ((chi_task *)task)->result; }
+void chi_task_fail(void *task, void *error) { ((chi_task *)task)->error = error; }
+
+void chi_task_await(void *object)
+{
+    chi_task *task = object;
+    chi_task *me = self();
+    ensure_initialized();
+    mutex_lock(&scheduler);
+    if (!task->done)
+    {
+        if (task->waiter_count == task->waiter_capacity)
+        {
+            int64_t capacity = task->waiter_capacity < 4 ? 4 : task->waiter_capacity * 2;
+            chi_task **waiters = realloc(task->waiters, (size_t)capacity * sizeof(chi_task *));
+            if (!waiters) { mutex_unlock(&scheduler); chi_trap("out of memory", 13); }
+            task->waiters = waiters;
+            task->waiter_capacity = capacity;
+        }
+        task->waiters[task->waiter_count++] = me;
+        blocked_tasks++;
+        give_baton();
+        wait_baton(me);
+    }
+    mutex_unlock(&scheduler);
+}
+
+/* Awaiting a failed task throws its error in the waiting task (17.5). */
+void *chi_task_error(void *object)
+{
+    chi_task *task = object;
+    task->observed = 1;
+    if (task->error) { chi_retain(task->error); }
+    return task->error;
+}
+
+int64_t chi_scope_enter(void) { return self()->child_count; }
+
+/* A function waits for every task it spawned; an unobserved failure is thrown from it (17.3, 17.5). */
+void *chi_scope_exit(int64_t marker)
+{
+    chi_task *me = self();
+    void *failure = NULL;
+    for (int64_t i = marker; i < me->child_count; i++)
+    {
+        chi_task *child = me->children[i];
+        chi_task_await(child);
+        if (child->error && !child->observed && !failure) { failure = child->error; chi_retain(failure); }
+    }
+    for (int64_t i = marker; i < me->child_count; i++) { chi_release(me->children[i]); }
+    me->child_count = marker;
+    return failure;
+}
+
+static void lock_acquire(chi_task_lock *lock)
+{
+    chi_task *me = self();
+    ensure_initialized();
+    mutex_lock(&scheduler);
+    if (lock->owner == me) { lock->depth++; mutex_unlock(&scheduler); return; }
+    while (lock->owner)
+    {
+        me->next = NULL;
+        if (lock->tail) { lock->tail->next = me; } else { lock->head = me; }
+        lock->tail = me;
+        blocked_tasks++;
+        give_baton();
+        wait_baton(me);
+    }
+    lock->owner = me;
+    lock->depth = 1;
+    mutex_unlock(&scheduler);
+}
+static void lock_release(chi_task_lock *lock)
+{
+    mutex_lock(&scheduler);
+    if (--lock->depth == 0)
+    {
+        lock->owner = NULL;
+        chi_task *waiter = lock->head;
+        lock->head = lock->tail = NULL;
+        while (waiter)
+        {
+            chi_task *next = waiter->next;
+            push_ready(waiter);
+            blocked_tasks--;
+            waiter = next;
+        }
+    }
+    mutex_unlock(&scheduler);
+}
+
+/* One re-entrant, task-aware lock guards every protected top-level variable (17.6). */
+void chi_global_lock(void) { lock_acquire(&global_lock); }
+void chi_global_unlock(void) { lock_release(&global_lock); }
+
+/* A shared class object's lock lives beside its weak cell (14.6). */
+void chi_object_lock(void *object)
+{
+    void **data = chi_data(object);
+    if (!data[1])
+    {
+        data[1] = calloc(1, sizeof(chi_task_lock));
+        if (!data[1]) { chi_trap("out of memory", 13); }
+    }
+    lock_acquire(data[1]);
+}
+void chi_object_unlock(void *object) { lock_release(((void **)chi_data(object))[1]); }
+
+/* Waiting outside the scheduler lets other tasks run (17.7). */
+void chi_blocking_begin(void)
+{
+    ensure_initialized();
+    mutex_lock(&scheduler);
+    external_waits++;
+    give_baton();
+    mutex_unlock(&scheduler);
+}
+void chi_blocking_end(void)
+{
+    chi_task *me = self();
+    mutex_lock(&scheduler);
+    external_waits--;
+    take_baton(me);
+    mutex_unlock(&scheduler);
+}
+void chi_time_sleep(int64_t milliseconds)
+{
+    chi_blocking_begin();
+    sleep_milliseconds(milliseconds < 0 ? 0 : milliseconds);
+    chi_blocking_end();
+}
+void chi_task_yield(void)
+{
+    chi_task *me = self();
+    ensure_initialized();
+    mutex_lock(&scheduler);
+    if (ready_head)
+    {
+        push_ready(me);
+        give_baton();
+        wait_baton(me);
+        mutex_unlock(&scheduler);
+        return;
+    }
+    mutex_unlock(&scheduler);
+    /* Nothing else can run yet: let sleeping or blocked tasks make progress. */
+    chi_time_sleep(1);
+}
