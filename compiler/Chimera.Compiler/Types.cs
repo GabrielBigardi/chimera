@@ -36,6 +36,7 @@ public sealed class TypeSymbol(string name, TypeKind kind)
     public TypeSymbol? RawType { get; set; }
     public bool IsShared { get; init; }
     public bool Packed { get; set; }
+    public bool CLayout { get; set; }
     public bool MembersBound { get; set; }
     // Generics: a definition lists its parameters; an instance points at its definition.
     public List<TypeSymbol> TypeParameters { get; } = [];

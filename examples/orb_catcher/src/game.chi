@@ -1,0 +1,305 @@
+/// The rules of Orb Catcher, apart from any window: orbs and rocks fall, the basket catches
+/// them, and the game speeds up. Everything here is plain Chimera, so the tests below can play.
+import std.math
+import std.random
+
+/// What can fall from the sky.
+export enum Kind
+{
+    Orb
+    Golden
+    Rock
+
+    /// The points for catching one, before the streak multiplier.
+    points: int => switch (this)
+    {
+        .Orb => 10
+        .Golden => 50
+        .Rock => 0
+    }
+}
+
+/// Something on its way down.
+export struct Falling
+{
+    kind: Kind
+    x: float
+    y: float
+    speed: float
+    radius: float
+    spin: float
+}
+
+/// A spark from a catch, fading as `life` goes from 1 to 0.
+export struct Spark
+{
+    kind: Kind
+    x: float
+    y: float
+    dx: float
+    dy: float
+    life: float
+}
+
+export var basketWidth: float = 120.0
+export var basketHeight: float = 22.0
+
+/// One game, from the first orb to the last life.
+export struct Game
+{
+    width: float
+    height: float
+    basket: float
+    best: int
+    score: int = 0
+    lives: int = 3
+    streak: int = 0
+    caught: int = 0
+    elapsed: float = 0.0
+    over: bool = false
+    paused: bool = false
+    falling: Falling[] = []
+    sparks: Spark[] = []
+    private untilNext: float = 0.5
+    private generator: random.Generator
+
+    /// The same `seed` gives the same sequence of falling things.
+    constructor(width: float, height: float, seed: int, best: int = 0)
+    {
+        this.width = width
+        this.height = height
+        this.basket = width / 2
+        this.best = best
+        this.generator = random.Generator(seed: seed)
+    }
+
+    /// The top of the basket.
+    basketTop: float => height - 70
+
+    /// Seconds between new things: 0.9 at first, never under 0.3.
+    spawnInterval: float => (0.9 - elapsed * 0.012).max(0.3)
+
+    /// Points are multiplied by 1, plus 1 for every 5 catches in a row, up to 5.
+    multiplier: int => (1 + streak / 5).min(5)
+
+    /// Moves the game on by `seconds`, with the basket pushed by `direction` from -1 (left) to 1.
+    mut update(seconds: float, direction: float)
+    {
+        moveSparks(seconds)
+        if (over || paused)
+        {
+            return
+        }
+        elapsed += seconds
+        var half := basketWidth / 2
+        basket = (basket + direction.max(-1).min(1) * 560 * seconds).max(half).min(width - half)
+        untilNext -= seconds
+        while (untilNext <= 0)
+        {
+            drop()
+            untilNext += spawnInterval
+        }
+        mut var remaining: Falling[] = []
+        for (item in falling)
+        {
+            mut var moved := item
+            moved.y += moved.speed * seconds
+            moved.spin += 90 * seconds
+            if (catches(moved))
+            {
+                land(moved)
+            }
+            else if (moved.y - moved.radius > height)
+            {
+                if (moved.kind != .Rock)
+                {
+                    streak = 0
+                }
+            }
+            else
+            {
+                remaining.push(moved)
+            }
+        }
+        falling = remaining
+        if (lives == 0)
+        {
+            over = true
+            best = best.max(score)
+        }
+    }
+
+    /// Whether `item` is touching the inside of the basket.
+    catches(item: Falling): bool
+    {
+        var touching := item.y + item.radius >= basketTop && item.y - item.radius <= basketTop + basketHeight
+        return touching && (item.x - basket).abs() <= basketWidth / 2 + item.radius * 0.4
+    }
+
+    /// Starts again, keeping the best score.
+    mut restart()
+    {
+        score = 0
+        lives = 3
+        streak = 0
+        caught = 0
+        elapsed = 0
+        over = false
+        paused = false
+        falling = []
+        untilNext = 0.5
+    }
+
+    private mut drop()
+    {
+        // Rocks get more common as the game goes on.
+        var rockChance := (0.22 + elapsed * 0.004).min(0.45)
+        var roll := generator.fraction()
+        var kind: Kind = roll < rockChance ? .Rock : roll < rockChance + 0.08 ? .Golden : .Orb
+        var radius := kind == .Rock ? 20.0 : kind == .Golden ? 13.0 : 15.0
+        var x := radius + generator.fraction() * (width - 2 * radius)
+        var speed := (170 + elapsed * 5) * (0.8 + generator.fraction() * 0.45)
+        var spin := generator.fraction() * 360
+        falling.push(Falling(kind: kind, x: x, y: -radius, speed: speed, radius: radius, spin: spin))
+    }
+
+    private mut land(item: Falling)
+    {
+        if (item.kind == .Rock)
+        {
+            lives -= 1
+            streak = 0
+        }
+        else
+        {
+            streak += 1
+            caught += 1
+            score += item.kind.points * multiplier
+        }
+        for (index in 0..<14)
+        {
+            var angle := index as float / 14 * 6.283 + generator.fraction() * 0.4
+            var speed := 90 + generator.fraction() * 160
+            var dx := math.cos(angle) * speed
+            var dy := -math.sin(angle).abs() * speed
+            sparks.push(Spark(kind: item.kind, x: item.x, y: basketTop, dx: dx, dy: dy, life: 1))
+        }
+    }
+
+    private mut moveSparks(seconds: float)
+    {
+        mut var alive: Spark[] = []
+        for (spark in sparks)
+        {
+            var x := spark.x + spark.dx * seconds
+            var y := spark.y + spark.dy * seconds
+            var moved := spark with { x: x, y: y, dy: spark.dy + 420 * seconds, life: spark.life - seconds * 1.4 }
+            if (moved.life > 0)
+            {
+                alive.push(moved)
+            }
+        }
+        sparks = alive
+    }
+
+    /// The direction a simple player would push: toward the lowest orb, and away from a rock
+    /// about to land in the basket.
+    autopilot(): float
+    {
+        mut var target: Falling? = null
+        for (item in falling)
+        {
+            if (item.kind == .Rock)
+            {
+                if (item.y > basketTop - 140 && (item.x - basket).abs() < basketWidth / 2 + item.radius)
+                {
+                    return item.x > basket ? -1.0 : 1.0
+                }
+            }
+            else if (item.y > (target?.y ?? -1000000.0))
+            {
+                target = item
+            }
+        }
+        if (target != null)
+        {
+            var offset := target.x - basket
+            return offset.abs() < 6 ? 0.0 : offset > 0 ? 1.0 : -1.0
+        }
+        return 0
+    }
+}
+
+test "catching an orb scores and builds a streak"
+{
+    mut var game := Game(width: 800, height: 600, seed: 1)
+    game.falling = [Falling(kind: .Orb, x: game.basket, y: game.basketTop - 30, speed: 600, radius: 15, spin: 0)]
+    game.update(0.05, 0)
+    assertEqual(game.score, 10)
+    assertEqual(game.streak, 1)
+    assertEqual(game.caught, 1)
+    assert(game.sparks.length > 0)
+}
+
+test "rocks cost lives and the third one ends the game"
+{
+    mut var game := Game(width: 800, height: 600, seed: 1, best: 40)
+    game.score = 75
+    for (_ in 0..<3)
+    {
+        game.falling = [Falling(kind: .Rock, x: game.basket, y: game.basketTop - 30, speed: 600, radius: 20, spin: 0)]
+        game.update(0.05, 0)
+    }
+    assertEqual(game.lives, 0)
+    assert(game.over)
+    assertEqual(game.best, 75)
+    game.restart()
+    assertEqual(game.lives, 3)
+    assertEqual(game.best, 75)
+}
+
+test "the streak multiplies points"
+{
+    mut var game := Game(width: 800, height: 600, seed: 1)
+    game.streak = 9
+    assertEqual(game.multiplier, 2)
+    game.streak = 100
+    assertEqual(game.multiplier, 5)
+}
+
+test "things fall faster and more often over time, within limits"
+{
+    mut var game := Game(width: 800, height: 600, seed: 1)
+    assertEqual(game.spawnInterval, 0.9)
+    game.elapsed = 1000
+    assertEqual(game.spawnInterval, 0.3)
+}
+
+test "the same seed gives the same game"
+{
+    mut var first := Game(width: 800, height: 600, seed: 7)
+    mut var second := Game(width: 800, height: 600, seed: 7)
+    for (_ in 0..<120)
+    {
+        first.update(1.0 / 60, first.autopilot())
+        second.update(1.0 / 60, second.autopilot())
+    }
+    assertEqual(first.falling.map(item => item.x), second.falling.map(item => item.x))
+    assertEqual(first.score, second.score)
+}
+
+test "the autopilot heads for the lowest orb"
+{
+    mut var game := Game(width: 800, height: 600, seed: 1)
+    var high := Falling(kind: .Orb, x: 100, y: 50, speed: 0, radius: 15, spin: 0)
+    var low := Falling(kind: .Golden, x: 700, y: 300, speed: 0, radius: 13, spin: 0)
+    game.falling = [high, low]
+    assertEqual(game.autopilot(), 1.0)
+}
+
+test "the basket stays on screen"
+{
+    mut var game := Game(width: 800, height: 600, seed: 1)
+    game.update(10, -1)
+    assertEqual(game.basket, basketWidth / 2)
+}

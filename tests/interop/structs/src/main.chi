@@ -1,0 +1,202 @@
+// Structs cross C calls in both directions with the platform's C calling convention (19.3, 19.6):
+// small and large, all-float and mixed, nested, with arrays, and after the argument registers run out.
+
+@layout("C")
+struct Color
+{
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+}
+
+@layout("C")
+struct Vector2
+{
+    x: f32
+    y: f32
+}
+
+@layout("C")
+struct Vector3
+{
+    x: f32
+    y: f32
+    z: f32
+}
+
+@layout("C")
+struct Rectangle
+{
+    x: f32
+    y: f32
+    width: f32
+    height: f32
+}
+
+@layout("C")
+struct Big
+{
+    a: i32
+    b: i32
+    c: i32
+    d: i32
+    e: i32
+}
+
+@layout("C")
+struct Mixed
+{
+    d: f64
+    i: i32
+}
+
+@layout("C")
+struct FloatInt
+{
+    f: f32
+    i: i32
+}
+
+@layout("C")
+struct FloatDouble
+{
+    f: f32
+    d: f64
+}
+
+@layout("C")
+struct Three
+{
+    a: u8
+    b: u8
+    c: u8
+}
+
+@layout("C")
+struct Segment
+{
+    start: Vector2
+    end: Vector2
+}
+
+@layout("C")
+struct Palette
+{
+    colors: Color[3]
+}
+
+@layout("C")
+struct Wide
+{
+    a: i64
+    b: i64
+}
+
+@extern("C")
+function brighten(c: Color, amount: i32): Color
+
+@extern("C")
+function add2(a: Vector2, b: Vector2): Vector2
+
+@extern("C")
+function cross(a: Vector3, b: Vector3): Vector3
+
+@extern("C")
+function grow(r: Rectangle, by: f32): Rectangle
+
+@extern("C")
+function bigSum(a: Big, b: Big): Big
+
+@extern("C")
+function mixed(m: Mixed): Mixed
+
+@extern("C")
+function floatInt(v: FloatInt): FloatInt
+
+@extern("C")
+function floatDouble(v: FloatDouble): FloatDouble
+
+@extern("C")
+function rotate(t: Three): Three
+
+@extern("C")
+function segmentLength2(s: Segment): f32
+
+@extern("C")
+function pick(p: Palette, index: i32): Color
+
+@extern("C")
+function swapWide(w: Wide): Wide
+
+@extern("C")
+function isOrigin(v: Vector2): bool
+
+@extern("C")
+function clampByte(value: i16): u8
+
+@extern("C")
+function sumMany(a: Vector2, b: Vector2, c: Vector2, d: Vector2, e: Vector2, f: Vector2, g: Vector2, h: Vector2, i: Vector2): f32
+
+@extern("C")
+function afterIntegers(a: i64, b: i64, c: i64, d: i64, e: i64, w: Wide, f: i64): i64
+
+@extern("C", "callScale")
+function scaledByC(v: Vector2): Vector2
+
+@extern("C")
+function callBig(b: Big): Big
+
+@extern("C")
+function callColor(c: Color): Color
+
+@extern("C")
+function callWide(w: Wide): Wide
+
+@extern("C")
+function callIsWide(r: Rectangle): bool
+
+@export("chimeraScale")
+function scale(v: Vector2, factor: f32): Vector2 => Vector2(x: v.x * factor, y: v.y * factor)
+
+@export("chimeraBig")
+function reverseBig(b: Big): Big => Big(a: b.e, b: b.d, c: b.c, d: b.b, e: b.a)
+
+@export("chimeraColor")
+function invert(c: Color): Color => Color(r: 255 - c.r, g: 255 - c.g, b: 255 - c.b, a: c.a)
+
+@export("chimeraWide")
+function widen(w: Wide, t: Three): Wide => Wide(a: w.a + t.a as i64, b: w.b * (t.c as i64))
+
+@export("chimeraIsWide")
+function isWide(r: Rectangle): bool => r.width > r.height
+
+function main()
+{
+    var v := Vector2(x: 1.5, y: -2)
+    unsafe
+    {
+        print(brighten(Color(r: 10, g: 20, b: 30, a: 255), 5))
+        print(add2(v, Vector2(x: 0.5, y: 4)))
+        print(cross(Vector3(x: 1, y: 0, z: 0), Vector3(x: 0, y: 1, z: 0)))
+        print(grow(Rectangle(x: 10, y: 20, width: 30, height: 40), 2))
+        print(bigSum(Big(a: 1, b: 2, c: 3, d: 4, e: 5), Big(a: 10, b: 20, c: 30, d: 40, e: 50)))
+        print(mixed(Mixed(d: 1.25, i: 41)))
+        print(floatInt(FloatInt(f: 1, i: 7)))
+        print(floatDouble(FloatDouble(f: 1.5, d: 9)))
+        print(rotate(Three(a: 1, b: 2, c: 3)))
+        print(segmentLength2(Segment(start: Vector2(x: 1, y: 1), end: Vector2(x: 4, y: 5))))
+        print(pick(Palette(colors: [Color(r: 1, g: 2, b: 3, a: 4), Color(r: 5, g: 6, b: 7, a: 8), Color(r: 9, g: 10, b: 11, a: 12)]), 2))
+        print(swapWide(Wide(a: 1, b: -9_000_000_000)))
+        print("{isOrigin(Vector2(x: 0, y: 0))} {isOrigin(v)}")
+        print("{clampByte(-5)} {clampByte(300)} {clampByte(77)}")
+        var one := Vector2(x: 1, y: 0.5)
+        print(sumMany(one, one, one, one, one, one, one, one, Vector2(x: 100, y: 200)))
+        print(afterIntegers(1, 2, 3, 4, 5, Wide(a: 6, b: 7), 8))
+        print(scaledByC(v))
+        print(callBig(Big(a: 1, b: 2, c: 3, d: 4, e: 5)))
+        print(callColor(Color(r: 0, g: 100, b: 255, a: 9)))
+        print(callWide(Wide(a: 40, b: 5)))
+        print("{callIsWide(Rectangle(x: 0, y: 0, width: 3, height: 2))} {callIsWide(Rectangle(x: 0, y: 0, width: 1, height: 2))}")
+    }
+}

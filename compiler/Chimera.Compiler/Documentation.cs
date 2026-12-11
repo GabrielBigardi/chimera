@@ -55,7 +55,7 @@ public static class Documentation
         }
     }
 
-    private static string Signature(SourceText source, SourceSpan span)
+    internal static string Signature(SourceText source, SourceSpan span)
     {
         var text = source.GetLine(span).Text.Trim();
         if (text.EndsWith('{')) { text = text[..^1].TrimEnd(); }
@@ -71,7 +71,7 @@ public static class Documentation
     }
 
     // The `///` lines directly above a declaration, skipping its attributes.
-    private static string Comment(SourceText source, SourceSpan span)
+    internal static string Comment(SourceText source, SourceSpan span)
     {
         var lines = source.Text.Split('\n');
         var line = source.GetLine(span).Line - 2;
@@ -87,7 +87,7 @@ public static class Documentation
     }
 
     // A `///` block at the very start of a file describes the module.
-    private static string ModuleSummary(SourceText source)
+    internal static string ModuleSummary(SourceText source)
     {
         var lines = source.Text.Split('\n');
         var result = new List<string>();

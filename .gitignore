@@ -7,3 +7,4 @@ artifacts/
 TestResults/
 *.user
 **/packages.*.lock.json
+examples/**/vendor/

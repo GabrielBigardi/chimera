@@ -1,0 +1,8 @@
+[package]
+name = "structs"
+version = "0.1.0"
+edition = "2026"
+
+[native]
+libraries = ["shapes"]
+library-paths = ["native"]

@@ -1,0 +1,305 @@
+/// The parts of raylib (https://www.raylib.com) that Orb Catcher uses. raylib's C functions are
+/// private to this module; the exported functions wrap them with Chimera types, so the rest of
+/// the game needs no `unsafe` code.
+
+/// An RGBA color with one byte per channel, laid out like raylib's `Color`.
+@layout("C")
+export struct Color
+{
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+
+    /// This color with its opacity multiplied by `alpha`, from 0 to 1.
+    faded(alpha: float): Color
+    {
+        unsafe
+        {
+            return fade(this, alpha.max(0).min(1) as f32)
+        }
+    }
+}
+
+@layout("C")
+struct Vector2
+{
+    x: f32
+    y: f32
+}
+
+@layout("C")
+struct Rectangle
+{
+    x: f32
+    y: f32
+    width: f32
+    height: f32
+}
+
+export var keyLeft: int = 263
+export var keyRight: int = 262
+export var keyA: int = 65
+export var keyD: int = 68
+export var keyEnter: int = 257
+export var keyP: int = 80
+
+/// An opaque color.
+export function rgb(r: int, g: int, b: int): Color => Color(r: r as u8, g: g as u8, b: b as u8, a: 255)
+
+@extern("C", "SetConfigFlags")
+function setConfigFlags(flags: u32)
+
+@extern("C", "SetTraceLogLevel")
+function setTraceLogLevel(level: i32)
+
+@extern("C", "InitWindow")
+function initWindow(width: i32, height: i32, title: u8*)
+
+@extern("C", "SetTargetFPS")
+function setTargetFps(fps: i32)
+
+@extern("C", "CloseWindow")
+function closeRaylibWindow()
+
+@extern("C", "WindowShouldClose")
+function raylibWindowShouldClose(): bool
+
+@extern("C", "GetScreenWidth")
+function getScreenWidth(): i32
+
+@extern("C", "GetScreenHeight")
+function getScreenHeight(): i32
+
+@extern("C", "GetFrameTime")
+function getFrameTime(): f32
+
+@extern("C", "BeginDrawing")
+function beginRaylibDrawing()
+
+@extern("C", "EndDrawing")
+function endRaylibDrawing()
+
+@extern("C", "ClearBackground")
+function clearBackground(color: Color)
+
+@extern("C", "DrawRectangleRec")
+function drawRectangleRec(rectangle: Rectangle, color: Color)
+
+@extern("C", "DrawRectangleRounded")
+function drawRectangleRounded(rectangle: Rectangle, roundness: f32, segments: i32, color: Color)
+
+@extern("C", "DrawRectangleGradientV")
+function drawRectangleGradientV(x: i32, y: i32, width: i32, height: i32, top: Color, bottom: Color)
+
+@extern("C", "DrawCircleV")
+function drawCircleV(center: Vector2, radius: f32, color: Color)
+
+@extern("C", "DrawCircleGradient")
+function drawCircleGradient(center: Vector2, radius: f32, inner: Color, outer: Color)
+
+@extern("C", "DrawRing")
+function drawRing(center: Vector2, inner: f32, outer: f32, start: f32, end: f32, segments: i32, color: Color)
+
+@extern("C", "DrawPoly")
+function drawPoly(center: Vector2, sides: i32, radius: f32, rotation: f32, color: Color)
+
+@extern("C", "DrawPolyLinesEx")
+function drawPolyLinesEx(center: Vector2, sides: i32, radius: f32, rotation: f32, thickness: f32, color: Color)
+
+@extern("C", "DrawLineEx")
+function drawLineEx(start: Vector2, end: Vector2, thickness: f32, color: Color)
+
+@extern("C", "DrawText")
+function drawText(text: u8*, x: i32, y: i32, size: i32, color: Color)
+
+@extern("C", "MeasureText")
+function measureText(text: u8*, size: i32): i32
+
+@extern("C", "IsKeyDown")
+function isRaylibKeyDown(key: i32): bool
+
+@extern("C", "IsKeyPressed")
+function isRaylibKeyPressed(key: i32): bool
+
+@extern("C", "TakeScreenshot")
+function takeScreenshot(path: u8*)
+
+@extern("C", "Fade")
+function fade(color: Color, alpha: f32): Color
+
+function point(x: float, y: float): Vector2 => Vector2(x: x as f32, y: y as f32)
+
+/// Opens the game window at 60 frames a second, with antialiasing and only warnings logged.
+/// A window larger than the screen is made smaller, so this returns the size it got.
+export function openWindow(width: int, height: int, title: string): (int, int)
+{
+    unsafe
+    {
+        setTraceLogLevel(4)
+        setConfigFlags(0x20 | 0x40)
+        initWindow(width as i32, height as i32, title.cString)
+        setTargetFps(60)
+        return (getScreenWidth() as int, getScreenHeight() as int)
+    }
+}
+
+export function closeWindow()
+{
+    unsafe
+    {
+        closeRaylibWindow()
+    }
+}
+
+/// Whether the player closed the window or pressed Escape.
+export function windowShouldClose(): bool
+{
+    unsafe
+    {
+        return raylibWindowShouldClose()
+    }
+}
+
+/// Seconds since the previous frame.
+export function frameTime(): float
+{
+    unsafe
+    {
+        return getFrameTime() as float
+    }
+}
+
+export function beginDrawing()
+{
+    unsafe
+    {
+        beginRaylibDrawing()
+    }
+}
+
+export function endDrawing()
+{
+    unsafe
+    {
+        endRaylibDrawing()
+    }
+}
+
+export function clear(color: Color)
+{
+    unsafe
+    {
+        clearBackground(color)
+    }
+}
+
+export function rectangle(x: float, y: float, width: float, height: float, color: Color)
+{
+    unsafe
+    {
+        drawRectangleRec(Rectangle(x: x as f32, y: y as f32, width: width as f32, height: height as f32), color)
+    }
+}
+
+/// A rectangle whose corners are rounded by `roundness`, from 0 (square) to 1.
+export function roundedRectangle(x: float, y: float, width: float, height: float, roundness: float, color: Color)
+{
+    unsafe
+    {
+        var bounds := Rectangle(x: x as f32, y: y as f32, width: width as f32, height: height as f32)
+        drawRectangleRounded(bounds, roundness as f32, 12, color)
+    }
+}
+
+export function verticalGradient(x: int, y: int, width: int, height: int, top: Color, bottom: Color)
+{
+    unsafe
+    {
+        drawRectangleGradientV(x as i32, y as i32, width as i32, height as i32, top, bottom)
+    }
+}
+
+export function circle(x: float, y: float, radius: float, color: Color)
+{
+    unsafe
+    {
+        drawCircleV(point(x, y), radius as f32, color)
+    }
+}
+
+export function glow(x: float, y: float, radius: float, inner: Color, outer: Color)
+{
+    unsafe
+    {
+        drawCircleGradient(point(x, y), radius as f32, inner, outer)
+    }
+}
+
+export function ring(x: float, y: float, inner: float, outer: float, color: Color)
+{
+    unsafe
+    {
+        drawRing(point(x, y), inner as f32, outer as f32, 0, 360, 36, color)
+    }
+}
+
+/// A regular polygon turned by `rotation` degrees, with an outline.
+export function polygon(x: float, y: float, sides: int, radius: float, rotation: float, fill: Color, outline: Color)
+{
+    unsafe
+    {
+        drawPoly(point(x, y), sides as i32, radius as f32, rotation as f32, fill)
+        drawPolyLinesEx(point(x, y), sides as i32, radius as f32, rotation as f32, 2, outline)
+    }
+}
+
+export function line(x1: float, y1: float, x2: float, y2: float, thickness: float, color: Color)
+{
+    unsafe
+    {
+        drawLineEx(point(x1, y1), point(x2, y2), thickness as f32, color)
+    }
+}
+
+export function text(message: string, x: int, y: int, size: int, color: Color)
+{
+    unsafe
+    {
+        drawText(message.cString, x as i32, y as i32, size as i32, color)
+    }
+}
+
+/// How wide `message` is, in pixels, at a font size.
+export function textWidth(message: string, size: int): int
+{
+    unsafe
+    {
+        return measureText(message.cString, size as i32) as int
+    }
+}
+
+export function isKeyDown(key: int): bool
+{
+    unsafe
+    {
+        return isRaylibKeyDown(key as i32)
+    }
+}
+
+export function isKeyPressed(key: int): bool
+{
+    unsafe
+    {
+        return isRaylibKeyPressed(key as i32)
+    }
+}
+
+/// Saves the next frame as an image; the extension picks the format, such as `.png`.
+export function screenshot(path: string)
+{
+    unsafe
+    {
+        takeScreenshot(path.cString)
+    }
+}

@@ -1,3 +1,56 @@
+/// Failures of `run`.
+export enum ProcessError impl Error
+{
+    NotFound(program: string)
+    Failed(program: string, reason: string)
+}
+
+/// What a program wrote, and the code it ended with.
+export struct Output
+{
+    exitCode: int
+    output: string
+    errorOutput: string
+
+    /// Whether the program ended with exit code 0.
+    succeeded: bool => exitCode == 0
+}
+
+@intrinsic("chi_process_run")
+function start(program: string, arguments: string[]): int
+
+@intrinsic("chi_process_output")
+function takeOutput(): string
+
+@intrinsic("chi_process_error_output")
+function takeErrorOutput(): string
+
+@intrinsic("chi_std_status")
+function status(): int
+
+@intrinsic("chi_std_message")
+function reason(): string
+
+/// Runs `program` with `arguments`, waits for it to end and returns what it wrote to its output
+/// and error streams. The program is found the way a shell finds commands, and reads nothing
+/// from standard input. Other tasks keep running in the meantime.
+export function run(program: string, arguments: string[] = []): Output or ProcessError
+{
+    var exitCode := start(program, arguments)
+    var code := status()
+    var output := takeOutput()
+    var errorOutput := takeErrorOutput()
+    if (code == 1)
+    {
+        throw .NotFound(program)
+    }
+    if (code != 0)
+    {
+        throw .Failed(program, reason())
+    }
+    return Output(exitCode: exitCode, output: output, errorOutput: errorOutput)
+}
+
 /// Ends the program at once with `code`, without waiting for tasks or running destructors.
 @intrinsic("chi_process_exit")
 export function exit(code: int)

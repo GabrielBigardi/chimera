@@ -268,28 +268,131 @@ internal sealed partial class NativeEmitter
         TypeKind.Void => "void",
         _ => throw new InvalidOperationException("this type isn't C-compatible")
     };
+    private CAbi? abi;
+    private CAbi Abi => abi ??= new(target.Triple);
+    // Return attributes go before the type in LLVM, parameter attributes after it.
+    private static string CResult(TypeSymbol type) => type.Kind switch
+    {
+        TypeKind.Boolean => "zeroext i1",
+        TypeKind.Integer when type.Bits < 32 => $"{(type.Unsigned ? "zeroext" : "signext")} i{type.Bits}",
+        _ => TypeName(type)
+    };
+    private string ByValue(TypeSymbol type, CValue lowered) => lowered.ByValue ? $"ptr byval({T(type)}) align 8" : "ptr";
+    private string ResultPointer(TypeSymbol type) => $"ptr sret({T(type)}) align {CAbi.Layout(type).Alignment}";
+    // Memory large enough for a struct and its coerced parts, so neither read goes out of bounds.
+    private string CoercionSlot(TypeSymbol type, IReadOnlyList<string> parts) => F.Slot($"[{(CAbi.CoercedBytes(type, parts) + 7) / 8} x i64]");
+    private string PartAddress(string slot, int part) => part == 0 ? slot : F.Value($"getelementptr i8, ptr {slot}, i64 8");
+
     private Value ExternCall(BoundCall call)
     {
         var target = call.Direct!;
         var arguments = new Value[call.Arguments.Count];
         foreach (var index in call.EvaluationOrder) { arguments[index] = EmitExpression(call.Arguments[index]!); }
-        var parameterTypes = target.Parameters.Select(parameter => CType(parameter.Type)).ToArray();
-        var returnType = CType(target.ReturnType);
+        var (result, lowered) = Abi.Classify(target.ReturnType, target.Parameters.Select(parameter => parameter.Type).ToArray());
+        var parameterTypes = new List<string>();
+        var operands = new List<string>();
+        string? resultSlot = null;
+        if (result.Kind == CPassing.Indirect)
+        {
+            resultSlot = F.Slot(T(target.ReturnType));
+            parameterTypes.Add(ResultPointer(target.ReturnType));
+            operands.Add($"{ResultPointer(target.ReturnType)} {resultSlot}");
+        }
+        for (var index = 0; index < arguments.Length; index++)
+        {
+            var type = target.Parameters[index].Type;
+            switch (lowered[index].Kind)
+            {
+                case CPassing.Direct:
+                    parameterTypes.Add(CType(type));
+                    operands.Add($"{CType(type)} {arguments[index].Ir}");
+                    break;
+                case CPassing.Coerced:
+                    var slot = CoercionSlot(type, lowered[index].Parts);
+                    F.Emit($"store {T(type)} {arguments[index].Ir}, ptr {slot}");
+                    for (var part = 0; part < lowered[index].Parts.Count; part++)
+                    {
+                        var partType = lowered[index].Parts[part];
+                        parameterTypes.Add(partType);
+                        operands.Add($"{partType} {F.Value($"load {partType}, ptr {PartAddress(slot, part)}")}");
+                    }
+                    break;
+                default:
+                    var copy = F.Slot(T(type));
+                    F.Emit($"store {T(type)} {arguments[index].Ir}, ptr {copy}");
+                    parameterTypes.Add(ByValue(type, lowered[index]));
+                    operands.Add($"{ByValue(type, lowered[index])} {copy}");
+                    break;
+            }
+        }
+        var returnType = result.Kind switch
+        {
+            CPassing.Direct => target.ReturnType == Types.Void ? "void" : CResult(target.ReturnType),
+            CPassing.Coerced => CAbi.Joined(result.Parts),
+            _ => "void"
+        };
         declarations.TryAdd(target.ExternName!, $"declare {returnType} {Global(target.ExternName!)}({string.Join(", ", parameterTypes)})");
-        var instruction = $"call {returnType} {Global(target.ExternName!)}({string.Join(", ", arguments.Select((argument, index) => parameterTypes[index] + " " + argument.Ir))})";
-        string result;
-        if (target.ReturnType == Types.Void) { F.Emit(instruction); result = "zeroinitializer"; } else { result = F.Value(instruction); }
+        var instruction = $"call {returnType} {Global(target.ExternName!)}({string.Join(", ", operands)})";
+        string value;
+        if (returnType == "void") { F.Emit(instruction); value = resultSlot is null ? "zeroinitializer" : F.Value($"load {T(target.ReturnType)}, ptr {resultSlot}"); }
+        else if (result.Kind == CPassing.Coerced)
+        {
+            var slot = CoercionSlot(target.ReturnType, result.Parts);
+            F.Emit($"store {returnType} {F.Value(instruction)}, ptr {slot}");
+            value = F.Value($"load {T(target.ReturnType)}, ptr {slot}");
+        }
+        else { value = F.Value(instruction); }
         foreach (var argument in arguments) { Release(argument); }
-        return new(result, call.Type);
+        return new(value, call.Type);
     }
     private void EmitExport(FunctionSymbol function)
     {
-        var parameters = function.Parameters.Select((parameter, index) => $"{CType(parameter.Type)} %c{index}").ToArray();
-        current = new(null, new(function.ExportName!, CType(function.ReturnType), string.Join(", ", parameters)), "null");
-        var slot = F.Slot("ptr");
-        var arguments = string.Concat(function.Parameters.Select((parameter, index) => $", {T(parameter.Type)} %c{index}, i1 true"));
-        var call = $"call {T(function.ReturnType)} {Global(function.LinkName)}(ptr null, ptr {slot}{arguments})";
+        var (result, lowered) = Abi.Classify(function.ReturnType, function.Parameters.Select(parameter => parameter.Type).ToArray());
+        var parameters = new List<string>();
+        if (result.Kind == CPassing.Indirect) { parameters.Add($"{ResultPointer(function.ReturnType)} %result"); }
+        for (var index = 0; index < function.Parameters.Count; index++)
+        {
+            var type = function.Parameters[index].Type;
+            switch (lowered[index].Kind)
+            {
+                case CPassing.Direct: parameters.Add($"{CType(type)} %c{index}"); break;
+                case CPassing.Coerced: parameters.AddRange(lowered[index].Parts.Select((part, number) => $"{part} %c{index}.{number}")); break;
+                default: parameters.Add($"{ByValue(type, lowered[index])} %c{index}"); break;
+            }
+        }
+        var returnType = result.Kind switch
+        {
+            CPassing.Direct => function.ReturnType == Types.Void ? "void" : CResult(function.ReturnType),
+            CPassing.Coerced => CAbi.Joined(result.Parts),
+            _ => "void"
+        };
+        current = new(null, new(function.ExportName!, returnType, string.Join(", ", parameters)), "null");
+        var values = new string[function.Parameters.Count];
+        for (var index = 0; index < function.Parameters.Count; index++)
+        {
+            var type = function.Parameters[index].Type;
+            switch (lowered[index].Kind)
+            {
+                case CPassing.Direct: values[index] = $"%c{index}"; break;
+                case CPassing.Coerced:
+                    var slot = CoercionSlot(type, lowered[index].Parts);
+                    for (var part = 0; part < lowered[index].Parts.Count; part++) { F.Emit($"store {lowered[index].Parts[part]} %c{index}.{part}, ptr {PartAddress(slot, part)}"); }
+                    values[index] = F.Value($"load {T(type)}, ptr {slot}");
+                    break;
+                default: values[index] = F.Value($"load {T(type)}, ptr %c{index}"); break;
+            }
+        }
+        var errorSlot = F.Slot("ptr");
+        var arguments = string.Concat(function.Parameters.Select((parameter, index) => $", {T(parameter.Type)} {values[index]}, i1 true"));
+        var call = $"call {T(function.ReturnType)} {Global(function.LinkName)}(ptr null, ptr {errorSlot}{arguments})";
         if (function.ReturnType == Types.Void) { F.Emit(call); F.Emit("ret void"); }
+        else if (result.Kind == CPassing.Indirect) { F.Emit($"store {T(function.ReturnType)} {F.Value(call)}, ptr %result"); F.Emit("ret void"); }
+        else if (result.Kind == CPassing.Coerced)
+        {
+            var slot = CoercionSlot(function.ReturnType, result.Parts);
+            F.Emit($"store {T(function.ReturnType)} {F.Value(call)}, ptr {slot}");
+            F.Emit($"ret {returnType} {F.Value($"load {returnType}, ptr {slot}")}");
+        }
         else { F.Emit($"ret {T(function.ReturnType)} {F.Value(call)}"); }
         functions.Add(F.ToString());
     }

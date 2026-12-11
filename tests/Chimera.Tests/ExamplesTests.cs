@@ -8,10 +8,32 @@ public sealed class ExamplesTests
 {
     private static string Root => Path.Combine(AppContext.BaseDirectory, "examples");
 
-    public static IEnumerable<object[]> Programs => Directory.GetFiles(Root, "main.chi", SearchOption.AllDirectories)
+    private static IEnumerable<string> All => Directory.GetFiles(Root, "main.chi", SearchOption.AllDirectories)
         .Select(path => Path.GetDirectoryName(Path.GetDirectoryName(path))!)
         .Select(directory => Path.GetRelativePath(Root, directory).Replace('\\', '/'))
-        .Order(StringComparer.Ordinal).Select(name => new object[] { name });
+        .Order(StringComparer.Ordinal);
+
+    // An example that links C libraries from its own vendor folder (git ignores those) is only
+    // checked and format-checked here; its README says how to build and run it.
+    private static bool NeedsVendoredLibraries(string name) =>
+        File.ReadAllText(Path.Combine(Root, name, "chimera.toml")).Contains("vendor/", StringComparison.Ordinal) &&
+        !Directory.Exists(Path.Combine(Root, name, "vendor"));
+
+    public static IEnumerable<object[]> Programs => All.Where(name => !NeedsVendoredLibraries(name)).Select(name => new object[] { name });
+    public static IEnumerable<object[]> Packages => All.Select(name => new object[] { name });
+
+    [Fact]
+    public void OnlyExamplesWithVendoredLibrariesAreLeftOut() =>
+        Assert.Equal(["orb_catcher"], All.Where(NeedsVendoredLibraries).ToArray());
+
+    [Theory]
+    [MemberData(nameof(Packages))]
+    public async Task ExamplesTypeCheck(string name)
+    {
+        var result = await TestSupport.Cli(["check", Path.Combine(Root, name)]);
+        Assert.True(result.ExitCode == 0, result.Output + result.Error);
+        Assert.DoesNotContain("warning", result.Error, StringComparison.Ordinal);
+    }
 
     [Theory]
     [MemberData(nameof(Programs))]
@@ -40,7 +62,7 @@ public sealed class ExamplesTests
     }
 
     [Theory]
-    [MemberData(nameof(Programs))]
+    [MemberData(nameof(Packages))]
     public async Task ExamplesUseTheCanonicalStyle(string name)
     {
         var result = await TestSupport.Cli(["fmt", Path.Combine(Root, name), "--check"]);

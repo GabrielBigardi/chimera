@@ -26,8 +26,8 @@ public sealed partial class Binder
     public FunctionSymbol? Main { get; private set; }
     public bool Concurrent { get; private set; }
     private readonly HashSet<VariableSymbol> variables = [];
-    private static readonly HashSet<string> CoreBuiltins = ["print", "printError", "panic", "assert", "assertEqual", "assertThrows", "sizeOf", "alignOf", "capture"];
-    private static readonly HashSet<string> Reserved = ("as await break catch class constructor continue destructor do else enum export extension false finally for from function if impl import in interface is lock mut null or private return shared spawn static struct switch this throw true try unsafe var void weak when while with").Split(' ').ToHashSet();
+    internal static readonly HashSet<string> CoreBuiltins = ["print", "printError", "panic", "assert", "assertEqual", "assertThrows", "sizeOf", "alignOf", "capture"];
+    internal static readonly HashSet<string> Reserved = ("as await break catch class constructor continue destructor do else enum export extension false finally for from function if impl import in interface is lock mut null or private return shared spawn static struct switch this throw true try unsafe var void weak when while with").Split(' ').ToHashSet();
 
     public Binder(IReadOnlyList<ModuleSyntax> modules)
     {
@@ -139,7 +139,16 @@ public sealed partial class Binder
         variables.Add(variable);
         return variable;
     }
-    private static bool CCompatible(TypeSymbol type) => type.Kind is TypeKind.Boolean or TypeKind.Integer or TypeKind.Float or TypeKind.Pointer;
+    // C types (19.6): sized integers, floats, bool, pointers, and structs marked `@layout("C")` or
+    // `@packed` whose fields are C types or fixed-size arrays of them. Structs cross by value with the
+    // platform's C calling convention.
+    internal static bool CCompatible(TypeSymbol type) => type.Kind is TypeKind.Boolean or TypeKind.Integer or TypeKind.Float or TypeKind.Pointer || CStruct(type);
+    private static bool CStruct(TypeSymbol type) =>
+        type.Kind == TypeKind.Struct && (type.Root.CLayout || type.Root.Packed) && type.Fields.Count > 0 && type.Fields.All(field => CField(field.Type));
+    private static bool CField(TypeSymbol type) => CCompatible(type) || type.Kind == TypeKind.Array && type.Length > 0 && CField(type.Element!);
+    private string CTypeHelp(TypeSymbol type) => type.Kind == TypeKind.Struct
+        ? (type.Root.CLayout || type.Root.Packed ? $"give \u0060{Display(type)}\u0060 only fields of C types (19.6)" : $"mark \u0060{Display(type)}\u0060 with \u0060@layout(\"C\")\u0060 and give it only fields of C types")
+        : "use the types from section 19.6: sized integers, floats, bool, pointers and \u0060@layout(\"C\")\u0060 structs";
     private static bool ContainsPlainClass(TypeSymbol type, HashSet<TypeSymbol> visited)
     {
         if (!visited.Add(type)) { return false; }
@@ -302,9 +311,9 @@ public sealed partial class Binder
             if (callable.ExternName is not null || callable.ExportName is not null)
             {
                 foreach (var parameter in callable.Parameters.Where(parameter => !CCompatible(parameter.Type)))
-                { throw Error(parameter.Span, $"\u0060{Display(parameter.Type)}\u0060 isn't a C type", "use the types from section 19.6: sized integers, floats, bool and pointers"); }
+                { throw Error(parameter.Span, $"\u0060{Display(parameter.Type)}\u0060 isn't a C type", CTypeHelp(parameter.Type)); }
                 if (callable.ReturnType != Types.Void && !CCompatible(callable.ReturnType))
-                { throw Error(syntax.Span, $"\u0060{Display(callable.ReturnType)}\u0060 isn't a C type", "return a sized integer, float, bool, pointer or nothing"); }
+                { throw Error(syntax.Span, $"\u0060{Display(callable.ReturnType)}\u0060 isn't a C type", callable.ReturnType.Kind == TypeKind.Struct ? CTypeHelp(callable.ReturnType) : "return a sized integer, float, bool, pointer, \u0060@layout(\"C\")\u0060 struct or nothing"); }
                 if (callable.Parameters.Any(parameter => parameter.Mutable)) { throw Error(syntax.Span, "C functions take values", "use a pointer parameter instead of \u0060mut\u0060"); }
                 if (callable.Generic) { throw Error(syntax.Span, "a C function can't be generic", "remove the type parameters"); }
             }

@@ -4,6 +4,7 @@
 #ifdef _WIN32
 /* The C runtime calls used here are bounded by their callers. */
 #define _CRT_SECURE_NO_WARNINGS
+#define _CRT_RAND_S
 #endif
 #include "chi_runtime.h"
 
@@ -19,8 +20,15 @@
 #include <windows.h>
 #include <io.h>
 #else
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <sys/time.h>
+extern char **environ;
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -358,3 +366,640 @@ double chi_math_log(double value) { return log(value); }
 double chi_math_log10(double value) { return log10(value); }
 double chi_math_log2(double value) { return log2(value); }
 double chi_math_hypot(double x, double y) { return hypot(x, y); }
+
+/* std.fs directories and file management. Names are collected while other tasks run and become
+   Chimera strings only after the baton is back, since objects are created by the running task. */
+#ifdef _WIN32
+static void set_status_from_windows(DWORD error)
+{
+    set_status_from_errno(error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_INVALID_NAME || error == ERROR_BAD_NETPATH ? ENOENT :
+        error == ERROR_ACCESS_DENIED ? EACCES : error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS ? EEXIST :
+        error == ERROR_DIR_NOT_EMPTY ? ENOTEMPTY : error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION ? EBUSY :
+        error == ERROR_DIRECTORY ? ENOTDIR : EIO);
+}
+static wchar_t *wide_text(const char *text)
+{
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, NULL, 0);
+    if (count <= 0) { return NULL; }
+    wchar_t *wide = malloc((size_t)count * sizeof(wchar_t));
+    if (!wide) { chi_trap("out of memory", 13); }
+    (void)MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wide, count);
+    return wide;
+}
+static char *narrow_text(const wchar_t *text)
+{
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL);
+    char *utf8 = malloc(bytes > 0 ? (size_t)bytes : 1);
+    if (!utf8) { chi_trap("out of memory", 13); }
+    if (bytes <= 0) { utf8[0] = 0; return utf8; }
+    (void)WideCharToMultiByte(CP_UTF8, 0, text, -1, utf8, bytes, NULL, NULL);
+    return utf8;
+}
+/* `directory\*` for FindFirstFileW. */
+static wchar_t *wide_pattern(const wchar_t *directory)
+{
+    size_t length = wcslen(directory);
+    wchar_t *pattern = malloc((length + 3) * sizeof(wchar_t));
+    if (!pattern) { chi_trap("out of memory", 13); }
+    memcpy(pattern, directory, length * sizeof(wchar_t));
+    if (length > 0 && directory[length - 1] != L'\\' && directory[length - 1] != L'/') { pattern[length++] = L'\\'; }
+    pattern[length++] = L'*';
+    pattern[length] = 0;
+    return pattern;
+}
+static wchar_t *wide_child(const wchar_t *directory, const wchar_t *name)
+{
+    size_t length = wcslen(directory), extra = wcslen(name);
+    wchar_t *path = malloc((length + extra + 2) * sizeof(wchar_t));
+    if (!path) { chi_trap("out of memory", 13); }
+    memcpy(path, directory, length * sizeof(wchar_t));
+    if (length > 0 && directory[length - 1] != L'\\' && directory[length - 1] != L'/') { path[length++] = L'\\'; }
+    memcpy(path + length, name, (extra + 1) * sizeof(wchar_t));
+    return path;
+}
+static int dot_entry(const wchar_t *name) { return name[0] == L'.' && (name[1] == 0 || (name[1] == L'.' && name[2] == 0)); }
+#else
+static char *child_path(const char *directory, const char *name)
+{
+    size_t length = strlen(directory), extra = strlen(name);
+    char *path = malloc(length + extra + 2);
+    if (!path) { chi_trap("out of memory", 13); }
+    memcpy(path, directory, length);
+    if (length > 0 && directory[length - 1] != '/') { path[length++] = '/'; }
+    memcpy(path + length, name, extra + 1);
+    return path;
+}
+static int dot_entry(const char *name) { return name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0)); }
+#endif
+
+static int compare_names(const void *left, const void *right) { return strcmp(*(char *const *)left, *(char *const *)right); }
+
+/* The entry names of a directory, sorted by their UTF-8 bytes, without `.` and `..`. */
+chi_list *chi_fs_list(chi_string *path)
+{
+    char *name = copy_path(path);
+    last_status = status_ok;
+    chi_list *result = chi_list_new((int64_t)sizeof(chi_string *), chi_string_value_retain, chi_string_value_release);
+    if (!name) { set_status_from_errno(ENOENT); return result; }
+    char **names = NULL;
+    size_t count = 0, capacity = 0;
+    int failed = 0;
+    chi_blocking_begin();
+#ifdef _WIN32
+    wchar_t *wide = wide_text(name);
+    if (!wide) { failed = 1; set_status_from_errno(ENOENT); }
+    else
+    {
+        wchar_t *pattern = wide_pattern(wide);
+        WIN32_FIND_DATAW entry;
+        HANDLE search = FindFirstFileExW(pattern, FindExInfoBasic, &entry, FindExSearchNameMatch, NULL, 0);
+        DWORD attributes = GetFileAttributesW(wide);
+        if (search == INVALID_HANDLE_VALUE)
+        {
+            failed = 1;
+            if (attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY)) { set_status_from_errno(ENOTDIR); }
+            else { set_status_from_windows(GetLastError()); }
+        }
+        else
+        {
+            do
+            {
+                if (dot_entry(entry.cFileName)) { continue; }
+                if (count == capacity)
+                {
+                    capacity = capacity ? capacity * 2 : 16;
+                    char **grown = realloc(names, capacity * sizeof(char *));
+                    if (!grown) { chi_trap("out of memory", 13); }
+                    names = grown;
+                }
+                names[count++] = narrow_text(entry.cFileName);
+            } while (FindNextFileW(search, &entry));
+            (void)FindClose(search);
+        }
+        free(pattern);
+        free(wide);
+    }
+#else
+    DIR *directory = opendir(name);
+    if (!directory) { failed = 1; set_status_from_errno(errno); }
+    else
+    {
+        struct dirent *entry;
+        while ((entry = readdir(directory)) != NULL)
+        {
+            if (dot_entry(entry->d_name)) { continue; }
+            if (count == capacity)
+            {
+                capacity = capacity ? capacity * 2 : 16;
+                char **grown = realloc(names, capacity * sizeof(char *));
+                if (!grown) { chi_trap("out of memory", 13); }
+                names = grown;
+            }
+            size_t length = strlen(entry->d_name);
+            names[count] = malloc(length + 1);
+            if (!names[count]) { chi_trap("out of memory", 13); }
+            memcpy(names[count++], entry->d_name, length + 1);
+        }
+        (void)closedir(directory);
+    }
+#endif
+    chi_blocking_end();
+    free(name);
+    if (!failed && count > 1) { qsort(names, count, sizeof(char *), compare_names); }
+    for (size_t i = 0; i < count; i++)
+    {
+        chi_string *item = chi_string_new(names[i], (int64_t)strlen(names[i]));
+        chi_list_push(&result, &item);
+        chi_release(item);
+        free(names[i]);
+    }
+    free(names);
+    return result;
+}
+
+static int is_directory(const char *path)
+{
+#ifdef _WIN32
+    wchar_t *wide = wide_text(path);
+    if (!wide) { return 0; }
+    DWORD attributes = GetFileAttributesW(wide);
+    free(wide);
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat information;
+    return stat(path, &information) == 0 && S_ISDIR(information.st_mode);
+#endif
+}
+
+int32_t chi_fs_is_directory(chi_string *path)
+{
+    char *name = copy_path(path);
+    if (!name) { return 0; }
+    int result = is_directory(name);
+    free(name);
+    return result;
+}
+
+/* Creates a directory and any missing parents; an existing directory is fine. */
+static int make_directory(const char *path)
+{
+#ifdef _WIN32
+    wchar_t *wide = wide_text(path);
+    if (!wide) { errno = ENOENT; return -1; }
+    BOOL made = CreateDirectoryW(wide, NULL);
+    DWORD error = made ? 0 : GetLastError();
+    free(wide);
+    if (made || (error == ERROR_ALREADY_EXISTS && is_directory(path))) { return 0; }
+    set_status_from_windows(error);
+    return -1;
+#else
+    if (mkdir(path, 0777) == 0 || (errno == EEXIST && is_directory(path))) { return 0; }
+    set_status_from_errno(errno);
+    return -1;
+#endif
+}
+int64_t chi_fs_create_directory(chi_string *path)
+{
+    char *name = copy_path(path);
+    last_status = status_ok;
+    if (!name || name[0] == 0) { free(name); set_status_from_errno(ENOENT); return last_status; }
+    chi_blocking_begin();
+    size_t length = strlen(name);
+    while (length > 1 && (name[length - 1] == '/' || name[length - 1] == '\\')) { name[--length] = 0; }
+    /* Parents first; a prefix that can't be made but already is a directory (a drive, for example) is fine. */
+    for (size_t i = 1; i < length; i++)
+    {
+        if (name[i] != '/' && name[i] != '\\') { continue; }
+        char saved = name[i];
+        name[i] = 0;
+        if (!is_directory(name)) { last_status = status_ok; (void)make_directory(name); }
+        name[i] = saved;
+    }
+    last_status = status_ok;
+    (void)make_directory(name);
+    chi_blocking_end();
+    free(name);
+    return last_status;
+}
+
+/* Deletes a directory; with `recursive`, its contents first. Links are removed, never followed. */
+#ifdef _WIN32
+static int remove_tree(const wchar_t *path)
+{
+    wchar_t *pattern = wide_pattern(path);
+    WIN32_FIND_DATAW entry;
+    HANDLE search = FindFirstFileExW(pattern, FindExInfoBasic, &entry, FindExSearchNameMatch, NULL, 0);
+    free(pattern);
+    int result = 0;
+    if (search != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (dot_entry(entry.cFileName)) { continue; }
+            wchar_t *child = wide_child(path, entry.cFileName);
+            DWORD attributes = entry.dwFileAttributes;
+            if (attributes & FILE_ATTRIBUTE_READONLY) { (void)SetFileAttributesW(child, attributes & ~FILE_ATTRIBUTE_READONLY); }
+            BOOL removed;
+            if ((attributes & FILE_ATTRIBUTE_DIRECTORY) && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) { removed = remove_tree(child) == 0; }
+            else if (attributes & FILE_ATTRIBUTE_DIRECTORY) { removed = RemoveDirectoryW(child); }
+            else { removed = DeleteFileW(child); }
+            if (!removed && result == 0) { result = -1; set_status_from_windows(GetLastError()); }
+            free(child);
+        } while (result == 0 && FindNextFileW(search, &entry));
+        (void)FindClose(search);
+    }
+    if (result == 0 && !RemoveDirectoryW(path)) { result = -1; set_status_from_windows(GetLastError()); }
+    return result;
+}
+#else
+static int remove_tree(const char *path)
+{
+    DIR *directory = opendir(path);
+    if (!directory) { set_status_from_errno(errno); return -1; }
+    int result = 0;
+    struct dirent *entry;
+    while (result == 0 && (entry = readdir(directory)) != NULL)
+    {
+        if (dot_entry(entry->d_name)) { continue; }
+        char *child = child_path(path, entry->d_name);
+        struct stat information;
+        if (lstat(child, &information) != 0) { result = -1; set_status_from_errno(errno); }
+        else if (S_ISDIR(information.st_mode)) { result = remove_tree(child); }
+        else if (unlink(child) != 0) { result = -1; set_status_from_errno(errno); }
+        free(child);
+    }
+    (void)closedir(directory);
+    if (result == 0 && rmdir(path) != 0) { result = -1; set_status_from_errno(errno); }
+    return result;
+}
+#endif
+int64_t chi_fs_delete_directory(chi_string *path, int32_t recursive)
+{
+    char *name = copy_path(path);
+    last_status = status_ok;
+    if (!name) { set_status_from_errno(ENOENT); return last_status; }
+    chi_blocking_begin();
+#ifdef _WIN32
+    wchar_t *wide = wide_text(name);
+    DWORD attributes = wide ? GetFileAttributesW(wide) : INVALID_FILE_ATTRIBUTES;
+    if (!wide || attributes == INVALID_FILE_ATTRIBUTES) { set_status_from_errno(ENOENT); }
+    else if (!(attributes & FILE_ATTRIBUTE_DIRECTORY)) { set_status_from_errno(ENOTDIR); }
+    else if (recursive && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) { (void)remove_tree(wide); }
+    else if (!RemoveDirectoryW(wide)) { set_status_from_windows(GetLastError()); }
+    free(wide);
+#else
+    struct stat information;
+    if (lstat(name, &information) != 0) { set_status_from_errno(errno); }
+    else if (!S_ISDIR(information.st_mode)) { set_status_from_errno(ENOTDIR); }
+    else if (recursive) { (void)remove_tree(name); }
+    else if (rmdir(name) != 0) { set_status_from_errno(errno); }
+#endif
+    chi_blocking_end();
+    free(name);
+    return last_status;
+}
+
+/* Moves a file or directory, replacing a file at the destination. */
+int64_t chi_fs_rename(chi_string *path, chi_string *destination)
+{
+    char *from = copy_path(path), *to = copy_path(destination);
+    last_status = status_ok;
+    if (!from || !to) { free(from); free(to); set_status_from_errno(ENOENT); return last_status; }
+    chi_blocking_begin();
+#ifdef _WIN32
+    wchar_t *wide_from = wide_text(from), *wide_to = wide_text(to);
+    if (!wide_from || !wide_to) { set_status_from_errno(ENOENT); }
+    else if (!MoveFileExW(wide_from, wide_to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) { set_status_from_windows(GetLastError()); }
+    free(wide_from);
+    free(wide_to);
+#else
+    if (rename(from, to) != 0) { set_status_from_errno(errno); }
+#endif
+    chi_blocking_end();
+    free(from);
+    free(to);
+    return last_status;
+}
+
+/* Copies a file's bytes, replacing the destination. */
+int64_t chi_fs_copy(chi_string *path, chi_string *destination)
+{
+    char *from = copy_path(path), *to = copy_path(destination);
+    last_status = status_ok;
+    if (!from || !to) { free(from); free(to); set_status_from_errno(ENOENT); return last_status; }
+    chi_blocking_begin();
+#ifdef _WIN32
+    wchar_t *wide_from = wide_text(from), *wide_to = wide_text(to);
+    if (!wide_from || !wide_to) { set_status_from_errno(ENOENT); }
+    else if (is_directory(from)) { set_status_from_errno(EISDIR); }
+    else if (!CopyFileW(wide_from, wide_to, FALSE)) { set_status_from_windows(GetLastError()); }
+    free(wide_from);
+    free(wide_to);
+#else
+    int source = open(from, O_RDONLY);
+    struct stat information;
+    if (source < 0) { set_status_from_errno(errno); }
+    else if (fstat(source, &information) != 0) { set_status_from_errno(errno); }
+    else if (S_ISDIR(information.st_mode)) { set_status_from_errno(EISDIR); }
+    else
+    {
+        int target = open(to, O_WRONLY | O_CREAT | O_TRUNC, information.st_mode & 0777);
+        if (target < 0) { set_status_from_errno(errno); }
+        else
+        {
+            char buffer[65536];
+            ssize_t read_count;
+            while ((read_count = read(source, buffer, sizeof buffer)) > 0)
+            {
+                for (ssize_t written = 0; written < read_count;)
+                {
+                    ssize_t step = write(target, buffer + written, (size_t)(read_count - written));
+                    if (step < 0) { if (errno == EINTR) { continue; } read_count = -1; break; }
+                    written += step;
+                }
+                if (read_count < 0) { break; }
+            }
+            if (read_count < 0) { set_status_from_errno(errno ? errno : EIO); }
+            if (close(target) != 0 && last_status == status_ok) { set_status_from_errno(errno); }
+        }
+    }
+    if (source >= 0) { (void)close(source); }
+#endif
+    chi_blocking_end();
+    free(from);
+    free(to);
+    return last_status;
+}
+
+/* A file's size in bytes. */
+int64_t chi_fs_size(chi_string *path)
+{
+    char *name = copy_path(path);
+    last_status = status_ok;
+    if (!name) { set_status_from_errno(ENOENT); return 0; }
+    int64_t size = 0;
+#ifdef _WIN32
+    wchar_t *wide = wide_text(name);
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!wide) { set_status_from_errno(ENOENT); }
+    else if (!GetFileAttributesExW(wide, GetFileExInfoStandard, &data)) { set_status_from_windows(GetLastError()); }
+    else if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { set_status_from_errno(EISDIR); }
+    else { size = (int64_t)(((uint64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow); }
+    free(wide);
+#else
+    struct stat information;
+    if (stat(name, &information) != 0) { set_status_from_errno(errno); }
+    else if (S_ISDIR(information.st_mode)) { set_status_from_errno(EISDIR); }
+    else { size = (int64_t)information.st_size; }
+#endif
+    free(name);
+    return size;
+}
+
+/* std.process.run: starts a program with the null device as its input, collects everything it
+   writes to its output and error streams, and waits for it to end. The child is started while
+   this task holds the baton, so no other task's pipe can leak into it, and waited for without. */
+#if defined(_MSC_VER) && !defined(__clang__)
+static __declspec(thread) char *captured[2];
+static __declspec(thread) size_t captured_length[2];
+#else
+static _Thread_local char *captured[2];
+static _Thread_local size_t captured_length[2];
+#endif
+
+typedef struct { char *bytes; size_t length, capacity; } byte_buffer;
+static void buffer_append(byte_buffer *buffer, const char *bytes, size_t length)
+{
+    if (buffer->length + length > buffer->capacity)
+    {
+        size_t capacity = buffer->capacity ? buffer->capacity : 4096;
+        while (capacity < buffer->length + length) { capacity *= 2; }
+        char *grown = realloc(buffer->bytes, capacity);
+        if (!grown) { chi_trap("out of memory", 13); }
+        buffer->bytes = grown;
+        buffer->capacity = capacity;
+    }
+    memcpy(buffer->bytes + buffer->length, bytes, length);
+    buffer->length += length;
+}
+
+#ifdef _WIN32
+/* Quotes one argument so that CommandLineToArgvW and the C runtime read it back unchanged. */
+static void append_argument(wchar_t **line, size_t *length, size_t *capacity, const wchar_t *argument)
+{
+    size_t needed = *length + wcslen(argument) * 2 + 4;
+    if (needed > *capacity)
+    {
+        while (*capacity < needed) { *capacity *= 2; }
+        wchar_t *grown = realloc(*line, *capacity * sizeof(wchar_t));
+        if (!grown) { chi_trap("out of memory", 13); }
+        *line = grown;
+    }
+    wchar_t *out = *line;
+    if (*length > 0) { out[(*length)++] = L' '; }
+    if (argument[0] != 0 && !wcspbrk(argument, L" \t\n\v\""))
+    {
+        for (const wchar_t *c = argument; *c; c++) { out[(*length)++] = *c; }
+        return;
+    }
+    out[(*length)++] = L'"';
+    for (const wchar_t *c = argument;; c++)
+    {
+        size_t backslashes = 0;
+        while (*c == L'\\') { backslashes++; c++; }
+        if (*c == 0) { while (backslashes--) { out[(*length)++] = L'\\'; out[(*length)++] = L'\\'; } break; }
+        if (*c == L'"') { backslashes = backslashes * 2 + 1; }
+        while (backslashes--) { out[(*length)++] = L'\\'; }
+        out[(*length)++] = *c;
+    }
+    out[(*length)++] = L'"';
+}
+typedef struct { HANDLE pipe; byte_buffer buffer; } pipe_reader;
+static DWORD WINAPI read_pipe(LPVOID context)
+{
+    pipe_reader *reader = context;
+    char chunk[4096];
+    DWORD count;
+    while (ReadFile(reader->pipe, chunk, sizeof chunk, &count, NULL) && count > 0) { buffer_append(&reader->buffer, chunk, count); }
+    return 0;
+}
+#endif
+
+int64_t chi_process_run(chi_string *program, chi_list *arguments)
+{
+    last_status = status_ok;
+    for (int i = 0; i < 2; i++) { free(captured[i]); captured[i] = NULL; captured_length[i] = 0; }
+    int64_t count = chi_list_length(arguments);
+    char **argv = calloc((size_t)count + 2, sizeof(char *));
+    if (!argv) { chi_trap("out of memory", 13); }
+    argv[0] = copy_path(program);
+    int valid = argv[0] != NULL && argv[0][0] != 0;
+    for (int64_t i = 0; i < count; i++)
+    {
+        argv[i + 1] = copy_path(*(chi_string **)chi_list_at(arguments, i));
+        if (!argv[i + 1]) { valid = 0; }
+    }
+    int64_t exit_code = -1;
+    byte_buffer output = { 0 }, errors = { 0 };
+    if (!valid)
+    {
+        last_status = status_other;
+        (void)snprintf(last_message, sizeof last_message, "the program name and its arguments can't be empty or contain NUL characters");
+    }
+    else
+    {
+#ifdef _WIN32
+        size_t length = 0, capacity = 256;
+        wchar_t *line = malloc(capacity * sizeof(wchar_t));
+        if (!line) { chi_trap("out of memory", 13); }
+        int converted = 1;
+        for (int64_t i = 0; i <= count && converted; i++)
+        {
+            wchar_t *wide = wide_text(argv[i]);
+            if (!wide) { converted = 0; break; }
+            append_argument(&line, &length, &capacity, wide);
+            free(wide);
+        }
+        line[length] = 0;
+        SECURITY_ATTRIBUTES inherit = { sizeof inherit, NULL, TRUE };
+        HANDLE output_read = NULL, output_write = NULL, error_read = NULL, error_write = NULL;
+        HANDLE input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, NULL);
+        PROCESS_INFORMATION process = { 0 };
+        BOOL started = converted && input != INVALID_HANDLE_VALUE && CreatePipe(&output_read, &output_write, &inherit, 0) && CreatePipe(&error_read, &error_write, &inherit, 0) &&
+            SetHandleInformation(output_read, HANDLE_FLAG_INHERIT, 0) && SetHandleInformation(error_read, HANDLE_FLAG_INHERIT, 0);
+        if (started)
+        {
+            STARTUPINFOW startup = { 0 };
+            startup.cb = sizeof startup;
+            startup.dwFlags = STARTF_USESTDHANDLES;
+            startup.hStdInput = input;
+            startup.hStdOutput = output_write;
+            startup.hStdError = error_write;
+            started = CreateProcessW(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &startup, &process);
+        }
+        DWORD failure = started ? 0 : GetLastError();
+        if (output_write) { CloseHandle(output_write); }
+        if (error_write) { CloseHandle(error_write); }
+        if (input != INVALID_HANDLE_VALUE) { CloseHandle(input); }
+        free(line);
+        if (!started)
+        {
+            if (!converted) { set_status_from_errno(ENOENT); }
+            else { set_status_from_windows(failure); }
+        }
+        else
+        {
+            chi_blocking_begin();
+            pipe_reader error_reader = { error_read, { 0 } };
+            HANDLE thread = CreateThread(NULL, 0, read_pipe, &error_reader, 0, NULL);
+            pipe_reader output_reader = { output_read, { 0 } };
+            (void)read_pipe(&output_reader);
+            if (thread) { (void)WaitForSingleObject(thread, INFINITE); CloseHandle(thread); }
+            else { (void)read_pipe(&error_reader); }
+            (void)WaitForSingleObject(process.hProcess, INFINITE);
+            DWORD code = 0;
+            (void)GetExitCodeProcess(process.hProcess, &code);
+            exit_code = (int64_t)(int32_t)code;
+            CloseHandle(process.hProcess);
+            CloseHandle(process.hThread);
+            chi_blocking_end();
+            output = output_reader.buffer;
+            errors = error_reader.buffer;
+        }
+        if (output_read) { CloseHandle(output_read); }
+        if (error_read) { CloseHandle(error_read); }
+#else
+        int output_pipe[2] = { -1, -1 }, error_pipe[2] = { -1, -1 };
+        int error = 0;
+        if (pipe(output_pipe) != 0 || pipe(error_pipe) != 0) { error = errno; }
+        for (int i = 0; i < 2 && !error; i++)
+        {
+            (void)fcntl(output_pipe[i], F_SETFD, FD_CLOEXEC);
+            (void)fcntl(error_pipe[i], F_SETFD, FD_CLOEXEC);
+        }
+        pid_t child = 0;
+        if (!error)
+        {
+            posix_spawn_file_actions_t actions;
+            (void)posix_spawn_file_actions_init(&actions);
+            (void)posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+            (void)posix_spawn_file_actions_adddup2(&actions, output_pipe[1], 1);
+            (void)posix_spawn_file_actions_adddup2(&actions, error_pipe[1], 2);
+            error = posix_spawnp(&child, argv[0], &actions, NULL, argv, environ);
+            (void)posix_spawn_file_actions_destroy(&actions);
+        }
+        if (output_pipe[1] >= 0) { (void)close(output_pipe[1]); }
+        if (error_pipe[1] >= 0) { (void)close(error_pipe[1]); }
+        if (error) { set_status_from_errno(error); }
+        else
+        {
+            chi_blocking_begin();
+            struct pollfd streams[2] = { { output_pipe[0], POLLIN, 0 }, { error_pipe[0], POLLIN, 0 } };
+            byte_buffer *targets[2] = { &output, &errors };
+            int open_streams = 2;
+            char chunk[4096];
+            while (open_streams > 0)
+            {
+                if (poll(streams, 2, -1) < 0) { if (errno == EINTR) { continue; } break; }
+                for (int i = 0; i < 2; i++)
+                {
+                    if (streams[i].fd < 0 || !(streams[i].revents & (POLLIN | POLLHUP | POLLERR))) { continue; }
+                    ssize_t read_count = read(streams[i].fd, chunk, sizeof chunk);
+                    if (read_count > 0) { buffer_append(targets[i], chunk, (size_t)read_count); }
+                    else if (read_count == 0 || errno != EINTR) { streams[i].fd = -1; open_streams--; }
+                }
+            }
+            int status = 0;
+            while (waitpid(child, &status, 0) < 0 && errno == EINTR) { }
+            exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+            chi_blocking_end();
+        }
+        if (output_pipe[0] >= 0) { (void)close(output_pipe[0]); }
+        if (error_pipe[0] >= 0) { (void)close(error_pipe[0]); }
+#endif
+    }
+    for (int64_t i = 0; i <= count; i++) { free(argv[i]); }
+    free(argv);
+    captured[0] = output.bytes;
+    captured_length[0] = output.length;
+    captured[1] = errors.bytes;
+    captured_length[1] = errors.length;
+    return exit_code;
+}
+static chi_string *take_captured(int index)
+{
+    chi_string *text = chi_string_new(captured[index] ? captured[index] : "", (int64_t)captured_length[index]);
+    free(captured[index]);
+    captured[index] = NULL;
+    captured_length[index] = 0;
+    return text;
+}
+chi_string *chi_process_output(void) { return take_captured(0); }
+chi_string *chi_process_error_output(void) { return take_captured(1); }
+
+/* std.random seeds its generators from the operating system's random source. */
+static uint64_t split_mix(uint64_t *value)
+{
+    uint64_t z = (*value += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+uint64_t chi_random_entropy(void)
+{
+    uint64_t value = 0;
+#ifdef _WIN32
+    unsigned int low = 0, high = 0;
+    if (rand_s(&low) == 0 && rand_s(&high) == 0) { return ((uint64_t)high << 32) | low; }
+#else
+    FILE *source = fopen("/dev/urandom", "rb");
+    if (source)
+    {
+        size_t read_count = fread(&value, sizeof value, 1, source);
+        (void)fclose(source);
+        if (read_count == 1) { return value; }
+    }
+#endif
+    value = (uint64_t)chi_time_monotonic() ^ ((uint64_t)chi_time_now() << 20) ^ (uint64_t)(uintptr_t)&value;
+    return split_mix(&value);
+}

@@ -274,6 +274,54 @@ chi_string *chi_float_format(double value, int64_t decimals)
     return result;
 }
 
+/* int.format(radix:): digits in base 2 to 36, with a minus sign for negative signed values. */
+chi_string *chi_int_format(int64_t value, int64_t radix, int32_t is_unsigned)
+{
+    if (radix < 2 || radix > 36) { chi_trap("radix must be between 2 and 36", 30); }
+    char buffer[66];
+    int position = (int)sizeof buffer;
+    int negative = !is_unsigned && value < 0;
+    uint64_t magnitude = negative ? 0 - (uint64_t)value : (uint64_t)value;
+    do
+    {
+        buffer[--position] = "0123456789abcdefghijklmnopqrstuvwxyz"[magnitude % (uint64_t)radix];
+        magnitude /= (uint64_t)radix;
+    } while (magnitude);
+    if (negative) { buffer[--position] = '-'; }
+    return chi_string_new(buffer + position, (int64_t)sizeof buffer - position);
+}
+
+/* padStart and padEnd: repeat `fill`, character by character, until the text is `width` characters long. */
+chi_string *chi_string_pad(chi_string *text, int64_t width, chi_string *fill, int32_t at_start)
+{
+    if (text->char_length >= width) { chi_retain(text); return text; }
+    if (fill->char_length == 0) { chi_trap("padding needs a fill string", 27); }
+    int64_t missing = width - text->char_length;
+    if (missing > (INT64_MAX - 17 - text->byte_length) / 4) { chi_trap("string size overflow", 20); }
+    int64_t padding = 0, offset = 0;
+    for (int64_t i = 0; i < missing; i++)
+    {
+        if (offset == fill->byte_length) { offset = 0; }
+        int64_t before = offset;
+        (void)decode((const unsigned char *)fill->bytes, fill->byte_length, &offset);
+        padding += offset - before;
+    }
+    int64_t length = text->byte_length + padding;
+    chi_string *result = chi_alloc(16 + length + 1, NULL);
+    result->byte_length = length;
+    result->char_length = width;
+    char *pad = result->bytes + (at_start ? 0 : text->byte_length);
+    for (int64_t written = 0; written < padding;)
+    {
+        int64_t chunk = padding - written < fill->byte_length ? padding - written : fill->byte_length;
+        memcpy(pad + written, fill->bytes, (size_t)chunk);
+        written += chunk;
+    }
+    memcpy(result->bytes + (at_start ? padding : 0), text->bytes, (size_t)text->byte_length);
+    result->bytes[length] = 0;
+    return result;
+}
+
 int32_t chi_string_compare(chi_string *left, chi_string *right)
 {
     int64_t length = left->byte_length < right->byte_length ? left->byte_length : right->byte_length;

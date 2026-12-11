@@ -2026,7 +2026,7 @@ Attributes start with `@` and go on the line before a declaration. They use `@` 
 
 | Attribute | Applies to | Meaning |
 |---|---|---|
-| `@extern("C")` | functions without a body | the function is implemented in C |
+| `@extern("C")` | functions without a body | the function is implemented in C; `@extern("C", "Name")` uses the C symbol `Name` **[Proposed]** |
 | `@packed` | structs | no padding between fields |
 | `@export("name")` **[Proposed]** | functions | callable from C under that symbol name |
 | `@layout("C")` **[Proposed]** | structs | C-compatible field order and alignment |
@@ -2066,6 +2066,9 @@ function printViaC(message: string)
 - An `@extern("C")` function has no body and uses the C calling convention. There's no wrapper or marshalling layer.
 - **[Proposed]** `text.cString` gives a pointer to a NUL-terminated copy of the string that stays valid until the end of the statement.
 - `@extern` functions can't throw.
+- **[Proposed]** `@extern("C", "InitWindow")` binds the C function `InitWindow`, so the Chimera name can follow the naming conventions (`initWindow`). An `@extern` function whose own name breaks them gets a warning that suggests this form.
+- **[Proposed]** Structs marked `@layout("C")` or `@packed` whose fields are C types, or fixed-size arrays of them, can be passed to and returned from C functions by value, in both directions. The compiler follows each platform's C calling convention, so they behave exactly like C `struct` parameters and results.
+- **[Proposed]** A package lists the C libraries it calls in its manifest (22.3); a program links the libraries of every package it uses.
 
 ### 19.4 Calling Chimera from C [Proposed]
 
@@ -2165,9 +2168,9 @@ The standard library should stay small and consistent, and be written in Chimera
 
 ### 21.2 Members of built-in types
 
-**Strings:** `length`, `byteLength`, `isEmpty`, `chars()`, `bytes()`, `contains(text)`, `startsWith(text)`, `endsWith(text)`, `indexOf(text): int?`, `slice(from: int, to: int? = null)`, `split(separator: string): string[]`, `replace(old: string, new: string)`, `trim()`, `trimStart()`, `trimEnd()`, `toLower()`, `toUpper()`, `repeat(count: int)`, and `cString` in `unsafe` code.
+**Strings:** `length`, `byteLength`, `isEmpty`, `chars()`, `bytes()`, `contains(text)`, `startsWith(text)`, `endsWith(text)`, `indexOf(text): int?`, `slice(from: int, to: int? = null)`, `split(separator: string): string[]`, `replace(old: string, new: string)`, `trim()`, `trimStart()`, `trimEnd()`, `toLower()`, `toUpper()`, `repeat(count: int)`, `padStart(width: int, fill: string = " ")` and `padEnd(width: int, fill: string = " ")` (which repeat `fill` until the string is `width` characters long), and `cString` in `unsafe` code.
 
-**Numbers:** `int.parse(text): int?`, `float.parse(text): float?`, `abs()`, `min(other)`, `max(other)`, and for floats `format(decimals: int)`.
+**Numbers:** `int.parse(text): int?`, `float.parse(text): float?`, `abs()`, `min(other)`, `max(other)`, for floats `format(decimals: int)`, and for integers `format(radix: int)`, which writes the number in base 2 to 36 (`255.format(radix: 16)` is `"ff"`).
 
 **Lists (`T[]`):** `length`, `isEmpty`, `first: T?`, `last: T?`, `get(index): T?`, `contains(value)`, `indexOf(value): int?`, `find(test): T?`, `any(test)`, `all(test)`, `count(test)`, `filter(test)`, `map(transform)`, `reduce(initial, combine)`, `sortBy(key, descending: bool = false)` (stable), `sorted()` for comparable elements, `reversed()`, `join(separator)` for lists of strings, `sum()` for lists of numbers, `min(): T?`, `max(): T?`, and `pointer` in `unsafe` code. Mutating: `push(value)`, `pop(): T?`, `insert(at: int, value)`, `removeAt(index): T`, `clear()`.
 
@@ -2181,15 +2184,16 @@ The standard library should stay small and consistent, and be written in Chimera
 
 | Module | Contents |
 |---|---|
-| `std.fs` | `read(path: string): string or IoError`, `write(path: string, text: string): void or IoError`, `append(path: string, text: string): void or IoError`, `exists(path: string): bool`, `delete(path: string): void or IoError`, `open(path: string, mode: FileMode): File or IoError`, and `class File` with `readLine(): string? or IoError` and `write(text: string): void or IoError`; files close in their destructor |
+| `std.fs` | `read(path: string): string or IoError`, `write(path: string, text: string): void or IoError`, `append(path: string, text: string): void or IoError`, `exists(path: string): bool`, `delete(path: string): void or IoError`, `open(path: string, mode: FileMode): File or IoError`, and `class File` with `readLine(): string? or IoError` and `write(text: string): void or IoError`; files close in their destructor, `listDirectory(path): string[] or IoError` (sorted names), `isDirectory(path): bool`, `createDirectory(path): void or IoError` (with any missing parents), `deleteDirectory(path, recursive: bool = false): void or IoError` (links inside are removed, never followed), `rename(path, destination)`, `copy(path, destination)`, `size(path): int or IoError` |
 | `std.io` | `readLine(): string?` from standard input |
 | `std.time` | `now(): Instant`, `sleep(milliseconds: int)`, `Instant`, `Duration` |
 | `std.env` | `get(name: string): string?`, `programPath: string` |
-| `std.process` | `exit(code: int)`, which ends the program immediately, without waiting for tasks or running destructors |
+| `std.process` | `exit(code: int)`, which ends the program immediately, without waiting for tasks or running destructors; `run(program: string, arguments: string[] = []): Output or ProcessError`, which runs a program found like a shell finds it, with nothing on its standard input, and returns its `exitCode`, `output` and `errorOutput` once it ends. Other tasks keep running meanwhile. `ProcessError` has the cases `NotFound(program)` and `Failed(program, reason)` |
 | `std.http` | `get(url: string): Response or HttpError`, `post(url: string, body: string): Response or HttpError` |
 | `std.json` | `JsonError`, and `JsonValue`, an enum for JSON of unknown shape |
 | `std.math` | `pi`, `e`, `sqrt`, `pow`, `floor`, `ceil`, `round`, `sin`, `cos`, and similar |
 | `std.sync` | `Channel<T>` (17.8) |
+| `std.random` | `between(low, high): int` (both included), `below(limit): int`, `fraction(): float` (from 0 up to 1), `chance(probability): bool`, `pick(items): T?` and `shuffle(mut items)`, from a generator the operating system seeds; and `Generator(seed: int)`, whose `mut` methods of the same names give the same numbers for the same seed on every platform |
 | `std.c` | C type aliases such as `std.c.long`, and declarations for the C standard library |
 
 `IoError` and `HttpError` are standard error types with cases for common failures (not found, permission denied, timed out, and so on).
@@ -2212,6 +2216,7 @@ The standard library should stay small and consistent, and be written in Chimera
 | `chi fmt` | formats every file in the canonical style |
 | `chi doc` | generates documentation from `///` comments |
 | `chi add <package>` | adds a dependency |
+| `chi lsp` | runs a language server for editors (22.5) |
 
 ### 22.2 Package layout [Proposed]
 
@@ -2237,6 +2242,24 @@ edition = "2026"
 
 Editions let later versions of Chimera fix mistakes without breaking existing code: each package states the edition it was written for, and packages of different editions work together.
 
+**[Proposed]** `[native]` lists the C libraries a package calls (19.3), with the linker's names for them and the directories that hold them, relative to the manifest. `[native.windows]`, `[native.linux]` and `[native.macos]` add to it on one operating system; they can also list macOS `frameworks`, and on Windows choose `subsystem = "windows"` for a program without a console (only in the application's own manifest) and `c-runtime = "dynamic"` for libraries built for the DLL C runtime:
+
+```toml
+[native]
+libraries = ["raylib"]
+library-paths = ["vendor/raylib/lib"]
+
+[native.windows]
+libraries = ["opengl32", "gdi32", "winmm", "user32", "shell32"]
+c-runtime = "dynamic"
+
+[native.linux]
+libraries = ["GL", "m", "pthread", "dl", "rt", "X11"]
+
+[native.macos]
+frameworks = ["CoreVideo", "IOKit", "Cocoa", "GLUT", "OpenGL"]
+```
+
 ### 22.4 Canonical formatting
 
 **[Decided]** Braces on their own lines. **[Proposed]** Everything else.
@@ -2255,6 +2278,8 @@ Editions let later versions of Chimera fix mistakes without breaking existing co
 ### 22.5 Editor support [Proposed]
 
 A language server (LSP) should provide inferred types as inlay hints for `:=` declarations, inferred error sets on hover (16.11), go to definition, find references, rename, format on save, and every diagnostic together with its quick fix.
+
+**[Proposed]** `chi lsp` speaks the Language Server Protocol on standard input and output. It checks a package whenever one of its files changes, using the editor's unsaved text, and reports its diagnostics; it shows a name's type, signature and `///` comment on hover, goes to definitions (including into a read-only copy of `std`), completes members after `.`, module members, names in scope and keywords, formats documents with `chi fmt`'s rules, and lists declarations for an outline. Inlay hints, find references, rename and quick fixes come later.
 
 ---
 
@@ -3321,7 +3346,7 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 43 | Interface defaults and interface values | A default member is compiled once with `this` as an interface value; a type that doesn't replace it calls it through a boxed copy. Defaults of generic interfaces must be implemented by each type. Interface values support members and `toString()`, not `==` | 13.3, 13.4 |
 | 44 | Extension scope | Extensions can't target generic instances such as `Pair<int, int>`. An interface added by an extension is part of the type wherever the type is used | 13.7 |
 | 45 | Shared class locking | A `shared class` object's lock is held for each method call (re-entrant within a task). Reading or writing a `mut` field from outside a method doesn't take it, because under note 41 a single access is already one step | 14.6 |
-| 46 | Standard library scope | Implemented: `std.fs` (with `class File`, `FileMode`, `IoError` cases `NotFound`, `PermissionDenied`, `AlreadyExists`, `Failed(path, reason)`), `std.io`, `std.time` (`Instant` and `Duration` in milliseconds, `Instant.since`), `std.env`, `std.process`, `std.math`, `std.json` (`JsonValue`, `parse`, `format`) and `std.sync` (`Channel<T>`; copies share one queue). `std.http` and `std.c` report CHI0098 | 21.3 |
+| 46 | Standard library scope | Implemented: `std.fs` (with `class File`, `FileMode`, `IoError` cases `NotFound`, `PermissionDenied`, `AlreadyExists`, `Failed(path, reason)`), `std.io`, `std.time` (`Instant` and `Duration` in milliseconds, `Instant.since`), `std.env`, `std.process` (with `run`, note 59), `std.math`, `std.json` (`JsonValue`, `parse`, `format`), `std.sync` (`Channel<T>`; copies share one queue) and `std.random` (note 60). `std.http` and `std.c` report CHI0098 | 21.3 |
 | 47 | Layout attributes | `@packed` removes padding; `@layout("C")` is accepted because fields always keep declaration order; `@align(n)` is validated (a power of two up to 4096) but doesn't change alignment yet. Unknown attributes are errors | 19.1, 19.5 |
 | 48 | `chi fmt` scope | Formats only source that compiles, keeps comments and raw strings as written, and refuses to write a file whose tokens would change. It doesn't yet break lines longer than 100 characters or add trailing commas to multi-line lists | 22.4 |
 | 49 | Comparing optionals with `null` | `x == null` and `x != null` are allowed for every optional, including optionals of classes and of values without equality; they only test presence | 7.3, 7.4 |
@@ -3331,3 +3356,9 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 53 | `chi doc` output | Markdown: `index.md` plus one page per module of the root package, listing exported declarations and their public members with their `///` comments. A `///` block at the start of a file, followed by a blank line, describes the module | 22.1 |
 | 54 | The error type of `capture` | When every call in the action declares its errors and together they name exactly one type, `capture` returns `Outcome<T, ThatType>`; otherwise the failure holds any `Error`. Inferred error sets aren't known when `capture` is checked | 16.10 |
 | 55 | Which errors `await` produces | `await` can produce the errors of every call spawned in the same function, since a task never leaves the function that started it (17.3). The spawner's own error set includes them as well (17.5) | 16.4, 17.5 |
+| 56 | C structs by value | Structs marked `@layout("C")` or `@packed`, with fields of C types or fixed-size arrays of them, cross C calls by value in both directions. The compiler lowers them as Clang does for each target: the Windows x64 convention, System V on x86-64 Linux and macOS (with register accounting), and AAPCS64 on ARM64 (homogeneous float aggregates in vector registers). A C function's Chimera name may differ from its symbol: `@extern("C", "Symbol")` | 19.1, 19.3, 19.6 |
+| 57 | Linking C libraries | `[native]` in `chimera.toml` lists libraries and their directories, with `[native.windows]`, `[native.linux]` and `[native.macos]` adding per operating system. A program links the libraries of its whole package graph, in package order with later duplicates kept, so static linkers resolve every symbol | 19.3, 22.3 |
+| 58 | The C runtime on Windows | Programs use the static C runtime unless a package of the program sets `c-runtime = "dynamic"` under `[native.windows]`, which most prebuilt MSVC libraries need. A link failure caused by a library built for the DLL runtime says to add it | 22.3 |
+| 59 | `std.process.run` | The program is found on the `PATH`, gets the null device as its input, and its output and error output are collected separately. It's started while its task holds the scheduler (so no other task's pipes leak into it) and waited for without, so other tasks run meanwhile. An exit by signal reports 128 plus the signal number | 21.3 |
+| 60 | `std.random` | xoshiro256** seeded with SplitMix64, written in Chimera; `between` uses rejection sampling, so it has no bias. The module functions share one generator, seeded from the operating system's random source on first use and kept in a protected module variable | 21.3 |
+| 61 | Language server scope | The compiler stops at a program's first error, so `chi lsp` reports that error, or every warning once the package compiles. While a file doesn't compile, hover, definition and completion use the last version that did for the unchanged start of the file, and member completion compiles a copy without the half-typed member | 22.5 |

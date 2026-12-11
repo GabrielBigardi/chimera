@@ -1,0 +1,21 @@
+Color(r: 15, g: 25, b: 35, a: 255)
+Vector2(x: 2.0, y: 2.0)
+Vector3(x: 0.0, y: 0.0, z: 1.0)
+Rectangle(x: 8.0, y: 18.0, width: 34.0, height: 44.0)
+Big(a: 11, b: 22, c: 33, d: 44, e: 55)
+Mixed(d: 2.5, i: 42)
+FloatInt(f: 1.5, i: 21)
+FloatDouble(f: 3.0, d: 4.5)
+Three(a: 2, b: 3, c: 1)
+25.0
+Color(r: 9, g: 10, b: 11, a: 12)
+Wide(a: -9000000000, b: 1)
+true false
+0 255 77
+312.0
+8775
+Vector2(x: 4.5, y: -6.0)
+Big(a: 5, b: 4, c: 3, d: 2, e: 1)
+Color(r: 255, g: 155, b: 0, a: 9)
+Wide(a: 41, b: 15)
+true false
