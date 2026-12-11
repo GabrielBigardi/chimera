@@ -42,6 +42,7 @@ public static partial class Packages
         public List<string> LibraryPaths { get; } = [];
         public List<string> Frameworks { get; } = [];
         public string? Subsystem { get; set; }
+        public bool ChoosesSubsystem { get; set; }
         public bool DynamicCRuntime { get; set; }
         public string Key(string name) => Id == 0 ? name : $"package{Id}.{name}";
     }
@@ -125,7 +126,7 @@ public static partial class Packages
         }
         if (root.Modules.Count == 0) { throw new ArgumentException($"package {root.Name} has no .chi source files under src"); }
         var nodes = graph.Values.OrderBy(node => node.Id).ToArray();
-        if (nodes.Skip(1).FirstOrDefault(node => node.Subsystem is not null) is { } library)
+        if (nodes.Skip(1).FirstOrDefault(node => node.ChoosesSubsystem) is { } library)
         { throw new ArgumentException($"{library.Directory}: only the application package can choose native.windows.subsystem"); }
         // Libraries a later package needs come after it, so static linkers find every symbol.
         static IReadOnlyList<string> Distinct(IEnumerable<string> items, IEqualityComparer<string> comparer) =>
@@ -185,6 +186,8 @@ public static partial class Packages
                 if (runtime is not ("static" or "dynamic")) { throw new ArgumentException($"{manifest}: {name}.c-runtime must be \"static\" or \"dynamic\""); }
                 dynamic = (string)runtime == "dynamic";
             }
+            // Checked on every operating system, so a manifest is valid or invalid everywhere.
+            node.ChoosesSubsystem |= subsystem is not null;
             if (system is not null && system != host) { return; }
             node.DynamicCRuntime |= dynamic;
             node.Libraries.AddRange(libraries);

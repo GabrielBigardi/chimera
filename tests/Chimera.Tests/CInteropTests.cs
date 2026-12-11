@@ -122,6 +122,8 @@ public sealed class CInteropTests
         Assert.Equal(0, (await TestSupport.Cli(["check"], temp.Path)).ExitCode);
         var result = await TestSupport.Cli(["build", .. TestSupport.BuildOptions], temp.Path);
         Assert.Equal(1, result.ExitCode);
-        Assert.Contains($"the library path {Path.Combine(temp.Path, "vendor", "lib")} from chimera.toml doesn't exist", result.Error);
+        // macOS reports the temporary folder through its /private/var link, so only the end is compared.
+        Assert.Contains("chi: the library path ", result.Error);
+        Assert.Contains($"{Path.Combine("vendor", "lib")} from chimera.toml doesn't exist", result.Error);
     }
 }
