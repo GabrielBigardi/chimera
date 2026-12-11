@@ -411,7 +411,7 @@ public sealed partial class Binder
             switch (attribute.Name)
             {
                 case "packed" when attribute.Arguments.Count == 0: type.Packed = true; break;
-                case "layout" when attribute.Arguments is [TextLiteral { Value: "C" }]: break;
+                case "layout" when attribute.Arguments is [TextLiteral { Value: "C" }]: type.CLayout = true; break;
                 case "align" when attribute.Arguments is [IntegerLiteral { Value: var alignment }] && alignment > 0 && alignment <= 4096 && (alignment & (alignment - 1)) == 0: break;
                 case "packed": case "layout": case "align":
                     throw Error(attribute.Span, $"\u0060@{attribute.Name}\u0060 has invalid arguments", "write \u0060@packed\u0060, \u0060@layout(\"C\")\u0060 or \u0060@align(8)\u0060 with a power of two");
@@ -428,10 +428,15 @@ public sealed partial class Binder
             switch (attribute.Name)
             {
                 case "extern":
-                    if (Text() != "C") { throw Error(attribute.Span, "`@extern` needs the C calling convention", "write `@extern(\"C\")`"); }
+                    if (attribute.Arguments is not ([TextLiteral { Value: "C" }] or [TextLiteral { Value: "C" }, TextLiteral]))
+                    { throw Error(attribute.Span, "`@extern` needs the C calling convention", "write `@extern(\"C\")`, or `@extern(\"C\", \"symbol\")` to use a different C name"); }
                     if (callable.OwnerType is not null || callable.Parent is not null) { throw Error(attribute.Span, "only top-level functions can be external", "move the declaration to the top level"); }
-                    callable.ExternName = callable.Name;
-                    callable.LinkName = callable.Name;
+                    // The second argument names the C symbol, so a binding can follow Chimera's naming convention.
+                    var symbol = attribute.Arguments is [_, TextLiteral { Value: var given }] ? given : callable.Name;
+                    if (symbol.Length == 0 || !(char.IsAsciiLetter(symbol[0]) || symbol[0] == '_') || !symbol.All(character => char.IsAsciiLetterOrDigit(character) || character == '_'))
+                    { throw Error(attribute.Span, $"`{symbol}` isn't a valid C symbol name", "use letters, digits and underscores, starting with a letter or underscore"); }
+                    callable.ExternName = symbol;
+                    callable.LinkName = symbol;
                     break;
                 case "export":
                     if (Text() is not { Length: > 0 } name) { throw Error(attribute.Span, "`@export` needs a C symbol name", "write `@export(\"name\")`"); }

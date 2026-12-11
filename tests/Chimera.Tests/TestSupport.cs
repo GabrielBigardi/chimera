@@ -64,5 +64,49 @@ internal static class TestSupport
         Run(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet",
             [typeof(Chimera.Cli.Program).Assembly.Location, .. args], workingDirectory);
 
+    public static string Clang => Environment.GetEnvironmentVariable("CHIMERA_CLANG") ?? "clang";
+
+    // llvm-ar next to clang, as `chi build` finds it for library packages.
+    public static string Archiver
+    {
+        get
+        {
+            if (Environment.GetEnvironmentVariable("CHIMERA_AR") is { } configured) { return configured; }
+            var suffix = OperatingSystem.IsWindows() ? ".exe" : "";
+            var directory = System.IO.Path.GetDirectoryName(Clang) ?? "";
+            var name = System.IO.Path.GetFileNameWithoutExtension(Clang);
+            var versioned = System.IO.Path.Combine(directory, "llvm-ar-" + (name.StartsWith("clang-", StringComparison.Ordinal) ? name[6..] : "") + suffix);
+            if (name.StartsWith("clang-", StringComparison.Ordinal) && File.Exists(versioned)) { return versioned; }
+            var sibling = System.IO.Path.Combine(directory, "llvm-ar" + suffix);
+            return File.Exists(sibling) ? sibling : "llvm-ar";
+        }
+    }
+
+    // Compiles C sources into a static library that `-l<name>` finds in `directory`.
+    public static async Task BuildCLibrary(string directory, string name, params string[] sources)
+    {
+        var windows = OperatingSystem.IsWindows();
+        var objects = new List<string>();
+        foreach (var source in sources)
+        {
+            var output = System.IO.Path.Combine(directory, System.IO.Path.GetFileNameWithoutExtension(source) + (windows ? ".obj" : ".o"));
+            string[] position = windows ? [] : ["-fPIC"];
+            var compile = await Run(Clang, ["-c", "-O1", .. position, System.IO.Path.Combine(directory, source), "-o", output]);
+            if (compile.ExitCode != 0) { throw new InvalidOperationException($"clang failed:\n{compile.Error}{compile.Output}"); }
+            objects.Add(output);
+        }
+        var library = System.IO.Path.Combine(directory, windows ? name + ".lib" : "lib" + name + ".a");
+        var archive = await Run(Archiver, ["rcs", library, .. objects]);
+        if (archive.ExitCode != 0) { throw new InvalidOperationException($"llvm-ar failed:\n{archive.Error}{archive.Output}"); }
+    }
+
+    public static void CopyDirectory(string source, string destination)
+    {
+        foreach (var directory in Directory.GetDirectories(source, "*", SearchOption.AllDirectories))
+        { Directory.CreateDirectory(directory.Replace(source, destination, StringComparison.Ordinal)); }
+        foreach (var file in Directory.GetFiles(source, "*", SearchOption.AllDirectories))
+        { File.Copy(file, file.Replace(source, destination, StringComparison.Ordinal), overwrite: true); }
+    }
+
     public static string ReadOptional(string path) => File.Exists(path) ? File.ReadAllText(path).Replace("\r\n", "\n", StringComparison.Ordinal) : "";
 }

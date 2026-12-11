@@ -600,6 +600,12 @@ public sealed partial class Binder
                         argument.Mutable ? throw Error(argument.Span, "this parameter doesn't take a mutable argument", "remove `mut`") : Convert(value, parameterType, argument.Span);
                     continue;
                 }
+                if (parameters[index].Mutable && argument.Mutable && ContainsAny(parameterType, inferred, map))
+                {
+                    // A mutable argument's own type fixes the type arguments it mentions.
+                    Unify(parameters[index].Type, BindPlace(argument.Value).Type, inferred, map);
+                    parameterType = Substitute(parameters[index].Type, map);
+                }
                 values[index] = BindArgument(argument, parameterType, parameters[index].Mutable, names[index], mutableRoots);
             }
         }

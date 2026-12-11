@@ -23,6 +23,7 @@ public static class Program
                     "       chi test [source] [--filter text] [--timeout seconds]\n" +
                     "       chi fmt [file.chi|package] [--check]\n" +
                     "       chi doc [package] [-o directory]\n" +
+                    "       chi lsp   (a language server on standard input and output)\n" +
                     "       chi new <name>\n" +
                     "       chi add <alias> --path <local-package>\n" +
                     "       chi --version\n" +
@@ -42,6 +43,11 @@ public static class Program
                 return 0;
             }
             if (args[0] == "fmt") { return FormatSources(args[1..]); }
+            if (args[0] == "lsp")
+            {
+                if (args.Length != 1) { throw new ArgumentException("usage: chi lsp"); }
+                return await LanguageServer.Run(Console.OpenStandardInput(), Console.OpenStandardOutput());
+            }
             if (args[0] == "doc") { return Document(args[1..]); }
             if (args[0] == "add")
             {
@@ -108,7 +114,7 @@ public static class Program
                 input.ManifestPath is not null && string.Equals(outputPath, input.ManifestPath, comparison))
             { throw new ArgumentException("the output path must differ from source files and the manifest"); }
             if (emitObject) { LlvmBackend.EmitObject(unit, target, outputPath, release); return 0; }
-            await BuildNative(unit, outputPath, release, library);
+            await BuildNative(unit, input.Native, outputPath, release, library);
             return command == "run" ? (await RunProcess(outputPath, arguments, capture: false)).ExitCode : 0;
         }
         catch (CompilationException error)
@@ -178,7 +184,7 @@ public static class Program
         return 0;
     }
 
-    private static async Task BuildNative(CompilationUnit unit, string outputPath, bool release, bool library = false, FunctionSymbol? test = null)
+    private static async Task BuildNative(CompilationUnit unit, NativeOptions native, string outputPath, bool release, bool library = false, FunctionSymbol? test = null)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         var objectPath = Path.Combine(Path.GetDirectoryName(outputPath)!, $".chi-{Guid.NewGuid():N}" + (OperatingSystem.IsWindows() ? ".obj" : ".o"));
@@ -214,10 +220,27 @@ public static class Program
             var runtime = Environment.GetEnvironmentVariable("CHIMERA_RUNTIME_LIBRARY") ??
                 Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "chimera_runtime.lib" : "libchimera_runtime.a");
             if (!File.Exists(runtime)) { throw new FileNotFoundException("the C runtime library was not found; build it with CMake and set CHIMERA_RUNTIME_LIBRARY", runtime); }
-            string[] platformOptions = OperatingSystem.IsWindows() ? ["-fuse-ld=lld", "-Xlinker", "/subsystem:console", "-Xlinker", "shell32.lib"] : ["-lm", "-pthread"];
+            // A Windows program with no console still starts at `main`.
+            string[] subsystem = native.Subsystem == "windows" ? ["-Xlinker", "/subsystem:windows", "-Xlinker", "/entry:mainCRTStartup"] : ["-Xlinker", "/subsystem:console"];
+            // The runtime uses the static C runtime; with the DLL one, its default library is replaced.
+            string[] cRuntime = native.DynamicCRuntime ? ["-fms-runtime-lib=dll", "-Xlinker", "/nodefaultlib:libcmt"] : [];
+            string[] platformOptions = OperatingSystem.IsWindows() ? ["-fuse-ld=lld", .. subsystem, .. cRuntime, "-Xlinker", "shell32.lib"] : ["-lm", "-pthread"];
             if (!release && OperatingSystem.IsWindows()) { platformOptions = [.. platformOptions, "-Xlinker", "/debug"]; }
-            var link = await RunProcess(clang, [$"--target={TargetPlatform.Host.Triple}", objectPath, Path.GetFullPath(runtime), .. platformOptions, "-o", outputPath], capture: true);
-            if (link.ExitCode != 0) { throw new InvalidOperationException($"clang failed to link the program:\n{link.Error}{link.Output}"); }
+            var nativeOptions = new List<string>();
+            foreach (var directory in native.LibraryPaths)
+            {
+                if (!Directory.Exists(directory)) { throw new DirectoryNotFoundException($"the library path {directory} from chimera.toml doesn't exist"); }
+                nativeOptions.Add("-L" + directory);
+            }
+            nativeOptions.AddRange(native.Libraries.Select(name => "-l" + name));
+            foreach (var framework in native.Frameworks) { nativeOptions.AddRange(["-framework", framework]); }
+            var link = await RunProcess(clang, [$"--target={TargetPlatform.Host.Triple}", objectPath, Path.GetFullPath(runtime), .. nativeOptions, .. platformOptions, "-o", outputPath], capture: true);
+            if (link.ExitCode != 0)
+            {
+                var hint = OperatingSystem.IsWindows() && !native.DynamicCRuntime && link.Error.Contains("__declspec(dllimport)", StringComparison.Ordinal)
+                    ? "\nhelp: a library was built for the DLL C runtime (MSVC's /MD); add c-runtime = \"dynamic\" under [native.windows] in chimera.toml" : "";
+                throw new InvalidOperationException($"clang failed to link the program:\n{link.Error}{link.Output}{hint}");
+            }
         }
         finally { if (File.Exists(objectPath)) { File.Delete(objectPath); } }
     }
@@ -233,7 +256,7 @@ public static class Program
             {
                 // Each test gets its own file: Windows can keep a program locked briefly after it exits.
                 var executable = Path.Combine(directory, $"test-{++count}" + (OperatingSystem.IsWindows() ? ".exe" : ""));
-                await BuildNative(unit, executable, release, test: test);
+                await BuildNative(unit, input.Native, executable, release, test: test);
                 var result = await RunProcess(executable, [], capture: true, timeout);
                 var success = result.ExitCode == 0;
                 if (success) { passed++; } else { failed++; }

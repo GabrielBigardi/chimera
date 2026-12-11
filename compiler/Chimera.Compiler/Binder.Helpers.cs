@@ -3,9 +3,9 @@ namespace Chimera.Compiler;
 public sealed partial class Binder
 {
     private sealed class ThisMemberSymbol(string name, VariableSymbol self) : Symbol(name) { public VariableSymbol Self { get; } = self; }
-    private static readonly HashSet<string> StringMembers = ["length", "byteLength", "isEmpty", "chars", "bytes", "contains", "startsWith", "endsWith", "indexOf", "slice", "split", "replace", "trim", "trimStart", "trimEnd", "toLower", "toUpper", "repeat", "toString", "cString"];
-    private static readonly HashSet<string> ListMembers = ["length", "isEmpty", "first", "last", "get", "contains", "indexOf", "find", "any", "all", "count", "filter", "map", "reduce", "sortBy", "sorted", "reversed", "join", "sum", "min", "max", "push", "pop", "insert", "removeAt", "clear", "toString"];
-    private static readonly HashSet<string> NumberMembers = ["abs", "min", "max", "format", "toString"];
+    internal static readonly HashSet<string> StringMembers = ["length", "byteLength", "isEmpty", "chars", "bytes", "contains", "startsWith", "endsWith", "indexOf", "slice", "split", "replace", "trim", "trimStart", "trimEnd", "toLower", "toUpper", "repeat", "padStart", "padEnd", "toString", "cString"];
+    internal static readonly HashSet<string> ListMembers = ["length", "isEmpty", "first", "last", "get", "contains", "indexOf", "find", "any", "all", "count", "filter", "map", "reduce", "sortBy", "sorted", "reversed", "join", "sum", "min", "max", "push", "pop", "insert", "removeAt", "clear", "toString"];
+    internal static readonly HashSet<string> NumberMembers = ["abs", "min", "max", "format", "toString"];
     private Symbol ResolveSymbol(string name, SourceSpan span)
     {
         if (name == "_") { throw Error(span, "\u0060_\u0060 is a discard, not a readable variable", "give the value a name if it needs to be read"); }
@@ -685,6 +685,7 @@ public sealed partial class Binder
         BoundReturn or BoundJump => true,
         BoundExpressionStatement { Expression.Type.Kind: TypeKind.Never } => true,
         BoundBlock block => block.Statements.Any(Terminates),
+        BoundLock locked => Terminates(locked.Body),
         BoundIf conditional => conditional.Else is not null && Terminates(conditional.Then) && Terminates(conditional.Else),
         BoundTry guarded => guarded.Finally is not null && Terminates(guarded.Finally) || Terminates(guarded.Body) && guarded.Catches.All(handler => Terminates(handler.Body)),
         BoundSwitchStatement switched => switched.Arms.All(arm => arm.Body is not null && Terminates(arm.Body)),

@@ -1,0 +1,89 @@
+// std.fs directories, std.process.run, std.random and the formatting helpers (21.2, 21.3).
+import std.env
+import std.fs
+import std.process
+import std.random
+
+function main(args: string[]): int
+{
+    if (args.length == 3 && args[0] == "--child")
+    {
+        print("child says {args[1]} {args[2]}")
+        printError("to stderr")
+        return 7
+    }
+
+    print("[{"7".padStart(3, "0")}] [{"ab".padEnd(5)}] [{"x".padStart(6, "-=")}] [{"long text".padStart(3)}] [{"é".padEnd(3, "·")}]")
+    print("{255.format(radix: 16)} {(-10).format(radix: 2)} {(0xFF as u8).format(radix: 2)} {(-9223372036854775807 - 1).format(radix: 16)} {35.format(radix: 36)}")
+
+    // A seeded generator gives the same numbers on every platform.
+    mut var first := random.Generator(seed: 42)
+    mut var second := random.Generator(seed: 42)
+    var sequence := [first.next(), first.next(), first.next()]
+    print("{sequence} {sequence == [second.next(), second.next(), second.next()]}")
+    mut var dice := random.Generator(seed: 7)
+    mut var rolls: int[] = []
+    for (_ in 0..<20)
+    {
+        rolls.push(dice.between(1, 6))
+    }
+    print(rolls)
+    mut var other := random.Generator(seed: -1)
+    print("{other.fraction()} {other.below(10)} {other.chance(0.0)} {other.chance(1.0)}")
+
+    // The shared generator differs on every run, but stays within its bounds.
+    mut var inRange := true
+    for (_ in 0..<1000)
+    {
+        var value := random.between(-3, 3)
+        inRange = inRange && value >= -3 && value <= 3 && random.below(5) < 5 && random.fraction() < 1.0
+    }
+    var empty: string[] = []
+    mut var cards := [1, 2, 3, 4, 5, 6, 7, 8]
+    random.shuffle(mut cards)
+    print("in range: {inRange}, shuffled keeps its items: {cards.sorted() == [1, 2, 3, 4, 5, 6, 7, 8]}, picks: {random.pick(["only"]) ?? "none"} {random.pick(empty) ?? "none"}")
+
+    try
+    {
+        fs.createDirectory("tree/a/b")
+        fs.write("tree/a/one.txt", "1")
+        fs.write("tree/a/b/two.txt", "22")
+        fs.write("tree/zeta.txt", "333")
+        print("{fs.listDirectory("tree")} {fs.listDirectory("tree/a")} {fs.isDirectory("tree/a")} {fs.isDirectory("tree/zeta.txt")}")
+        fs.copy("tree/zeta.txt", "tree/copy.txt")
+        fs.rename("tree/copy.txt", "tree/a/moved.txt")
+        print("{fs.size("tree/a/moved.txt")} {fs.listDirectory("tree/a")}")
+        fs.createDirectory("tree/a")
+        try
+        {
+            fs.deleteDirectory("tree/a")
+        }
+        catch (error: fs.IoError)
+        {
+            switch (error)
+            {
+                .Failed(path, _) => print("{path} isn't empty")
+                _ => print("unexpected: {error}")
+            }
+        }
+        fs.deleteDirectory("tree", recursive: true)
+        print("deleted: {!fs.isDirectory("tree")}")
+        fs.listDirectory("missing")
+    }
+    catch (error: fs.IoError)
+    {
+        print(error)
+    }
+
+    try
+    {
+        var result := process.run(env.programPath, ["--child", "hello", "there"])
+        print("exit {result.exitCode}, succeeded {result.succeeded}, output {result.output.trim()}, errors {result.errorOutput.trim()}")
+        process.run("no-such-program-for-chimera-tests")
+    }
+    catch (error: process.ProcessError)
+    {
+        print(error)
+    }
+    return 0
+}

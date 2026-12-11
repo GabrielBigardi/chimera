@@ -1,0 +1,238 @@
+/// Orb Catcher: move the basket with the arrow keys or A and D, catch orbs (gold ones are worth
+/// more), and keep away from rocks. P pauses, Enter starts again after the game ends.
+///
+/// `--demo` lets the computer play for a few seconds (`--seconds n`), and `--screenshot file.png`
+/// saves the last frame.
+import std.env
+import std.fs
+import std.math
+import std.random
+import game
+import raylib
+
+struct Options
+{
+    demo: bool
+    seconds: float
+    screenshot: string?
+}
+
+function options(args: string[]): Options
+{
+    mut var demo := false
+    mut var seconds := 12.0
+    mut var screenshot: string? = null
+    for (argument, index in args)
+    {
+        var next := index + 1 < args.length ? args[index + 1] : ""
+        switch (argument)
+        {
+            "--demo" => demo = true
+            "--seconds" => seconds = float.parse(next) ?? seconds
+            "--screenshot" => screenshot = next
+            _ => { }
+        }
+    }
+    return Options(demo: demo, seconds: seconds, screenshot: screenshot)
+}
+
+/// The best score lives next to the program.
+function bestScorePath(): string
+{
+    var program := env.programPath
+    var slash := program.replace("\\", "/")
+    mut var cut := 0
+    for (character, index in slash.chars())
+    {
+        if (character == '/')
+        {
+            cut = index + 1
+        }
+    }
+    return program.slice(0, cut) + "orb_catcher_best.txt"
+}
+
+function loadBest(path: string): int
+{
+    try
+    {
+        return int.parse(fs.read(path).trim()) ?? 0
+    }
+    catch (_: fs.IoError)
+    {
+        return 0
+    }
+}
+
+function main(args: string[]): int
+{
+    var settings := options(args)
+    var bestPath := bestScorePath()
+    var previousBest := loadBest(bestPath)
+    var (width, height) := raylib.openWindow(900, 640, "Orb Catcher, written in Chimera")
+    var seed := settings.demo ? 2026 : random.between(1, 1_000_000)
+    mut var state := game.Game(width: width as float, height: height as float, seed: seed, best: previousBest)
+    var stars := starField(seed, width, height)
+    mut var shot := false
+    while (!raylib.windowShouldClose())
+    {
+        var seconds := raylib.frameTime().min(0.05)
+        if (raylib.isKeyPressed(raylib.keyP) && !state.over)
+        {
+            state.paused = !state.paused
+        }
+        if (raylib.isKeyPressed(raylib.keyEnter) && state.over)
+        {
+            state.restart()
+        }
+        mut var direction := 0.0
+        if (settings.demo)
+        {
+            direction = state.autopilot()
+        }
+        else
+        {
+            if (raylib.isKeyDown(raylib.keyLeft) || raylib.isKeyDown(raylib.keyA))
+            {
+                direction -= 1
+            }
+            if (raylib.isKeyDown(raylib.keyRight) || raylib.isKeyDown(raylib.keyD))
+            {
+                direction += 1
+            }
+        }
+        state.update(seconds, direction)
+        var finished := settings.demo && state.elapsed >= settings.seconds
+        if (finished && settings.screenshot != null)
+        {
+            raylib.screenshot(settings.screenshot)
+            shot = true
+        }
+        draw(state, stars)
+        if (finished)
+        {
+            break
+        }
+    }
+    raylib.closeWindow()
+    var best := state.best.max(state.score)
+    // A demo's score isn't the player's.
+    if (best > previousBest && !settings.demo)
+    {
+        try
+        {
+            fs.write(bestPath, "{best}\n")
+        }
+        catch (error: fs.IoError)
+        {
+            printError("couldn't save the best score: {error}")
+        }
+    }
+    var played := "played {state.elapsed.format(1)} s{shot ? ", screenshot saved" : ""}"
+    print("score {state.score}, caught {state.caught}, lives left {state.lives}, best {best}, {played}")
+    return 0
+}
+
+struct Star
+{
+    x: float
+    y: float
+    size: float
+    twinkle: float
+}
+
+function starField(seed: int, width: int, height: int): Star[]
+{
+    mut var generator := random.Generator(seed: seed)
+    mut var stars: Star[] = []
+    for (_ in 0..<90)
+    {
+        var x := generator.fraction() * width as float
+        var y := generator.fraction() * (height - 120) as float
+        var size := 0.6 + generator.fraction() * 1.6
+        stars.push(Star(x: x, y: y, size: size, twinkle: generator.fraction() * 6.283))
+    }
+    return stars
+}
+
+function color(kind: game.Kind): raylib.Color => switch (kind)
+{
+    .Orb => raylib.rgb(90, 210, 255)
+    .Golden => raylib.rgb(255, 205, 70)
+    .Rock => raylib.rgb(150, 140, 160)
+}
+
+function draw(state: game.Game, stars: Star[])
+{
+    var width := state.width as int
+    var height := state.height as int
+    raylib.beginDrawing()
+    raylib.clear(raylib.rgb(12, 12, 30))
+    raylib.verticalGradient(0, 0, width, height, raylib.rgb(14, 14, 40), raylib.rgb(60, 28, 80))
+    for (star in stars)
+    {
+        var brightness := 0.45 + 0.35 * math.sin(state.elapsed * 2 + star.twinkle)
+        raylib.circle(star.x, star.y, star.size, raylib.rgb(230, 230, 255).faded(brightness))
+    }
+    var ground := (height - 40) as float
+    raylib.rectangle(0, ground, width as float, 40, raylib.rgb(30, 18, 40))
+    raylib.line(0, ground, width as float, ground, 2, raylib.rgb(120, 70, 140))
+
+    for (item in state.falling)
+    {
+        switch (item.kind)
+        {
+            .Rock =>
+            {
+                var fill := raylib.rgb(92, 84, 104)
+                raylib.polygon(item.x, item.y, 6, item.radius, item.spin, fill, raylib.rgb(170, 160, 185))
+            }
+            _ =>
+            {
+                var tint := color(item.kind)
+                raylib.glow(item.x, item.y, item.radius * 2.2, tint.faded(0.35), tint.faded(0))
+                raylib.circle(item.x, item.y, item.radius, tint)
+                var shine := item.radius * 0.35
+                raylib.circle(item.x - shine, item.y - shine, item.radius * 0.3, raylib.rgb(255, 255, 255).faded(0.8))
+                if (item.kind == .Golden)
+                {
+                    raylib.ring(item.x, item.y, item.radius + 4, item.radius + 6, tint.faded(0.7))
+                }
+            }
+        }
+    }
+
+    for (spark in state.sparks)
+    {
+        raylib.circle(spark.x, spark.y, 2.5, color(spark.kind).faded(spark.life))
+    }
+
+    var left := state.basket - game.basketWidth / 2
+    raylib.roundedRectangle(left, state.basketTop, game.basketWidth, game.basketHeight, 0.5, raylib.rgb(240, 130, 60))
+    raylib.roundedRectangle(left + 6, state.basketTop + 4, game.basketWidth - 12, 6, 1, raylib.rgb(255, 190, 120))
+
+    raylib.text("Score {state.score}", 20, 16, 30, raylib.rgb(245, 245, 255))
+    if (state.multiplier > 1)
+    {
+        raylib.text("x{state.multiplier}", 20, 50, 22, color(.Golden))
+    }
+    var best := "Best {state.best.max(state.score)}"
+    raylib.text(best, width - raylib.textWidth(best, 22) - 20, 54, 22, raylib.rgb(200, 190, 230))
+    for (life in 0..<3)
+    {
+        var x := (width - 30 - life * 28) as float
+        raylib.circle(x, 30, 10, life < state.lives ? raylib.rgb(255, 80, 110) : raylib.rgb(70, 50, 80))
+    }
+    var clock := "{state.elapsed.format(1).padStart(5)} s"
+    raylib.text(clock, width / 2 - raylib.textWidth(clock, 20) / 2, 18, 20, raylib.rgb(180, 170, 210))
+
+    if (state.paused || state.over)
+    {
+        raylib.rectangle(0, 0, width as float, height as float, raylib.rgb(0, 0, 0).faded(0.55))
+        var title := state.over ? "Game over" : "Paused"
+        var hint := state.over ? "Score {state.score}. Press Enter to play again" : "Press P to carry on"
+        raylib.text(title, width / 2 - raylib.textWidth(title, 56) / 2, height / 2 - 60, 56, raylib.rgb(255, 255, 255))
+        raylib.text(hint, width / 2 - raylib.textWidth(hint, 24) / 2, height / 2 + 10, 24, raylib.rgb(220, 210, 240))
+    }
+    raylib.endDrawing()
+}

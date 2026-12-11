@@ -30,6 +30,27 @@ function fileExists(path: string): bool
 @intrinsic("chi_fs_delete")
 function deleteFile(path: string): int
 
+@intrinsic("chi_fs_list")
+function listEntries(path: string): string[]
+
+@intrinsic("chi_fs_is_directory")
+function directoryExists(path: string): bool
+
+@intrinsic("chi_fs_create_directory")
+function makeDirectory(path: string): int
+
+@intrinsic("chi_fs_delete_directory")
+function removeDirectory(path: string, recursive: bool): int
+
+@intrinsic("chi_fs_rename")
+function move(path: string, destination: string): int
+
+@intrinsic("chi_fs_copy")
+function copyFile(path: string, destination: string): int
+
+@intrinsic("chi_fs_size")
+function fileSize(path: string): int
+
 @intrinsic("chi_std_status")
 function status(): int
 
@@ -99,6 +120,75 @@ export function delete(path: string): void or IoError
     {
         throw failure(path, code)
     }
+}
+
+/// The names of the entries in a directory, sorted, without `.` and `..`.
+export function listDirectory(path: string): string[] or IoError
+{
+    var names := listEntries(path)
+    var code := status()
+    if (code != 0)
+    {
+        throw failure(path, code)
+    }
+    return names
+}
+
+/// Whether `path` is an existing directory.
+export function isDirectory(path: string): bool => directoryExists(path)
+
+/// Creates a directory, and any missing directories above it. A directory that already exists
+/// is fine.
+export function createDirectory(path: string): void or IoError
+{
+    var code := makeDirectory(path)
+    if (code != 0)
+    {
+        throw failure(path, code)
+    }
+}
+
+/// Deletes an empty directory, or with `recursive`, a directory and everything in it. Links
+/// inside it are removed, never followed.
+export function deleteDirectory(path: string, recursive: bool = false): void or IoError
+{
+    var code := removeDirectory(path, recursive)
+    if (code != 0)
+    {
+        throw failure(path, code)
+    }
+}
+
+/// Moves or renames a file or directory. A file already at `destination` is replaced.
+export function rename(path: string, destination: string): void or IoError
+{
+    var code := move(path, destination)
+    if (code != 0)
+    {
+        throw failure(path, code)
+    }
+}
+
+/// Copies a file. A file already at `destination` is replaced.
+export function copy(path: string, destination: string): void or IoError
+{
+    var code := copyFile(path, destination)
+    if (code != 0)
+    {
+        throw failure(path, code)
+    }
+}
+
+/// A file's size in bytes.
+export function size(path: string): int or IoError
+{
+    var bytes := fileSize(path)
+    var code := status()
+    if (code != 0)
+    {
+        throw failure(path, code)
+    }
+    return bytes
 }
 
 /// An open file. It closes when the last reference to it goes away.

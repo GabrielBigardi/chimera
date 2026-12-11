@@ -1,0 +1,56 @@
+{
+  "name": "chimera",
+  "displayName": "Chimera",
+  "description": "Chimera language support: highlighting, plus diagnostics, hover, go to definition, completion, formatting and an outline from `chi lsp`.",
+  "version": "0.3.0",
+  "publisher": "chimera",
+  "private": true,
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Formatters"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:chimera"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "chimera",
+        "aliases": [
+          "Chimera"
+        ],
+        "extensions": [
+          ".chi"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "chimera",
+        "scopeName": "source.chimera",
+        "path": "./syntaxes/chimera.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Chimera",
+      "properties": {
+        "chimera.server.command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "chi",
+            "lsp"
+          ],
+          "description": "The command and arguments that start the Chimera language server, for example [\"dotnet\", \"C:/chimera/chi.dll\", \"lsp\"]."
+        }
+      }
+    }
+  }
+}

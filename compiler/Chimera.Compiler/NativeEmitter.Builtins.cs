@@ -164,6 +164,9 @@ internal sealed partial class NativeEmitter
             }
             case "string.repeat":
                 result = Own(RawCall("ptr", "chi_string_repeat", "ptr " + receiver!.Ir, "i64 " + arguments[0].Ir), Types.String); break;
+            case "string.padStart": case "string.padEnd":
+                result = Own(RawCall("ptr", "chi_string_pad", "ptr " + receiver!.Ir, "i64 " + arguments[0].Ir, "ptr " + arguments[1].Ir,
+                    "i32 " + (builtin.Name == "string.padStart" ? "1" : "0")), Types.String); break;
             case "string.replace":
                 result = Own(RawCall("ptr", "chi_string_replace", "ptr " + receiver!.Ir, "ptr " + arguments[0].Ir, "ptr " + arguments[1].Ir), Types.String); break;
             case "string.split":
@@ -188,6 +191,12 @@ internal sealed partial class NativeEmitter
             }
             case "number.min": case "number.max":
                 result = new(F.Value($"select i1 {Compare(receiver!.Ir, arguments[0].Ir, receiver.Type, builtin.Name == "number.min" ? "<" : ">")}, {T(receiver.Type)} {receiver.Ir}, {T(receiver.Type)} {arguments[0].Ir}"), receiver.Type); break;
+            case "int.format":
+            {
+                var type = receiver!.Type;
+                var value = type.Bits == 64 ? receiver.Ir : F.Value($"{(type.Unsigned ? "zext" : "sext")} i{type.Bits} {receiver.Ir} to i64");
+                result = Own(RawCall("ptr", "chi_int_format", "i64 " + value, "i64 " + arguments[0].Ir, "i32 " + (type.Unsigned ? "1" : "0")), Types.String); break;
+            }
             case "float.format":
             {
                 var value = receiver!.Type.Bits == 64 ? receiver.Ir : F.Value($"fpext float {receiver.Ir} to double");

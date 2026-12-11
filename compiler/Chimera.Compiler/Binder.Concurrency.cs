@@ -6,7 +6,8 @@ public sealed partial class Binder
     private static readonly HashSet<string> WaitingIntrinsics = new(StringComparer.Ordinal)
     {
         "chi_time_sleep", "chi_fs_read", "chi_fs_write", "chi_fs_append", "chi_fs_delete", "chi_fs_exists", "chi_io_read_line",
-        "chi_file_open", "chi_file_read_line", "chi_file_write"
+        "chi_file_open", "chi_file_read_line", "chi_file_write", "chi_fs_list", "chi_fs_create_directory", "chi_fs_delete_directory",
+        "chi_fs_rename", "chi_fs_copy", "chi_process_run"
     };
     private HashSet<FunctionSymbol> waiting = [];
 

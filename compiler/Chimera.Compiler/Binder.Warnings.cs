@@ -6,12 +6,12 @@ public sealed partial class Binder
     {
         void Report(SourceText source, string code, SourceSpan span, string message, string help) =>
             Diagnostics.Add(new(new(code, span, message, help), source));
+        static bool Correct(string name, bool pascal) => name.Length != 0 && (pascal ? char.IsAsciiLetterUpper(name[0]) : char.IsAsciiLetterLower(name[0])) &&
+            name.All(char.IsAsciiLetterOrDigit);
         void Name(SourceText source, string name, SourceSpan span, bool pascal)
         {
             if (name == "_") { return; }
-            var correct = name.Length != 0 && (pascal ? char.IsAsciiLetterUpper(name[0]) : char.IsAsciiLetterLower(name[0])) &&
-                name.All(char.IsAsciiLetterOrDigit);
-            if (!correct) { Report(source, "CHI0300", span, $"name \u0060{name}\u0060 breaks Chimera's naming convention", pascal ? "use PascalCase" : "use camelCase"); }
+            if (!Correct(name, pascal)) { Report(source, "CHI0300", span, $"name \u0060{name}\u0060 breaks Chimera's naming convention", pascal ? "use PascalCase" : "use camelCase"); }
         }
         foreach (var item in Modules.Where(item => !item.Syntax.Standard))
         {
@@ -20,7 +20,12 @@ public sealed partial class Binder
             { Report(source, "CHI0300", new(0, 0), $"module name \u0060{item.Name}\u0060 breaks Chimera's naming convention", "use lowercase file and directory names, joining words with underscores"); }
             foreach (var declaration in item.Syntax.Declarations)
             {
-                if (declaration is not ExtensionDeclaration)
+                if (declaration is FunctionDeclaration external && external.Attributes.Any(attribute => attribute.Name == "extern") && !Correct(declaration.Name, false))
+                {
+                    Report(source, "CHI0300", declaration.Span, $"name \u0060{declaration.Name}\u0060 breaks Chimera's naming convention",
+                        $"use camelCase, and name the C function with \u0060@extern(\"C\", \"{declaration.Name}\")\u0060");
+                }
+                else if (declaration is not ExtensionDeclaration)
                 { Name(source, declaration.Name, declaration.Span, declaration is StructDeclaration or EnumDeclaration or InterfaceDeclaration); }
                 IEnumerable<FunctionDeclaration> members = declaration switch
                 {

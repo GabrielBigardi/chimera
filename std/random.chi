@@ -1,0 +1,150 @@
+/// Random numbers. The functions of this module share one generator that the operating system
+/// seeds, so every run differs; a `Generator` made from a seed gives the same numbers every time.
+
+@intrinsic("chi_random_entropy")
+function entropy(): u64
+
+/// A pseudo-random sequence (xoshiro256**, seeded with SplitMix64). The same seed gives the same
+/// numbers on every platform, which suits tests, replays and generated worlds.
+export struct Generator
+{
+    private a: u64
+    private b: u64
+    private c: u64
+    private d: u64
+
+    constructor(seed: int)
+    {
+        mut var state := unsigned(seed)
+        this.a = splitMix(mut state)
+        this.b = splitMix(mut state)
+        this.c = splitMix(mut state)
+        this.d = splitMix(mut state)
+    }
+
+    /// The next 64 random bits.
+    mut next(): u64
+    {
+        var result := rotate(b &* 5, 7) &* 9
+        var shifted := b << 17
+        c = c ^ a
+        d = d ^ b
+        b = b ^ c
+        a = a ^ d
+        c = c ^ shifted
+        d = rotate(d, 45)
+        return result
+    }
+
+    /// A whole number from `low` to `high`, both included: `between(1, 6)` rolls a die.
+    mut between(low: int, high: int): int
+    {
+        if (low > high)
+        {
+            panic("random.between: low ({low}) is above high ({high})")
+        }
+        var span := unsigned(high) &- unsigned(low)
+        if (span == 0xFFFF_FFFF_FFFF_FFFF)
+        {
+            return signed(next())
+        }
+        var count := span + 1
+        // The lowest `threshold` values would make some results likelier than others.
+        var threshold := (0 &- count) % count
+        mut var value := next()
+        while (value < threshold)
+        {
+            value = next()
+        }
+        return signed(unsigned(low) &+ value % count)
+    }
+
+    /// A whole number from 0 up to, but not including, `limit`, such as an index.
+    mut below(limit: int): int
+    {
+        if (limit <= 0)
+        {
+            panic("random.below: limit must be positive, not {limit}")
+        }
+        return between(0, limit - 1)
+    }
+
+    /// A fraction from 0 up to, but not including, 1.
+    mut fraction(): float => (next() >> 11) as float / 9007199254740992.0
+
+    /// `true` with the given probability, from 0 to 1.
+    mut chance(probability: float): bool => fraction() < probability
+}
+
+function rotate(value: u64, count: u64): u64 => value << count | value >> (64 - count)
+
+function splitMix(mut state: u64): u64
+{
+    state = state &+ 0x9E37_79B9_7F4A_7C15
+    mut var mixed := state
+    mixed = (mixed ^ mixed >> 30) &* 0xBF58_476D_1CE4_E5B9
+    mixed = (mixed ^ mixed >> 27) &* 0x94D0_49BB_1331_11EB
+    return mixed ^ mixed >> 31
+}
+
+// Reinterprets the bits of an `int` as a `u64` and back.
+function unsigned(value: int): u64 => value >= 0 ? value as u64 : (value + 9223372036854775807 + 1) as u64 + 0x8000_0000_0000_0000
+
+function signed(bits: u64): int => bits < 0x8000_0000_0000_0000 ? bits as int : (bits - 0x8000_0000_0000_0000) as int - 9223372036854775807 - 1
+
+mut var system: Generator?
+
+/// A whole number from `low` to `high`, both included: `random.between(1, 6)` rolls a die.
+export function between(low: int, high: int): int
+{
+    lock (system)
+    {
+        mut var generator := system ?? Generator(seed: signed(entropy()))
+        var value := generator.between(low, high)
+        system = generator
+        return value
+    }
+}
+
+/// A whole number from 0 up to, but not including, `limit`, such as an index.
+export function below(limit: int): int
+{
+    lock (system)
+    {
+        mut var generator := system ?? Generator(seed: signed(entropy()))
+        var value := generator.below(limit)
+        system = generator
+        return value
+    }
+}
+
+/// A fraction from 0 up to, but not including, 1.
+export function fraction(): float
+{
+    lock (system)
+    {
+        mut var generator := system ?? Generator(seed: signed(entropy()))
+        var value := generator.fraction()
+        system = generator
+        return value
+    }
+}
+
+/// `true` with the given probability, from 0 to 1.
+export function chance(probability: float): bool => fraction() < probability
+
+/// A random item of `items`, or `null` when there are none.
+export function pick<T>(items: T[]): T? => items.isEmpty ? null : items[below(items.length)]
+
+/// Puts `items` in a random order, each order equally likely.
+export function shuffle<T>(mut items: T[])
+{
+    for (offset in 0..<items.length - 1)
+    {
+        var index := items.length - 1 - offset
+        var other := between(0, index)
+        var held := items[index]
+        items[index] = items[other]
+        items[other] = held
+    }
+}

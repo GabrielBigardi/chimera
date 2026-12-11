@@ -146,6 +146,9 @@ public sealed partial class Binder
                     names = ["old", "new"]; types = [Types.String, Types.String]; result = Types.String; break;
                 case "repeat":
                     names = ["count"]; types = [Types.Int]; result = Types.String; break;
+                case "padStart": case "padEnd":
+                    names = ["width", "fill"]; types = [Types.Int, Types.String]; result = Types.String;
+                    defaults = [null, new BoundConstant(new(Types.String, " "), span)]; break;
                 case "chars":
                     names = []; types = []; result = Types.List(Types.Char); break;
                 case "bytes":
@@ -162,6 +165,8 @@ public sealed partial class Binder
             { return new BoundBuiltin("number." + name, receiver, BuiltinArguments(["other"], [receiver.Type], arguments, span), receiver.Type, span); }
             if (name == "format" && receiver.Type.Kind == TypeKind.Float)
             { return new BoundBuiltin("float.format", receiver, BuiltinArguments(["decimals"], [Types.Int], arguments, span), Types.String, span); }
+            if (name == "format" && receiver.Type.Kind == TypeKind.Integer)
+            { return new BoundBuiltin("int.format", receiver, BuiltinArguments(["radix"], [Types.Int], arguments, span), Types.String, span); }
         }
         if (receiver.Type.Kind == TypeKind.List)
         {

@@ -37,21 +37,28 @@ Supported features include:
   `?? throw`, and `capture` with `Outcome<T, E>`.
 - `spawn`, `await` and `Task<T>` with structured waiting, failed-task propagation,
   protected top-level `mut var`s, `lock`, and deadlock detection.
-- `unsafe` blocks, pointers, `@extern("C")`, `@export("name")`, `@packed`,
-  `sizeOf`/`alignOf` and `cString`.
+- `unsafe` blocks, pointers, `@extern("C")` and `@extern("C", "Symbol")`,
+  `@export("name")`, `@packed`, `@layout("C")` structs passed to and from C by value
+  with each platform's calling convention, `sizeOf`/`alignOf` and `cString`.
 - Module aliases and selective imports, exported declarations, `chimera.toml`
-  packages with local path dependencies, and executable or library builds.
+  packages with local path dependencies and C libraries (`[native]`), and executable
+  or library builds.
 - `test` blocks, `assert`, `assertEqual`, and `assertThrows`; tests run in fresh
   native processes, with filtering and failures isolated from later tests.
-- `chi fmt` (canonical style, `--check` for CI) and `chi doc` (Markdown from `///`).
+- `chi fmt` (canonical style, `--check` for CI), `chi doc` (Markdown from `///`) and
+  `chi lsp`, a language server, with a [VS Code extension](editors/vscode).
 
 The standard library lives in [`std/`](std) as Chimera source embedded in the compiler,
-on top of C runtime functions: `std.fs` (files, `File`, `IoError`), `std.io`
-(`readLine`), `std.time` (`now`, `sleep`, `Instant`, `Duration`), `std.env`
-(`get`, `programPath`), `std.process` (`exit`), `std.math`, `std.json` (`JsonValue`,
-`parse`, `format`, `JsonError`) and `std.sync` (`Channel<T>`). `Outcome` is always
-available. `std.http`, `std.c` and the language server (milestone M11) are future work;
-importing an unimplemented module reports CHI0098. Appendix D of the specification
+on top of C runtime functions: `std.fs` (files, `File`, `IoError`, and directories:
+`listDirectory`, `createDirectory`, `deleteDirectory`, `rename`, `copy`, `size`),
+`std.io` (`readLine`), `std.time` (`now`, `sleep`, `Instant`, `Duration`), `std.env`
+(`get`, `programPath`), `std.process` (`run`, which runs a program and collects its
+output, and `exit`), `std.math`, `std.json` (`JsonValue`, `parse`, `format`,
+`JsonError`), `std.sync` (`Channel<T>`) and `std.random` (`between`, `below`,
+`fraction`, `chance`, `pick`, `shuffle`, and a seeded `Generator`). Strings have
+`padStart` and `padEnd`, floats `format(decimals:)` and integers `format(radix:)`.
+`Outcome` is always available. `std.http` and `std.c` are future work; importing an
+unimplemented module reports CHI0098. Appendix D of the specification
 records the decisions this implementation made where the specification left a choice.
 
 Tasks run one at a time on their own operating-system threads: a task hands the
@@ -148,6 +155,7 @@ Each directory under [`examples/`](examples) is a package with doc comments and 
 | [`file_tree`](examples/file_tree) | classes as shared references, `weak` parent links, `===`, destructors that run at a predictable point, structs versus classes |
 | [`checksums`](examples/checksums) | wrapping arithmetic and bit operations (FNV-1a, Adler-32, CRC-32), a fixed-size table, `@packed`, pointers and C functions in `unsafe` |
 | [`bank`](examples/bank) | errors with explicit contracts, `try`/`catch`/`finally`, `?? throw`, `mut` parameters and transfers that roll back by changing a copy |
+| [`orb_catcher`](examples/orb_catcher) | a small game on raylib: a C library linked through `[native]`, `@layout("C")` structs passed by value, a safe binding module, `std.random`; its rules are tested without a window. It needs raylib in its `vendor` folder, so the test suite only checks and format-checks it |
 | [`local-packages`](examples/local-packages) | a package that depends on a local library package |
 
 Run an example and its tests, from the repository root:
@@ -157,6 +165,43 @@ dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll run examples/calculator
 dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll run examples/calculator -- "2 ^ 10" "1 / 0"
 dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll test examples/calculator
 ```
+
+## C libraries
+
+A package calls C functions declared with `@extern("C")` and names the libraries that
+hold them in `chimera.toml`; every program that uses the package links them:
+
+```toml
+[native]
+libraries = ["raylib"]
+library-paths = ["vendor/raylib/lib"]
+
+[native.windows]
+libraries = ["opengl32", "gdi32", "winmm", "user32", "shell32"]
+c-runtime = "dynamic"
+```
+
+`[native.windows]`, `[native.linux]` and `[native.macos]` add libraries for one
+operating system; macOS can list `frameworks`, and Windows can choose
+`subsystem = "windows"` for a program without a console and `c-runtime = "dynamic"`
+for libraries built for the DLL C runtime (most prebuilt MSVC libraries).
+`@layout("C")` structs cross C calls by value, following the C calling convention of
+each supported platform; [`tests/interop`](tests/interop/structs) checks them in both
+directions on every CI target. See [`examples/orb_catcher`](examples/orb_catcher) for
+a game built on raylib.
+
+## Editor support
+
+`chi lsp` is a Language Server Protocol server on standard input and output. It reports
+diagnostics as you type, shows types, signatures and `///` comments on hover, goes to
+definitions (including into the standard library), completes members, module members,
+names in scope and keywords, formats documents and provides an outline.
+
+[`editors/vscode`](editors/vscode) is a VS Code extension with highlighting and a client
+for the server and no dependencies. To try it, copy or link the folder into
+`~/.vscode/extensions/chimera`, and if `chi` isn't on your `PATH`, set
+`chimera.server.command`, for example to `["dotnet", "C:/path/to/chi.dll", "lsp"]`.
+Other editors can run `chi lsp` for files with the `.chi` extension.
 
 ## Packages and Chimera tests
 

@@ -1,0 +1,271 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json.Nodes;
+using Xunit;
+
+namespace Chimera.Tests;
+
+// `chi lsp` speaks the Language Server Protocol on standard input and output (22.3).
+public sealed class LanguageServerTests
+{
+    private sealed class Client : IAsyncDisposable
+    {
+        private readonly Process process;
+        private readonly Stream input;
+        private readonly Stream output;
+        private int nextId;
+        public List<JsonObject> Notifications { get; } = [];
+
+        public Client(string directory)
+        {
+            var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+            {
+                UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = directory
+            };
+            start.ArgumentList.Add(typeof(Chimera.Cli.Program).Assembly.Location);
+            start.ArgumentList.Add("lsp");
+            process = Process.Start(start)!;
+            process.ErrorDataReceived += (_, _) => { };
+            process.BeginErrorReadLine();
+            input = process.StandardInput.BaseStream;
+            output = process.StandardOutput.BaseStream;
+        }
+
+        private async Task Send(JsonObject message)
+        {
+            var body = Encoding.UTF8.GetBytes(message.ToJsonString());
+            await input.WriteAsync(Encoding.ASCII.GetBytes($"Content-Length: {body.Length}\r\n\r\n"));
+            await input.WriteAsync(body);
+            await input.FlushAsync();
+        }
+
+        private async Task<JsonObject> Receive()
+        {
+            var header = new StringBuilder();
+            var buffer = new byte[1];
+            while (!header.ToString().EndsWith("\r\n\r\n", StringComparison.Ordinal))
+            {
+                if (await output.ReadAsync(buffer).AsTask().WaitAsync(TimeSpan.FromSeconds(60)) == 0) { throw new EndOfStreamException("the server closed its output"); }
+                header.Append((char)buffer[0]);
+            }
+            var length = int.Parse(header.ToString().Split(':')[1].Trim(), System.Globalization.CultureInfo.InvariantCulture);
+            var body = new byte[length];
+            await output.ReadExactlyAsync(body).AsTask().WaitAsync(TimeSpan.FromSeconds(60));
+            return (JsonObject)JsonNode.Parse(body)!;
+        }
+
+        public async Task<JsonNode?> Request(string method, JsonObject? parameters = null)
+        {
+            var id = ++nextId;
+            await Send(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters });
+            while (true)
+            {
+                var message = await Receive();
+                if (message["id"] is { } received && (int)received == id)
+                {
+                    Assert.Null(message["error"]);
+                    return message["result"];
+                }
+                Notifications.Add(message);
+            }
+        }
+
+        public Task Notify(string method, JsonObject parameters) => Send(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = method, ["params"] = parameters });
+
+        // The diagnostics most recently published for `uri`, after every message sent so far was handled.
+        public async Task<JsonArray> Diagnostics(string uri)
+        {
+            await Request("textDocument/documentSymbol", Document(uri));
+            var published = Notifications.LastOrDefault(message => (string?)message["method"] == "textDocument/publishDiagnostics" &&
+                string.Equals((string?)message["params"]!["uri"], uri, StringComparison.OrdinalIgnoreCase));
+            return (JsonArray)published!["params"]!["diagnostics"]!;
+        }
+
+        public async Task<int> Stop()
+        {
+            await Request("shutdown");
+            await Notify("exit", new JsonObject());
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            return process.ExitCode;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
+            process.Dispose();
+        }
+    }
+
+    private static JsonObject Document(string uri) => new() { ["textDocument"] = new JsonObject { ["uri"] = uri } };
+    private static JsonObject At(string uri, string text, string marker, int shift = 0)
+    {
+        var offset = text.IndexOf(marker, StringComparison.Ordinal) + shift;
+        Assert.True(offset >= shift, marker);
+        var line = text[..offset].Count(character => character == '\n');
+        var character = offset - (text.LastIndexOf('\n', Math.Max(0, offset - 1)) + 1);
+        if (offset == 0 || text[offset - 1] == '\n') { character = 0; }
+        return new JsonObject { ["textDocument"] = new JsonObject { ["uri"] = uri }, ["position"] = new JsonObject { ["line"] = line, ["character"] = character } };
+    }
+    private static Task Open(Client client, string uri, string text) =>
+        client.Notify("textDocument/didOpen", new JsonObject { ["textDocument"] = new JsonObject { ["uri"] = uri, ["languageId"] = "chimera", ["version"] = 1, ["text"] = text } });
+    private static Task Change(Client client, string uri, string text, int version) =>
+        client.Notify("textDocument/didChange", new JsonObject
+        {
+            ["textDocument"] = new JsonObject { ["uri"] = uri, ["version"] = version },
+            ["contentChanges"] = new JsonArray(new JsonObject { ["text"] = text })
+        });
+
+    private const string Shapes = "/// Points on a plane.\n\n/// A point.\nexport struct Point\n{\n    x: int\n    /// Up is positive.\n    y: int\n\n" +
+        "    /// The sum of both coordinates.\n    total(): int => x + y\n}\n\n/// The origin of the plane.\nexport function origin(): Point => Point(x: 0, y: 0)\n";
+    private const string Main = "import shapes\nimport std.fs\n\nfunction main()\n{\n    var start := shapes.origin()\n    var sum := start.total()\n    print(sum + start.y)\n}\n";
+
+    private static async Task<(TemporaryDirectory Temp, string MainUri, string ShapesUri)> Package()
+    {
+        var temp = new TemporaryDirectory();
+        Directory.CreateDirectory(Path.Combine(temp.Path, "src"));
+        await File.WriteAllTextAsync(Path.Combine(temp.Path, "chimera.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n");
+        await File.WriteAllTextAsync(Path.Combine(temp.Path, "src", "shapes.chi"), Shapes);
+        await File.WriteAllTextAsync(Path.Combine(temp.Path, "src", "main.chi"), Main);
+        return (temp, new Uri(Path.Combine(temp.Path, "src", "main.chi")).AbsoluteUri, new Uri(Path.Combine(temp.Path, "src", "shapes.chi")).AbsoluteUri);
+    }
+
+    [Fact]
+    public async Task DiagnosticsFollowTheEditorsUnsavedText()
+    {
+        var (temp, mainUri, _) = await Package();
+        using var _ = temp;
+        await using var client = new Client(temp.Path);
+        var capabilities = await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
+        Assert.True((bool)capabilities!["capabilities"]!["hoverProvider"]!);
+        await client.Notify("initialized", new JsonObject());
+        await Open(client, mainUri, Main);
+        var diagnostics = await client.Diagnostics(mainUri);
+        var unused = Assert.Single(diagnostics);
+        Assert.Equal("CHI0301", (string?)unused!["code"]);
+        Assert.Equal(2, (int)unused["severity"]!);
+        Assert.Equal(1, (int)unused["range"]!["start"]!["line"]!);
+
+        var broken = Main.Replace("start.total()", "start.total() + true", StringComparison.Ordinal);
+        await Change(client, mainUri, broken, 2);
+        var error = Assert.Single(await client.Diagnostics(mainUri));
+        Assert.Equal(1, (int)error!["severity"]!);
+        Assert.Equal(6, (int)error["range"]!["start"]!["line"]!);
+        Assert.Contains("help:", (string?)error["message"]);
+
+        await Change(client, mainUri, Main.Replace("import std.fs\n", "", StringComparison.Ordinal), 3);
+        Assert.Empty(await client.Diagnostics(mainUri));
+        Assert.Equal(0, await client.Stop());
+    }
+
+    [Fact]
+    public async Task HoverAndDefinitionFollowNames()
+    {
+        var (temp, mainUri, shapesUri) = await Package();
+        using var _ = temp;
+        await using var client = new Client(temp.Path);
+        await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
+        await Open(client, mainUri, Main);
+
+        var variable = await client.Request("textDocument/hover", At(mainUri, Main, "sum + start"));
+        Assert.Contains("var sum: int", (string?)variable!["contents"]!["value"]);
+        var function = (string?)(await client.Request("textDocument/hover", At(mainUri, Main, "origin()", 2)))!["contents"]!["value"];
+        Assert.Contains("export function origin(): Point", function);
+        Assert.Contains("The origin of the plane.", function);
+        var field = (string?)(await client.Request("textDocument/hover", At(mainUri, Main, "start.y)", 6)))!["contents"]!["value"];
+        Assert.Contains("Point.y: int", field);
+        Assert.Contains("Up is positive.", field);
+        var module = (string?)(await client.Request("textDocument/hover", At(mainUri, Main, "shapes.origin")))!["contents"]!["value"];
+        Assert.Contains("module shapes", module);
+        Assert.Contains("Points on a plane.", module);
+
+        var definition = await client.Request("textDocument/definition", At(mainUri, Main, "total()", 1));
+        Assert.Equal(shapesUri, (string?)definition!["uri"], ignoreCase: true);
+        Assert.Equal(10, (int)definition["range"]!["start"]!["line"]!);
+        Assert.Equal(4, (int)definition["range"]!["start"]!["character"]!);
+        var local = await client.Request("textDocument/definition", At(mainUri, Main, "start.total", 2));
+        Assert.Equal(5, (int)local!["range"]!["start"]!["line"]!);
+        // A file the editor hasn't opened is part of the package too.
+        var annotation = await client.Request("textDocument/definition", At(shapesUri, Shapes, "Point => ", 1));
+        Assert.Equal(3, (int)annotation!["range"]!["start"]!["line"]!);
+        Assert.Equal(0, await client.Stop());
+    }
+
+    [Fact]
+    public async Task DefinitionsInTheStandardLibraryOpenACopyOfIt()
+    {
+        using var temp = new TemporaryDirectory();
+        var path = Path.Combine(temp.Path, "main.chi");
+        var text = "import std.fs\n\nfunction main()\n{\n    print(fs.exists(\"x\"))\n}\n";
+        await File.WriteAllTextAsync(path, text);
+        var uri = new Uri(path).AbsoluteUri;
+        await using var client = new Client(temp.Path);
+        await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
+        await Open(client, uri, text);
+        var definition = await client.Request("textDocument/definition", At(uri, text, "exists"));
+        var target = new Uri((string)definition!["uri"]!).LocalPath;
+        Assert.EndsWith("fs.chi", target);
+        Assert.Contains("export function exists(path: string): bool", await File.ReadAllTextAsync(target));
+        Assert.Equal(0, await client.Stop());
+    }
+
+    [Fact]
+    public async Task CompletionWorksWhileTheCodeIsIncomplete()
+    {
+        var (temp, mainUri, _) = await Package();
+        using var _ = temp;
+        await using var client = new Client(temp.Path);
+        await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
+        await Open(client, mainUri, Main);
+
+        static string[] Labels(JsonNode? list) => ((JsonArray)list!["items"]!).Select(item => (string)item!["label"]!).ToArray();
+        var members = Main.Replace("print(sum + start.y)", "print(start.)", StringComparison.Ordinal);
+        await Change(client, mainUri, members, 2);
+        var fields = Labels(await client.Request("textDocument/completion", At(mainUri, members, "start.)", 6)));
+        Assert.Contains("x", fields);
+        Assert.Contains("y", fields);
+        Assert.Contains("total", fields);
+
+        var partial = Main.Replace("print(sum + start.y)", "print(fs.ex", StringComparison.Ordinal);
+        await Change(client, mainUri, partial, 3);
+        var module = Labels(await client.Request("textDocument/completion", At(mainUri, partial, "fs.ex", 5)));
+        Assert.Contains("exists", module);
+        Assert.Contains("listDirectory", module);
+
+        var text = Main.Replace("print(sum + start.y)", "var label := \"a\"\n    print(label.)", StringComparison.Ordinal);
+        await Change(client, mainUri, text, 4);
+        var strings = Labels(await client.Request("textDocument/completion", At(mainUri, text, "label.)", 6)));
+        Assert.Contains("padStart", strings);
+        Assert.Contains("trim", strings);
+
+        var names = Main.Replace("print(sum + start.y)", "print(su)", StringComparison.Ordinal);
+        await Change(client, mainUri, names, 5);
+        var visible = Labels(await client.Request("textDocument/completion", At(mainUri, names, "su)", 2)));
+        Assert.Contains("sum", visible);
+        Assert.Contains("start", visible);
+        Assert.Contains("shapes", visible);
+        Assert.Contains("while", visible);
+        Assert.Contains("print", visible);
+        Assert.Equal(0, await client.Stop());
+    }
+
+    [Fact]
+    public async Task FormattingAndOutlineUseTheParser()
+    {
+        var (temp, _, shapesUri) = await Package();
+        using var _ = temp;
+        await using var client = new Client(temp.Path);
+        await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
+        var messy = Shapes.Replace("    x: int", "  x:int", StringComparison.Ordinal);
+        await Open(client, shapesUri, messy);
+        var edits = (JsonArray)(await client.Request("textDocument/formatting", Document(shapesUri)))!;
+        Assert.Equal(Shapes, (string?)Assert.Single(edits)!["newText"]);
+
+        var outline = (JsonArray)(await client.Request("textDocument/documentSymbol", Document(shapesUri)))!;
+        Assert.Equal(["Point", "origin"], outline.Select(symbol => (string)symbol!["name"]!).ToArray());
+        Assert.Equal(["x", "y", "total"], ((JsonArray)outline[0]!["children"]!).Select(symbol => (string)symbol!["name"]!).ToArray());
+
+        await Change(client, shapesUri, "export struct Point\n{\n", 2);
+        Assert.Empty((JsonArray)(await client.Request("textDocument/formatting", Document(shapesUri)))!);
+        Assert.Equal(0, await client.Stop());
+    }
+}
