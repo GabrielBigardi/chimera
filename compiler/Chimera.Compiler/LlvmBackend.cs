@@ -21,19 +21,21 @@ public static unsafe class LlvmBackend
         LLVM.InitializeAArch64TargetInfo(); LLVM.InitializeAArch64Target(); LLVM.InitializeAArch64TargetMC(); LLVM.InitializeAArch64AsmPrinter();
         return $"{major}.{minor}.{patch}";
     }
+    // The library that was loaded, for `chi doctor`.
+    public static string? LoadedFrom { get; private set; }
     private static IntPtr ResolveLibrary(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
     {
         if (libraryName != "libLLVM") { return IntPtr.Zero; }
-        var explicitPath = Environment.GetEnvironmentVariable("CHIMERA_LLVM_LIBRARY");
-        if (!string.IsNullOrEmpty(explicitPath)) { return NativeLibrary.Load(Path.GetFullPath(explicitPath)); }
-        string[] names = OperatingSystem.IsWindows() ? ["LLVM-C.dll"] :
-            OperatingSystem.IsMacOS() ? ["libLLVM.dylib"] : ["libLLVM.so.20.1", "libLLVM.so.20", "libLLVM-20.so"];
-        foreach (var name in names)
+        if (Environment.GetEnvironmentVariable("CHIMERA_LLVM_LIBRARY") is { Length: > 0 } explicitPath) { return NativeLibrary.Load(Path.GetFullPath(explicitPath)); }
+        foreach (var (path, _) in Toolchain.LlvmLibraries())
         {
-            if (NativeLibrary.TryLoad(Path.Combine(AppContext.BaseDirectory, name), out var handle) ||
-                NativeLibrary.TryLoad(name, assembly, searchPath, out handle)) { return handle; }
+            if (File.Exists(path) && NativeLibrary.TryLoad(path, out var handle)) { LoadedFrom = path; return handle; }
         }
-        throw new DllNotFoundException("LLVM 20 shared library was not found; set CHIMERA_LLVM_LIBRARY to its full path");
+        foreach (var name in Toolchain.LlvmLibraryNames)
+        {
+            if (NativeLibrary.TryLoad(name, assembly, searchPath, out var handle)) { LoadedFrom = name; return handle; }
+        }
+        throw new DllNotFoundException("the LLVM 20 shared library wasn't found; install chi with scripts/install.ps1, or set CHIMERA_LLVM_LIBRARY to its full path");
     }
     public static string EmitObject(CompilationUnit unit, TargetPlatform target, string outputPath,
         bool release = false, FunctionSymbol? testEntry = null)

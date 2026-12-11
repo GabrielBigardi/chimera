@@ -23,12 +23,15 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <sys/time.h>
 extern char **environ;
+/* glibc 2.29 and macOS 10.15 have this, but hide it without their extension macros. */
+int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, const char *path);
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -57,6 +60,15 @@ static void set_status_from_errno(int error)
     last_message[length] = 0;
 }
 int64_t chi_std_status(void) { return last_status; }
+/* For other runtime files, such as http.c, that report std failures. */
+void chi_set_status(int64_t status, const char *message)
+{
+    last_status = status;
+    size_t length = message ? strlen(message) : 0;
+    if (length >= sizeof last_message) { length = sizeof last_message - 1; }
+    if (length > 0) { memcpy(last_message, message, length); }
+    last_message[length] = 0;
+}
 chi_string *chi_std_message(void) { return chi_string_new(last_message, (int64_t)strlen(last_message)); }
 
 static char *copy_path(chi_string *path)
@@ -814,6 +826,20 @@ static void append_argument(wchar_t **line, size_t *length, size_t *capacity, co
     }
     out[(*length)++] = L'"';
 }
+typedef struct { HANDLE pipe; const char *bytes; size_t length; } pipe_writer;
+/* Feeds the program's input from its own thread, so a program that writes before it reads can't deadlock. */
+static DWORD WINAPI write_pipe(LPVOID context)
+{
+    pipe_writer *writer = context;
+    for (size_t written = 0; written < writer->length;)
+    {
+        DWORD step = 0, chunk = writer->length - written > 65536 ? 65536 : (DWORD)(writer->length - written);
+        if (!WriteFile(writer->pipe, writer->bytes + written, chunk, &step, NULL) || step == 0) { break; }
+        written += step;
+    }
+    CloseHandle(writer->pipe);
+    return 0;
+}
 typedef struct { HANDLE pipe; byte_buffer buffer; } pipe_reader;
 static DWORD WINAPI read_pipe(LPVOID context)
 {
@@ -825,7 +851,7 @@ static DWORD WINAPI read_pipe(LPVOID context)
 }
 #endif
 
-int64_t chi_process_run(chi_string *program, chi_list *arguments)
+int64_t chi_process_run(chi_string *program, chi_list *arguments, chi_string *input, chi_string *directory)
 {
     last_status = status_ok;
     for (int i = 0; i < 2; i++) { free(captured[i]); captured[i] = NULL; captured_length[i] = 0; }
@@ -841,10 +867,17 @@ int64_t chi_process_run(chi_string *program, chi_list *arguments)
     }
     int64_t exit_code = -1;
     byte_buffer output = { 0 }, errors = { 0 };
+    char *folder = directory->byte_length > 0 ? copy_path(directory) : NULL;
+    int feed = input->byte_length > 0;
     if (!valid)
     {
         last_status = status_other;
         (void)snprintf(last_message, sizeof last_message, "the program name and its arguments can't be empty or contain NUL characters");
+    }
+    else if (directory->byte_length > 0 && (!folder || !is_directory(folder)))
+    {
+        last_status = status_other;
+        (void)snprintf(last_message, sizeof last_message, "the working directory doesn't exist");
     }
     else
     {
@@ -861,27 +894,32 @@ int64_t chi_process_run(chi_string *program, chi_list *arguments)
             free(wide);
         }
         line[length] = 0;
+        wchar_t *wide_folder = folder ? wide_text(folder) : NULL;
         SECURITY_ATTRIBUTES inherit = { sizeof inherit, NULL, TRUE };
-        HANDLE output_read = NULL, output_write = NULL, error_read = NULL, error_write = NULL;
-        HANDLE input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, NULL);
+        HANDLE output_read = NULL, output_write = NULL, error_read = NULL, error_write = NULL, input_read = NULL, input_write = NULL;
+        HANDLE nothing = feed ? INVALID_HANDLE_VALUE : CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, NULL);
         PROCESS_INFORMATION process = { 0 };
-        BOOL started = converted && input != INVALID_HANDLE_VALUE && CreatePipe(&output_read, &output_write, &inherit, 0) && CreatePipe(&error_read, &error_write, &inherit, 0) &&
-            SetHandleInformation(output_read, HANDLE_FLAG_INHERIT, 0) && SetHandleInformation(error_read, HANDLE_FLAG_INHERIT, 0);
+        BOOL started = converted && (feed || nothing != INVALID_HANDLE_VALUE) && CreatePipe(&output_read, &output_write, &inherit, 0) && CreatePipe(&error_read, &error_write, &inherit, 0) &&
+            SetHandleInformation(output_read, HANDLE_FLAG_INHERIT, 0) && SetHandleInformation(error_read, HANDLE_FLAG_INHERIT, 0) &&
+            (!feed || (CreatePipe(&input_read, &input_write, &inherit, 0) && SetHandleInformation(input_write, HANDLE_FLAG_INHERIT, 0)));
         if (started)
         {
             STARTUPINFOW startup = { 0 };
             startup.cb = sizeof startup;
             startup.dwFlags = STARTF_USESTDHANDLES;
-            startup.hStdInput = input;
+            startup.hStdInput = feed ? input_read : nothing;
             startup.hStdOutput = output_write;
             startup.hStdError = error_write;
-            started = CreateProcessW(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &startup, &process);
+            started = CreateProcessW(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, wide_folder, &startup, &process);
         }
         DWORD failure = started ? 0 : GetLastError();
         if (output_write) { CloseHandle(output_write); }
         if (error_write) { CloseHandle(error_write); }
-        if (input != INVALID_HANDLE_VALUE) { CloseHandle(input); }
+        if (input_read) { CloseHandle(input_read); }
+        if (nothing != INVALID_HANDLE_VALUE) { CloseHandle(nothing); }
+        if (!started && input_write) { CloseHandle(input_write); input_write = NULL; }
         free(line);
+        free(wide_folder);
         if (!started)
         {
             if (!converted) { set_status_from_errno(ENOENT); }
@@ -890,12 +928,16 @@ int64_t chi_process_run(chi_string *program, chi_list *arguments)
         else
         {
             chi_blocking_begin();
+            pipe_writer writer = { input_write, input->bytes, (size_t)input->byte_length };
+            HANDLE feeder = input_write ? CreateThread(NULL, 0, write_pipe, &writer, 0, NULL) : NULL;
+            if (input_write && !feeder) { (void)write_pipe(&writer); }
             pipe_reader error_reader = { error_read, { 0 } };
             HANDLE thread = CreateThread(NULL, 0, read_pipe, &error_reader, 0, NULL);
             pipe_reader output_reader = { output_read, { 0 } };
             (void)read_pipe(&output_reader);
             if (thread) { (void)WaitForSingleObject(thread, INFINITE); CloseHandle(thread); }
             else { (void)read_pipe(&error_reader); }
+            if (feeder) { (void)WaitForSingleObject(feeder, INFINITE); CloseHandle(feeder); }
             (void)WaitForSingleObject(process.hProcess, INFINITE);
             DWORD code = 0;
             (void)GetExitCodeProcess(process.hProcess, &code);
@@ -909,20 +951,30 @@ int64_t chi_process_run(chi_string *program, chi_list *arguments)
         if (output_read) { CloseHandle(output_read); }
         if (error_read) { CloseHandle(error_read); }
 #else
-        int output_pipe[2] = { -1, -1 }, error_pipe[2] = { -1, -1 };
+        int output_pipe[2] = { -1, -1 }, error_pipe[2] = { -1, -1 }, input_pipe[2] = { -1, -1 };
         int error = 0;
-        if (pipe(output_pipe) != 0 || pipe(error_pipe) != 0) { error = errno; }
+        if (pipe(output_pipe) != 0 || pipe(error_pipe) != 0 || (feed && pipe(input_pipe) != 0)) { error = errno; }
         for (int i = 0; i < 2 && !error; i++)
         {
             (void)fcntl(output_pipe[i], F_SETFD, FD_CLOEXEC);
             (void)fcntl(error_pipe[i], F_SETFD, FD_CLOEXEC);
+            if (feed) { (void)fcntl(input_pipe[i], F_SETFD, FD_CLOEXEC); }
+        }
+        if (feed && !error)
+        {
+            /* A program that exits without reading all its input mustn't end this one with SIGPIPE. */
+            static int ignoring_broken_pipes;
+            if (!ignoring_broken_pipes) { (void)signal(SIGPIPE, SIG_IGN); ignoring_broken_pipes = 1; }
+            (void)fcntl(input_pipe[1], F_SETFL, fcntl(input_pipe[1], F_GETFL) | O_NONBLOCK);
         }
         pid_t child = 0;
         if (!error)
         {
             posix_spawn_file_actions_t actions;
             (void)posix_spawn_file_actions_init(&actions);
-            (void)posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+            if (feed) { (void)posix_spawn_file_actions_adddup2(&actions, input_pipe[0], 0); }
+            else { (void)posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0); }
+            if (folder) { (void)posix_spawn_file_actions_addchdir_np(&actions, folder); }
             (void)posix_spawn_file_actions_adddup2(&actions, output_pipe[1], 1);
             (void)posix_spawn_file_actions_adddup2(&actions, error_pipe[1], 2);
             error = posix_spawnp(&child, argv[0], &actions, NULL, argv, environ);
@@ -930,17 +982,20 @@ int64_t chi_process_run(chi_string *program, chi_list *arguments)
         }
         if (output_pipe[1] >= 0) { (void)close(output_pipe[1]); }
         if (error_pipe[1] >= 0) { (void)close(error_pipe[1]); }
+        if (input_pipe[0] >= 0) { (void)close(input_pipe[0]); }
+        if (error && input_pipe[1] >= 0) { (void)close(input_pipe[1]); input_pipe[1] = -1; }
         if (error) { set_status_from_errno(error); }
         else
         {
             chi_blocking_begin();
-            struct pollfd streams[2] = { { output_pipe[0], POLLIN, 0 }, { error_pipe[0], POLLIN, 0 } };
+            struct pollfd streams[3] = { { output_pipe[0], POLLIN, 0 }, { error_pipe[0], POLLIN, 0 }, { input_pipe[1], POLLOUT, 0 } };
             byte_buffer *targets[2] = { &output, &errors };
             int open_streams = 2;
+            size_t fed = 0;
             char chunk[4096];
             while (open_streams > 0)
             {
-                if (poll(streams, 2, -1) < 0) { if (errno == EINTR) { continue; } break; }
+                if (poll(streams, 3, -1) < 0) { if (errno == EINTR) { continue; } break; }
                 for (int i = 0; i < 2; i++)
                 {
                     if (streams[i].fd < 0 || !(streams[i].revents & (POLLIN | POLLHUP | POLLERR))) { continue; }
@@ -948,7 +1003,19 @@ int64_t chi_process_run(chi_string *program, chi_list *arguments)
                     if (read_count > 0) { buffer_append(targets[i], chunk, (size_t)read_count); }
                     else if (read_count == 0 || errno != EINTR) { streams[i].fd = -1; open_streams--; }
                 }
+                if (streams[2].fd >= 0 && (streams[2].revents & (POLLOUT | POLLHUP | POLLERR)))
+                {
+                    ssize_t step = write(streams[2].fd, input->bytes + fed, (size_t)input->byte_length - fed);
+                    if (step > 0) { fed += (size_t)step; }
+                    if (fed == (size_t)input->byte_length || (step < 0 && errno != EAGAIN && errno != EINTR))
+                    {
+                        (void)close(streams[2].fd);
+                        streams[2].fd = -1;
+                        input_pipe[1] = -1;
+                    }
+                }
             }
+            if (input_pipe[1] >= 0) { (void)close(input_pipe[1]); input_pipe[1] = -1; }
             int status = 0;
             while (waitpid(child, &status, 0) < 0 && errno == EINTR) { }
             exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
@@ -960,6 +1027,7 @@ int64_t chi_process_run(chi_string *program, chi_list *arguments)
     }
     for (int64_t i = 0; i <= count; i++) { free(argv[i]); }
     free(argv);
+    free(folder);
     captured[0] = output.bytes;
     captured_length[0] = output.length;
     captured[1] = errors.bytes;

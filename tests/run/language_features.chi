@@ -113,7 +113,12 @@ extension int impl Describable
 
 function main()
 {
-    var todos: Todo[] = [{ title: "Write the parser" }, Todo.make("Ship"), { title: "Pick a logo", priority: .Low }]
+    var todos: Todo[] = [
+        { title: "Write the parser" },
+        Todo.make("Ship"),
+        { title: "Pick a logo",
+            priority: .Low },
+    ]
     printAll(todos)
     printAll(todos, numbered: false)
     print(todos[1].isUrgent)
@@ -132,7 +137,10 @@ function main()
     var pair := Pair(first: "Ada", second: 36)
     print(pair)
     print(pair.swapped())
-    var tree: Tree<int> = .Node(left: .Leaf(value: 1), right: .Node(left: .Leaf(value: 2), right: .Leaf(value: 3)))
+    var tree: Tree<int> = .Node(
+        left: .Leaf(value: 1),
+        right: .Node(left: .Leaf(value: 2), right: .Leaf(value: 3)),
+    )
     print(sum(tree))
     print("   ".isBlank)
     print(identity("same"))

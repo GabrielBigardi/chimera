@@ -27,7 +27,16 @@ public sealed class Parser
     private static readonly HashSet<string> LineContinuations =
         ["&&", "||", "??", "*", "/", "%", "==", "!=", "===", "!==", "<", ">", "<=", ">=", "|", "^", "?", ":", "as", "is"];
 
-    public Parser(SourceText source) : this(source, new Lexer(source).Lex()) { }
+    // Syntax errors are recorded and parsing goes on, so one run reports all of them (23.5).
+    private readonly List<Diagnostic> errors = [];
+
+    public Parser(SourceText source)
+    {
+        this.source = source;
+        var lexer = new Lexer(source);
+        tokens = lexer.Lex(recover: true).ToList();
+        errors.AddRange(lexer.Errors);
+    }
     private Parser(SourceText source, IReadOnlyList<Token> tokens) { this.source = source; this.tokens = tokens.ToList(); }
 
     public CompilationUnit Parse(bool requireMain = true, bool includeTests = false) => new([ParseModule("main")], requireMain, includeTests);
@@ -37,8 +46,19 @@ public sealed class Parser
         var imports = new List<ImportSyntax>();
         var declarations = new List<Declaration>();
         var tests = new List<TestDeclaration>();
+        // A file with lexical errors reports only those: its tokens can't be trusted.
+        if (errors.Count > 0) { return new(source, name, imports, declarations, tests) { Errors = errors.ToArray() }; }
         SkipLines();
         while (Current.Kind != TokenKind.End)
+        {
+            Recovering(() => ParseTopLevel(imports, declarations, tests), SkipToDeclaration, always: true);
+        }
+        return new(source, name, imports, declarations, tests) { Errors = Distinct(errors) };
+    }
+
+    // One import, test or declaration.
+    private void ParseTopLevel(List<ImportSyntax> imports, List<Declaration> declarations, List<TestDeclaration> tests)
+    {
         {
             RejectForeignKeyword();
             var attributes = ParseAttributes();
@@ -77,7 +97,72 @@ public sealed class Parser
             }
             EndStatement();
         }
-        return new(source, name, imports, declarations, tests);
+    }
+
+    private static Diagnostic[] Distinct(List<Diagnostic> found) =>
+        found.DistinctBy(diagnostic => (diagnostic.Span, diagnostic.Message)).OrderBy(diagnostic => diagnostic.Span.Start).ToArray();
+
+    // Runs `parse`; on a syntax error, records it, restores the parser's nesting counters and
+    // skips ahead with `skip` from where `parse` started. Errors at the end of the source go to the
+    // enclosing construct unless `always`.
+    private void Recovering(Action parse, Action<int> skip, bool always = false)
+    {
+        var saved = (recursion, expressionNesting, switchArmDepth);
+        var start = position;
+        try { parse(); }
+        catch (CompilationException error) when (always || Current.Kind != TokenKind.End)
+        {
+            errors.Add(error.Diagnostic);
+            (recursion, expressionNesting, switchArmDepth) = saved;
+            skip(start);
+        }
+    }
+
+    private int Column(Token token) => token.Span.Start - (token.Span.Start == 0 ? 0 : source.Text.LastIndexOf('\n', token.Span.Start - 1) + 1);
+
+    // After a broken statement or member: the rest of it, brackets included, up to a line that
+    // isn't indented further than where it started, or the `}` that closes the enclosing block.
+    private void SkipStatement(int start)
+    {
+        var column = Column(tokens[start]);
+        position = start;
+        var depth = 0;
+        while (Current.Kind != TokenKind.End)
+        {
+            var token = Current;
+            if (token.Kind is TokenKind.Newline or TokenKind.Semicolon && position > start)
+            {
+                var next = position;
+                while (tokens[next].Kind is TokenKind.Newline or TokenKind.Semicolon) { next++; }
+                var following = tokens[next];
+                if (depth == 0 || following.Kind == TokenKind.End || Column(following) <= column && following.Text is not ("}" or ")" or "]"))
+                {
+                    position = next;
+                    return;
+                }
+            }
+            else if (token.Text is "{" or "(" or "[") { depth++; }
+            else if (token.Text is "}" or ")" or "]")
+            {
+                if (depth == 0 && token.Text == "}") { return; }
+                depth = Math.Max(0, depth - 1);
+            }
+            position++;
+        }
+    }
+
+    // After a broken top-level declaration: the next unindented line that starts one.
+    private void SkipToDeclaration(int start)
+    {
+        position = start + 1;
+        while (Current.Kind != TokenKind.End)
+        {
+            var lineStart = tokens[position - 1].Kind is TokenKind.Newline or TokenKind.Semicolon;
+            var declaration = Current.Text is "function" or "export" or "struct" or "class" or "shared" or "enum" or "interface" or "extension" or "var" or "mut" or "import" or "@" ||
+                Current.Text == "test" && Peek(1).Kind == TokenKind.String;
+            if (lineStart && Column(Current) == 0 && declaration) { return; }
+            position++;
+        }
     }
 
     private IReadOnlyList<AttributeSyntax> ParseAttributes()
@@ -252,8 +337,11 @@ public sealed class Parser
         while (!At("}"))
         {
             if (Current.Kind == TokenKind.End) { throw Error(Current.Span, "type body isn't closed", "add \u0060}\u0060"); }
-            ParseMember(fields, members, statics, isClass, abstractMethods: false);
-            EndStatement();
+            Recovering(() =>
+            {
+                ParseMember(fields, members, statics, isClass, abstractMethods: false);
+                EndStatement();
+            }, SkipStatement);
         }
         Expect("}");
         return new(name.Text, fields, implements.Any(IsErrorInterface), exported, name.Span)
@@ -369,8 +457,11 @@ public sealed class Parser
         while (!At("}"))
         {
             if (Current.Kind == TokenKind.End) { throw Error(Current.Span, "enum body isn't closed", "add \u0060}\u0060"); }
-            ParseMember(null, members, statics, false, abstractMethods: false);
-            EndStatement();
+            Recovering(() =>
+            {
+                ParseMember(null, members, statics, false, abstractMethods: false);
+                EndStatement();
+            }, SkipStatement);
         }
         Expect("}");
         return new(name.Text, cases, implements.Any(IsErrorInterface), exported, name.Span)
@@ -410,8 +501,11 @@ public sealed class Parser
         while (!At("}"))
         {
             if (Current.Kind == TokenKind.End) { throw Error(Current.Span, "interface body isn't closed", "add \u0060}\u0060"); }
-            ParseMember(null, members, statics, false, abstractMethods: true);
-            EndStatement();
+            Recovering(() =>
+            {
+                ParseMember(null, members, statics, false, abstractMethods: true);
+                EndStatement();
+            }, SkipStatement);
         }
         Expect("}");
         if (statics.Count != 0) { throw Error(statics[0].Span, "interfaces can't declare variables", "move the variable into an implementing type"); }
@@ -434,8 +528,11 @@ public sealed class Parser
         while (!At("}"))
         {
             if (Current.Kind == TokenKind.End) { throw Error(Current.Span, "extension body isn't closed", "add \u0060}\u0060"); }
-            ParseMember(null, members, statics, false, abstractMethods: false);
-            EndStatement();
+            Recovering(() =>
+            {
+                ParseMember(null, members, statics, false, abstractMethods: false);
+                EndStatement();
+            }, SkipStatement);
         }
         Expect("}");
         return new(target, implements, members, statics, exported, start.Span);
@@ -554,8 +651,11 @@ public sealed class Parser
         while (!At("}"))
         {
             if (Current.Kind == TokenKind.End) { throw Error(Current.Span, "block isn't closed", "add \u0060}\u0060"); }
-            statements.Add(ParseStatement());
-            EndStatement();
+            Recovering(() =>
+            {
+                statements.Add(ParseStatement());
+                EndStatement();
+            }, SkipStatement);
         }
         Expect("}");
         recursion--;
@@ -729,10 +829,6 @@ public sealed class Parser
                 continue;
             }
             if (!Precedence.TryGetValue(Current.Text, out var precedence) || precedence < minimum) { break; }
-            if (At("<") && left is NameExpression or MemberExpression && LooksLikeTypeArguments())
-            {
-                throw Error(Current.Span, "explicit type arguments aren't allowed in expressions", "let the compiler infer them, or annotate the variable", "CHI0033");
-            }
             var op = Take();
             SkipLines();
             if (op.Text == "as") { left = new CastExpression(left, ParseType(), op.Span); continue; }
@@ -873,6 +969,16 @@ public sealed class Parser
         {
             if (expressionNesting > 0) { SkipLines(); }
             else if (Current.Kind == TokenKind.Newline && NextAfterLines(".", "?.") && !LooksLikeSwitchArm()) { SkipLines(); }
+            // `<` after a name is a type argument list only when its `>` is followed by `(`; otherwise it's "less than".
+            if (At("<") && expression is NameExpression or MemberExpression && LooksLikeTypeArguments())
+            {
+                Take();
+                var types = new List<TypeSyntax>();
+                do { types.Add(ParseType()); } while (Match(","));
+                ExpectGreater();
+                expression = new TypeArgumentsExpression(expression, types, expression.Span);
+                continue;
+            }
             if (Match("("))
             {
                 expressionNesting++;

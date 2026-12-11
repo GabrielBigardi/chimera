@@ -145,12 +145,14 @@ public sealed class LanguageServerTests
         Assert.Equal(2, (int)unused["severity"]!);
         Assert.Equal(1, (int)unused["range"]!["start"]!["line"]!);
 
-        var broken = Main.Replace("start.total()", "start.total() + true", StringComparison.Ordinal);
+        // Every error is published, and a name whose declaration failed isn't reported again.
+        var broken = Main.Replace("start.total()", "start.total() + true", StringComparison.Ordinal).Replace("print(sum + start.y)", "print(start.z)", StringComparison.Ordinal);
         await Change(client, mainUri, broken, 2);
-        var error = Assert.Single(await client.Diagnostics(mainUri));
-        Assert.Equal(1, (int)error!["severity"]!);
-        Assert.Equal(6, (int)error["range"]!["start"]!["line"]!);
-        Assert.Contains("help:", (string?)error["message"]);
+        var errors = await client.Diagnostics(mainUri);
+        Assert.Equal(2, errors.Count);
+        Assert.All(errors, error => Assert.Equal(1, (int)error!["severity"]!));
+        Assert.Equal([6, 7], errors.Select(error => (int)error!["range"]!["start"]!["line"]!).ToArray());
+        Assert.Contains("help:", (string?)errors[0]!["message"]);
 
         await Change(client, mainUri, Main.Replace("import std.fs\n", "", StringComparison.Ordinal), 3);
         Assert.Empty(await client.Diagnostics(mainUri));

@@ -1,0 +1,154 @@
+<#
+.SYNOPSIS
+Builds chi from this repository and installs it, so `chi` works from any terminal and editor.
+
+.DESCRIPTION
+Builds the C runtime with CMake, publishes a self-contained chi for this machine into
+<Prefix>/bin, records where clang and LLVM 20 are in <Prefix>/bin/toolchain.json, checks the
+installed chi with no CHIMERA_* variables set, and adds <Prefix>/bin to your PATH. Run it
+again after pulling changes to update chi. It needs the .NET 10 SDK, CMake, Ninja and LLVM 20
+(on Windows, scripts/setup-llvm-windows.ps1 downloads LLVM into .tools).
+
+.PARAMETER Prefix
+Where to install; chi goes in <Prefix>/bin. The default is ~/.chimera.
+
+.PARAMETER NoPath
+Don't change PATH.
+
+.PARAMETER Uninstall
+Remove <Prefix> and its PATH entry instead of installing.
+#>
+[CmdletBinding()]
+param(
+    [string] $Prefix = (Join-Path $HOME '.chimera'),
+    [switch] $NoPath,
+    [switch] $Uninstall
+)
+
+$ErrorActionPreference = 'Stop'
+$repoPath = Split-Path -Parent $PSScriptRoot
+$onWindows = $PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows
+$binPath = Join-Path ([IO.Path]::GetFullPath($Prefix)) 'bin'
+
+function Invoke-Checked {
+    param([string] $Command, [string[]] $Arguments)
+    & $Command @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "$Command failed with exit code $LASTEXITCODE" }
+}
+
+function Set-UserPath {
+    param([bool] $Present)
+    if ($onWindows) {
+        $current = [Environment]::GetEnvironmentVariable('Path', 'User')
+        $entries = @(if ($current) { $current.Split(';') | Where-Object { $_ -and $_.TrimEnd('\') -ne $binPath.TrimEnd('\') } })
+        if ($Present) { $entries = @($binPath) + $entries }
+        [Environment]::SetEnvironmentVariable('Path', ($entries -join ';'), 'User')
+    }
+}
+
+if ($Uninstall) {
+    if (!$NoPath) { Set-UserPath $false }
+    if (Test-Path -LiteralPath $Prefix) { Remove-Item -LiteralPath $Prefix -Recurse -Force }
+    Write-Host "Removed $Prefix$(if ($onWindows -and !$NoPath) { ' and its PATH entry' })."
+    return
+}
+
+$architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+$os = if ($onWindows) { 'win' } elseif ($IsMacOS) { 'osx' } else { 'linux' }
+$rid = "$os-$architecture"
+$exe = if ($onWindows) { '.exe' } else { '' }
+
+# clang from LLVM 20: CHIMERA_CLANG, this repository's .tools, the usual install locations, or PATH.
+$candidates = @($env:CHIMERA_CLANG)
+$candidates += Get-ChildItem -Path (Join-Path $repoPath '.tools') -Filter "llvm-20*" -Directory -ErrorAction SilentlyContinue |
+    Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName "bin/clang$exe" }
+if ($onWindows) { $candidates += Join-Path $env:ProgramFiles 'LLVM/bin/clang.exe' }
+elseif ($IsMacOS) { $candidates += '/opt/homebrew/opt/llvm@20/bin/clang', '/usr/local/opt/llvm@20/bin/clang', '/opt/homebrew/opt/llvm/bin/clang', '/usr/local/opt/llvm/bin/clang' }
+else { $candidates += '/usr/lib/llvm-20/bin/clang', '/usr/bin/clang-20' }
+$candidates += (Get-Command "clang-20", "clang" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+$clang = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } |
+    Where-Object { (& $_ --version 2>&1 | Out-String) -match 'version 20\.' } | Select-Object -First 1
+if (!$clang) {
+    $hint = if ($onWindows) { 'run scripts/setup-llvm-windows.ps1' } elseif ($IsMacOS) { 'run `brew install llvm@20`' } else { 'install the clang-20 and llvm-20 packages' }
+    throw "clang from LLVM 20 wasn't found; $hint, or set CHIMERA_CLANG"
+}
+$clang = (Resolve-Path -LiteralPath $clang).Path
+
+# LLVM's shared C library: CHIMERA_LLVM_LIBRARY, or next to clang. Elsewhere, chi searches the system.
+$llvm = $env:CHIMERA_LLVM_LIBRARY
+if (!$llvm) {
+    $clangDirectory = Split-Path -Parent $clang
+    if (!$onWindows) {
+        # /usr/bin/clang-20 links to the LLVM install that holds the library.
+        $clangReal = (Get-Item -LiteralPath $clang).ResolveLinkTarget($true)
+        if ($clangReal) { $clangDirectory = Split-Path -Parent $clangReal.FullName }
+    }
+    $names = if ($onWindows) { @('LLVM-C.dll') } elseif ($IsMacOS) { @('libLLVM.dylib') } else { @('libLLVM.so.20.1', 'libLLVM.so.20', 'libLLVM-20.so', 'libLLVM.so') }
+    $libraryDirectory = if ($onWindows) { $clangDirectory } else { Join-Path $clangDirectory '../lib' }
+    $llvm = $names | ForEach-Object { Join-Path $libraryDirectory $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+}
+if ($llvm) { $llvm = (Resolve-Path -LiteralPath $llvm).Path }
+
+# CMake and Ninja, from PATH or, on Windows, from Visual Studio.
+if (!(Get-Command cmake -ErrorAction SilentlyContinue) -or !(Get-Command ninja -ErrorAction SilentlyContinue)) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+    if ($onWindows -and (Test-Path -LiteralPath $vswhere)) {
+        $studio = & $vswhere -latest -products * -property installationPath
+        $tools = Join-Path $studio 'Common7/IDE/CommonExtensions/Microsoft/CMake'
+        $env:PATH = (Join-Path $tools 'CMake/bin') + [IO.Path]::PathSeparator + (Join-Path $tools 'Ninja') + [IO.Path]::PathSeparator + $env:PATH
+    }
+    if (!(Get-Command cmake -ErrorAction SilentlyContinue) -or !(Get-Command ninja -ErrorAction SilentlyContinue)) { throw 'CMake and Ninja are needed to build the runtime' }
+}
+
+Write-Host "Installing chi $rid into $binPath"
+Write-Host "  clang: $clang"
+Write-Host "  LLVM:  $(if ($llvm) { $llvm } else { 'found by the system when chi runs' })"
+
+# CMake also needs LLVM's other tools, such as llvm-rc on Windows, from beside clang.
+$env:PATH = (Split-Path -Parent $clang) + [IO.Path]::PathSeparator + $env:PATH
+$buildPath = Join-Path $repoPath "build/install-$rid"
+$runtimeName = if ($onWindows) { 'chimera_runtime.lib' } else { 'libchimera_runtime.a' }
+Push-Location $repoPath
+try {
+    Invoke-Checked cmake @('-S', $repoPath, '-B', $buildPath, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_C_COMPILER=$clang", '-DBUILD_TESTING=OFF')
+    Invoke-Checked cmake @('--build', $buildPath, '--parallel')
+    try {
+        Invoke-Checked dotnet @('publish', 'compiler/Chimera.Cli/Chimera.Cli.csproj', '-c', 'Release', '-r', $rid, '--self-contained', 'true',
+            '-o', $binPath, "-p:NuGetLockFilePath=packages.$rid.lock.json", '-p:RestoreLockedMode=false', '-nologo', '-v', 'quiet')
+    }
+    catch { throw "$($_.Exception.Message). If an editor is running ``chi lsp`` from $binPath, close it and run this again." }
+    Copy-Item -LiteralPath (Join-Path $buildPath "lib/$runtimeName") -Destination (Join-Path $binPath $runtimeName) -Force
+    [ordered]@{ clang = $clang; llvm = $llvm } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $binPath 'toolchain.json') -Encoding utf8
+
+    # The installed chi must work without the development variables.
+    $chi = Join-Path $binPath "chi$exe"
+    $saved = @{}
+    foreach ($name in 'CHIMERA_CLANG', 'CHIMERA_LLVM_LIBRARY', 'CHIMERA_RUNTIME_LIBRARY', 'CHIMERA_AR') {
+        $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+        [Environment]::SetEnvironmentVariable($name, $null)
+    }
+    try {
+        Invoke-Checked $chi @('doctor')
+        $program = Join-Path $buildPath "hello$exe"
+        $output = & $chi run (Join-Path $repoPath 'tests/run/hello.chi') -o $program
+        if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -ne 'Hello, world!') { throw 'the installed chi failed to build and run tests/run/hello.chi' }
+    }
+    finally {
+        foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
+    }
+}
+finally {
+    Pop-Location
+}
+
+if ($NoPath) {
+    Write-Host "Installed. Run $chi, or add $binPath to PATH."
+}
+elseif ($onWindows) {
+    Set-UserPath $true
+    Write-Host "Installed, and added $binPath to your user PATH. Open a new terminal, and restart editors, to use ``chi``."
+}
+else {
+    Write-Host "Installed. Add this line to your shell's profile (such as ~/.bashrc or ~/.zshrc), then open a new terminal:"
+    Write-Host "  export PATH=`"$binPath`:`$PATH`""
+}

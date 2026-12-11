@@ -5,6 +5,15 @@ namespace Chimera.Tests;
 
 public sealed class ToolTests
 {
+    [Fact]
+    public async Task DoctorFindsTheWholeToolchain()
+    {
+        var result = await TestSupport.Cli(["doctor"]);
+        Assert.True(result.ExitCode == 0, result.Output + result.Error);
+        foreach (var part in new[] { "clang", "llvm-ar", "LLVM", "runtime" }) { Assert.Matches($"(?m)^ok +{part} ", result.Output); }
+        Assert.Contains("version 20.", result.Output);
+    }
+
     public static IEnumerable<object[]> CanonicalPrograms => Directory.GetFiles(Path.Combine(AppContext.BaseDirectory, "run"), "*.chi")
         .Where(file => Path.GetFileName(file) != "tuples_optionals.chi").Order(StringComparer.Ordinal).Select(file => new object[] { file });
 
@@ -32,6 +41,21 @@ public sealed class ToolTests
             "    var c: Color = .Red\n    print(c == .Green ? label : \"no\")\n    time.sleep(milliseconds: 1)\n    print(fs.exists(\"nothing\"))\n}\n";
         var formatted = Formatter.Format("main.chi", messy);
         Assert.Equal(expected, formatted);
+        Assert.Equal(formatted, Formatter.Format("main.chi", formatted));
+    }
+
+    [Fact]
+    public void LongLinesBreakTheirOutermostListIntoOneItemPerLine()
+    {
+        var source = "function combine(first: string, second: string, third: string, fourth: string, extra: Map<string, int>): string => first\n\n" +
+            "function main()\n{\n    var values := [combine(\"one, two\", \"three\", \"four\", \"five\", [:]), combine(\"six\", \"seven\", \"eight\", \"nine\", [:])]\n" +
+            "    print(\"a single long string with commas, that has no list around it, stays on one line however long it gets\")\n" +
+            "    print(values) // a comment, (with, commas), that makes this line longer than one hundred characters\n}\n";
+        var formatted = Formatter.Format("main.chi", source);
+        Assert.Equal("function combine(\n    first: string,\n    second: string,\n    third: string,\n    fourth: string,\n    extra: Map<string, int>,\n): string => first\n\n" +
+            "function main()\n{\n    var values := [\n        combine(\"one, two\", \"three\", \"four\", \"five\", [:]),\n        combine(\"six\", \"seven\", \"eight\", \"nine\", [:]),\n    ]\n" +
+            "    print(\"a single long string with commas, that has no list around it, stays on one line however long it gets\")\n" +
+            "    print(values) // a comment, (with, commas), that makes this line longer than one hundred characters\n}\n", formatted);
         Assert.Equal(formatted, Formatter.Format("main.chi", formatted));
     }
 

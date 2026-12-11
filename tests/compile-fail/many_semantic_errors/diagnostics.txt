@@ -1,0 +1,40 @@
+main.chi:2:1: error CHI0099: module `std.missing` was not found
+    2 | import std.missing
+      | ^^^^^^
+  help: check the module path and package dependencies
+main.chi:7:8: error CHI0099: name `Nope` isn't declared
+    7 |     y: Nope
+      |        ^^^^
+  help: declare it, or import its module
+main.chi:10:5: error CHI0021: `string` can't convert automatically to `int`
+   10 | var broken: int = "text"
+      |     ^^^^^^
+  help: use compatible types, or an explicit checked numeric conversion with `as`
+main.chi:12:24: error CHI0099: name `Unknown` isn't declared
+   12 | function helper(value: Unknown): int => value
+      |                        ^^^^^^^
+  help: declare it, or import its module
+main.chi:16:14: error CHI0020: a string can't be added to a non-string
+   16 |     var a := 1 + "two"
+      |              ^
+  help: use interpolation, such as `"total: {count}"`
+main.chi:18:14: error CHI0099: name `undefinedName` isn't declared
+   18 |     var b := undefinedName
+      |              ^^^^^^^^^^^^^
+  help: declare it, or import its module
+main.chi:20:9: error CHI0021: `int` can't convert automatically to `string`
+   20 |     var c: string = 5
+      |         ^
+  help: use compatible types, or an explicit checked numeric conversion with `as`
+main.chi:22:5: error CHI0002: `d` can't be changed because it was declared with `var`
+   22 |     d = 11
+      |     ^
+  help: declare it as `mut var d := 10` if it needs to change
+main.chi:30:15: error CHI0099: `int` has no property `nothing`
+   30 |         print(item.nothing)
+      |               ^^^^
+  help: check the member name, or call a method with parentheses
+main.chi:37:17: error CHI0099: operator `*` needs numeric operands
+   37 |     var text := "a" * 3
+      |                 ^^^
+  help: use compatible numeric values

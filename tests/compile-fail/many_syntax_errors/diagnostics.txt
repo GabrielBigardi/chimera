@@ -1,0 +1,20 @@
+main.chi:7:5: error CHI0099: expected `)`, found `var`
+    7 |     var c := "fine"
+      |     ^^^
+  help: check the syntax in chimera-spec.md
+main.chi:8:15: error CHI0099: expected `)`, found `{`
+    8 |     if (a > 1 {
+      |               ^
+  help: check the syntax in chimera-spec.md
+main.chi:11:13: error CHI0099: expected the end of a statement
+   11 |     print(a))
+      |             ^
+  help: put the next statement on a new line, or separate it with `;`
+main.chi:14:1: error CHI0004: Chimera doesn't use `let`
+   14 | let broken = 3
+      | ^^^
+  help: use `var broken := 3` for a value that doesn't change, or `mut var broken := 3` for one that does
+main.chi:24:8: error CHI0099: expected a name
+   24 |     y: : int
+      |        ^
+  help: use an ASCII identifier

@@ -86,6 +86,8 @@ public sealed class CompilationUnit
     public IReadOnlyList<FunctionSymbol> Tests => Functions.Where(function => function.Test is not null).ToArray();
     public CompilationUnit(IReadOnlyList<ModuleSyntax> modules, bool requireMain = true, bool includeTests = false)
     {
+        var syntaxErrors = modules.SelectMany(module => module.Errors.Select(error => new DiagnosticWithSource(error, module.Source))).ToArray();
+        if (syntaxErrors.Length > 0) { throw new CompilationException(syntaxErrors[0].Diagnostic, syntaxErrors[0].Source) { Errors = syntaxErrors }; }
         var binder = new Binder(StandardLibrary.With(modules));
         Binder = binder;
         binder.Bind(requireMain, includeTests);

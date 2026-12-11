@@ -1,6 +1,7 @@
 // std.fs directories, std.process.run, std.random and the formatting helpers (21.2, 21.3).
 import std.env
 import std.fs
+import std.io
 import std.process
 import std.random
 
@@ -11,6 +12,21 @@ function main(args: string[]): int
         print("child says {args[1]} {args[2]}")
         printError("to stderr")
         return 7
+    }
+    if (args.length == 1 && args[0] == "--shout")
+    {
+        mut var line := io.readLine()
+        while (line != null)
+        {
+            print(line.toUpper())
+            line = io.readLine()
+        }
+        return 0
+    }
+    if (args.length == 1 && args[0] == "--marker")
+    {
+        print(fs.exists("marker.txt"))
+        return 0
     }
 
     print("[{"7".padStart(3, "0")}] [{"ab".padEnd(5)}] [{"x".padStart(6, "-=")}] [{"long text".padStart(3)}] [{"é".padEnd(3, "·")}]")
@@ -79,11 +95,35 @@ function main(args: string[]): int
     {
         var result := process.run(env.programPath, ["--child", "hello", "there"])
         print("exit {result.exitCode}, succeeded {result.succeeded}, output {result.output.trim()}, errors {result.errorOutput.trim()}")
+        var shouted := process.run(env.programPath, ["--shout"], input: "first\nsecond line\n")
+        print(shouted.output.replace("\r", "").trim().split("\n"))
+        fs.createDirectory("work")
+        fs.write("work/marker.txt", "here")
+        var inside := process.run(env.programPath, ["--marker"], directory: "work")
+        var outside := process.run(env.programPath, ["--marker"])
+        print("marker inside {inside.output.trim()}, outside {outside.output.trim()}")
+        fs.deleteDirectory("work", recursive: true)
+        try
+        {
+            process.run(env.programPath, ["--marker"], directory: "no-such-folder")
+        }
+        catch (error: process.ProcessError)
+        {
+            switch (error)
+            {
+                .Failed(_, reason) => print("failed: {reason}")
+                _ => print("unexpected: {error}")
+            }
+        }
         process.run("no-such-program-for-chimera-tests")
     }
     catch (error: process.ProcessError)
     {
         print(error)
+    }
+    catch (error: fs.IoError)
+    {
+        print("unexpected: {error}")
     }
     return 0
 }

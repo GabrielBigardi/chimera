@@ -1,0 +1,31 @@
+// Syntax errors are all reported; parsing resumes at the next statement, member or declaration.
+function main()
+{
+    var a := 1 +
+    print("still checked")
+    var b := (2, 3
+    var c := "fine"
+    if (a > 1 {
+        print(c)
+    }
+    print(a))
+}
+
+let broken = 3
+
+function other(): int
+{
+    return 4 * * 2
+}
+
+struct Point
+{
+    x: int
+    y: : int
+    z: int
+}
+
+function last()
+{
+    var ok := 1
+}

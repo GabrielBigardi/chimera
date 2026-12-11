@@ -1,0 +1,47 @@
+// Explicit type arguments on generic functions and types (10.3), and `slice` on lists (21.2).
+import std.random
+import std.sync
+
+struct Box<T>
+{
+    value: T
+}
+
+class Stack<T>
+{
+    mut items: T[] = []
+
+    push(item: T)
+    {
+        items.push(item)
+    }
+}
+
+function first<T>(items: T[]): T? => items.isEmpty ? null : items[0]
+
+function make<T>(): T[] => []
+
+function pairOf<A, B>(a: A, b: B): (A, B) => (a, b)
+
+function main(args: string[])
+{
+    var empty := make<string>()
+    print("{empty.length} {first<int>([]) ?? -1} {first<string>(["x"]) ?? "none"}")
+    var box := Box<float>(value: 2)
+    print(box.value)
+    var stack := Stack<int>()
+    stack.push(4)
+    print(stack.items)
+    var channel := sync.Channel<int>()
+    channel.send(5)
+    print(channel.receive() ?? 0)
+    print(random.pick<string>(["only"]) ?? "none")
+    print(pairOf<int, string>(1, "one"))
+    var a := 3
+    var b := 5
+    print(a < b && b > a)
+    print(make<Box<int>>().length)
+
+    var items := ["a", "b", "c", "d"]
+    print("{items.slice(1)} {items.slice(1, to: 3)} {items.slice(from: 4)} {items[1..<3]} {args.slice(0)}")
+}

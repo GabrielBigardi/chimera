@@ -24,6 +24,7 @@ public static class Program
                     "       chi fmt [file.chi|package] [--check]\n" +
                     "       chi doc [package] [-o directory]\n" +
                     "       chi lsp   (a language server on standard input and output)\n" +
+                    "       chi doctor   (shows where chi finds clang, LLVM and the runtime)\n" +
                     "       chi new <name>\n" +
                     "       chi add <alias> --path <local-package>\n" +
                     "       chi --version\n" +
@@ -31,9 +32,10 @@ public static class Program
                     "Set CHIMERA_LLVM_LIBRARY, CHIMERA_CLANG and CHIMERA_RUNTIME_LIBRARY for your toolchain.");
                 return 0;
             }
+            if (args[0] == "doctor") { return Doctor(); }
             if (args[0] == "--version")
             {
-                Console.WriteLine($"chi 0.2.0 ({TargetPlatform.Host.RuntimeIdentifier}, LLVM {LlvmBackend.Version})");
+                Console.WriteLine($"chi {Toolchain.Version} ({TargetPlatform.Host.RuntimeIdentifier}, LLVM {LlvmBackend.Version})");
                 return 0;
             }
             if (args[0] == "new")
@@ -119,7 +121,8 @@ public static class Program
         }
         catch (CompilationException error)
         {
-            Console.Error.Write(error.Diagnostic.Format(error.Document ?? new SourceText("<source>", "")));
+            if (error.Errors.Count == 0) { Console.Error.Write(error.Diagnostic.Format(new SourceText("<source>", ""))); }
+            foreach (var found in error.Errors) { Console.Error.Write(found.Diagnostic.Format(found.Source)); }
             return 1;
         }
         catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException or InvalidOperationException or
@@ -128,6 +131,32 @@ public static class Program
             Console.Error.WriteLine($"chi: {error.Message}");
             return 1;
         }
+    }
+
+    // `chi doctor` shows where each part of the toolchain comes from, and whether it works.
+    private static int Doctor()
+    {
+        var healthy = true;
+        void Line(string part, string path, string source, bool found, string note = "")
+        {
+            healthy &= found;
+            Console.WriteLine($"{(found ? "ok     " : "missing")} {part,-8} {path} ({source}){note}");
+        }
+        Console.WriteLine($"chi {Toolchain.Version} for {TargetPlatform.Host.RuntimeIdentifier}, in {AppContext.BaseDirectory}");
+        var (clang, clangSource) = Toolchain.FindClang();
+        Line("clang", clang, clangSource, clangSource != "not found");
+        var (archiver, archiverSource) = Toolchain.FindArchiver();
+        Line("llvm-ar", archiver, archiverSource, archiverSource != "not found");
+        try
+        {
+            var version = LlvmBackend.Version;
+            Line("LLVM", LlvmBackend.LoadedFrom ?? "", "loaded", true, $", version {version}");
+        }
+        catch (Exception error) when (error is DllNotFoundException or InvalidOperationException or BadImageFormatException)
+        { Line("LLVM", "", error.Message, false); }
+        var (runtime, runtimeSource) = Toolchain.FindRuntimeLibrary();
+        Line("runtime", runtime, runtimeSource, File.Exists(runtime));
+        return healthy ? 0 : 1;
     }
 
     // `chi fmt` rewrites files in the canonical style; `--check` only reports files that would change.
@@ -191,21 +220,10 @@ public static class Program
         try
         {
             LlvmBackend.EmitObject(unit, TargetPlatform.Host, objectPath, release, test);
-            var clang = Environment.GetEnvironmentVariable("CHIMERA_CLANG") ?? "clang";
+            var clang = Toolchain.Clang;
             if (library)
             {
-                var suffix = OperatingSystem.IsWindows() ? ".exe" : "";
-                var ar = Environment.GetEnvironmentVariable("CHIMERA_AR");
-                if (ar is null)
-                {
-                    var sibling = Path.Combine(Path.GetDirectoryName(clang) ?? "", "llvm-ar" + suffix);
-                    ar = File.Exists(sibling) ? sibling : "llvm-ar";
-                    if (Path.GetFileNameWithoutExtension(clang).StartsWith("clang-", StringComparison.Ordinal))
-                    {
-                        var versioned = Path.Combine(Path.GetDirectoryName(clang) ?? "", "llvm-ar-" + Path.GetFileNameWithoutExtension(clang)[6..] + suffix);
-                        if (File.Exists(versioned)) { ar = versioned; }
-                    }
-                }
+                var ar = Toolchain.Archiver;
                 // A new archive avoids retaining members from a previous build.
                 var archive = outputPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
@@ -217,14 +235,15 @@ public static class Program
                 finally { if (File.Exists(archive)) { File.Delete(archive); } }
                 return;
             }
-            var runtime = Environment.GetEnvironmentVariable("CHIMERA_RUNTIME_LIBRARY") ??
-                Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "chimera_runtime.lib" : "libchimera_runtime.a");
-            if (!File.Exists(runtime)) { throw new FileNotFoundException("the C runtime library was not found; build it with CMake and set CHIMERA_RUNTIME_LIBRARY", runtime); }
+            var runtime = Toolchain.FindRuntimeLibrary().Path;
+            if (!File.Exists(runtime)) { throw new FileNotFoundException("the C runtime library was not found; install chi with scripts/install.ps1, or build the runtime with CMake and set CHIMERA_RUNTIME_LIBRARY", runtime); }
             // A Windows program with no console still starts at `main`.
             string[] subsystem = native.Subsystem == "windows" ? ["-Xlinker", "/subsystem:windows", "-Xlinker", "/entry:mainCRTStartup"] : ["-Xlinker", "/subsystem:console"];
             // The runtime uses the static C runtime; with the DLL one, its default library is replaced.
             string[] cRuntime = native.DynamicCRuntime ? ["-fms-runtime-lib=dll", "-Xlinker", "/nodefaultlib:libcmt"] : [];
-            string[] platformOptions = OperatingSystem.IsWindows() ? ["-fuse-ld=lld", .. subsystem, .. cRuntime, "-Xlinker", "shell32.lib"] : ["-lm", "-pthread"];
+            // std.http loads libcurl with dlopen on Linux and macOS.
+            string[] platformOptions = OperatingSystem.IsWindows() ? ["-fuse-ld=lld", .. subsystem, .. cRuntime, "-Xlinker", "shell32.lib"] :
+                OperatingSystem.IsLinux() ? ["-lm", "-pthread", "-ldl"] : ["-lm", "-pthread"];
             if (!release && OperatingSystem.IsWindows()) { platformOptions = [.. platformOptions, "-Xlinker", "/debug"]; }
             var nativeOptions = new List<string>();
             foreach (var directory in native.LibraryPaths)

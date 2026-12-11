@@ -47,8 +47,17 @@ public sealed record Diagnostic(string Code, SourceSpan Span, string Message, st
     }
 }
 
+// `Diagnostic` is the first error found; `Errors` lists every error, in source order.
 public sealed class CompilationException(Diagnostic diagnostic, SourceText? source = null) : Exception(diagnostic.Message)
 {
+    private readonly IReadOnlyList<DiagnosticWithSource>? all;
     public Diagnostic Diagnostic { get; } = diagnostic;
     public SourceText? Document { get; } = source;
+    public IReadOnlyList<DiagnosticWithSource> Errors
+    {
+        get => all ?? (Document is null ? [] : [new(Diagnostic, Document)]);
+        init => all = value;
+    }
+    // Thrown where a name whose declaration already failed is used, so it isn't reported again.
+    public bool Silent { get; init; }
 }

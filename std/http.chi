@@ -1,0 +1,99 @@
+/// HTTP and HTTPS requests. A request waits for the whole response while other tasks keep
+/// running; redirects are followed, and compressed responses are decompressed.
+
+/// Failures of a request. A response with an error status, such as 404, isn't a failure: check
+/// `Response.ok` or `Response.status`.
+export enum HttpError impl Error
+{
+    InvalidUrl(url: string)
+    CouldNotConnect(url: string, reason: string)
+    TimedOut(url: string)
+    Failed(url: string, reason: string)
+}
+
+/// A server's answer.
+export struct Response
+{
+    status: int
+    body: string
+    /// Header names are lowercase; a header that appears more than once keeps its last value.
+    headers: Map<string, string>
+
+    /// Whether the status is a success, from 200 to 299.
+    ok: bool => status >= 200 && status < 300
+}
+
+@intrinsic("chi_http_request")
+function send(
+    method: string,
+    url: string,
+    body: string,
+    headers: string,
+    timeoutMilliseconds: int,
+): int
+
+@intrinsic("chi_http_body")
+function takeBody(): string
+
+@intrinsic("chi_http_headers")
+function takeHeaders(): string
+
+@intrinsic("chi_std_status")
+function status(): int
+
+@intrinsic("chi_std_message")
+function reason(): string
+
+/// Gets `url`.
+export function get(url: string): Response or HttpError => request("GET", url)
+
+/// Posts `body` to `url`, labelled with `contentType`.
+export function post(
+    url: string,
+    body: string,
+    contentType: string = "application/json",
+): Response or HttpError =>
+    request("POST", url, body: body, headers: ["Content-Type": contentType])
+
+/// Sends any request, such as `PUT` or `DELETE`, giving up after `timeout` seconds.
+export function request(
+    method: string,
+    url: string,
+    body: string = "",
+    headers: Map<string, string> = [:],
+    timeout: float = 30,
+): Response or HttpError
+    {
+        mut var lines := ""
+        for ((name, value) in headers)
+        {
+            lines = lines + "{name}: {value}\r\n"
+        }
+        var code := send(method, url, body, lines, (timeout * 1000) as int)
+        var failure := status()
+        var text := takeBody()
+        var raw := takeHeaders()
+        switch (failure)
+        {
+            0 => { }
+            6 => throw .InvalidUrl(url)
+            7 => throw .CouldNotConnect(url, reason())
+            8 => throw .TimedOut(url)
+            _ => throw .Failed(url, reason())
+        }
+        return Response(status: code, body: text, headers: parseHeaders(raw))
+    }
+
+function parseHeaders(raw: string): Map<string, string>
+{
+    mut var headers: Map<string, string> = [:]
+    for (line in raw.split("\n"))
+    {
+        var separator := line.indexOf(":")
+        if (separator != null && separator > 0)
+        {
+            headers[line.slice(0, separator).trim().toLower()] = line.slice(separator + 1).trim()
+        }
+    }
+    return headers
+}

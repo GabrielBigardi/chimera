@@ -183,6 +183,13 @@ public sealed partial class Binder
                 case "insert": names = ["at", "value"]; types = [Types.Int, element]; result = Types.Void; break;
                 case "removeAt": names = ["index"]; types = [Types.Int]; result = element; break;
                 case "get": names = ["index"]; types = [Types.Int]; result = Types.Optional(element); break;
+                case "slice":
+                {
+                    // Like `string.slice`; `list[a..<b]` is the same with a range.
+                    var parts = BuiltinArguments(["from", "to"], [Types.Int, Types.Optional(Types.Int)], arguments, span,
+                        [null, new BoundConstant(new(Types.Optional(Types.Int), null), span)]);
+                    return new BoundBuiltin("list.part", receiver, parts, receiver.Type, span) { EvaluationOrder = BuiltinOrder(["from", "to"], arguments) };
+                }
                 case "contains": RequireEquality(element, span); names = ["value"]; types = [element]; result = Types.Bool; break;
                 case "indexOf": RequireEquality(element, span); names = ["value"]; types = [element]; result = Types.Optional(Types.Int); break;
                 case "filter": case "find": case "any": case "all": case "count":

@@ -45,7 +45,11 @@ export var keyEnter: int = 257
 export var keyP: int = 80
 
 /// An opaque color.
-export function rgb(r: int, g: int, b: int): Color => Color(r: r as u8, g: g as u8, b: b as u8, a: 255)
+export function rgb(
+    r: int,
+    g: int,
+    b: int,
+): Color => Color(r: r as u8, g: g as u8, b: b as u8, a: 255)
 
 @extern("C", "SetConfigFlags")
 function setConfigFlags(flags: u32)
@@ -99,13 +103,28 @@ function drawCircleV(center: Vector2, radius: f32, color: Color)
 function drawCircleGradient(center: Vector2, radius: f32, inner: Color, outer: Color)
 
 @extern("C", "DrawRing")
-function drawRing(center: Vector2, inner: f32, outer: f32, start: f32, end: f32, segments: i32, color: Color)
+function drawRing(
+    center: Vector2,
+    inner: f32,
+    outer: f32,
+    start: f32,
+    end: f32,
+    segments: i32,
+    color: Color,
+)
 
 @extern("C", "DrawPoly")
 function drawPoly(center: Vector2, sides: i32, radius: f32, rotation: f32, color: Color)
 
 @extern("C", "DrawPolyLinesEx")
-function drawPolyLinesEx(center: Vector2, sides: i32, radius: f32, rotation: f32, thickness: f32, color: Color)
+function drawPolyLinesEx(
+    center: Vector2,
+    sides: i32,
+    radius: f32,
+    rotation: f32,
+    thickness: f32,
+    color: Color,
+)
 
 @extern("C", "DrawLineEx")
 function drawLineEx(start: Vector2, end: Vector2, thickness: f32, color: Color)
@@ -198,19 +217,34 @@ export function rectangle(x: float, y: float, width: float, height: float, color
 {
     unsafe
     {
-        drawRectangleRec(Rectangle(x: x as f32, y: y as f32, width: width as f32, height: height as f32), color)
+        drawRectangleRec(
+            Rectangle(x: x as f32, y: y as f32, width: width as f32, height: height as f32),
+            color,
+        )
     }
 }
 
 /// A rectangle whose corners are rounded by `roundness`, from 0 (square) to 1.
-export function roundedRectangle(x: float, y: float, width: float, height: float, roundness: float, color: Color)
-{
-    unsafe
+export function roundedRectangle(
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    roundness: float,
+    color: Color,
+)
     {
-        var bounds := Rectangle(x: x as f32, y: y as f32, width: width as f32, height: height as f32)
-        drawRectangleRounded(bounds, roundness as f32, 12, color)
+        unsafe
+        {
+            var bounds := Rectangle(
+                x: x as f32,
+                y: y as f32,
+                width: width as f32,
+                height: height as f32,
+            )
+            drawRectangleRounded(bounds, roundness as f32, 12, color)
+        }
     }
-}
 
 export function verticalGradient(x: int, y: int, width: int, height: int, top: Color, bottom: Color)
 {
@@ -245,14 +279,22 @@ export function ring(x: float, y: float, inner: float, outer: float, color: Colo
 }
 
 /// A regular polygon turned by `rotation` degrees, with an outline.
-export function polygon(x: float, y: float, sides: int, radius: float, rotation: float, fill: Color, outline: Color)
-{
-    unsafe
+export function polygon(
+    x: float,
+    y: float,
+    sides: int,
+    radius: float,
+    rotation: float,
+    fill: Color,
+    outline: Color,
+)
     {
-        drawPoly(point(x, y), sides as i32, radius as f32, rotation as f32, fill)
-        drawPolyLinesEx(point(x, y), sides as i32, radius as f32, rotation as f32, 2, outline)
+        unsafe
+        {
+            drawPoly(point(x, y), sides as i32, radius as f32, rotation as f32, fill)
+            drawPolyLinesEx(point(x, y), sides as i32, radius as f32, rotation as f32, 2, outline)
+        }
     }
-}
 
 export function line(x1: float, y1: float, x2: float, y2: float, thickness: float, color: Color)
 {

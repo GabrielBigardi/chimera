@@ -4,6 +4,18 @@
 
 const vscode = require('vscode');
 const { spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+// The configured command, or else chi as scripts/install.ps1 installs it, or else `chi` on PATH.
+function serverCommand() {
+  const configured = vscode.workspace.getConfiguration('chimera').inspect('server.command');
+  const chosen = configured && (configured.workspaceFolderValue || configured.workspaceValue || configured.globalValue);
+  if (chosen && chosen.length > 0) { return chosen; }
+  const installed = path.join(os.homedir(), '.chimera', 'bin', process.platform === 'win32' ? 'chi.exe' : 'chi');
+  return fs.existsSync(installed) ? [installed, 'lsp'] : ['chi', 'lsp'];
+}
 
 class Connection {
   constructor(command, args, cwd, onNotification, onExit) {
@@ -73,7 +85,7 @@ function toSymbol(symbol) {
 let connection;
 
 async function activate(context) {
-  const [command, ...args] = vscode.workspace.getConfiguration('chimera').get('server.command', ['chi', 'lsp']);
+  const [command, ...args] = serverCommand();
   const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
   const diagnostics = vscode.languages.createDiagnosticCollection('chimera');
   context.subscriptions.push(diagnostics);

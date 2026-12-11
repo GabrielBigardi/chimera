@@ -81,7 +81,10 @@ test "a square is a rectangle with equal sides"
 
 test "impossible triangles are rejected"
 {
-    assertThrows(geometry.GeometryError.ImpossibleTriangle(a: 1.0, b: 1.0, c: 3.0), () => geometry.Triangle(a: 1.0, b: 1.0, c: 3.0))
+    assertThrows(
+        geometry.GeometryError.ImpossibleTriangle(a: 1.0, b: 1.0, c: 3.0),
+        () => geometry.Triangle(a: 1.0, b: 1.0, c: 3.0),
+    )
 }
 
 test "the stack returns items in reverse order"

@@ -30,9 +30,11 @@ public sealed record TupleTypeSyntax(IReadOnlyList<(string? Name, TypeSyntax Typ
 public sealed record FunctionTypeSyntax(IReadOnlyList<TypeSyntax> Parameters, TypeSyntax Result,
     IReadOnlyList<TypeSyntax> Errors, SourceSpan Span) : TypeSyntax(Span);
 
+// `Errors` holds the module's syntax errors; a module with any isn't bound.
 public sealed record ModuleSyntax(SourceText Source, string Name, IReadOnlyList<ImportSyntax> Imports,
     IReadOnlyList<Declaration> Declarations, IReadOnlyList<TestDeclaration> Tests)
 {
+    public IReadOnlyList<Diagnostic> Errors { get; init; } = [];
     public string Key { get; init; } = Name;
     public bool EntryPackage { get; init; } = true;
     public bool Standard { get; init; }
@@ -136,6 +138,8 @@ public sealed record MemberExpression(Expression? Receiver, string Name, bool Op
 public sealed record IndexExpression(Expression Receiver, Expression Index, SourceSpan Span) : Expression(Span);
 public sealed record ArgumentSyntax(string? Name, bool Mutable, Expression Value, SourceSpan Span) : SyntaxNode(Span);
 public sealed record CallExpression(Expression Callee, IReadOnlyList<ArgumentSyntax> Arguments, SourceSpan Span) : Expression(Span);
+// `name<Type>` right before a call's `(`: explicit type arguments for a generic function or type.
+public sealed record TypeArgumentsExpression(Expression Target, IReadOnlyList<TypeSyntax> Arguments, SourceSpan Span) : Expression(Span);
 public sealed record LambdaExpression(IReadOnlyList<ParameterSyntax> Parameters, TypeSyntax? ReturnType,
     BlockStatement? Body, Expression? ExpressionBody, SourceSpan Span) : Expression(Span);
 public sealed record InterpolationExpression(IReadOnlyList<Expression> Parts, SourceSpan Span) : Expression(Span);

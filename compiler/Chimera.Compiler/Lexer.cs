@@ -15,13 +15,29 @@ public sealed class Lexer(SourceText source)
         "/=", "%=", "&=", "|=", "^="
     ];
 
-    public IReadOnlyList<Token> Lex()
+    // With `recover`, a lexical error is recorded in `Errors` and the rest of its line is
+    // skipped; without it, the first error is thrown.
+    public List<Diagnostic> Errors { get; } = [];
+
+    public IReadOnlyList<Token> Lex(bool recover = false)
     {
         var result = new List<Token>();
         while (position < Text.Length)
         {
-            var token = ReadToken();
-            if (token is not null) { result.Add(token); }
+            var start = position;
+            var depth = nesting;
+            try
+            {
+                var token = ReadToken();
+                if (token is not null) { result.Add(token); }
+            }
+            catch (CompilationException error) when (recover)
+            {
+                Errors.Add(error.Diagnostic);
+                nesting = depth;
+                var lineEnd = Text.IndexOf('\n', start);
+                position = Math.Max(position, lineEnd < 0 ? Text.Length : Math.Max(lineEnd, start + 1));
+            }
         }
         result.Add(new(TokenKind.End, "", new(position, 0)));
         return result;

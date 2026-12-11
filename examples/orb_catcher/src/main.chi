@@ -71,7 +71,12 @@ function main(args: string[]): int
     var previousBest := loadBest(bestPath)
     var (width, height) := raylib.openWindow(900, 640, "Orb Catcher, written in Chimera")
     var seed := settings.demo ? 2026 : random.between(1, 1_000_000)
-    mut var state := game.Game(width: width as float, height: height as float, seed: seed, best: previousBest)
+    mut var state := game.Game(
+        width: width as float,
+        height: height as float,
+        seed: seed,
+        best: previousBest,
+    )
     var stars := starField(seed, width, height)
     mut var shot := false
     while (!raylib.windowShouldClose())
@@ -185,7 +190,15 @@ function draw(state: game.Game, stars: Star[])
             .Rock =>
             {
                 var fill := raylib.rgb(92, 84, 104)
-                raylib.polygon(item.x, item.y, 6, item.radius, item.spin, fill, raylib.rgb(170, 160, 185))
+                raylib.polygon(
+                    item.x,
+                    item.y,
+                    6,
+                    item.radius,
+                    item.spin,
+                    fill,
+                    raylib.rgb(170, 160, 185),
+                )
             }
             _ =>
             {
@@ -193,7 +206,12 @@ function draw(state: game.Game, stars: Star[])
                 raylib.glow(item.x, item.y, item.radius * 2.2, tint.faded(0.35), tint.faded(0))
                 raylib.circle(item.x, item.y, item.radius, tint)
                 var shine := item.radius * 0.35
-                raylib.circle(item.x - shine, item.y - shine, item.radius * 0.3, raylib.rgb(255, 255, 255).faded(0.8))
+                raylib.circle(
+                    item.x - shine,
+                    item.y - shine,
+                    item.radius * 0.3,
+                    raylib.rgb(255, 255, 255).faded(0.8),
+                )
                 if (item.kind == .Golden)
                 {
                     raylib.ring(item.x, item.y, item.radius + 4, item.radius + 6, tint.faded(0.7))
@@ -208,8 +226,22 @@ function draw(state: game.Game, stars: Star[])
     }
 
     var left := state.basket - game.basketWidth / 2
-    raylib.roundedRectangle(left, state.basketTop, game.basketWidth, game.basketHeight, 0.5, raylib.rgb(240, 130, 60))
-    raylib.roundedRectangle(left + 6, state.basketTop + 4, game.basketWidth - 12, 6, 1, raylib.rgb(255, 190, 120))
+    raylib.roundedRectangle(
+        left,
+        state.basketTop,
+        game.basketWidth,
+        game.basketHeight,
+        0.5,
+        raylib.rgb(240, 130, 60),
+    )
+    raylib.roundedRectangle(
+        left + 6,
+        state.basketTop + 4,
+        game.basketWidth - 12,
+        6,
+        1,
+        raylib.rgb(255, 190, 120),
+    )
 
     raylib.text("Score {state.score}", 20, 16, 30, raylib.rgb(245, 245, 255))
     if (state.multiplier > 1)
@@ -221,18 +253,41 @@ function draw(state: game.Game, stars: Star[])
     for (life in 0..<3)
     {
         var x := (width - 30 - life * 28) as float
-        raylib.circle(x, 30, 10, life < state.lives ? raylib.rgb(255, 80, 110) : raylib.rgb(70, 50, 80))
+        raylib.circle(
+            x,
+            30,
+            10,
+            life < state.lives ? raylib.rgb(255, 80, 110) : raylib.rgb(70, 50, 80),
+        )
     }
     var clock := "{state.elapsed.format(1).padStart(5)} s"
-    raylib.text(clock, width / 2 - raylib.textWidth(clock, 20) / 2, 18, 20, raylib.rgb(180, 170, 210))
+    raylib.text(
+        clock,
+        width / 2 - raylib.textWidth(clock, 20) / 2,
+        18,
+        20,
+        raylib.rgb(180, 170, 210),
+    )
 
     if (state.paused || state.over)
     {
         raylib.rectangle(0, 0, width as float, height as float, raylib.rgb(0, 0, 0).faded(0.55))
         var title := state.over ? "Game over" : "Paused"
         var hint := state.over ? "Score {state.score}. Press Enter to play again" : "Press P to carry on"
-        raylib.text(title, width / 2 - raylib.textWidth(title, 56) / 2, height / 2 - 60, 56, raylib.rgb(255, 255, 255))
-        raylib.text(hint, width / 2 - raylib.textWidth(hint, 24) / 2, height / 2 + 10, 24, raylib.rgb(220, 210, 240))
+        raylib.text(
+            title,
+            width / 2 - raylib.textWidth(title, 56) / 2,
+            height / 2 - 60,
+            56,
+            raylib.rgb(255, 255, 255),
+        )
+        raylib.text(
+            hint,
+            width / 2 - raylib.textWidth(hint, 24) / 2,
+            height / 2 + 10,
+            24,
+            raylib.rgb(220, 210, 240),
+        )
     }
     raylib.endDrawing()
 }

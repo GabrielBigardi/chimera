@@ -1,0 +1,311 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "chi_runtime.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* std.http (21.3). Windows uses WinHTTP; Linux and macOS load the system's libcurl when the first
+   request is made, so neither building the runtime nor linking a program needs curl. The request
+   runs while other tasks do; its body and headers are kept in this task's thread until the Chimera
+   code takes them, because only the task holding the baton creates objects. */
+
+enum { status_ok = 0, status_other = 4, status_invalid_url = 6, status_connect = 7, status_timeout = 8 };
+
+typedef struct { char *bytes; size_t length, capacity; } http_buffer;
+static void http_append(http_buffer *buffer, const char *bytes, size_t length)
+{
+    if (buffer->length + length + 1 > buffer->capacity)
+    {
+        size_t capacity = buffer->capacity ? buffer->capacity : 4096;
+        while (capacity < buffer->length + length + 1) { capacity *= 2; }
+        char *grown = realloc(buffer->bytes, capacity);
+        if (!grown) { chi_trap("out of memory", 13); }
+        buffer->bytes = grown;
+        buffer->capacity = capacity;
+    }
+    memcpy(buffer->bytes + buffer->length, bytes, length);
+    buffer->length += length;
+}
+
+#if defined(_MSC_VER) && !defined(__clang__)
+static __declspec(thread) http_buffer received[2];
+#else
+static _Thread_local http_buffer received[2];
+#endif
+
+static char *copy_text(chi_string *text)
+{
+    if (memchr(text->bytes, 0, (size_t)text->byte_length)) { return NULL; }
+    char *copy = malloc((size_t)text->byte_length + 1);
+    if (!copy) { chi_trap("out of memory", 13); }
+    memcpy(copy, text->bytes, (size_t)text->byte_length + 1);
+    return copy;
+}
+
+static chi_string *take(int index)
+{
+    chi_string *text = chi_string_new(received[index].bytes ? received[index].bytes : "", (int64_t)received[index].length);
+    free(received[index].bytes);
+    received[index] = (http_buffer){ 0 };
+    return text;
+}
+chi_string *chi_http_body(void) { return take(0); }
+chi_string *chi_http_headers(void) { return take(1); }
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winhttp.h>
+#pragma comment(lib, "winhttp.lib")
+
+static wchar_t *widen(const char *text)
+{
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, NULL, 0);
+    if (count <= 0) { return NULL; }
+    wchar_t *wide = malloc((size_t)count * sizeof(wchar_t));
+    if (!wide) { chi_trap("out of memory", 13); }
+    (void)MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wide, count);
+    return wide;
+}
+
+static void report_windows(DWORD error)
+{
+    int status = error == ERROR_WINHTTP_TIMEOUT ? status_timeout :
+        error == ERROR_WINHTTP_INVALID_URL || error == ERROR_WINHTTP_UNRECOGNIZED_SCHEME ? status_invalid_url :
+        error == ERROR_WINHTTP_NAME_NOT_RESOLVED || error == ERROR_WINHTTP_CANNOT_CONNECT || error == ERROR_WINHTTP_CONNECTION_ERROR ? status_connect : status_other;
+    /* Messages come in the system's language, so they're read as UTF-16 and stored as UTF-8. */
+    wchar_t wide[256] = L"";
+    char message[512] = "";
+    if (FormatMessageW(FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS, GetModuleHandleW(L"winhttp.dll"), error, 0, wide, 256, NULL) ||
+        FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, error, 0, wide, 256, NULL))
+    { (void)WideCharToMultiByte(CP_UTF8, 0, wide, -1, message, sizeof message, NULL, NULL); }
+    if (!message[0]) { (void)snprintf(message, sizeof message, "WinHTTP error %lu", (unsigned long)error); }
+    size_t length = strlen(message);
+    while (length > 0 && (message[length - 1] == '\n' || message[length - 1] == '\r' || message[length - 1] == ' ' || message[length - 1] == '.')) { message[--length] = 0; }
+    chi_set_status(status, message);
+}
+
+int64_t chi_http_request(chi_string *method, chi_string *url, chi_string *body, chi_string *headers, int64_t timeout_ms)
+{
+    chi_set_status(status_ok, "");
+    for (int i = 0; i < 2; i++) { free(received[i].bytes); received[i] = (http_buffer){ 0 }; }
+    char *method_text = copy_text(method), *url_text = copy_text(url), *header_text = copy_text(headers);
+    wchar_t *wide_method = method_text ? widen(method_text) : NULL, *wide_url = url_text ? widen(url_text) : NULL;
+    wchar_t *wide_headers = header_text && header_text[0] ? widen(header_text) : NULL;
+    free(method_text); free(url_text); free(header_text);
+    int64_t status = -1;
+    URL_COMPONENTS parts = { 0 };
+    parts.dwStructSize = sizeof parts;
+    parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = parts.dwSchemeLength = (DWORD)-1;
+    if (!wide_method || !wide_url || !WinHttpCrackUrl(wide_url, 0, 0, &parts) || parts.dwHostNameLength == 0)
+    {
+        chi_set_status(status_invalid_url, "the URL isn't a valid http or https address");
+        free(wide_method); free(wide_url); free(wide_headers);
+        return status;
+    }
+    wchar_t *host = malloc(((size_t)parts.dwHostNameLength + 1) * sizeof(wchar_t));
+    if (!host) { chi_trap("out of memory", 13); }
+    memcpy(host, parts.lpszHostName, parts.dwHostNameLength * sizeof(wchar_t));
+    host[parts.dwHostNameLength] = 0;
+    const wchar_t *path = parts.dwUrlPathLength + parts.dwExtraInfoLength > 0 ? parts.lpszUrlPath : L"/";
+    chi_blocking_begin();
+    HINTERNET session = WinHttpOpen(L"Chimera", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET connection = NULL, request = NULL;
+    DWORD failure = 0;
+    if (!session) { failure = GetLastError(); }
+    else
+    {
+        int timeout = timeout_ms > 0 && timeout_ms < 0x7fffffff ? (int)timeout_ms : 30000;
+        (void)WinHttpSetTimeouts(session, timeout, timeout, timeout, timeout);
+        connection = WinHttpConnect(session, host, parts.nPort, 0);
+        if (!connection) { failure = GetLastError(); }
+    }
+    if (connection)
+    {
+        request = WinHttpOpenRequest(connection, wide_method, path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+            parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
+        if (!request) { failure = GetLastError(); }
+    }
+    if (request)
+    {
+        DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
+        (void)WinHttpSetOption(request, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof decompression);
+        DWORD length = (DWORD)body->byte_length;
+        if (!WinHttpSendRequest(request, wide_headers ? wide_headers : WINHTTP_NO_ADDITIONAL_HEADERS, wide_headers ? (DWORD)-1L : 0,
+                length ? body->bytes : WINHTTP_NO_REQUEST_DATA, length, length, 0) ||
+            !WinHttpReceiveResponse(request, NULL))
+        { failure = GetLastError(); }
+        else
+        {
+            DWORD code = 0, size = sizeof code;
+            if (WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &size, WINHTTP_NO_HEADER_INDEX))
+            { status = (int64_t)code; }
+            size = 0;
+            (void)WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, WINHTTP_NO_OUTPUT_BUFFER, &size, WINHTTP_NO_HEADER_INDEX);
+            if (size > 0)
+            {
+                wchar_t *raw = malloc(size + sizeof(wchar_t));
+                if (!raw) { chi_trap("out of memory", 13); }
+                if (WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, raw, &size, WINHTTP_NO_HEADER_INDEX))
+                {
+                    int bytes = WideCharToMultiByte(CP_UTF8, 0, raw, (int)(size / sizeof(wchar_t)), NULL, 0, NULL, NULL);
+                    char *text = malloc((size_t)bytes + 1);
+                    if (!text) { chi_trap("out of memory", 13); }
+                    (void)WideCharToMultiByte(CP_UTF8, 0, raw, (int)(size / sizeof(wchar_t)), text, bytes, NULL, NULL);
+                    http_append(&received[1], text, (size_t)bytes);
+                    free(text);
+                }
+                free(raw);
+            }
+            char chunk[16384];
+            DWORD read = 0;
+            while (WinHttpReadData(request, chunk, sizeof chunk, &read) && read > 0) { http_append(&received[0], chunk, read); }
+        }
+    }
+    if (request) { WinHttpCloseHandle(request); }
+    if (connection) { WinHttpCloseHandle(connection); }
+    if (session) { WinHttpCloseHandle(session); }
+    chi_blocking_end();
+    if (failure) { report_windows(failure); status = -1; }
+    free(host); free(wide_method); free(wide_url); free(wide_headers);
+    return status;
+}
+
+#else
+#include <dlfcn.h>
+
+/* The parts of libcurl's stable C interface that requests use. */
+typedef void curl_handle;
+typedef struct curl_list curl_list;
+typedef int curl_code;
+enum
+{
+    option_write_data = 10001, option_url = 10002, option_post_fields = 10015, option_user_agent = 10018, option_http_header = 10023,
+    option_header_data = 10029, option_custom_request = 10036, option_no_body = 44, option_follow_location = 52, option_no_signal = 99,
+    option_accept_encoding = 10102, option_timeout_ms = 155, option_connect_timeout_ms = 156, option_write_function = 20011,
+    option_header_function = 20079, option_post_field_size = 30120, info_response_code = 0x200002
+};
+enum { curl_ok = 0, curl_unsupported_protocol = 1, curl_bad_url = 3, curl_no_proxy = 5, curl_no_host = 6, curl_no_connection = 7, curl_timed_out = 28 };
+
+static struct
+{
+    int loaded;
+    curl_code (*global_init)(long flags);
+    curl_handle *(*easy_init)(void);
+    curl_code (*easy_setopt)(curl_handle *handle, int option, ...);
+    curl_code (*easy_perform)(curl_handle *handle);
+    curl_code (*easy_getinfo)(curl_handle *handle, int info, ...);
+    void (*easy_cleanup)(curl_handle *handle);
+    const char *(*easy_strerror)(curl_code code);
+    curl_list *(*slist_append)(curl_list *list, const char *text);
+    void (*slist_free_all)(curl_list *list);
+} curl;
+
+/* Called with the baton held, so it runs once. */
+static int load_curl(void)
+{
+    if (curl.loaded) { return curl.loaded > 0; }
+#ifdef __APPLE__
+    const char *names[] = { "libcurl.4.dylib", "/usr/lib/libcurl.4.dylib", "libcurl.dylib" };
+#else
+    const char *names[] = { "libcurl.so.4", "libcurl-gnutls.so.4", "libcurl.so" };
+#endif
+    void *library = NULL;
+    for (size_t i = 0; i < sizeof names / sizeof names[0] && !library; i++) { library = dlopen(names[i], RTLD_NOW | RTLD_LOCAL); }
+    curl.loaded = -1;
+    if (!library) { return 0; }
+#define CHI_CURL(field, symbol) if (!(*(void **)&curl.field = dlsym(library, symbol))) { return 0; }
+    CHI_CURL(global_init, "curl_global_init")
+    CHI_CURL(easy_init, "curl_easy_init")
+    CHI_CURL(easy_setopt, "curl_easy_setopt")
+    CHI_CURL(easy_perform, "curl_easy_perform")
+    CHI_CURL(easy_getinfo, "curl_easy_getinfo")
+    CHI_CURL(easy_cleanup, "curl_easy_cleanup")
+    CHI_CURL(easy_strerror, "curl_easy_strerror")
+    CHI_CURL(slist_append, "curl_slist_append")
+    CHI_CURL(slist_free_all, "curl_slist_free_all")
+#undef CHI_CURL
+    if (curl.global_init(3) != curl_ok) { return 0; }
+    curl.loaded = 1;
+    return 1;
+}
+
+static size_t collect(char *data, size_t size, size_t count, void *target)
+{
+    http_append(target, data, size * count);
+    return size * count;
+}
+
+/* Only the final response's headers count, after any redirects. */
+static size_t collect_header(char *data, size_t size, size_t count, void *target)
+{
+    http_buffer *buffer = target;
+    if (size * count >= 5 && memcmp(data, "HTTP/", 5) == 0) { buffer->length = 0; }
+    http_append(buffer, data, size * count);
+    return size * count;
+}
+
+int64_t chi_http_request(chi_string *method, chi_string *url, chi_string *body, chi_string *headers, int64_t timeout_ms)
+{
+    chi_set_status(status_ok, "");
+    for (int i = 0; i < 2; i++) { free(received[i].bytes); received[i] = (http_buffer){ 0 }; }
+    if (!load_curl()) { chi_set_status(status_other, "HTTP requests need libcurl, which wasn't found on this system"); return -1; }
+    char *method_text = copy_text(method), *url_text = copy_text(url), *header_text = copy_text(headers);
+    if (!method_text || !url_text || !header_text)
+    {
+        chi_set_status(status_invalid_url, "the URL, method and headers can't contain NUL characters");
+        free(method_text); free(url_text); free(header_text);
+        return -1;
+    }
+    curl_list *list = NULL;
+    for (char *line = strtok(header_text, "\r\n"); line; line = strtok(NULL, "\r\n")) { list = curl.slist_append(list, line); }
+    curl_handle *handle = curl.easy_init();
+    int64_t status = -1;
+    if (!handle) { chi_set_status(status_other, "libcurl couldn't start a request"); }
+    else
+    {
+        long timeout = timeout_ms > 0 ? (long)timeout_ms : 30000L;
+        (void)curl.easy_setopt(handle, option_url, url_text);
+        (void)curl.easy_setopt(handle, option_custom_request, method_text);
+        if (strcmp(method_text, "HEAD") == 0) { (void)curl.easy_setopt(handle, option_no_body, 1L); }
+        if (body->byte_length > 0 || strcmp(method_text, "POST") == 0 || strcmp(method_text, "PUT") == 0 || strcmp(method_text, "PATCH") == 0)
+        {
+            (void)curl.easy_setopt(handle, option_post_fields, body->bytes);
+            (void)curl.easy_setopt(handle, option_post_field_size, (int64_t)body->byte_length);
+        }
+        if (list) { (void)curl.easy_setopt(handle, option_http_header, list); }
+        (void)curl.easy_setopt(handle, option_user_agent, "Chimera");
+        (void)curl.easy_setopt(handle, option_follow_location, 1L);
+        (void)curl.easy_setopt(handle, option_no_signal, 1L);
+        (void)curl.easy_setopt(handle, option_accept_encoding, "");
+        (void)curl.easy_setopt(handle, option_timeout_ms, timeout);
+        (void)curl.easy_setopt(handle, option_connect_timeout_ms, timeout);
+        (void)curl.easy_setopt(handle, option_write_function, collect);
+        (void)curl.easy_setopt(handle, option_write_data, &received[0]);
+        (void)curl.easy_setopt(handle, option_header_function, collect_header);
+        (void)curl.easy_setopt(handle, option_header_data, &received[1]);
+        chi_blocking_begin();
+        curl_code result = curl.easy_perform(handle);
+        chi_blocking_end();
+        if (result == curl_ok)
+        {
+            long code = 0;
+            (void)curl.easy_getinfo(handle, info_response_code, &code);
+            status = code;
+        }
+        else
+        {
+            int kind = result == curl_timed_out ? status_timeout : result == curl_bad_url || result == curl_unsupported_protocol ? status_invalid_url :
+                result == curl_no_host || result == curl_no_connection || result == curl_no_proxy ? status_connect : status_other;
+            chi_set_status(kind, curl.easy_strerror(result));
+        }
+        curl.easy_cleanup(handle);
+    }
+    if (list) { curl.slist_free_all(list); }
+    free(method_text); free(url_text); free(header_text);
+    return status;
+}
+#endif
