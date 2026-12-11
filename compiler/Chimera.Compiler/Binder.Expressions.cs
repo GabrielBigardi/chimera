@@ -282,7 +282,7 @@ public sealed partial class Binder
         if (receiver.Type.Kind == TypeKind.Map)
         {
             var key = Convert(BindExpression(index.Index, receiver.Type.Elements[0]), receiver.Type.Elements[0], index.Index.Span);
-            return new BoundBuiltin("map.get", receiver, [key], Types.Optional(receiver.Type.Elements[1]), index.Span);
+            return new BoundBuiltin("map.get", receiver, [key], Maybe(receiver.Type.Elements[1]), index.Span);
         }
         if (receiver.Type.Kind == TypeKind.Pointer)
         {
@@ -438,7 +438,7 @@ public sealed partial class Binder
         }
         if (type.Kind == TypeKind.List && name is "length" or "isEmpty" or "first" or "last")
         {
-            return new BoundBuiltin("list." + name, receiver, [], name == "isEmpty" ? Types.Bool : name is "first" or "last" ? Types.Optional(type.Element!) : Types.Int, span);
+            return new BoundBuiltin("list." + name, receiver, [], name == "isEmpty" ? Types.Bool : name is "first" or "last" ? Maybe(type.Element!) : Types.Int, span);
         }
         if (type.Kind == TypeKind.List && name == "pointer")
         {
@@ -628,6 +628,13 @@ public sealed partial class Binder
             if (values[index] is null && target.Defaults.ElementAtOrDefault(index + offset) is null && (target.Declaration?.Parameters.ElementAtOrDefault(index)?.Default is null))
             { throw Error(span, $"missing required argument `{names[index]}`", "provide this argument"); }
         }
+        if (target.ExternName is not null)
+        {
+            for (var index = 0; index < values.Length; index++)
+            {
+                if (parameters[index].Type.Kind == TypeKind.Function && values[index] is { } value) { RequireCallback(value, Array.IndexOf(indexes, index) is var position and >= 0 ? arguments[position].Span : span); }
+            }
+        }
         var allArguments = new List<BoundExpression?>();
         var order = new List<int>();
         if (receiver is not null) { allArguments.Add(receiver); order.Add(0); }
@@ -810,6 +817,8 @@ public sealed partial class Binder
             if (value.Type.Kind != TypeKind.Function) { throw Error(call.Span, "this static member isn't callable", "remove the parentheses"); }
             return BindCallOnValue(value, call);
         }
+        if (type == Types.String && member.Name is "fromUtf8" or "fromUtf8Lossy")
+        { return BindBuiltin("string." + member.Name, null, call.Arguments, call.Span, expected); }
         if (type.Numeric && member.Name == "parse")
         {
             if (type != Types.Int && type != Types.Float)

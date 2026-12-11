@@ -283,11 +283,24 @@ internal sealed partial class NativeEmitter
     private string CoercionSlot(TypeSymbol type, IReadOnlyList<string> parts) => F.Slot($"[{(CAbi.CoercedBytes(type, parts) + 7) / 8} x i64]");
     private string PartAddress(string slot, int part) => part == 0 ? slot : F.Value($"getelementptr i8, ptr {slot}, i64 8");
 
+    // Functions passed to C, each with a C-ABI wrapper emitted after the program's own functions.
+    private readonly Dictionary<FunctionSymbol, string> callbackWrappers = new(ReferenceEqualityComparer.Instance);
+    private string CallbackWrapper(FunctionSymbol function)
+    {
+        if (!callbackWrappers.TryGetValue(function, out var name)) { callbackWrappers[function] = name = "chi.callback." + function.LinkName; }
+        return Global(name);
+    }
+
     private Value ExternCall(BoundCall call)
     {
         var target = call.Direct!;
-        var arguments = new Value[call.Arguments.Count];
-        foreach (var index in call.EvaluationOrder) { arguments[index] = EmitExpression(call.Arguments[index]!); }
+        var arguments = new Value?[call.Arguments.Count];
+        foreach (var index in call.EvaluationOrder)
+        {
+            // A callback is passed as its wrapper's address, so its value isn't needed.
+            if (target.Parameters[index].Type.Kind == TypeKind.Function) { continue; }
+            arguments[index] = EmitExpression(call.Arguments[index]!);
+        }
         var (result, lowered) = Abi.Classify(target.ReturnType, target.Parameters.Select(parameter => parameter.Type).ToArray());
         var parameterTypes = new List<string>();
         var operands = new List<string>();
@@ -301,15 +314,21 @@ internal sealed partial class NativeEmitter
         for (var index = 0; index < arguments.Length; index++)
         {
             var type = target.Parameters[index].Type;
+            if (type.Kind == TypeKind.Function)
+            {
+                parameterTypes.Add("ptr");
+                operands.Add("ptr " + CallbackWrapper(Binder.CallbackFunction(call.Arguments[index]!)!));
+                continue;
+            }
             switch (lowered[index].Kind)
             {
                 case CPassing.Direct:
                     parameterTypes.Add(CType(type));
-                    operands.Add($"{CType(type)} {arguments[index].Ir}");
+                    operands.Add($"{CType(type)} {arguments[index]!.Ir}");
                     break;
                 case CPassing.Coerced:
                     var slot = CoercionSlot(type, lowered[index].Parts);
-                    F.Emit($"store {T(type)} {arguments[index].Ir}, ptr {slot}");
+                    F.Emit($"store {T(type)} {arguments[index]!.Ir}, ptr {slot}");
                     for (var part = 0; part < lowered[index].Parts.Count; part++)
                     {
                         var partType = lowered[index].Parts[part];
@@ -319,7 +338,7 @@ internal sealed partial class NativeEmitter
                     break;
                 default:
                     var copy = F.Slot(T(type));
-                    F.Emit($"store {T(type)} {arguments[index].Ir}, ptr {copy}");
+                    F.Emit($"store {T(type)} {arguments[index]!.Ir}, ptr {copy}");
                     parameterTypes.Add(ByValue(type, lowered[index]));
                     operands.Add($"{ByValue(type, lowered[index])} {copy}");
                     break;
@@ -342,10 +361,17 @@ internal sealed partial class NativeEmitter
             value = F.Value($"load {T(target.ReturnType)}, ptr {slot}");
         }
         else { value = F.Value(instruction); }
-        foreach (var argument in arguments) { Release(argument); }
+        foreach (var argument in arguments.OfType<Value>()) { Release(argument); }
         return new(value, call.Type);
     }
-    private void EmitExport(FunctionSymbol function)
+    private void EmitExport(FunctionSymbol function) => EmitCFunction(function, function.ExportName!);
+    private void EmitCallbacks()
+    {
+        foreach (var (function, name) in callbackWrappers.ToArray()) { EmitCFunction(function, name); }
+    }
+
+    // A function with the C calling convention, under `symbol`, that calls a Chimera function.
+    private void EmitCFunction(FunctionSymbol function, string symbol)
     {
         var (result, lowered) = Abi.Classify(function.ReturnType, function.Parameters.Select(parameter => parameter.Type).ToArray());
         var parameters = new List<string>();
@@ -366,7 +392,7 @@ internal sealed partial class NativeEmitter
             CPassing.Coerced => CAbi.Joined(result.Parts),
             _ => "void"
         };
-        current = new(null, new(function.ExportName!, returnType, string.Join(", ", parameters)), "null");
+        current = new(null, new(symbol, returnType, string.Join(", ", parameters)), "null");
         var values = new string[function.Parameters.Count];
         for (var index = 0; index < function.Parameters.Count; index++)
         {

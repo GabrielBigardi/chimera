@@ -706,6 +706,7 @@ Conversions that can never lose information happen automatically:
 - `T?` holds either a `T` or `null`. There is one `null` and no `undefined`.
 - A non-optional type can never hold `null`, so null crashes can't happen.
 - A `T` converts automatically to `T?`. `T??` isn't allowed.
+- **[Proposed]** So a lookup that may find nothing in a collection of optionals, such as `get`, `first`, `last`, `pop` or `find` on a `string?[]`, or `map[key]` on a `Map<string, int?>`, gives the element's own type: `null` means that there was no element or that the element was `null`.
 - A `T?` can't be used as a `T` until it has been checked (CHI0014). The ways to check:
 
 ```chimera
@@ -2069,6 +2070,27 @@ function printViaC(message: string)
 - **[Proposed]** `@extern("C", "InitWindow")` binds the C function `InitWindow`, so the Chimera name can follow the naming conventions (`initWindow`). An `@extern` function whose own name breaks them gets a warning that suggests this form.
 - **[Proposed]** Structs marked `@layout("C")` or `@packed` whose fields are C types, or fixed-size arrays of them, can be passed to and returned from C functions by value, in both directions. The compiler follows each platform's C calling convention, so they behave exactly like C `struct` parameters and results.
 - **[Proposed]** A package lists the C libraries it calls in its manifest (22.3); a program links the libraries of every package it uses.
+- **[Proposed]** A parameter of an `@extern` function can have a function type made of C types, with no `mut` parameters, such as `compare: (u8*, u8*) => i32`. C receives a function pointer with the C calling convention, so C code can call back into Chimera:
+
+```chimera
+@extern("C")
+function qsort(base: u8*, count: usize, size: usize, compare: (u8*, u8*) => i32)
+
+function compareInts(left: u8*, right: u8*): i32
+{
+    unsafe
+    {
+        var a := *(left as i32*)
+        var b := *(right as i32*)
+        return a < b ? -1 : a > b ? 1 : 0
+    }
+}
+
+// in unsafe code:
+qsort(numbers.pointer as u8*, numbers.length as usize, 4, compareInts)
+```
+
+  The argument must be a function, written by name or as a lambda, that captures nothing, because a C function pointer has no room for captured values; C libraries pass context through a user-data pointer instead. A callback can't throw, since C can't handle Chimera errors (CHI0038). C must call it on the thread of the task that passed it, while that task is inside a call to C, as `qsort` or an event loop the task runs does; calling it from a thread that C started isn't supported.
 
 ### 19.4 Calling Chimera from C [Proposed]
 
@@ -2168,7 +2190,7 @@ The standard library should stay small and consistent, and be written in Chimera
 
 ### 21.2 Members of built-in types
 
-**Strings:** `length`, `byteLength`, `isEmpty`, `chars()`, `bytes()`, `contains(text)`, `startsWith(text)`, `endsWith(text)`, `indexOf(text): int?`, `slice(from: int, to: int? = null)`, `split(separator: string): string[]`, `replace(old: string, new: string)`, `trim()`, `trimStart()`, `trimEnd()`, `toLower()`, `toUpper()`, `repeat(count: int)`, `padStart(width: int, fill: string = " ")` and `padEnd(width: int, fill: string = " ")` (which repeat `fill` until the string is `width` characters long), and `cString` in `unsafe` code.
+**Strings:** `length`, `byteLength`, `isEmpty`, `chars()`, `bytes()`, `contains(text)`, `startsWith(text)`, `endsWith(text)`, `indexOf(text): int?`, `slice(from: int, to: int? = null)`, `split(separator: string): string[]`, `replace(old: string, new: string)`, `trim()`, `trimStart()`, `trimEnd()`, `toLower()`, `toUpper()`, `repeat(count: int)`, `padStart(width: int, fill: string = " ")` and `padEnd(width: int, fill: string = " ")` (which repeat `fill` until the string is `width` characters long), and `cString` in `unsafe` code. `string.fromUtf8(bytes: u8[]): string?` reads UTF-8 bytes as text, or gives `null` when they aren't valid UTF-8; `string.fromUtf8Lossy(bytes: u8[]): string` replaces each invalid byte with U+FFFD instead.
 
 **Numbers:** `int.parse(text): int?`, `float.parse(text): float?`, `abs()`, `min(other)`, `max(other)`, for floats `format(decimals: int)`, and for integers `format(radix: int)`, which writes the number in base 2 to 36 (`255.format(radix: 16)` is `"ff"`).
 
@@ -2184,12 +2206,19 @@ The standard library should stay small and consistent, and be written in Chimera
 
 | Module | Contents |
 |---|---|
-| `std.fs` | `read(path: string): string or IoError`, `write(path: string, text: string): void or IoError`, `append(path: string, text: string): void or IoError`, `exists(path: string): bool`, `delete(path: string): void or IoError`, `open(path: string, mode: FileMode): File or IoError`, and `class File` with `readLine(): string? or IoError` and `write(text: string): void or IoError`; files close in their destructor, `listDirectory(path): string[] or IoError` (sorted names), `isDirectory(path): bool`, `createDirectory(path): void or IoError` (with any missing parents), `deleteDirectory(path, recursive: bool = false): void or IoError` (links inside are removed, never followed), `rename(path, destination)`, `copy(path, destination)`, `size(path): int or IoError` |
+| `std.fs` | `read(path: string): string or IoError`, `write(path: string, text: string): void or IoError`, `append(path: string, text: string): void or IoError`, `exists(path: string): bool`, `delete(path: string): void or IoError`, `open(path: string, mode: FileMode): File or IoError`, and `class File` with `readLine(): string? or IoError` and `write(text: string): void or IoError`; files close in their destructor, `listDirectory(path): string[] or IoError` (sorted names), `isDirectory(path): bool`, `createDirectory(path): void or IoError` (with any missing parents), `deleteDirectory(path, recursive: bool = false): void or IoError` (links inside are removed, never followed), `rename(path, destination)`, `copy(path, destination)`, `size(path): int or IoError`. `read` and `readLine` fail for text that isn't UTF-8; binary files use `readBytes(path): u8[] or IoError`, `writeBytes(path, bytes: u8[]): void or IoError` and `appendBytes(path, bytes: u8[]): void or IoError` |
 | `std.io` | `readLine(): string?` from standard input |
-| `std.time` | `now(): Instant`, `sleep(milliseconds: int)`, `Instant`, `Duration` |
-| `std.env` | `get(name: string): string?`, `programPath: string` |
+| `std.time` | `now(): Instant`, `sleep(milliseconds: int)`, `Instant` (milliseconds since 1970 UTC, with `since`, `plus`, `minus`, and `utc`, `local` and `at(offsetMinutes)` for the calendar), `Duration` and `seconds`, `minutes`, `hours` and `days`. `DateTime` is a date and time of day at an offset from UTC, with `instant`, `weekday` (1 for Monday), `dayOfYear`, `isValid`, `iso` (ISO 8601 text), `format(pattern)` (`yyyy`, `MM`, `MMM`, `MMMM`, `dd`, `EEE`, `EEEE`, `HH`, `mm`, `ss`, `SSS`, `Z` and `'quoted text'`), `addingDays(count)` and `addingMonths(count)`; `parseIso(text): DateTime?`, `isLeapYear(year)` and `daysInMonth(year, month)` |
+| `std.env` | `get(name: string): string?`, `programPath: string`, `currentDirectory: string`, `os: string` (`"windows"`, `"macos"` or `"linux"`) |
 | `std.process` | `exit(code: int)`, which ends the program immediately, without waiting for tasks or running destructors; `run(program: string, arguments: string[] = [], input: string = "", directory: string? = null): Output or ProcessError`, which runs a program found like a shell finds it, with `input` as its standard input and `directory` as its working directory, and returns its `exitCode`, `output` and `errorOutput` once it ends. Other tasks keep running meanwhile. `ProcessError` has the cases `NotFound(program)` and `Failed(program, reason)` |
-| `std.http` | `get(url: string): Response or HttpError`, `post(url: string, body: string, contentType: string = "application/json"): Response or HttpError`, and `request(method, url, body = "", headers = [:], timeout = 30)` for any method. A `Response` has `status`, `body`, `headers` (lowercase names) and `ok`; redirects are followed. `HttpError` has the cases `InvalidUrl(url)`, `CouldNotConnect(url, reason)`, `TimedOut(url)` and `Failed(url, reason)`; an error status such as 404 is a response, not an error |
+| `std.http` | `get(url: string): Response or HttpError`, `post(url: string, body: string, contentType: string = "application/json"): Response or HttpError`, and `request(method, url, body = "", headers = [:], timeout = 30, content: u8[] = [])` for any method, where a non-empty `content` is sent as the body instead, for binary data. A `Response` has `status`, `bytes` (the body), `body` (its text, with invalid UTF-8 replaced), `headers` (lowercase names) and `ok`; redirects are followed. `HttpError` has the cases `InvalidUrl(url)`, `CouldNotConnect(url, reason)`, `TimedOut(url)` and `Failed(url, reason)`; an error status such as 404 is a response, not an error |
+| `std.net` | TCP: `connect(host, port, timeout = 30): Connection or NetError` and `listen(host, port): Listener or NetError` (an empty host listens on every address; port 0 lets the system pick one, given back in `port`). `Listener.accept(): Connection or NetError`. A `Connection` has `remoteAddress`, `read(limit = 65536): u8[]` (empty once the other side has finished), `readAll()`, `readLine(): string?`, `write(bytes)`, `writeText(text)`, `writeLine(text)`, `setTimeout(seconds)`, `finishWriting()` and `close()`. Both are values that can be sent to tasks; copies share the socket, which closes on `close()` or when the last copy goes away, and `close()` ends another task's wait within a quarter of a second. Waiting blocks only the task that waits. `NetError` has the cases `BadAddress(host, reason)`, `CouldNotConnect(host, port, reason)`, `AddressInUse(port)`, `TimedOut` and `Failed(reason)` |
+| `std.path` | Paths as text, with `/` (and on Windows also `\\`) as separators: `join(base, name)`, `joinAll(parts)`, `fileName`, `stem`, `fileExtension` (without the dot), `withExtension(path, extension)`, `parent(path): string?`, `isAbsolute`, `normalize` (which removes `.` and `..` and writes `/`), `absolute` and `relative(path, base): string?`. Drive letters and UNC shares are understood on Windows, where names compare without regard to case |
+| `std.regex` | `compile(pattern): Regex or RegexError` (21.4) and `escape(text)`. A `Regex` has `isMatch(text)`, `find(text, start = 0): Match?`, `findAll(text): Match[]`, `fullMatch(text): Match?`, `replace(text, replacement)` and `replaceFirst` (where `$1`, `${1}`, `${name}`, `$0` and `$$` stand for what was matched), `replaceWith(text, change)` and `split(text)`. A `Match` has `text`, `start` and `end` (in characters), `groups: string?[]` from group 1, `group(number)` and `named(name)` |
+| `std.hash` | `md5`, `sha1`, `sha256` and `sha512` of `u8[]`, or `digest(algorithm, bytes)`; `hmac(algorithm, key, message)`, `equal(left, right)` (in constant time, for comparing secrets), `crc32(bytes): int` and `fnv1a(bytes): int` |
+| `std.encoding` | `hex(bytes): string`, `fromHex(text): u8[]?`, `base64(bytes)`, `base64Url(bytes)` (URL-safe, unpadded) and `fromBase64(text): u8[]?` (either alphabet) |
+| `std.csv` | `parse(text, separator = ","): string[][] or CsvError`, `records(text): Map<string, string>[] or CsvError` (keyed by the first row), `format(rows, separator = ",", lineBreak = "\n")`, `formatRecords(header, records)` and `quote(field)`, following RFC 4180. `CsvError` has the cases `UnclosedQuote(line)`, `TextAfterQuote(line)` and `WrongFieldCount(line, expected, found)` |
+| `std.args` | `Parser(name, description)` with `flag(long, short, help)`, `option(long, short, help, fallback, valueName)` and `argument(name, help, required = true, many = false)`, each returning a new parser; `parse(arguments): Parsed or ArgsError`, `parseOrExit(arguments): Parsed` and `help(): string`. `Parsed` has `flag(long)`, `count(long)`, `option(long): string?`, `optionValues(long)`, `integer(long): int? or ArgsError`, `argument(name): string?`, `argumentValues(name)` and `positionals`. `ArgsError` has `HelpRequested(help)`, `UnknownOption`, `MissingValue`, `UnexpectedValue`, `MissingArgument`, `UnexpectedArgument` and `InvalidNumber`, and a `message` for people |
 | `std.json` | `JsonError`, and `JsonValue`, an enum for JSON of unknown shape |
 | `std.math` | `pi`, `e`, `sqrt`, `pow`, `floor`, `ceil`, `round`, `sin`, `cos`, and similar |
 | `std.sync` | `Channel<T>` (17.8) |
@@ -2197,6 +2226,26 @@ The standard library should stay small and consistent, and be written in Chimera
 | `std.c` | C type aliases such as `std.c.long`, and declarations for the C standard library |
 
 `IoError` and `HttpError` are standard error types with cases for common failures (not found, permission denied, timed out, and so on).
+
+### 21.4 Regular expressions [Proposed]
+
+`std.regex` takes time in proportion to the length of the text for any pattern, so a pattern from a user can't make a program hang. In exchange it has no backreferences and no lookaround, like RE2 and Go. Of several ways to match, it prefers the earliest alternative and, for repeats, the longest (or with `?` after the repeat, the shortest), as Perl does.
+
+| Syntax | Matches |
+|---|---|
+| `x` | the character `x`; `\` before any punctuation matches it literally |
+| `.` | any character except `\n` (any character at all with the `s` flag) |
+| `[abc]`, `[a-z]`, `[^abc]` | one character in, or with `^` not in, the set |
+| `\d`, `\w`, `\s` | an ASCII digit, word character (`[0-9A-Za-z_]`) or space; `\D`, `\W`, `\S` match anything else |
+| `\n`, `\r`, `\t`, `\xHH`, `\u{H...}` | a line break, carriage return, tab, or character by its code |
+| `^`, `$` | the start or end of the text, or of a line with the `m` flag |
+| `\A`, `\z`, `\b`, `\B` | the start or end of the text, a word boundary, not a word boundary |
+| `xy`, `x\|y` | `x` then `y`; `x` or `y` |
+| `x*`, `x+`, `x?`, `x{n}`, `x{n,}`, `x{n,m}` | repeats (up to 1000); `*?`, `+?`, `??` and `{n,m}?` prefer fewer |
+| `(x)`, `(?<name>x)`, `(?:x)` | a group that captures, one with a name, one that doesn't |
+| `(?i)`, `(?m)`, `(?s)`, `(?i:x)` | flags for the rest of the group or for `x`: `i` ignores case, `m` makes `^` and `$` match at lines, `s` lets `.` match `\n` |
+
+Positions count characters, as strings do. In an ordinary string literal a brace starts interpolation, so a repeat count is written `"\\d\{4\}"`.
 
 ---
 
@@ -3365,4 +3414,13 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 61 | Language server scope | `chi lsp` reports every error of a package, or every warning once it has no errors. While a file doesn't compile, hover, definition and completion use the last version that did for the unchanged start of the file, and member completion compiles a copy without the half-typed member | 22.5 |
 | 62 | Reporting every error | The lexer skips the rest of a line with an error; the parser resumes at the next statement, member, or unindented declaration; the binder carries on with the next statement, function or declaration. A name whose declaration failed (a variable, function, type, global or import) is poisoned, so its uses aren't reported again. A file with lexical errors reports only those, syntax errors stop checking before name binding, and error-set inference, concurrency checks and warnings run once there are no other errors | 23.5 |
 | 63 | Installing `chi` | `scripts/install.ps1` publishes a self-contained `chi` with its runtime into `~/.chimera/bin` and records clang and LLVM's C library in `toolchain.json` beside it. `chi` looks for each tool in its `CHIMERA_*` variable, then `toolchain.json`, then beside itself, then the usual LLVM 20 locations and `PATH` | 22.1 |
-| 64 | `std.http` | Windows uses WinHTTP, which the runtime links only into programs that make requests; Linux and macOS load the system's libcurl on the first request, so building and linking need no curl development files. Requests follow redirects, decompress responses, time out after 30 seconds unless told otherwise, and run while other tasks do. Bodies are text | 21.3 |
+| 64 | `std.http` | Windows uses WinHTTP, which the runtime links only into programs that make requests; Linux and macOS load the system's libcurl on the first request, so building and linking need no curl development files. Requests follow redirects, decompress responses, time out after 30 seconds unless told otherwise, and run while other tasks do. Bodies are bytes; `body` is their text with invalid UTF-8 replaced | 21.3 |
+| 65 | Text that isn't UTF-8 | Strings are always valid UTF-8. `fs.read` and `File.readLine` fail on other bytes and point to `fs.readBytes`. Text a program can't choose to read as bytes (arguments, environment variables, file names, process output, HTTP headers and bodies) has each invalid byte replaced with U+FFFD | 21.2, 21.3 |
+| 66 | C callbacks | A function type made of C types is allowed as an `@extern` parameter. The compiler passes a generated C-ABI wrapper around the function; the argument must be a function or a lambda without captures, it can't throw, and C must call it on the calling task's thread during a call into C | 19.3 |
+| 67 | Calendar dates | `DateTime` is a struct of calendar fields and an offset from UTC in minutes, using the proleptic Gregorian calendar for every year and no leap seconds. The local offset comes from the operating system's rules for the computer's time zone. Named time zones aren't supported yet, since they need a time zone database | 21.3 |
+| 68 | `std.net` | TCP only for now. `Connection` and `Listener` are structs sharing a `shared class` that owns the socket, so they can be sent to tasks, one task can write while another reads, and the socket closes when the last copy goes away. Sockets don't block: each wait polls in quarter-second slices, so `close()` from another task ends it on every system. Connections set TCP_NODELAY, and a listener on `::` also takes IPv4 connections | 21.3 |
+| 69 | `std.regex` | A Pike virtual machine in the runtime, with leftmost-first matching, no backreferences or lookaround, and at most 100,000 instructions a pattern. `\d`, `\w`, `\s` and `\b` are ASCII; `(?i)` uses one-character case mappings, so `ß` doesn't match `SS`. An empty match right after the previous match is skipped, as in Go | 21.4 |
+| 70 | Braces in patterns | Interpolation makes a regex repeat count `\{2,3\}` in an ordinary string. A single-line raw string form would remove the need; until one is decided, the escape is documented | 3.6, 21.4 |
+| 71 | `std.hash` and `std.encoding` | MD5, SHA-1, SHA-256, SHA-512, CRC-32, FNV-1a, hex and base64 are written in C in the runtime for speed, and HMAC in Chimera on top of them. Decoding bad hex or base64 gives `null` rather than an error type | 21.3 |
+| 72 | `std.csv` | RFC 4180, plus: blank lines are skipped, a UTF-8 byte order mark is ignored, and a lone `\r` ends a line. `records` requires every row to have as many fields as the header; `format` quotes only fields that need it, and writes a row of one empty field as `""` so it reads back | 21.3 |
+| 73 | `std.args` | Parsers are values built a rule at a time. `-h` and `--help` come back as `ArgsError.HelpRequested(help)` so that `parse` never prints, while `parseOrExit` prints the help and exits with 0, or prints the mistake with a hint and exits with 2. A negative number such as `-5` is a value, not an option | 21.3 |

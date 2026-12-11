@@ -1,0 +1,13 @@
+[0, 255, 128, 65, 10, 66] 6 6
+as text: Failed(path: "data.bin", reason: "the file isn't UTF-8 text; read it with fs.readBytes")
+héllo
+hi not text h�i
+a/b/c.txt a/b/c.txt /abs x/y/z.md
+report.final.pdf report.final pdf
+[] [] [.gitignore]
+a/b / - -
+a/b.md notes.txt a/b.tar
+a/c/d ../../y /b .
+true false ../b/c/d.txt .
+absolute: true true
+windows paths: true true

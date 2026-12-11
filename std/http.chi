@@ -15,7 +15,10 @@ export enum HttpError impl Error
 export struct Response
 {
     status: int
+    /// The body as text; bytes that aren't UTF-8 become U+FFFD.
     body: string
+    /// The body exactly as it arrived, for images, archives and other binary data.
+    bytes: u8[]
     /// Header names are lowercase; a header that appears more than once keeps its last value.
     headers: Map<string, string>
 
@@ -27,13 +30,13 @@ export struct Response
 function send(
     method: string,
     url: string,
-    body: string,
+    body: u8[],
     headers: string,
     timeoutMilliseconds: int,
 ): int
 
 @intrinsic("chi_http_body")
-function takeBody(): string
+function takeBody(): u8[]
 
 @intrinsic("chi_http_headers")
 function takeHeaders(): string
@@ -55,34 +58,47 @@ export function post(
 ): Response or HttpError =>
     request("POST", url, body: body, headers: ["Content-Type": contentType])
 
-/// Sends any request, such as `PUT` or `DELETE`, giving up after `timeout` seconds.
+/// Sends any request, such as `PUT` or `DELETE`, giving up after `timeout` seconds. A non-empty
+/// `content` is sent instead of `body`, for binary data.
 export function request(
     method: string,
     url: string,
     body: string = "",
     headers: Map<string, string> = [:],
     timeout: float = 30,
+    content: u8[] = [],
 ): Response or HttpError
+{
+    mut var lines := ""
+    for ((name, value) in headers)
     {
-        mut var lines := ""
-        for ((name, value) in headers)
-        {
-            lines = lines + "{name}: {value}\r\n"
-        }
-        var code := send(method, url, body, lines, (timeout * 1000) as int)
-        var failure := status()
-        var text := takeBody()
-        var raw := takeHeaders()
-        switch (failure)
-        {
-            0 => { }
-            6 => throw .InvalidUrl(url)
-            7 => throw .CouldNotConnect(url, reason())
-            8 => throw .TimedOut(url)
-            _ => throw .Failed(url, reason())
-        }
-        return Response(status: code, body: text, headers: parseHeaders(raw))
+        lines = lines + "{name}: {value}\r\n"
     }
+    var code := send(
+        method,
+        url,
+        content.isEmpty ? body.bytes() : content,
+        lines,
+        (timeout * 1000) as int,
+    )
+    var failure := status()
+    var data := takeBody()
+    var raw := takeHeaders()
+    switch (failure)
+    {
+        0 => { }
+        6 => throw .InvalidUrl(url)
+        7 => throw .CouldNotConnect(url, reason())
+        8 => throw .TimedOut(url)
+        _ => throw .Failed(url, reason())
+    }
+    return Response(
+        status: code,
+        body: string.fromUtf8Lossy(data),
+        bytes: data,
+        headers: parseHeaders(raw),
+    )
+}
 
 function parseHeaders(raw: string): Map<string, string>
 {

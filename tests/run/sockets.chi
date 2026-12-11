@@ -1,0 +1,92 @@
+// TCP connections in std.net (21.3): a listener, a task per connection, lines and bytes.
+import std.net
+
+function serve(connection: net.Connection): void or net.NetError
+{
+    print("server: from {connection.remoteAddress.startsWith("127.0.0.1:")}")
+    mut var line := connection.readLine()
+    while (line != null)
+    {
+        connection.writeLine("echo: {line.toUpper()}")
+        line = connection.readLine()
+    }
+    connection.write([0, 1, 255])
+    connection.close()
+}
+
+function acceptTwo(listener: net.Listener): void or net.NetError
+{
+    for (_ in 1..=2)
+    {
+        serve(listener.accept())
+    }
+}
+
+function acceptOnce(listener: net.Listener): string
+{
+    try
+    {
+        listener.accept()
+        return "accepted"
+    }
+    catch (error: net.NetError)
+    {
+        return "{error}"
+    }
+}
+
+function main(): void or net.NetError
+{
+    var listener := net.listen("127.0.0.1", 0)
+    print("listening: {listener.port > 0}")
+    var server := spawn acceptTwo(listener)
+    for (round in 1..=2)
+    {
+        var client := net.connect("127.0.0.1", listener.port, timeout: 10)
+        client.setTimeout(10)
+        client.writeText("hello\r\nwörld\n")
+        client.writeLine("round {round}")
+        client.finishWriting()
+        for (_ in 1..=3)
+        {
+            print(client.readLine() ?? "end")
+        }
+        print("{client.readAll()} {client.readLine() ?? "end"}")
+        client.close()
+    }
+    await server
+
+    // Closing a listener ends a wait in `accept` on another task.
+    var waiting := spawn acceptOnce(listener)
+    listener.close()
+    print("after close: {await waiting}")
+    try
+    {
+        net.connect("127.0.0.1", listener.port, timeout: 10)
+        print("connected to a closed port")
+    }
+    catch (error: net.NetError)
+    {
+        print(switch (error)
+        {
+            .CouldNotConnect(host, _, reason) => "{host}: {reason}"
+            _ => "{error}"
+        })
+    }
+    try
+    {
+        net.connect("no-such-host.invalid", 80)
+    }
+    catch (error: net.NetError)
+    {
+        print(error)
+    }
+    try
+    {
+        net.listen("127.0.0.1", 70000)
+    }
+    catch (error: net.NetError)
+    {
+        print(error)
+    }
+}

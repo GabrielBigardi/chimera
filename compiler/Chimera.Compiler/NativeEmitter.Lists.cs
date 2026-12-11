@@ -168,35 +168,8 @@ internal sealed partial class NativeEmitter
         return new(F.Value($"load {T(resultType)}, ptr {resultSlot}"), resultType, NeedsRelease(resultType) ? resultSlot : null);
     }
 
-    private Value JoinList(Value list, Value separator)
-    {
-        var slot = F.Slot("ptr");
-        F.Emit($"store ptr {String("")}, ptr {slot}");
-        current.Temps.Add(new(slot, Types.String));
-        var index = F.Slot("i64");
-        F.Emit($"store i64 0, ptr {index}");
-        var length = RawCall("i64", "chi_list_length", "ptr " + list.Ir);
-        var check = F.Fresh("join.check"); var body = F.Fresh("join.body"); var end = F.Fresh("join.end");
-        F.Branch(check);
-        F.Mark(check);
-        var at = F.Value($"load i64, ptr {index}");
-        F.Branch(F.Value($"icmp slt i64 {at}, {length}"), body, end);
-        F.Mark(body);
-        var accumulator = new Value(F.Value($"load ptr, ptr {slot}"), Types.String, slot);
-        accumulator = BranchValue(F.Value($"icmp sgt i64 {at}, 0"), Types.String, () =>
-        {
-            RetainRaw(separator.Ir, Types.String);
-            return Append(accumulator, Own(separator.Ir, Types.String));
-        }, () => Own(Take(accumulator), Types.String));
-        var address = RawCall("ptr", "chi_list_at", "ptr " + list.Ir, "i64 " + at);
-        var item = Read(new(address, Types.String));
-        accumulator = Append(accumulator, item);
-        F.Emit($"store ptr {Take(accumulator)}, ptr {slot}");
-        F.Emit($"store i64 {F.Value($"add i64 {at}, 1")}, ptr {index}");
-        F.Branch(check);
-        F.Mark(end);
-        return new(F.Value($"load ptr, ptr {slot}"), Types.String, slot);
-    }
+    private Value JoinList(Value list, Value separator) =>
+        Own(RawCall("ptr", "chi_list_join", "ptr " + list.Ir, "ptr " + separator.Ir), Types.String);
 
     private Value SortList(Value receiver, Value? key, string descending, SourceSpan span)
     {

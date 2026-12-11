@@ -103,6 +103,7 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             progress |= EmitPendingHelpers();
         } while (progress);
         foreach (var function in unit.Functions.Where(function => function.ExportName is not null && function.Body is not null)) { EmitExport(function); }
+        EmitCallbacks();
         var definitions = structTypes.Select(pair => pair.Value + " = type " + ((pair.Key.Definition ?? pair.Key).Packed ? "<{ " : "{ ") + string.Join(", ", pair.Key.Fields.Select(field => T(field.Type))) + ((pair.Key.Definition ?? pair.Key).Packed ? " }>" : " }"))
             .Concat(classTypes.Select(pair => pair.Value + " = type { ptr, ptr, i64" + string.Concat(pair.Key.Fields.Select(field => ", " + T(field.Type))) + " }")).ToArray();
         return $"source_filename = \"{Escape(unit.Modules[0].Syntax.Source.Path)}\"\ntarget triple = \"{target.Triple}\"\n" +

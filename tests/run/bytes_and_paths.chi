@@ -1,0 +1,49 @@
+// Binary files, byte-to-text decoding and std.path (21.2, 21.3).
+import std.env
+import std.fs
+import std.path
+
+function main()
+{
+    try
+    {
+        var data: u8[] = [0, 255, 128, 65, 10]
+        fs.writeBytes("data.bin", data)
+        fs.appendBytes("data.bin", [66])
+        var back := fs.readBytes("data.bin")
+        print("{back} {back.length} {fs.size("data.bin")}")
+        try
+        {
+            fs.read("data.bin")
+        }
+        catch (error: fs.IoError)
+        {
+            print("as text: {error}")
+        }
+        fs.writeBytes("text.bin", "héllo".bytes())
+        print(fs.read("text.bin"))
+    }
+    catch (error: fs.IoError)
+    {
+        print("unexpected: {error}")
+    }
+    print("{string.fromUtf8([104, 105]) ?? "?"} {string.fromUtf8([255]) ?? "not text"} {string.fromUtf8Lossy([104, 255, 105])}")
+
+    print("{path.join("a/b", "c.txt")} {path.join("a/b/", "c.txt")} {path.join("a", "/abs")} {path.joinAll(["x", "y", "z.md"])}")
+    print("{path.fileName("docs/report.final.pdf")} {path.stem("docs/report.final.pdf")} {path.fileExtension("docs/report.final.pdf")}")
+    print("[{path.fileExtension(".gitignore")}] [{path.fileExtension("Makefile")}] [{path.stem(".gitignore")}]")
+    print("{path.parent("a/b/c.txt") ?? "-"} {path.parent("/top") ?? "-"} {path.parent("/") ?? "-"} {path.parent("file.txt") ?? "-"}")
+    print("{path.withExtension("a/b.txt", "md")} {path.withExtension("notes", "txt")} {path.withExtension("a/b.tar.gz", "")}")
+    print("{path.normalize("a/./b/../c//d/")} {path.normalize("../x/../../y")} {path.normalize("/a/../../b")} {path.normalize("")}")
+    print("{path.isAbsolute("/x")} {path.isAbsolute("x/y")} {path.relative("/a/b/c/d.txt", "/a/x") ?? "-"} {path.relative("/a/b", "/a/b") ?? "-"}")
+    var here := path.normalize(env.currentDirectory)
+    print("absolute: {path.absolute("sub/../file.txt") == path.join(here, "file.txt")} {path.isAbsolute(here)}")
+    // Drive letters, backslashes and case-insensitive names only mean something on Windows.
+    var drives := path.isAbsolute("C:\\Users") && !path.isAbsolute("C:rel")
+    var folded := path.normalize("C:\\Users\\.\\me\\..\\you") == "C:/Users/you"
+    var shares := path.normalize("\\\\server\\share\\a\\..\\b") == "//server/share/b"
+    var relative := path.relative("C:\\A\\b\\c", "c:\\a") == "b/c"
+    var drivesApart := path.relative("D:\\x", "C:\\x") == null
+    var windows := env.os != "windows" || drives && folded && shares && relative && drivesApart
+    print("windows paths: {windows} {env.os == "windows" || env.os == "macos" || env.os == "linux"}")
+}

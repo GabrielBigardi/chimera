@@ -5,6 +5,35 @@ export struct Instant
 
     /// The time that passed between `earlier` and this instant.
     since(earlier: Instant): Duration => Duration(milliseconds: milliseconds - earlier.milliseconds)
+
+    plus(duration: Duration): Instant => Instant(milliseconds: milliseconds + duration.milliseconds)
+
+    minus(duration: Duration): Instant => plus(Duration(milliseconds: -duration.milliseconds))
+
+    /// This instant on the calendar, in UTC.
+    utc: DateTime => at(0)
+
+    /// This instant on the calendar, in the computer's time zone, daylight saving time included.
+    local: DateTime => at(localOffset(milliseconds))
+
+    /// This instant on the calendar at a fixed offset from UTC, in minutes east of it.
+    at(offsetMinutes: int): DateTime
+    {
+        var total := milliseconds + offsetMinutes * 60_000
+        var days := floorDivide(total, 86_400_000)
+        var inDay := total - days * 86_400_000
+        var (year, month, day) := civilFromDays(days)
+        return DateTime(
+            year: year,
+            month: month,
+            day: day,
+            hour: inDay / 3_600_000,
+            minute: inDay / 60_000 % 60,
+            second: inDay / 1000 % 60,
+            millisecond: inDay % 1000,
+            offsetMinutes: offsetMinutes,
+        )
+    }
 }
 
 /// A length of time in milliseconds.
@@ -13,6 +42,323 @@ export struct Duration
     milliseconds: int
 
     seconds: float => milliseconds as float / 1000.0
+}
+
+/// A date and time of day as a calendar shows it, with the offset from UTC it's written in. Two
+/// values for the same moment at different offsets aren't equal; compare their `instant`s.
+export struct DateTime
+{
+    year: int
+    /// 1 for January to 12 for December.
+    month: int
+    day: int
+    hour: int = 0
+    minute: int = 0
+    second: int = 0
+    millisecond: int = 0
+    /// Minutes east of UTC: 0 for UTC, 60 for UTC+01:00, -300 for UTC-05:00.
+    offsetMinutes: int = 0
+
+    /// The moment this date and time names.
+    instant: Instant => Instant(milliseconds: wallMilliseconds - offsetMinutes * 60_000)
+
+    // The milliseconds since 1970 that the fields count, before the offset is taken off.
+    private wallMilliseconds: int => daysFromCivil(year, month, day) * 86_400_000 + timeOfDay
+
+    private timeOfDay: int => ((hour * 60 + minute) * 60 + second) * 1000 + millisecond
+
+    /// The day of the week, from 1 for Monday to 7 for Sunday (ISO 8601).
+    weekday: int => (daysFromCivil(year, month, day) % 7 + 10) % 7 + 1
+
+    /// The day of the year, from 1 to 366.
+    dayOfYear: int => daysFromCivil(year, month, day) - daysFromCivil(year, 1, 1) + 1
+
+    /// Whether the fields name a real date and time, such as no February 30.
+    isValid: bool => validDate && validClock && within(millisecond, 1000)
+
+    private validDate: bool => within(month - 1, 12) && day >= 1 && day <= daysInMonth(year, month)
+
+    private validClock: bool => within(hour, 24) && within(minute, 60) && within(second, 60)
+
+    /// ISO 8601 text, such as `2026-12-11T19:18:48Z` or `2026-12-11T20:18:48.250+01:00`.
+    iso: string => format("yyyy-MM-dd'T'HH:mm:ss") + fraction + offsetText(offsetMinutes)
+
+    private fraction: string => millisecond == 0 ? "" : format(".SSS")
+
+    /// Text from a pattern: `yyyy` year, `MM` month, `MMM` and `MMMM` its name, `dd` day, `EEE`
+    /// and `EEEE` the weekday's name, `HH` hour, `mm` minute, `ss` second, `SSS` millisecond and
+    /// `Z` the offset. Single letters such as `M` drop the leading zero, and text in single
+    /// quotes is copied as it is.
+    format(pattern: string): string => formatDate(this, pattern)
+
+    /// The same time of day `count` days later, or earlier when negative.
+    addingDays(count: int): DateTime => instant.plus(days(count)).at(offsetMinutes)
+
+    /// The same day and time `months` later, or earlier when negative; a day past the end of the
+    /// new month, such as January 31 plus a month, moves back to its last day.
+    addingMonths(months: int): DateTime
+    {
+        var index := year * 12 + month - 1 + months
+        var newYear := floorDivide(index, 12)
+        var newMonth := index - newYear * 12 + 1
+        var lastDay := daysInMonth(newYear, newMonth)
+        return this with { year: newYear, month: newMonth, day: day.min(lastDay) }
+    }
+}
+
+@intrinsic("chi_time_local_offset")
+function localOffset(milliseconds: int): int
+
+/// Whether `year` has a February 29.
+export function isLeapYear(year: int): bool => year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+
+/// How many days `month`, from 1 to 12, has in `year`.
+export function daysInMonth(year: int, month: int): int => switch (month)
+{
+    2 => isLeapYear(year) ? 29 : 28
+    4 or 6 or 9 or 11 => 30
+    _ => 31
+}
+
+export function seconds(count: int): Duration => Duration(milliseconds: count * 1000)
+
+export function minutes(count: int): Duration => Duration(milliseconds: count * 60_000)
+
+export function hours(count: int): Duration => Duration(milliseconds: count * 3_600_000)
+
+export function days(count: int): Duration => Duration(milliseconds: count * 86_400_000)
+
+/// Reads ISO 8601 text: a date such as `2026-12-11`, or a date and time such as
+/// `2026-12-11T19:18`, `2026-12-11 19:18:48.5` or `2026-12-11T19:18:48+01:00`. A time without an
+/// offset or `Z` is taken as UTC. Text that isn't a valid date is `null`.
+export function parseIso(text: string): DateTime?
+{
+    var characters := text.trim().chars()
+    var year := digitsAt(characters, 0, 4)
+    var month := digitsAt(characters, 5, 2)
+    var day := digitsAt(characters, 8, 2)
+    var dashes := charAt(characters, 4, '-') && charAt(characters, 7, '-')
+    if (year == null || month == null || day == null || !dashes)
+    {
+        return null
+    }
+    mut var result := DateTime(year: year, month: month, day: day)
+    mut var position := 10
+    if (position < characters.length)
+    {
+        var hour := digitsAt(characters, 11, 2)
+        var minute := digitsAt(characters, 14, 2)
+        var separator := characters[10]
+        var between := separator == 'T' || separator == 't' || separator == ' '
+        if (!between || hour == null || minute == null || !charAt(characters, 13, ':'))
+        {
+            return null
+        }
+        result = result with { hour: hour, minute: minute }
+        position = 16
+        if (charAt(characters, position, ':'))
+        {
+            var second := digitsAt(characters, position + 1, 2)
+            if (second == null)
+            {
+                return null
+            }
+            result = result with { second: second }
+            position += 3
+            if (charAt(characters, position, '.') || charAt(characters, position, ','))
+            {
+                position += 1
+                mut var fraction := 0
+                mut var scale := 100
+                var start := position
+                mut var digit := digitsAt(characters, position, 1)
+                while (digit != null)
+                {
+                    fraction += digit * scale
+                    scale /= 10
+                    position += 1
+                    digit = digitsAt(characters, position, 1)
+                }
+                if (position == start)
+                {
+                    return null
+                }
+                result = result with { millisecond: fraction }
+            }
+        }
+        if (charAt(characters, position, 'Z') || charAt(characters, position, 'z'))
+        {
+            position += 1
+        }
+        else if (charAt(characters, position, '+') || charAt(characters, position, '-'))
+        {
+            var sign := charAt(characters, position, '-') ? -1 : 1
+            var offsetHours := digitsAt(characters, position + 1, 2)
+            if (offsetHours == null)
+            {
+                return null
+            }
+            position += 3
+            if (charAt(characters, position, ':'))
+            {
+                position += 1
+            }
+            mut var offsetMinutes := 0
+            var minutesText := digitsAt(characters, position, 2)
+            if (minutesText != null)
+            {
+                offsetMinutes = minutesText
+                position += 2
+            }
+            result = result with { offsetMinutes: sign * (offsetHours * 60 + offsetMinutes) }
+        }
+        if (position != characters.length)
+        {
+            return null
+        }
+    }
+    return result.isValid ? result : null
+}
+
+// The number written by `count` digits at `position`, or `null`.
+function digitsAt(characters: char[], position: int, count: int): int?
+{
+    if (position < 0 || position + count > characters.length)
+    {
+        return null
+    }
+    mut var value := 0
+    for (index in position..<position + count)
+    {
+        var character := characters[index]
+        if (character < '0' || character > '9')
+        {
+            return null
+        }
+        value = value * 10 + (int.parse("{character}") ?? 0)
+    }
+    return value
+}
+
+function charAt(
+    characters: char[],
+    position: int,
+    wanted: char,
+): bool => position < characters.length && characters[position] == wanted
+
+// Days since 1970-01-01, and back, after Howard Hinnant's civil calendar algorithms.
+function daysFromCivil(year: int, month: int, day: int): int
+{
+    var shifted := month <= 2 ? year - 1 : year
+    var era := (shifted >= 0 ? shifted : shifted - 399) / 400
+    var yearOfEra := shifted - era * 400
+    var dayOfYear := (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
+    var dayOfEra := yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+    return era * 146097 + dayOfEra - 719468
+}
+
+function civilFromDays(days: int): (int, int, int)
+{
+    var shifted := days + 719468
+    var era := (shifted >= 0 ? shifted : shifted - 146096) / 146097
+    var dayOfEra := shifted - era * 146097
+    var yearOfEra := (dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096) / 365
+    var dayOfYear := dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100)
+    var monthIndex := (5 * dayOfYear + 2) / 153
+    var day := dayOfYear - (153 * monthIndex + 2) / 5 + 1
+    var month := monthIndex < 10 ? monthIndex + 3 : monthIndex - 9
+    return (yearOfEra + era * 400 + (month <= 2 ? 1 : 0), month, day)
+}
+
+function within(value: int, limit: int): bool => value >= 0 && value < limit
+
+function floorDivide(value: int, divisor: int): int
+{
+    var quotient := value / divisor
+    return value % divisor != 0 && (value < 0) != (divisor < 0) ? quotient - 1 : quotient
+}
+
+function offsetText(offsetMinutes: int): string
+{
+    if (offsetMinutes == 0)
+    {
+        return "Z"
+    }
+    var size := offsetMinutes.abs()
+    var sign := offsetMinutes < 0 ? "-" : "+"
+    return "{sign}{padded(size / 60, 2)}:{padded(size % 60, 2)}"
+}
+
+var monthNames: string[] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+]
+var dayNames: string[] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+]
+
+function padded(value: int, width: int): string => value.format(radix: 10).padStart(width, "0")
+
+// A month or day name: in full for four letters or more, else its first three letters.
+function named(name: string, count: int): string => count >= 4 ? name : name.slice(0, to: 3)
+
+function formatDate(date: DateTime, pattern: string): string
+{
+    var characters := pattern.chars()
+    mut var result := ""
+    mut var index := 0
+    while (index < characters.length)
+    {
+        var character := characters[index]
+        if (character == '\'')
+        {
+            index += 1
+            while (index < characters.length && characters[index] != '\'')
+            {
+                result = result + "{characters[index]}"
+                index += 1
+            }
+            index += 1
+            continue
+        }
+        mut var count := 1
+        while (index + count < characters.length && characters[index + count] == character)
+        {
+            count += 1
+        }
+        var piece := switch (character)
+        {
+            'y' => count == 2 ? padded(date.year % 100, 2) : padded(date.year, count.max(4))
+            'M' => count >= 3 ? named(monthNames[date.month - 1], count) : padded(date.month, count)
+            'd' => padded(date.day, count)
+            'E' => named(dayNames[date.weekday - 1], count)
+            'H' => padded(date.hour, count)
+            'm' => padded(date.minute, count)
+            's' => padded(date.second, count)
+            'S' => padded(date.millisecond, 3).slice(0, to: count.min(3))
+            'Z' => offsetText(date.offsetMinutes)
+            _ => "{character}".repeat(count)
+        }
+        result = result + piece
+        index += count
+    }
+    return result
 }
 
 @intrinsic("chi_time_now")

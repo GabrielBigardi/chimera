@@ -1,0 +1,47 @@
+// Calendar dates in std.time (21.3): UTC and fixed offsets, ISO 8601 and patterns.
+import std.time
+
+function main()
+{
+    var moment := time.Instant(milliseconds: 1_765_480_728_250)
+    var utc := moment.utc
+    print("{utc.iso} {utc.weekday} {utc.dayOfYear} {utc.format("EEEE d MMMM yyyy, HH:mm:ss.SSS 'UTC'")}")
+    print("{moment.at(60).iso} {moment.at(-330).iso} {moment.at(60).instant == moment} {moment.at(-330).format("EEE MMM d yy H:mm Z")}")
+    print("{utc} {utc == time.DateTime(year: 2025, month: 12, day: 11, hour: 19, minute: 18, second: 48, millisecond: 250)}")
+
+    var epoch := time.Instant(milliseconds: 0).utc
+    var before := time.Instant(milliseconds: -1).utc
+    print("{epoch.iso} {epoch.weekday} {before.iso} {before.weekday} {time.Instant(milliseconds: -62_135_596_800_000).utc.iso}")
+
+    var leap := time.DateTime(year: 2024, month: 1, day: 31, hour: 10)
+    print("{leap.addingMonths(1).iso} {leap.addingMonths(13).iso} {leap.addingMonths(-2).iso} {leap.addingDays(366).iso}")
+    print("{time.daysInMonth(2100, 2)} {time.daysInMonth(2000, 2)} {time.isLeapYear(2024)} {time.isLeapYear(1900)}")
+    print("{time.DateTime(year: 2026, month: 2, day: 29).isValid} {time.DateTime(year: 2028, month: 2, day: 29).isValid}")
+    print("{moment.plus(time.days(1)).since(moment).seconds} {moment.minus(time.hours(2)).utc.hour} {time.minutes(3).milliseconds} {time.seconds(2).seconds}")
+
+    var texts := [
+        "2026-12-11",
+        "2026-12-11T19:18",
+        "2026-12-11 19:18:48.5",
+        "2026-12-11T19:18:48.123+05:30",
+        "2026-12-11T19:18:48-0800",
+        " 2026-12-11T19:18:48Z ",
+        "2026-02-30",
+        "2026-12-11T25:00",
+        "2026-1-11",
+        "nope",
+        "2026-12-11T19:18Zx",
+    ]
+    for (text in texts)
+    {
+        var parsed := time.parseIso(text)
+        print("[{text}] -> {parsed?.iso ?? "null"}")
+    }
+    var parsed := time.parseIso("2026-12-11T20:18:48.250+01:00")
+    print(parsed?.instant == time.parseIso("2026-12-11T19:18:48.250Z")?.instant)
+
+    // Local time depends on the computer's time zone, but it always names the same instant.
+    var now := time.now()
+    var local := now.local
+    print("{local.instant == now} {local.isValid} {local.offsetMinutes.abs() <= 14 * 60}")
+}

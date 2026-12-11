@@ -396,12 +396,19 @@ public static class Formatter
                 continue;
             }
             var pieces = items.ToList();
-            if (pieces.Count > 1 && pieces[^1].Text == "," && stack.Count > 0 && stack.Peek().Block) { pieces.RemoveAt(pieces.Count - 1); }
+            // A comma ending a switch arm or enum case is dropped, but not one inside a list this line opened.
+            if (pieces.Count > 1 && pieces[^1].Text == "," && stack.Count > 0 && stack.Peek().Block && Balanced(pieces.Take(pieces.Count - 1)))
+            { pieces.RemoveAt(pieces.Count - 1); }
             var first = pieces[0];
             var closing = first.Kind == Kind.Symbol && first.Text is "}" or ")" or "]";
             var blockBrace = pieces.Count == 1 && first.Text is "{" or "{ }";
             int indent;
-            if (closing) { indent = stack.Count > 0 ? stack.Peek().Indent : 0; }
+            if (closing)
+            {
+                indent = stack.Count > 0 ? stack.Peek().Indent : 0;
+                // `): Type` ends a split list, so a block that follows lines up with this line.
+                if (first.Text is ")" or "]") { statementIndent = indent; }
+            }
             else if (blockBrace) { indent = statementIndent; }
             else
             {
@@ -450,6 +457,17 @@ public static class Formatter
         while (output.Count > 0 && output[0].Length == 0) { output.RemoveAt(0); }
         return SortImports(output) + "\n";
     }
+    private static bool Balanced(IEnumerable<Piece> pieces)
+    {
+        var depth = 0;
+        foreach (var piece in pieces.Where(piece => piece.Kind == Kind.Symbol))
+        {
+            if (piece.Text is "(" or "[" or "{") { depth++; }
+            else if (piece.Text is ")" or "]" or "}") { depth--; }
+        }
+        return depth == 0;
+    }
+
     // Inside a switch, a line starting with `.` begins a new arm when it has `=>` or `when` outside brackets (9.4).
     private static bool HasArmArrow(List<Piece> pieces)
     {

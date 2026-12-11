@@ -81,6 +81,33 @@ public sealed class CInteropTests
     }
 
     [Theory]
+    [InlineData("var offset: i32 = 2\n    unsafe\n    {\n        print(apply(value => value + offset, 1))\n    }", "a C callback can't capture values, and this one uses `offset`")]
+    [InlineData("var chosen := twice\n    unsafe\n    {\n        print(apply(chosen, 1))\n    }", "a C callback must be a function, written by name or as a lambda")]
+    [InlineData("unsafe\n    {\n        print(apply(risky, 1))\n    }", "a C callback can't throw, but this one can throw `Problem`")]
+    public async Task CallbacksMustBePlainFunctionsThatDontThrow(string body, string message)
+    {
+        using var temp = new TemporaryDirectory();
+        var source = Path.Combine(temp.Path, "main.chi");
+        await File.WriteAllTextAsync(source, "enum Problem impl Error\n{\n    Bad\n}\n\n@extern(\"C\")\nfunction apply(f: (i32) => i32, value: i32): i32\n\n" +
+            "function twice(value: i32): i32 => value * 2\n\nfunction risky(value: i32): i32\n{\n    if (value < 0)\n    {\n        throw Problem.Bad\n    }\n    return value\n}\n\n" +
+            "function main()\n{\n    " + body + "\n}\n");
+        var result = await TestSupport.Cli(["check", source], temp.Path);
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains(message, result.Error);
+    }
+
+    [Fact]
+    public async Task OnlyCFunctionsTakeCallbacks()
+    {
+        using var temp = new TemporaryDirectory();
+        var source = Path.Combine(temp.Path, "main.chi");
+        await File.WriteAllTextAsync(source, "@export(\"run\")\nfunction run(f: (i32) => i32): i32 => 0\n\nfunction main()\n{\n}\n");
+        var result = await TestSupport.Cli(["check", source], temp.Path);
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("only `@extern` functions take callbacks", result.Error);
+    }
+
+    [Theory]
     [InlineData("[native]\nlibrary = [\"m\"]\n", "unknown key native.library; use libraries and library-paths, or a windows, linux or macos table")]
     [InlineData("[native]\nlibraries = [\"-lm\"]\n", "`-lm` isn't a library name")]
     [InlineData("[native]\nlibraries = \"m\"\n", "native.libraries must be a list of strings")]

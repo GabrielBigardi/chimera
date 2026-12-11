@@ -1,0 +1,16 @@
+// Lists and maps of optionals (6.7): `T??` isn't a type, so `get`, `first`, `last`, `pop`, `find`
+// and map lookups give an optional element as it is.
+function main()
+{
+    var items: string?[] = ["a", null]
+    print("{items.get(0) ?? "none"} {items.get(1) ?? "none"} {items.get(5) ?? "none"}")
+    print("{items.first ?? "none"} {items.last ?? "none"}")
+    print(items.find(item => item == null) ?? "found nothing usable")
+    mut var stack: int?[] = [1, null, 3]
+    print("{stack.pop() ?? -1} {stack.pop() ?? -1} {stack.pop() ?? -1} {stack.pop() ?? -1}")
+    mut var scores: Map<string, int?> = ["ana": 3, "bo": null]
+    print("{scores["ana"] ?? -1} {scores["bo"] ?? -1} {scores["cy"] ?? -1} {scores.get("ana") ?? -1}")
+    print("{scores.remove("bo") ?? -1} {scores.remove("ana") ?? -1} {scores.length}")
+    var first: string? = items.get(0)
+    print(first)
+}

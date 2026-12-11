@@ -1,0 +1,227 @@
+/// Paths of files and directories, as text. `/` separates the parts of a path everywhere; on
+/// Windows `\` does too, and a path may start with a drive such as `C:` or a share such as
+/// `\\server\share`. Functions that build paths use `/`, which every `std.fs` function accepts.
+import std.env
+
+function windows(): bool => env.os == "windows"
+
+function isSeparator(character: char): bool => character == '/' || character == '\\' && windows()
+
+// How many characters the root takes: `/`, `C:/`, `C:`, `\\server\share\` or nothing.
+function rootLength(characters: char[]): int
+{
+    if (characters.isEmpty)
+    {
+        return 0
+    }
+    if (windows())
+    {
+        if (characters.length >= 2 && isSeparator(characters[0]) && isSeparator(characters[1]))
+        {
+            // A share: `\\server\share` and the separator after it.
+            mut var index := 2
+            mut var parts := 0
+            while (index < characters.length && parts < 2)
+            {
+                if (isSeparator(characters[index]))
+                {
+                    parts += 1
+                }
+                index += 1
+            }
+            return index
+        }
+        var letter := characters[0]
+        var alphabetic := letter >= 'A' && letter <= 'Z' || letter >= 'a' && letter <= 'z'
+        if (characters.length >= 2 && characters[1] == ':' && alphabetic)
+        {
+            return characters.length >= 3 && isSeparator(characters[2]) ? 3 : 2
+        }
+    }
+    return isSeparator(characters[0]) ? 1 : 0
+}
+
+function text(characters: char[], start: int, end: int): string
+{
+    mut var result := ""
+    for (index in start..<end)
+    {
+        result = result + "{characters[index]}"
+    }
+    return result
+}
+
+// The root, written with `/`, and the parts after it.
+function pieces(path: string): (string, string[])
+{
+    var characters := path.chars()
+    var root := rootLength(characters)
+    mut var parts: string[] = []
+    mut var start := root
+    for (index in root..<characters.length + 1)
+    {
+        if (index == characters.length || isSeparator(characters[index]))
+        {
+            if (index > start)
+            {
+                parts.push(text(characters, start, index))
+            }
+            start = index + 1
+        }
+    }
+    return (text(characters, 0, root).replace("\\", "/"), parts)
+}
+
+/// Whether `path` starts from a root rather than the current directory.
+export function isAbsolute(path: string): bool
+{
+    var characters := path.chars()
+    var root := rootLength(characters)
+    return root > 0 && !(windows() && root == 2 && characters[1] == ':')
+}
+
+/// `name` inside `base`, or `name` itself when it's absolute.
+export function join(base: string, name: string): string
+{
+    if (base.isEmpty || isAbsolute(name))
+    {
+        return name
+    }
+    if (name.isEmpty)
+    {
+        return base
+    }
+    var characters := base.chars()
+    return isSeparator(characters[characters.length - 1]) ? base + name : base + "/" + name
+}
+
+/// The parts joined in order: `joinAll(["a", "b", "c.txt"])` is `"a/b/c.txt"`.
+export function joinAll(parts: string[]): string
+{
+    return parts.reduce("", (path, part) => join(path, part))
+}
+
+/// The last part: the file or directory name, such as `"notes.txt"`.
+export function fileName(path: string): string
+{
+    var (_, parts) := pieces(path)
+    return parts.last ?? ""
+}
+
+/// The directory that holds `path`, or `null` for a root or a name with no directory.
+export function parent(path: string): string?
+{
+    var (root, parts) := pieces(path)
+    if (parts.isEmpty || parts.length == 1 && root.isEmpty)
+    {
+        return null
+    }
+    var directory := parts.slice(0, to: parts.length - 1).join("/")
+    return root + directory
+}
+
+/// The file name without its extension: `"report"` for `"docs/report.pdf"`.
+export function stem(path: string): string
+{
+    var name := fileName(path)
+    var dot := lastDot(name)
+    return dot > 0 ? name.slice(0, to: dot) : name
+}
+
+/// The extension without its dot, `"gz"` for `"logs.tar.gz"`, or `""` when there is none. A name
+/// that starts with a dot, such as `".gitignore"`, has no extension.
+export function fileExtension(path: string): string
+{
+    var name := fileName(path)
+    var dot := lastDot(name)
+    return dot > 0 ? name.slice(dot + 1) : ""
+}
+
+/// `path` with its extension replaced by `newExtension` (without a dot), or removed when it's `""`.
+export function withExtension(path: string, newExtension: string): string
+{
+    var name := fileName(path)
+    var dot := lastDot(name)
+    var base := dot > 0 ? name.slice(0, to: dot) : name
+    var renamed := newExtension.isEmpty ? base : base + "." + newExtension
+    var directory := parent(path)
+    return directory != null ? join(directory, renamed) : renamed
+}
+
+function lastDot(name: string): int
+{
+    var characters := name.chars()
+    mut var dot := -1
+    for (character, index in characters)
+    {
+        if (character == '.')
+        {
+            dot = index
+        }
+    }
+    return dot
+}
+
+/// `path` without `.` parts, doubled separators or `..` parts that a parent cancels, written
+/// with `/`. A relative path keeps the `..` parts it starts with.
+export function normalize(path: string): string
+{
+    var (root, parts) := pieces(path)
+    mut var kept: string[] = []
+    for (part in parts)
+    {
+        if (part == ".")
+        {
+            continue
+        }
+        if (part == ".." && !kept.isEmpty && kept.last != "..")
+        {
+            kept.pop()
+        }
+        else if (part != ".." || root.isEmpty)
+        {
+            kept.push(part)
+        }
+    }
+    var joined := root + kept.join("/")
+    return joined.isEmpty ? "." : joined
+}
+
+/// `path` from the root, normalized.
+export function absolute(path: string): string
+{
+    return normalize(isAbsolute(path) ? path : join(env.currentDirectory, path))
+}
+
+/// How to get from the directory `base` to `path`, such as `"../images/logo.png"`, or `null`
+/// when they're on different drives.
+export function relative(path: string, base: string): string?
+{
+    var (pathRoot, pathParts) := pieces(absolute(path))
+    var (baseRoot, baseParts) := pieces(absolute(base))
+    if (!same(pathRoot, baseRoot))
+    {
+        return null
+    }
+    mut var common := 0
+    var shorter := pathParts.length.min(baseParts.length)
+    while (common < shorter && same(pathParts[common], baseParts[common]))
+    {
+        common += 1
+    }
+    mut var steps: string[] = []
+    for (_ in common..<baseParts.length)
+    {
+        steps.push("..")
+    }
+    var result := steps.join("/")
+    var rest := pathParts.slice(common).join("/")
+    var combined := result.isEmpty ? rest : rest.isEmpty ? result : result + "/" + rest
+    return combined.isEmpty ? "." : combined
+}
+
+// Windows paths ignore case.
+function same(left: string, right: string): bool
+{
+    return windows() ? left.toLower() == right.toLower() : left == right
+}

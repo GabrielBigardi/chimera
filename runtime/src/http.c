@@ -45,15 +45,24 @@ static char *copy_text(chi_string *text)
     return copy;
 }
 
-static chi_string *take(int index)
+static void forget(int index)
 {
-    chi_string *text = chi_string_new(received[index].bytes ? received[index].bytes : "", (int64_t)received[index].length);
     free(received[index].bytes);
     received[index] = (http_buffer){ 0 };
+}
+/* Bodies are bytes; Chimera decides how to read them as text. */
+chi_list *chi_http_body(void)
+{
+    chi_list *bytes = chi_bytes_new(received[0].bytes ? received[0].bytes : "", (int64_t)received[0].length);
+    forget(0);
+    return bytes;
+}
+chi_string *chi_http_headers(void)
+{
+    chi_string *text = chi_string_new_lossy(received[1].bytes ? received[1].bytes : "", (int64_t)received[1].length);
+    forget(1);
     return text;
 }
-chi_string *chi_http_body(void) { return take(0); }
-chi_string *chi_http_headers(void) { return take(1); }
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -88,7 +97,7 @@ static void report_windows(DWORD error)
     chi_set_status(status, message);
 }
 
-int64_t chi_http_request(chi_string *method, chi_string *url, chi_string *body, chi_string *headers, int64_t timeout_ms)
+int64_t chi_http_request(chi_string *method, chi_string *url, chi_list *body, chi_string *headers, int64_t timeout_ms)
 {
     chi_set_status(status_ok, "");
     for (int i = 0; i < 2; i++) { free(received[i].bytes); received[i] = (http_buffer){ 0 }; }
@@ -133,9 +142,9 @@ int64_t chi_http_request(chi_string *method, chi_string *url, chi_string *body, 
     {
         DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
         (void)WinHttpSetOption(request, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof decompression);
-        DWORD length = (DWORD)body->byte_length;
+        DWORD length = (DWORD)chi_list_length(body);
         if (!WinHttpSendRequest(request, wide_headers ? wide_headers : WINHTTP_NO_ADDITIONAL_HEADERS, wide_headers ? (DWORD)-1L : 0,
-                length ? body->bytes : WINHTTP_NO_REQUEST_DATA, length, length, 0) ||
+                length ? chi_list_data(body) : WINHTTP_NO_REQUEST_DATA, length, length, 0) ||
             !WinHttpReceiveResponse(request, NULL))
         { failure = GetLastError(); }
         else
@@ -248,7 +257,7 @@ static size_t collect_header(char *data, size_t size, size_t count, void *target
     return size * count;
 }
 
-int64_t chi_http_request(chi_string *method, chi_string *url, chi_string *body, chi_string *headers, int64_t timeout_ms)
+int64_t chi_http_request(chi_string *method, chi_string *url, chi_list *body, chi_string *headers, int64_t timeout_ms)
 {
     chi_set_status(status_ok, "");
     for (int i = 0; i < 2; i++) { free(received[i].bytes); received[i] = (http_buffer){ 0 }; }
@@ -271,10 +280,10 @@ int64_t chi_http_request(chi_string *method, chi_string *url, chi_string *body, 
         (void)curl.easy_setopt(handle, option_url, url_text);
         (void)curl.easy_setopt(handle, option_custom_request, method_text);
         if (strcmp(method_text, "HEAD") == 0) { (void)curl.easy_setopt(handle, option_no_body, 1L); }
-        if (body->byte_length > 0 || strcmp(method_text, "POST") == 0 || strcmp(method_text, "PUT") == 0 || strcmp(method_text, "PATCH") == 0)
+        if (chi_list_length(body) > 0 || strcmp(method_text, "POST") == 0 || strcmp(method_text, "PUT") == 0 || strcmp(method_text, "PATCH") == 0)
         {
-            (void)curl.easy_setopt(handle, option_post_fields, body->bytes);
-            (void)curl.easy_setopt(handle, option_post_field_size, (int64_t)body->byte_length);
+            (void)curl.easy_setopt(handle, option_post_fields, chi_list_length(body) > 0 ? (const char *)chi_list_data(body) : "");
+            (void)curl.easy_setopt(handle, option_post_field_size, (int64_t)chi_list_length(body));
         }
         if (list) { (void)curl.easy_setopt(handle, option_http_header, list); }
         (void)curl.easy_setopt(handle, option_user_agent, "Chimera");

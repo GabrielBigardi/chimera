@@ -1,0 +1,54 @@
+// std.args (21.3): flags, options, positional arguments, errors and the generated help.
+import std.args
+
+function check(parser: args.Parser, given: string[])
+{
+    try
+    {
+        var parsed := parser.parse(given)
+        print("{given} -> loud {parsed.flag("loud")} verbose {parsed.count("verbose")} name {parsed.option("name") ?? "-"} count {parsed.integer("count") ?? -1} tags {parsed.optionValues("tag")} source {parsed.argument("source") ?? "-"} rest {parsed.argumentValues("files")}")
+    }
+    catch (error: args.ArgsError)
+    {
+        var text := switch (error)
+        {
+            .HelpRequested(_) => "help requested"
+            _ => error.message
+        }
+        print("{given} -> {text}")
+    }
+}
+
+function main()
+{
+    var parser := args.Parser(name: "greet", description: "Says hello to people.")
+        .flag("loud", short: "l", help: "Shout the greeting")
+        .flag("verbose", short: "v", help: "Say more; repeat for even more")
+        .option("name", short: "n", help: "Who to greet", fallback: "world", valueName: "who")
+        .option("count", short: "c", help: "How many times")
+        .option("tag", help: "A tag to add")
+        .argument("source", help: "Where to read from")
+        .argument("files", help: "Files to greet", required: false, many: true)
+    check(parser, ["in.txt"])
+    check(parser, ["-l", "--name", "Ana", "in.txt", "a", "b"])
+    check(parser, ["--name=Bo", "-vvv", "-c", "3", "in.txt"])
+    check(parser, ["-lvnCy", "in.txt"])
+    check(parser, ["-c3", "--tag", "x", "--tag=y", "in.txt", "--", "-not-an-option", "--loud"])
+    check(parser, ["in.txt", "-5", "-2.5"])
+    check(parser, [])
+    check(parser, ["--nope", "in.txt"])
+    check(parser, ["-x"])
+    check(parser, ["--name"])
+    check(parser, ["in.txt", "-n"])
+    check(parser, ["--loud=yes", "in.txt"])
+    check(parser, ["--count", "many", "in.txt"])
+    check(parser, ["-h"])
+    check(parser, ["in.txt", "--help"])
+    print(parser.help())
+    var strict := args.Parser(name: "copy").argument("from").argument("to")
+    check(strict, ["a", "b", "c"])
+    print(strict.help())
+    // A mistake ends the program with exit code 2 and a hint on standard error.
+    var parsed := parser.parseOrExit(["in.txt", "--oops"])
+    print("not reached {parsed.positionals}")
+}

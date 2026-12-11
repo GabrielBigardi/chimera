@@ -41,21 +41,21 @@ export function run(
     input: string = "",
     directory: string? = null,
 ): Output or ProcessError
+{
+    var exitCode := start(program, arguments, input, directory ?? "")
+    var code := status()
+    var output := takeOutput()
+    var errorOutput := takeErrorOutput()
+    if (code == 1)
     {
-        var exitCode := start(program, arguments, input, directory ?? "")
-        var code := status()
-        var output := takeOutput()
-        var errorOutput := takeErrorOutput()
-        if (code == 1)
-        {
-            throw .NotFound(program)
-        }
-        if (code != 0)
-        {
-            throw .Failed(program, reason())
-        }
-        return Output(exitCode: exitCode, output: output, errorOutput: errorOutput)
+        throw .NotFound(program)
     }
+    if (code != 0)
+    {
+        throw .Failed(program, reason())
+    }
+    return Output(exitCode: exitCode, output: output, errorOutput: errorOutput)
+}
 
 /// Ends the program at once with `code`, without waiting for tasks or running destructors.
 @intrinsic("chi_process_exit")

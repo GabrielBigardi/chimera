@@ -57,6 +57,13 @@ public sealed class ToolTests
             "    print(\"a single long string with commas, that has no list around it, stays on one line however long it gets\")\n" +
             "    print(values) // a comment, (with, commas), that makes this line longer than one hundred characters\n}\n", formatted);
         Assert.Equal(formatted, Formatter.Format("main.chi", formatted));
+
+        // A block after a split signature lines up with the declaration.
+        var block = "function request(\n    method: string,\n    url: string,\n): int\n{\n    return 1\n}\n";
+        Assert.Equal(block, Formatter.Format("main.chi", block));
+        // A list split by hand, not one item per line, keeps its commas and line breaks.
+        var split = "function make(value: int): Point\n{\n    return Point(x: value, y: value,\n        z: value)\n}\n";
+        Assert.Equal(split, Formatter.Format("main.chi", split));
     }
 
     [Fact]

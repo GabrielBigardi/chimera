@@ -1,0 +1,378 @@
+/// Command-line arguments: flags such as `-v` and `--verbose`, options with values such as
+/// `--name Ana`, `--name=Ana`, `-n Ana` or `-nAna`, and positional arguments. Short flags can be
+/// combined (`-vq`), `--` makes everything after it positional, and `-h` and `--help` ask for
+/// the help that `help()` writes.
+import std.process
+
+export enum ArgsError impl Error
+{
+    /// `-h` or `--help` was given; `help` is the text to show.
+    HelpRequested(help: string)
+    UnknownOption(option: string)
+    MissingValue(option: string)
+    /// A flag was given a value, as in `--verbose=yes`.
+    UnexpectedValue(option: string)
+    MissingArgument(name: string)
+    UnexpectedArgument(value: string)
+    InvalidNumber(option: string, value: string)
+
+    /// What went wrong, for people.
+    message: string => switch (this)
+    {
+        .HelpRequested(help) => help
+        .UnknownOption(option) => "unknown option {option}"
+        .MissingValue(option) => "{option} needs a value"
+        .UnexpectedValue(option) => "{option} doesn't take a value"
+        .MissingArgument(name) => "missing <{name}>"
+        .UnexpectedArgument(value) => "unexpected argument `{value}`"
+        .InvalidNumber(option, value) => "{option} needs a whole number, not `{value}`"
+    }
+}
+
+struct OptionRule
+{
+    long: string
+    short: string
+    help: string
+    takesValue: bool
+    fallback: string?
+    valueName: string
+}
+
+struct ArgumentRule
+{
+    name: string
+    help: string
+    required: bool
+    many: bool
+}
+
+/// The command line a program accepts, built up a flag, option and argument at a time:
+///
+/// ```chimera
+/// var parser := args.Parser(name: "greet", description: "Says hello.")
+///     .flag("loud", short: "l", help: "Shout")
+///     .option("name", short: "n", help: "Who to greet", fallback: "world")
+///     .argument("files", help: "Files to read", required: false, many: true)
+/// ```
+export struct Parser
+{
+    /// The program's name, for the help.
+    name: string
+    description: string = ""
+    options: OptionRule[] = []
+    arguments: ArgumentRule[] = []
+
+    /// A flag, true when given, such as `--verbose` or `-v`.
+    flag(long: string, short: string = "", help: string = ""): Parser
+    {
+        mut var all := options
+        all.push(OptionRule(
+            long: long,
+            short: short,
+            help: help,
+            takesValue: false,
+            fallback: null,
+            valueName: "",
+        ))
+        return this with { options: all }
+    }
+
+    /// An option with a value, such as `--name Ana`, and the value it has when not given.
+    option(
+        long: string,
+        short: string = "",
+        help: string = "",
+        fallback: string? = null,
+        valueName: string = "value",
+    ): Parser
+    {
+        mut var all := options
+        all.push(OptionRule(
+            long: long,
+            short: short,
+            help: help,
+            takesValue: true,
+            fallback: fallback,
+            valueName: valueName,
+        ))
+        return this with { options: all }
+    }
+
+    /// A positional argument, in the order they're declared. One with `many` takes every
+    /// argument left, so it comes last.
+    argument(name: string, help: string = "", required: bool = true, many: bool = false): Parser
+    {
+        if (arguments.any(rule => rule.many))
+        {
+            panic("an argument that takes `many` values must be the last")
+        }
+        mut var all := arguments
+        all.push(ArgumentRule(name: name, help: help, required: required, many: many))
+        return this with { arguments: all }
+    }
+
+    /// Reads the arguments a program was given, without the program's own name.
+    parse(given: string[]): Parsed or ArgsError
+    {
+        mut var values: Map<string, string[]> = [:]
+        mut var positionals: string[] = []
+        mut var index := 0
+        mut var onlyPositional := false
+        while (index < given.length)
+        {
+            var text := given[index]
+            index += 1
+            if (onlyPositional || text == "-" || !text.startsWith("-") || isNumber(text))
+            {
+                positionals.push(text)
+                continue
+            }
+            if (text == "--")
+            {
+                onlyPositional = true
+                continue
+            }
+            if (text.startsWith("--"))
+            {
+                var body := text.slice(2)
+                var equals := body.indexOf("=")
+                var long := equals != null ? body.slice(0, equals) : body
+                var rule := options.find(rule => rule.long == long)
+                if (rule == null)
+                {
+                    if (long == "help")
+                    {
+                        throw ArgsError.HelpRequested(help())
+                    }
+                    throw ArgsError.UnknownOption("--" + long)
+                }
+                if (!rule.takesValue)
+                {
+                    if (equals != null)
+                    {
+                        throw ArgsError.UnexpectedValue("--" + long)
+                    }
+                    record(mut values, long, "true")
+                    continue
+                }
+                if (equals != null)
+                {
+                    record(mut values, long, body.slice(equals + 1))
+                    continue
+                }
+                if (index == given.length)
+                {
+                    throw ArgsError.MissingValue("--" + long)
+                }
+                record(mut values, long, given[index])
+                index += 1
+                continue
+            }
+            var letters := text.chars()
+            mut var position := 1
+            while (position < letters.length)
+            {
+                var short := "{letters[position]}"
+                var rule := options.find(rule => rule.short == short)
+                if (rule == null)
+                {
+                    if (short == "h")
+                    {
+                        throw ArgsError.HelpRequested(help())
+                    }
+                    throw ArgsError.UnknownOption("-" + short)
+                }
+                if (!rule.takesValue)
+                {
+                    record(mut values, rule.long, "true")
+                    position += 1
+                    continue
+                }
+                // The rest of this argument is the value, or else the next argument is.
+                if (position + 1 < letters.length)
+                {
+                    record(mut values, rule.long, text.slice(position + 1))
+                }
+                else if (index < given.length)
+                {
+                    record(mut values, rule.long, given[index])
+                    index += 1
+                }
+                else
+                {
+                    throw ArgsError.MissingValue("-" + short)
+                }
+                position = letters.length
+            }
+        }
+        mut var named: Map<string, string[]> = [:]
+        mut var next := 0
+        for (rule in arguments)
+        {
+            var count := rule.many ? positionals.length - next : (next < positionals.length ? 1 : 0)
+            if (count == 0 && rule.required)
+            {
+                throw ArgsError.MissingArgument(rule.name)
+            }
+            named[rule.name] = positionals.slice(next, next + count)
+            next += count
+        }
+        if (next < positionals.length)
+        {
+            throw ArgsError.UnexpectedArgument(positionals[next])
+        }
+        mut var fallbacks: Map<string, string> = [:]
+        for (rule in options)
+        {
+            if (rule.fallback != null)
+            {
+                fallbacks[rule.long] = rule.fallback
+            }
+        }
+        return Parsed(values: values, fallbacks: fallbacks, named: named, positionals: positionals)
+    }
+
+    /// Like `parse`, but for `-h` and `--help` prints the help and exits with code 0, and for
+    /// a mistake prints it with a hint to standard error and exits with code 2.
+    parseOrExit(given: string[]): Parsed
+    {
+        try
+        {
+            return parse(given)
+        }
+        catch (error: ArgsError)
+        {
+            var asked := switch (error)
+            {
+                .HelpRequested(_) => true
+                _ => false
+            }
+            if (asked)
+            {
+                print(error.message)
+                process.exit(0)
+            }
+            printError("{name}: {error.message}")
+            printError("Run `{name} --help` to see how to use it.")
+            process.exit(2)
+            // Not reached: `exit` ends the program.
+            return Parsed(values: [:], fallbacks: [:], named: [:], positionals: [])
+        }
+    }
+
+    /// The usage and a line for each argument and option.
+    help(): string
+    {
+        mut var usage := "Usage: {name}"
+        if (!options.isEmpty)
+        {
+            usage = usage + " [options]"
+        }
+        mut var argumentLines: (string, string)[] = []
+        for (rule in arguments)
+        {
+            var label := rule.many ? "<{rule.name}>..." : "<{rule.name}>"
+            usage = usage + (rule.required ? " {label}" : " [{label}]")
+            argumentLines.push((label, rule.help))
+        }
+        mut var optionLines: (string, string)[] = []
+        for (rule in options)
+        {
+            var flags := rule.short.isEmpty ? "    --{rule.long}" : "-{rule.short}, --{rule.long}"
+            var label := rule.takesValue ? "{flags} <{rule.valueName}>" : flags
+            var fallback := rule.fallback != null ? " (default: {rule.fallback})" : ""
+            optionLines.push((label, rule.help + fallback))
+        }
+        var helpFlag := options.any(rule => rule.short == "h") ? "    --help" : "-h, --help"
+        if (!options.any(rule => rule.long == "help"))
+        {
+            optionLines.push((helpFlag, "Show this help"))
+        }
+        mut var width := 0
+        for ((label, _) in argumentLines)
+        {
+            width = width.max(label.length)
+        }
+        for ((label, _) in optionLines)
+        {
+            width = width.max(label.length)
+        }
+        mut var lines: string[] = [usage]
+        if (!description.isEmpty)
+        {
+            lines.push("")
+            lines.push(description)
+        }
+        if (!argumentLines.isEmpty)
+        {
+            lines.push("")
+            lines.push("Arguments:")
+            for ((label, text) in argumentLines)
+            {
+                lines.push("  {label.padEnd(width)}  {text}".trimEnd())
+            }
+        }
+        lines.push("")
+        lines.push("Options:")
+        for ((label, text) in optionLines)
+        {
+            lines.push("  {label.padEnd(width)}  {text}".trimEnd())
+        }
+        return lines.join("\n")
+    }
+}
+
+/// What a command line said, read by `Parser.parse`.
+export struct Parsed
+{
+    values: Map<string, string[]>
+    fallbacks: Map<string, string>
+    named: Map<string, string[]>
+    /// Every positional argument, in order.
+    positionals: string[]
+
+    /// Whether the flag `long` was given.
+    flag(long: string): bool => values.containsKey(long)
+
+    /// How many times the flag `long` was given, as in `-vvv`.
+    count(long: string): int => (values[long] ?? []).length
+
+    /// The last value given for the option `long`, or its fallback, or `null`.
+    option(long: string): string? => (values[long] ?? []).last ?? fallbacks[long]
+
+    /// Every value given for the option `long`, as in `-I a -I b`.
+    optionValues(long: string): string[] => values[long] ?? []
+
+    /// The option `long` as a whole number, or `null` when it has no value.
+    integer(long: string): int? or ArgsError
+    {
+        var text := option(long)
+        if (text == null)
+        {
+            return null
+        }
+        var number := int.parse(text)
+        if (number == null)
+        {
+            throw ArgsError.InvalidNumber("--" + long, text)
+        }
+        return number
+    }
+
+    /// The positional argument `name`, or `null` for an optional one that wasn't given.
+    argument(name: string): string? => (named[name] ?? []).first
+
+    /// Every value of the argument `name`, which takes `many`.
+    argumentValues(name: string): string[] => named[name] ?? []
+}
+
+function record(mut values: Map<string, string[]>, long: string, value: string)
+{
+    mut var all := values[long] ?? []
+    all.push(value)
+    values[long] = all
+}
+
+// A negative number such as `-5` or `-2.5` is a value, not an option.
+function isNumber(text: string): bool => text.length > 1 && float.parse(text) != null

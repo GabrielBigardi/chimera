@@ -1,0 +1,2 @@
+greet: unknown option --oops
+Run `greet --help` to see how to use it.
