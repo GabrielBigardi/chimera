@@ -116,7 +116,7 @@ public sealed class LanguageServer
                         ["documentFormattingProvider"] = true,
                         ["documentSymbolProvider"] = true
                     },
-                    ["serverInfo"] = new JsonObject { ["name"] = "chi", ["version"] = "0.3.0" }
+                    ["serverInfo"] = new JsonObject { ["name"] = "chi", ["version"] = Toolchain.Version }
                 };
             case "shutdown":
                 shuttingDown = true;
@@ -185,7 +185,11 @@ public sealed class LanguageServer
             foreach (var found in model.Unit.Diagnostics) { Report(found.Source, found.Diagnostic); }
             analysis.LastGood = model;
         }
-        else if (error is CompilationException failure) { Report(failure.Document, failure.Diagnostic); }
+        else if (error is CompilationException failure)
+        {
+            foreach (var found in failure.Errors) { Report(found.Source, found.Diagnostic); }
+            if (failure.Errors.Count == 0) { Report(failure.Document, failure.Diagnostic); }
+        }
         else if (error is not null)
         {
             // A broken manifest or package layout: show it on the open files of the package.

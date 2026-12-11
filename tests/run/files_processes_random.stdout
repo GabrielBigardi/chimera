@@ -10,4 +10,7 @@ tree/a isn't empty
 deleted: true
 NotFound(path: "missing")
 exit 7, succeeded false, output child says hello there, errors to stderr
+["FIRST", "SECOND LINE"]
+marker inside true, outside false
+failed: the working directory doesn't exist
 NotFound(program: "no-such-program-for-chimera-tests")

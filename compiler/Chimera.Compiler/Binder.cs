@@ -42,6 +42,16 @@ public sealed partial class Binder
             foreach (var declaration in item.Syntax.Declarations)
             {
                 if (declaration is ExtensionDeclaration extension) { item.Extensions.Add(new(extension, item)); continue; }
+                Recover(() => Declare(item, declaration), () => item.Members.TryAdd(declaration.Name, new PoisonSymbol(declaration.Name)));
+            }
+        }
+        BindDeclarations(requireMain, includeTests);
+    }
+
+    private void Declare(ModuleSymbol item, Declaration declaration)
+    {
+        {
+            {
                 if (item.Members.ContainsKey(declaration.Name))
                 {
                     var isMain = declaration.Name == "main" && declaration is FunctionDeclaration;
@@ -61,38 +71,72 @@ public sealed partial class Binder
                 item.Members.Add(declaration.Name, symbol);
             }
         }
+    }
+
+    private void BindDeclarations(bool requireMain, bool includeTests)
+    {
         BindImports();
-        foreach (var type in DeclaredTypes.ToArray()) { module = type.Module!; DeclareTypeParameters(type); ApplyTypeAttributes(type); }
+        foreach (var type in DeclaredTypes.ToArray())
+        {
+            module = type.Module!;
+            Recover(() => { DeclareTypeParameters(type); ApplyTypeAttributes(type); }, () => type.Poisoned = true);
+        }
         foreach (var item in Modules)
         {
             module = item;
             foreach (var declaration in item.Syntax.Declarations.Where(declaration => declaration is VariableDeclaration or ExtensionDeclaration && declaration.Attributes.Count > 0))
             { throw Error(declaration.Attributes[0].Span, $"\u0060@{declaration.Attributes[0].Name}\u0060 can't be applied here", "use attributes on functions and structs (19.1)"); }
         }
-        foreach (var type in DeclaredTypes.ToArray()) { module = type.Module!; BindTypeFields(type); }
+        void EachType(Action<TypeSymbol> pass, Func<TypeSymbol, bool>? applies = null)
+        {
+            foreach (var type in DeclaredTypes.ToArray().Where(type => !type.Poisoned && (applies?.Invoke(type) ?? true)))
+            {
+                module = type.Module!;
+                Recover(() => pass(type), () => type.Poisoned = true);
+            }
+        }
+        void EachExtension(Action<ExtensionSymbol> pass)
+        {
+            foreach (var item in Modules)
+            {
+                module = item;
+                foreach (var extension in item.Extensions) { Recover(() => pass(extension)); }
+            }
+        }
+        EachType(BindTypeFields);
         fieldsReady = true;
-        foreach (var instance in instances.Values.ToArray()) { FillInstance(instance); }
-        foreach (var type in DeclaredTypes.ToArray()) { module = type.Module!; BindInterfaces(type); }
-        foreach (var type in DeclaredTypes.ToArray()) { module = type.Module!; DeclareMembers(type); }
-        foreach (var item in Modules) { module = item; foreach (var extension in item.Extensions) { DeclareExtension(extension); } }
-        foreach (var type in DeclaredTypes.Where(type => type.Kind == TypeKind.Struct).ToArray()) { CheckRecursiveStruct(type, []); }
-        foreach (var callable in Functions.ToArray()) { if (callable.Declaration is not null) { BindSignature(callable); } }
-        foreach (var type in DeclaredTypes.ToArray()) { module = type.Module!; CheckConformance(type); }
-        foreach (var item in Modules) { module = item; foreach (var extension in item.Extensions) { CheckExtensionConformance(extension); } }
-        foreach (var variable in Globals.ToArray()) { EnsureGlobal(variable); }
-        foreach (var callable in Functions.ToArray()) { if (callable.Body is null && !callable.Abstract && callable.Intrinsic is null && callable.ExternName is null) { BindFunction(callable, null); } }
+        foreach (var instance in instances.Values.ToArray()) { Recover(() => FillInstance(instance), () => instance.Poisoned = true); }
+        EachType(BindInterfaces);
+        EachType(DeclareMembers);
+        EachExtension(DeclareExtension);
+        EachType(type => CheckRecursiveStruct(type, []), type => type.Kind == TypeKind.Struct);
+        foreach (var callable in Functions.ToArray().Where(callable => callable.Declaration is not null && !Poisoned(callable)))
+        { Recover(() => BindSignature(callable), () => callable.Poisoned = true); }
+        EachType(CheckConformance);
+        EachExtension(CheckExtensionConformance);
+        foreach (var variable in Globals.ToArray()) { Recover(() => EnsureGlobal(variable)); }
+        foreach (var callable in Functions.ToArray())
+        {
+            if (callable.Body is null && !callable.Abstract && callable.Intrinsic is null && callable.ExternName is null && !Poisoned(callable))
+            { Recover(() => BindFunction(callable, null)); }
+        }
         foreach (var item in Modules)
         {
             module = item;
             var names = new HashSet<string>(StringComparer.Ordinal);
             foreach (var test in includeTests ? item.Syntax.Tests : [])
             {
-                if (!names.Add(test.Name)) { throw Error(test.Span, $"test \u0060{test.Name}\u0060 is declared twice", "give each test a distinct name", "CHI0032"); }
-                var callable = new FunctionSymbol($"test.{Functions.Count}", item) { Test = test, LinkName = $"chi.{item.Syntax.Key}.test.{Functions.Count}" };
-                Functions.Add(callable);
-                BindFunction(callable, null);
+                Recover(() =>
+                {
+                    if (!names.Add(test.Name)) { throw Error(test.Span, $"test \u0060{test.Name}\u0060 is declared twice", "give each test a distinct name", "CHI0032"); }
+                    var callable = new FunctionSymbol($"test.{Functions.Count}", item) { Test = test, LinkName = $"chi.{item.Syntax.Key}.test.{Functions.Count}" };
+                    Functions.Add(callable);
+                    BindFunction(callable, null);
+                });
             }
         }
+        // Error sets, concurrency and warnings need complete bodies, so they wait for a clean program.
+        ThrowErrors();
         InferErrors();
         CheckConcurrency();
         var mains = Functions.Where(callable => callable.Declaration?.Name == "main" && callable.Parent is null && callable.OwnerType is null &&
@@ -170,8 +214,21 @@ public sealed partial class Binder
             module = item;
             foreach (var import in item.Syntax.Imports)
             {
+                Recover(() => BindImport(item, import), () =>
+                {
+                    IEnumerable<string> names = import.Names.Count == 0 ? [import.Alias ?? import.Module.Split('.').Last()] : import.Names.Select(name => name.Text);
+                    foreach (var name in names) { item.Imports.TryAdd(name, new PoisonSymbol(name)); }
+                });
+            }
+        }
+    }
+
+    private void BindImport(ModuleSymbol item, ImportSyntax import)
+    {
+        {
+            {
                 var imported = Modules.SingleOrDefault(candidate => candidate.Syntax.Key == (import.ResolvedModule ?? import.Module));
-                if (imported is null && import.Module is "std.http" or "std.c")
+                if (imported is null && import.Module is "std.c")
                 { throw Error(import.Span, $"\u0060{import.Module}\u0060 isn't implemented yet", "see the standard library modules listed in README.md", "CHI0098"); }
                 if (imported is null) { throw Error(import.Span, $"module \u0060{import.Module}\u0060 was not found", "check the module path and package dependencies"); }
                 if (import.Names.Count == 0)
@@ -331,6 +388,7 @@ public sealed partial class Binder
 
     private void BindFunction(FunctionSymbol callable, Scope? parent)
     {
+        var errorsBefore = errors.Count;
         var previous = (scope, module, function, narrowed, LoopLabels: loops.ToArray(), unsafeDepth, lockDepth);
         scope = new(parent);
         module = callable.Module;
@@ -366,7 +424,8 @@ public sealed partial class Binder
             callable.Body = new([statement], scope.Locals.ToArray(), expression.Span);
         }
         if (callable.ReturnType == Types.Never) { callable.ReturnType = Types.Void; }
-        if (callable.ReturnType != Types.Void && !Terminates(callable.Body!))
+        // A statement that failed may have been the missing return, so only a clean body is checked.
+        if (callable.ReturnType != Types.Void && errors.Count == errorsBefore && !Terminates(callable.Body!))
         {
             throw Error(callable.Span, $"\u0060{callable.Name}\u0060 can end without returning a \u0060{Display(callable.ReturnType)}\u0060",
                 "add a return on every path", "CHI0023");
@@ -377,9 +436,8 @@ public sealed partial class Binder
         loops.AddRange(previous.LoopLabels);
     }
 
-    private void EnsureGlobal(VariableSymbol variable)
+    private void EnsureGlobalValue(VariableSymbol variable)
     {
-        if (variable.Constant is not null) { return; }
         var previous = (module, scope, function);
         module = variable.Module!;
         scope = null;
@@ -409,7 +467,7 @@ public sealed partial class Binder
         scope = new(parent);
         if (initial is not null) { foreach (var variable in initial) { AddLocal(variable); } }
         var statements = new List<BoundStatement>();
-        foreach (var statement in syntax.Statements) { statements.Add(BindStatement(statement)); }
+        foreach (var statement in syntax.Statements) { Recover(() => statements.Add(BindStatement(statement)), () => PoisonNames(statement)); }
         var result = new BoundBlock(statements, scope.Locals.ToArray(), syntax.Span);
         scope = parent;
         return result;

@@ -1,0 +1,8 @@
+// Each lexical error is reported, and the rest of its line is skipped.
+function main()
+{
+    var a := "unclosed
+    var b := 1 # 2
+    var c := 'ab'
+    print("{a} {b} {c}")
+}

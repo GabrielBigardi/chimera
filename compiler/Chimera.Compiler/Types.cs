@@ -37,6 +37,8 @@ public sealed class TypeSymbol(string name, TypeKind kind)
     public bool IsShared { get; init; }
     public bool Packed { get; set; }
     public bool CLayout { get; set; }
+    // Set when the type's declaration failed to bind (23.5).
+    public bool Poisoned { get; set; }
     public bool MembersBound { get; set; }
     // Generics: a definition lists its parameters; an instance points at its definition.
     public List<TypeSymbol> TypeParameters { get; } = [];
@@ -105,6 +107,7 @@ public sealed class VariableSymbol(string name, TypeSymbol type, bool mutable, S
     public BoundExpression? Initializer { get; set; }
     public ConstantValue? Constant { get; set; }
     public bool Used { get; set; }
+    public bool Poisoned { get; set; }
 }
 public sealed class FunctionSymbol(string name, ModuleSymbol module) : Symbol(name)
 {
@@ -139,6 +142,7 @@ public sealed class FunctionSymbol(string name, ModuleSymbol module) : Symbol(na
     public string? Intrinsic { get; set; }
     public bool Spawns { get; set; }
     public bool ModuleProperty { get; set; }
+    public bool Poisoned { get; set; }
     public bool Exported => Declaration?.Exported ?? false;
     public bool Generic => TypeParameters.Count > 0 || OwnerType?.Generic == true || Parent?.Generic == true;
     public SourceSpan Span => Declaration?.Span ?? Test?.Span ?? Lambda?.Span ?? default;

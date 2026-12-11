@@ -460,6 +460,7 @@ public sealed partial class Binder
 
     private BoundExpression BindCall(CallExpression call, TypeSymbol? expected)
     {
+        if (call.Callee is TypeArgumentsExpression explicitTypes) { return BindExplicitCall(call, explicitTypes, expected); }
         if (call.Callee is NameExpression name && ResolveSymbol(name.Name, name.Span) is var resolved)
         {
             if (resolved is BuiltinSymbol builtin) { return BindBuiltin(builtin.Key, null, call.Arguments, call.Span, expected); }
@@ -567,6 +568,7 @@ public sealed partial class Binder
         TypeSymbol? expected, Dictionary<TypeSymbol, TypeSymbol>? map, bool dispatch)
     {
         map ??= new(ReferenceEqualityComparer.Instance);
+        if (Poisoned(target)) { throw Silent(); }
         if (target.OwnerType is not null && !target.HasThis) { CheckPrivate(target.Private, target.OwnerType, span, target.Name); }
         if (target.ExternName is not null) { RequireUnsafe(span, "calling a C function"); }
         var offset = target.HasThis ? 1 : 0;
@@ -833,6 +835,37 @@ public sealed partial class Binder
         }
         throw Error(call.Span, $"`{Display(type)}` has no static function `{member.Name}`", "check the function name");
     }
+    // `f<int>(x)` and `Stack<int>()`: the written type arguments replace inference for those parameters.
+    private BoundExpression BindExplicitCall(CallExpression call, TypeArgumentsExpression explicitTypes, TypeSymbol? expected)
+    {
+        var types = explicitTypes.Arguments.Select(ResolveType).ToArray();
+        string Count(int count) => count == 1 ? "1 type argument" : $"{count} type arguments";
+        if (TryResolveTypeValue(explicitTypes.Target) is { } type && type.Kind is TypeKind.Struct or TypeKind.Class)
+        {
+            var definition = type.Root;
+            if (definition.TypeParameters.Count != types.Length)
+            { throw Error(call.Span, $"\u0060{definition.Name}\u0060 takes {Count(definition.TypeParameters.Count)}, not {types.Length}", "write one type for each type parameter", "CHI0033"); }
+            var instance = Instantiate(definition, types);
+            return ConstructType(definition, call.Arguments, call.Span, instance);
+        }
+        Symbol? symbol = explicitTypes.Target switch
+        {
+            NameExpression name => ResolveSymbol(name.Name, name.Span),
+            MemberExpression member => TryResolveQualified(member),
+            _ => null
+        };
+        if (symbol is FunctionSymbol { HasThis: false, LocalVariable: null } function && function.Kind != FunctionKind.Property && function.TypeParameters.Count > 0)
+        {
+            if (function.TypeParameters.Count != types.Length)
+            { throw Error(call.Span, $"\u0060{function.Name}\u0060 takes {Count(function.TypeParameters.Count)}, not {types.Length}", "write one type for each type parameter", "CHI0033"); }
+            var map = new Dictionary<TypeSymbol, TypeSymbol>(ReferenceEqualityComparer.Instance);
+            for (var index = 0; index < types.Length; index++) { map[function.TypeParameters[index]] = types[index]; }
+            for (var index = 0; index < types.Length; index++) { CheckTypeArgument(function.TypeParameters[index], types[index], map, call.Span); }
+            return BindDirectCall(function, null, call.Arguments, call.Span, expected, map, false);
+        }
+        throw Error(call.Span, "only generic functions and generic types take type arguments", "remove the type arguments", "CHI0033");
+    }
+
     private BoundExpression BindCallOnValue(BoundExpression callee, CallExpression call)
     {
         var names = callee.Type.Elements.Select((_, index) => $"argument{index + 1}").ToArray();

@@ -93,6 +93,10 @@ jobs:
           $publish = '${{ matrix.configuration }}' -eq 'Release'
           ./scripts/build.ps1 -Configuration '${{ matrix.configuration }}' -RuntimeIdentifier '${{ matrix.platform.rid }}' -Publish:$publish
 
+      - name: Install chi and check it works without CHIMERA_ variables
+        if: matrix.configuration == 'Release'
+        run: ./scripts/install.ps1 -Prefix "${{ runner.temp }}/chimera" -NoPath
+
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@v4

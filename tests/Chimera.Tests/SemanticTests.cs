@@ -32,7 +32,7 @@ public sealed class SemanticTests
     [InlineData("struct T\n{\ntitle: string\n}\nfunction make(t: string): T => { title: t }\nfunction main()\n{\n}", "CHI0028")]
     [InlineData("function main()\n{\nmut var x := 1\nvar p := &x\n}", "CHI0031")]
     [InlineData("@extern(\"C\")\nfunction abs(value: i32): i32\nfunction main()\n{\nprint(abs(-1))\n}", "CHI0031")]
-    [InlineData("function id<T>(value: T): T => value\nfunction main()\n{\nprint(id<int>(1))\n}", "CHI0033")]
+    [InlineData("function id<T>(value: T): T => value\nfunction main()\n{\nprint(id<int, int>(1))\n}", "CHI0033")]
     [InlineData("class Box\n{\nvalue: int\n}\nmut var box: Box? = null\nfunction main()\n{\n}", "CHI0035")]
     [InlineData("struct Node\n{\nnext: Node?\n}\nfunction main()\n{\n}", "CHI0036")]
     [InlineData("interface Named\n{\nname(): string\n}\nstruct P impl Named\n{\nx: int\n}\nfunction main()\n{\n}", "CHI0037")]
@@ -79,6 +79,27 @@ public sealed class SemanticTests
         var main = unit.Functions.Single(function => function.Name == "main");
         var types = main.Body!.Statements.OfType<BoundVariableStatement>().Select(statement => Types.Display(statement.Variable.Type)).ToArray();
         Assert.Equal(["Outcome<int, E>", "Outcome<int, Error>"], types);
+    }
+
+    [Fact]
+    public void EveryErrorIsReportedOnceWithoutCascades()
+    {
+        var source = new SourceText("main.chi", "function main()\n{\nvar a := 1 + \"x\"\nprint(a.length)\nvar b: string = 2\nprint(b)\nvar c := missing\nprint(c * 2)\n}\n" +
+            "function other(): int\n{\nvar text := \"a\" * 3\nreturn text\n}\n");
+        var error = Assert.Throws<CompilationException>(() => new Parser(source).Parse());
+        Assert.Equal(["CHI0020", "CHI0021", "CHI0099", "CHI0099"], error.Errors.Select(found => found.Diagnostic.Code).ToArray());
+        Assert.Equal([3, 5, 7, 12], error.Errors.Select(found => source.GetLine(found.Diagnostic.Span).Line).ToArray());
+        Assert.Equal(error.Errors[0].Diagnostic, error.Diagnostic);
+    }
+
+    [Fact]
+    public void EverySyntaxErrorIsReported()
+    {
+        var source = new SourceText("main.chi", "function main()\n{\nvar a := (1\nvar b := 2\nprint(b))\n}\nlet c = 3\nstruct S\n{\nx: : int\ny: int\n}\n");
+        var module = new Parser(source).ParseModule("main");
+        Assert.Equal([4, 5, 7, 10], module.Errors.Select(found => source.GetLine(found.Span).Line).ToArray());
+        Assert.Equal(["main", "S"], module.Declarations.Select(declaration => declaration.Name).ToArray());
+        Assert.Throws<CompilationException>(() => new CompilationUnit([module], requireMain: false));
     }
 
     [Fact]

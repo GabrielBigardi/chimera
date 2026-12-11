@@ -40,7 +40,7 @@ public static class DiagnosticCatalog
         Define("CHI0030", "a local or parameter with this name is already in scope", "choose a different name"),
         Define("CHI0031", "this operation requires an `unsafe` block", "wrap the pointer operation or C call in `unsafe`"),
         Define("CHI0032", "this name is already declared", "rename the declaration; use default parameters instead of overloading"),
-        Define("CHI0033", "explicit type arguments aren't allowed in expressions", "let the compiler infer the type, or annotate the variable"),
+        Define("CHI0033", "type arguments that don't fit the generic function or type", "write one type for each type parameter of a generic function or type"),
         Define("CHI0034", "a `try` needs a `catch` or `finally`", "add a handler or a `finally` block"),
         Define("CHI0035", "a protected global can't hold a plain class instance", "use a `shared class`"),
         Define("CHI0036", "this struct contains itself and would have infinite size", "use a list, an enum, or a class reference"),

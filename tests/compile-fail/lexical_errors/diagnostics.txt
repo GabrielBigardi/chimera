@@ -1,0 +1,12 @@
+main.chi:4:14: error CHI0099: a regular string can't contain a line break
+    4 |     var a := "unclosed
+      |              ^
+  help: use `\n` or a raw string
+main.chi:5:16: error CHI0099: unexpected character `#`
+    5 |     var b := 1 # 2
+      |                ^
+  help: use the syntax described in chimera-spec.md
+main.chi:6:14: error CHI0099: a character must contain one Unicode scalar value
+    6 |     var c := 'ab'
+      |              ^^^^
+  help: use a string for more than one character

@@ -24,7 +24,14 @@ struct Todo
 
 function main()
 {
-    var todos: Todo[] = [{ title: "Write \"parser\"", status: .Doing(95), assignee: "Ada", tags: ["a", "b"] }, { title: "Logo", priority: .High }]
+    var todos: Todo[] = [
+        { title: "Write \"parser\"",
+            status: .Doing(95),
+            assignee: "Ada",
+            tags: ["a", "b"] },
+        { title: "Logo",
+            priority: .High },
+    ]
     var text := todos.toJson()
     print(text)
     var sample := """

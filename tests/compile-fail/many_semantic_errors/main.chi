@@ -1,0 +1,39 @@
+// Every semantic error is reported once; later uses of a name whose declaration failed stay quiet.
+import std.missing
+
+struct Point
+{
+    x: int
+    y: Nope
+}
+
+var broken: int = "text"
+
+function helper(value: Unknown): int => value
+
+function main()
+{
+    var a := 1 + "two"
+    print(a.length)
+    var b := undefinedName
+    print(b * 2)
+    var c: string = 5
+    var d := 10
+    d = 11
+    print(helper(3))
+    print(broken + 1)
+    var p := Point(x: 1, y: 2)
+    print(p.x)
+    missing.call()
+    for (item in [1, 2, 3])
+    {
+        print(item.nothing)
+    }
+    print(d)
+}
+
+function second(): int
+{
+    var text := "a" * 3
+    return text
+}

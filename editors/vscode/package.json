@@ -2,7 +2,7 @@
   "name": "chimera",
   "displayName": "Chimera",
   "description": "Chimera language support: highlighting, plus diagnostics, hover, go to definition, completion, formatting and an outline from `chi lsp`.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "publisher": "chimera",
   "private": true,
   "engines": {
@@ -48,7 +48,7 @@
             "chi",
             "lsp"
           ],
-          "description": "The command and arguments that start the Chimera language server, for example [\"dotnet\", \"C:/chimera/chi.dll\", \"lsp\"]."
+          "description": "The command and arguments that start the Chimera language server. Without a setting, the extension runs chi from ~/.chimera/bin (where scripts/install.ps1 puts it) or from PATH."
         }
       }
     }

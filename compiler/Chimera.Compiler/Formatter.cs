@@ -29,11 +29,107 @@ public static class Formatter
     {
         text = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace("\t", "    ", StringComparison.Ordinal);
         // Only valid source is formatted; syntax errors are reported as diagnostics.
-        _ = new Parser(new SourceText(path, text)).ParseModule(Path.GetFileNameWithoutExtension(path));
+        var parsed = new Parser(new SourceText(path, text)).ParseModule(Path.GetFileNameWithoutExtension(path));
+        if (parsed.Errors.Count > 0) { throw new CompilationException(parsed.Errors[0], parsed.Source) { Errors = parsed.Errors.Select(error => new DiagnosticWithSource(error, parsed.Source)).ToArray() }; }
         var pieces = Scan(text);
         var formatted = Layout(pieces);
+        var wrapped = Wrap(formatted);
+        if (wrapped != formatted && new Parser(new SourceText(path, wrapped)).ParseModule(Path.GetFileNameWithoutExtension(path)).Errors.Count == 0) { formatted = wrapped; }
         Verify(path, text, formatted);
         return formatted;
+    }
+
+    private const int LineLimit = 100;
+
+    // A code line longer than 100 characters puts the items of its outermost bracketed list
+    // with commas on lines of their own, each with a trailing comma, which formatting keeps.
+    // Lines in comments and raw strings, and the text of strings, are never changed.
+    private static string Wrap(string text)
+    {
+        var output = new List<string>();
+        var raw = false;
+        var commentDepth = 0;
+        foreach (var line in text.Split('\n'))
+        {
+            var code = !raw && commentDepth == 0 && !line.Contains("\"\"\"", StringComparison.Ordinal) && !line.Contains("/*", StringComparison.Ordinal);
+            for (var index = 0; index < line.Length; index++)
+            {
+                if (raw) { if (string.CompareOrdinal(line, index, "\"\"\"", 0, 3) == 0) { raw = false; index += 2; } continue; }
+                if (commentDepth > 0)
+                {
+                    if (string.CompareOrdinal(line, index, "/*", 0, 2) == 0) { commentDepth++; index++; }
+                    else if (string.CompareOrdinal(line, index, "*/", 0, 2) == 0) { commentDepth--; index++; }
+                    continue;
+                }
+                if (string.CompareOrdinal(line, index, "//", 0, 2) == 0) { break; }
+                if (string.CompareOrdinal(line, index, "/*", 0, 2) == 0) { commentDepth++; index++; }
+                else if (string.CompareOrdinal(line, index, "\"\"\"", 0, 3) == 0) { raw = true; index += 2; }
+                else if (line[index] is '"' or '\'') { index = SkipQuoted(line, index) - 1; }
+            }
+            if (code) { output.AddRange(WrapLine(line)); } else { output.Add(line); }
+        }
+        return string.Join('\n', output);
+    }
+
+    private static IEnumerable<string> WrapLine(string line)
+    {
+        if (line.Length <= LineLimit) { yield return line; yield break; }
+        var indent = new string(' ', line.Length - line.TrimStart(' ').Length);
+        var open = new Stack<(int Index, List<int> Commas)>();
+        (int Open, int Close, List<int> Commas, int Depth)? best = null;
+        for (var index = 0; index < line.Length; index++)
+        {
+            var character = line[index];
+            if (string.CompareOrdinal(line, index, "//", 0, 2) == 0) { break; }
+            if (character is '"' or '\'') { index = SkipQuoted(line, index) - 1; }
+            // Canonical style spaces comparisons, so `<` right after a name opens type arguments,
+            // whose commas don't separate items.
+            else if (character == '<' && index > 0 && (char.IsLetterOrDigit(line[index - 1]) || line[index - 1] == '_')) { open.Push((-1, [])); }
+            else if (character == '>' && open.Count > 0 && open.Peek().Index == -1 && line[index - 1] != ' ' && line[index - 1] != '=') { open.Pop(); }
+            else if (character is '(' or '[') { open.Push((index, [])); }
+            else if (character is ')' or ']' && open.Count > 0)
+            {
+                while (open.Count > 0 && open.Peek().Index == -1) { open.Pop(); }
+                if (open.Count == 0) { continue; }
+                var (start, commas) = open.Pop();
+                var depth = open.Count(entry => entry.Index != -1);
+                if (commas.Count > 0 && (best is null || depth < best.Value.Depth)) { best = (start, index, commas, depth); }
+            }
+            else if (character == ',' && open.Count > 0 && open.Peek().Index != -1) { open.Peek().Commas.Add(index); }
+        }
+        if (best is not { } list) { yield return line; yield break; }
+        yield return line[..(list.Open + 1)].TrimEnd();
+        var bounds = new[] { list.Open }.Concat(list.Commas).Append(list.Close).ToArray();
+        for (var item = 0; item + 1 < bounds.Length; item++)
+        {
+            var text = line[(bounds[item] + 1)..bounds[item + 1]].Trim();
+            if (text.Length == 0) { continue; }
+            foreach (var wrapped in WrapLine(indent + "    " + text + ",")) { yield return wrapped; }
+        }
+        foreach (var wrapped in WrapLine(indent + line[list.Close..].TrimStart())) { yield return wrapped; }
+    }
+
+    // The index after a string or character literal that starts at `start`, through any interpolations.
+    private static int SkipQuoted(string line, int start)
+    {
+        var quote = line[start];
+        for (var index = start + 1; index < line.Length; index++)
+        {
+            if (line[index] == '\\') { index++; continue; }
+            if (line[index] == quote) { return index + 1; }
+            if (quote == '"' && line[index] == '{')
+            {
+                var depth = 1;
+                for (index++; index < line.Length && depth > 0; index++)
+                {
+                    if (line[index] is '"' or '\'') { index = SkipQuoted(line, index) - 1; }
+                    else if (line[index] == '{') { depth++; }
+                    else if (line[index] == '}') { depth--; }
+                }
+                index--;
+            }
+        }
+        return line.Length;
     }
 
     // Formatting may only change layout: the real lexer must see the same tokens, apart from
@@ -57,11 +153,15 @@ public static class Formatter
             }
             imports.Sort(StringComparer.Ordinal);
             foreach (var item in imports) { yield return item; }
+            var depth = 0;
             for (var index = start; index < tokens.Count; index++)
             {
                 var token = tokens[index];
+                if (token.Text is "(" or "[") { depth++; }
+                else if (token.Text is ")" or "]") { depth--; }
                 if (token.Kind is TokenKind.Newline or TokenKind.Semicolon or TokenKind.End) { continue; }
-                if (token.Text == "," && index + 1 < tokens.Count && tokens[index + 1].Kind == TokenKind.Newline) { continue; }
+                // A comma ending a switch arm or enum case is dropped; in a list it separates items.
+                if (token.Text == "," && depth == 0 && index + 1 < tokens.Count && tokens[index + 1].Kind == TokenKind.Newline) { continue; }
                 if (token.Text == ",")
                 {
                     var next = index + 1;

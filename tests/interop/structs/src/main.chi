@@ -136,7 +136,17 @@ function isOrigin(v: Vector2): bool
 function clampByte(value: i16): u8
 
 @extern("C")
-function sumMany(a: Vector2, b: Vector2, c: Vector2, d: Vector2, e: Vector2, f: Vector2, g: Vector2, h: Vector2, i: Vector2): f32
+function sumMany(
+    a: Vector2,
+    b: Vector2,
+    c: Vector2,
+    d: Vector2,
+    e: Vector2,
+    f: Vector2,
+    g: Vector2,
+    h: Vector2,
+    i: Vector2,
+): f32
 
 @extern("C")
 function afterIntegers(a: i64, b: i64, c: i64, d: i64, e: i64, w: Wide, f: i64): i64
@@ -186,7 +196,14 @@ function main()
         print(floatDouble(FloatDouble(f: 1.5, d: 9)))
         print(rotate(Three(a: 1, b: 2, c: 3)))
         print(segmentLength2(Segment(start: Vector2(x: 1, y: 1), end: Vector2(x: 4, y: 5))))
-        print(pick(Palette(colors: [Color(r: 1, g: 2, b: 3, a: 4), Color(r: 5, g: 6, b: 7, a: 8), Color(r: 9, g: 10, b: 11, a: 12)]), 2))
+        print(pick(
+            Palette(colors: [
+                Color(r: 1, g: 2, b: 3, a: 4),
+                Color(r: 5, g: 6, b: 7, a: 8),
+                Color(r: 9, g: 10, b: 11, a: 12),
+            ]),
+            2,
+        ))
         print(swapWide(Wide(a: 1, b: -9_000_000_000)))
         print("{isOrigin(Vector2(x: 0, y: 0))} {isOrigin(v)}")
         print("{clampByte(-5)} {clampByte(300)} {clampByte(77)}")

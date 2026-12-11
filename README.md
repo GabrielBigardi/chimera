@@ -45,6 +45,8 @@ Supported features include:
   or library builds.
 - `test` blocks, `assert`, `assertEqual`, and `assertThrows`; tests run in fresh
   native processes, with filtering and failures isolated from later tests.
+- Every error in a program reported in one run, without follow-on errors from names
+  whose declarations failed.
 - `chi fmt` (canonical style, `--check` for CI), `chi doc` (Markdown from `///`) and
   `chi lsp`, a language server, with a [VS Code extension](editors/vscode).
 
@@ -54,11 +56,15 @@ on top of C runtime functions: `std.fs` (files, `File`, `IoError`, and directori
 `std.io` (`readLine`), `std.time` (`now`, `sleep`, `Instant`, `Duration`), `std.env`
 (`get`, `programPath`), `std.process` (`run`, which runs a program and collects its
 output, and `exit`), `std.math`, `std.json` (`JsonValue`, `parse`, `format`,
-`JsonError`), `std.sync` (`Channel<T>`) and `std.random` (`between`, `below`,
-`fraction`, `chance`, `pick`, `shuffle`, and a seeded `Generator`). Strings have
-`padStart` and `padEnd`, floats `format(decimals:)` and integers `format(radix:)`.
-`Outcome` is always available. `std.http` and `std.c` are future work; importing an
-unimplemented module reports CHI0098. Appendix D of the specification
+`JsonError`), `std.sync` (`Channel<T>`), `std.random` (`between`, `below`,
+`fraction`, `chance`, `pick`, `shuffle`, and a seeded `Generator`) and `std.http`
+(`get`, `post` and `request` over HTTP and HTTPS, through WinHTTP on Windows and the
+system's libcurl on Linux and macOS). Strings have
+`padStart` and `padEnd`, floats `format(decimals:)`, integers `format(radix:)`, and lists
+`slice(from:, to:)` as well as `list[a..<b]`. `process.run` can give the program input
+and a working directory. Calls can write type arguments: `make<string>()`,
+`sync.Channel<int>()`.
+`Outcome` is always available. `std.c` is future work; importing it reports CHI0098. Appendix D of the specification
 records the decisions this implementation made where the specification left a choice.
 
 Tasks run one at a time on their own operating-system threads: a task hands the
@@ -71,6 +77,27 @@ allocation, reference counting, collection operations, UTF-8 I/O, errors and tra
 as proposed in section 23.7. Clang links it statically into the executable. A compiled
 Chimera program needs neither LLVM nor .NET installed. Debug builds include source
 line information; Release builds optimize LLVM IR with the O2 pipeline.
+
+## Installing chi
+
+With the prerequisites below in place, install `chi` from this repository:
+
+```powershell
+./scripts/install.ps1
+```
+
+It builds the runtime, publishes a self-contained `chi` into `~/.chimera/bin`, records
+where clang and LLVM 20 are in `~/.chimera/bin/toolchain.json`, checks that the
+installed `chi` builds a program with no `CHIMERA_*` variables set, and adds
+`~/.chimera/bin` to your user `PATH` on Windows (on Linux and macOS it prints the line
+to add to your shell profile). Run it again after pulling changes; `-Prefix` installs
+elsewhere, `-NoPath` leaves `PATH` alone, and `-Uninstall` removes it. On Windows, run
+`./scripts/setup-llvm-windows.ps1` first if LLVM 20 isn't installed.
+
+`chi doctor` shows where `chi` found clang, llvm-ar, LLVM and the runtime. Without
+`toolchain.json`, it looks for them in the `CHIMERA_*` variables, next to `chi`, in the
+usual LLVM 20 install locations (`Program Files/LLVM`, Homebrew's `llvm@20`,
+`/usr/lib/llvm-20`) and on `PATH`.
 
 ## Build and test
 
@@ -198,9 +225,11 @@ definitions (including into the standard library), completes members, module mem
 names in scope and keywords, formats documents and provides an outline.
 
 [`editors/vscode`](editors/vscode) is a VS Code extension with highlighting and a client
-for the server and no dependencies. To try it, copy or link the folder into
-`~/.vscode/extensions/chimera`, and if `chi` isn't on your `PATH`, set
-`chimera.server.command`, for example to `["dotnet", "C:/path/to/chi.dll", "lsp"]`.
+for the server and no dependencies. `editors/vscode/package.ps1` packages it as
+`artifacts/chimera-<version>.vsix`; install that with
+`code --install-extension artifacts/chimera-<version>.vsix`. The extension runs the `chi`
+that `scripts/install.ps1` installed, or `chi` on `PATH`; the `chimera.server.command`
+setting can name another command, such as `["dotnet", "C:/path/to/chi.dll", "lsp"]`.
 Other editors can run `chi lsp` for files with the `.chi` extension.
 
 ## Packages and Chimera tests

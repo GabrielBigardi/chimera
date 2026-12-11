@@ -42,6 +42,15 @@ internal sealed partial class NativeEmitter
                     () => new("zeroinitializer", builtin.Type));
                 break;
             }
+            case "part":
+            {
+                var present = F.Value($"extractvalue {T(args[1].Type)} {args[1].Ir}, 0");
+                var given = F.Value($"extractvalue {T(args[1].Type)} {args[1].Ir}, 1");
+                var length = RawCall("i64", "chi_list_length", "ptr " + receiver.Ir);
+                var end = F.Value($"select i1 {present}, i64 {given}, i64 {length}");
+                result = Own(RawCall("ptr", "chi_list_slice", "ptr " + receiver.Ir, "i64 " + args[0].Ir, "i64 " + end), receiver.Type);
+                break;
+            }
             case "slice":
             {
                 var first = F.Value($"extractvalue {T(Types.Range)} {args[0].Ir}, 0");

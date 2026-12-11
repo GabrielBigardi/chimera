@@ -4,9 +4,10 @@ public sealed partial class Binder
 {
     private sealed class ThisMemberSymbol(string name, VariableSymbol self) : Symbol(name) { public VariableSymbol Self { get; } = self; }
     internal static readonly HashSet<string> StringMembers = ["length", "byteLength", "isEmpty", "chars", "bytes", "contains", "startsWith", "endsWith", "indexOf", "slice", "split", "replace", "trim", "trimStart", "trimEnd", "toLower", "toUpper", "repeat", "padStart", "padEnd", "toString", "cString"];
-    internal static readonly HashSet<string> ListMembers = ["length", "isEmpty", "first", "last", "get", "contains", "indexOf", "find", "any", "all", "count", "filter", "map", "reduce", "sortBy", "sorted", "reversed", "join", "sum", "min", "max", "push", "pop", "insert", "removeAt", "clear", "toString"];
+    internal static readonly HashSet<string> ListMembers = ["length", "isEmpty", "first", "last", "get", "slice", "contains", "indexOf", "find", "any", "all", "count", "filter", "map", "reduce", "sortBy", "sorted", "reversed", "join", "sum", "min", "max", "push", "pop", "insert", "removeAt", "clear", "toString"];
     internal static readonly HashSet<string> NumberMembers = ["abs", "min", "max", "format", "toString"];
-    private Symbol ResolveSymbol(string name, SourceSpan span)
+    private Symbol ResolveSymbol(string name, SourceSpan span) => Unpoisoned(FindSymbol(name, span));
+    private Symbol FindSymbol(string name, SourceSpan span)
     {
         if (name == "_") { throw Error(span, "\u0060_\u0060 is a discard, not a readable variable", "give the value a name if it needs to be read"); }
         var local = scope?.Find(name);
@@ -54,20 +55,20 @@ public sealed partial class Binder
     private Symbol? TryResolveQualified(MemberExpression member)
     {
         if (member.Receiver is not NameExpression name) { return null; }
-        var symbol = scope?.Find(name.Name) ?? module.Members.GetValueOrDefault(name.Name) ?? module.Imports.GetValueOrDefault(name.Name);
+        var symbol = Unpoisoned(scope?.Find(name.Name) ?? module.Members.GetValueOrDefault(name.Name) ?? module.Imports.GetValueOrDefault(name.Name));
         if (symbol is null && name.Name == module.Name.Split('.').Last()) { symbol = new ModuleAliasSymbol(name.Name, module); }
         if (symbol is not ModuleAliasSymbol alias) { return null; }
         if (module.Imports.ContainsKey(name.Name)) { module.UsedImports.Add(name.Name); }
         var result = alias.Module.Members.GetValueOrDefault(member.Name) ??
             throw Error(member.Span, $"module \u0060{alias.Module.Name}\u0060 has no member \u0060{member.Name}\u0060", "check the exported name");
         CheckVisible(result, alias.Module, member.Span);
-        return result;
+        return Unpoisoned(result);
     }
     private TypeSymbol? TryResolveTypeValue(Expression expression)
     {
         if (expression is NameExpression name)
         {
-            var symbol = scope?.Find(name.Name) ?? module.Members.GetValueOrDefault(name.Name) ?? module.Imports.GetValueOrDefault(name.Name);
+            var symbol = Unpoisoned(scope?.Find(name.Name) ?? module.Members.GetValueOrDefault(name.Name) ?? module.Imports.GetValueOrDefault(name.Name));
             if (symbol is not null && module.Imports.ContainsKey(name.Name)) { module.UsedImports.Add(name.Name); }
             if (symbol is TypeNameSymbol type) { return type.Type; }
             if (symbol is null && Types.Names.TryGetValue(name.Name, out var builtin)) { return builtin; }
@@ -113,6 +114,7 @@ public sealed partial class Binder
                     if (symbol is not ModuleAliasSymbol alias) { throw Error(named.Span, "this qualified type path isn't a module member", "use the imported type name"); }
                     symbol = alias.Module.Members.GetValueOrDefault(part) ?? throw Error(named.Span, $"type \u0060{named.Name}\u0060 isn't declared", "check the type name and import");
                     CheckVisible(symbol, alias.Module, named.Span);
+                    symbol = Unpoisoned(symbol);
                 }
                 if (symbol is not TypeNameSymbol found) { throw Error(named.Span, $"\u0060{named.Name}\u0060 isn't a type", "use a type name"); }
                 var resolved = found.Type;
@@ -484,12 +486,18 @@ public sealed partial class Binder
                 return new BoundVariable(staticVariable, memberExpression.Span);
             }
             BoundExpression place;
-            try { place = BindPlace(receiver); }
-            catch (CompilationException)
+            BoundExpression? attempt = null;
+            CompilationException? notPlace = null;
+            speculation++;
+            try { attempt = BindPlace(receiver); }
+            catch (CompilationException error) { notPlace = error; }
+            finally { speculation--; }
+            if (attempt is not null) { place = attempt; }
+            else
             {
                 place = BindExpression(receiver);
                 var core = place.Type.Kind == TypeKind.Optional ? place.Type.Element! : place.Type;
-                if (core.Kind != TypeKind.Class) { throw; }
+                if (core.Kind != TypeKind.Class) { throw notPlace!; }
             }
             if (place.Type.Kind == TypeKind.Optional && NarrowedPlace(place) is { } key && narrowed.Contains(key)) { place = new BoundUnwrap(place, place.Span); }
             CheckNotOptional(place, memberExpression.Span);

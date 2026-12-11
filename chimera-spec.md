@@ -1200,7 +1200,7 @@ printAll(items: pending, numbered: false)
 
 - Positional arguments come first, followed by named arguments in any order.
 - Each parameter is given at most once. Parameters without defaults are required.
-- **[Proposed]** Generic functions never take explicit type arguments in expressions: `parse<int>(text)` is compile error CHI0033. Type arguments are inferred from the arguments or the expected type. This removes the `a < b > c` ambiguity that complicates C# and TypeScript parsers.
+- **[Proposed]** Type arguments are inferred from the arguments or the expected type. A call can also write them, directly before its parentheses: `make<string>()`, `pick<int>(items)`, `Stack<int>()`, `sync.Channel<string>()`. After a name, `<` starts type arguments only when its matching `>` is followed by `(`; otherwise it's "less than", as in C#. The wrong number of type arguments, or type arguments on something that isn't generic, is CHI0033.
 
 ### 10.4 Local functions [Proposed]
 
@@ -2172,7 +2172,7 @@ The standard library should stay small and consistent, and be written in Chimera
 
 **Numbers:** `int.parse(text): int?`, `float.parse(text): float?`, `abs()`, `min(other)`, `max(other)`, for floats `format(decimals: int)`, and for integers `format(radix: int)`, which writes the number in base 2 to 36 (`255.format(radix: 16)` is `"ff"`).
 
-**Lists (`T[]`):** `length`, `isEmpty`, `first: T?`, `last: T?`, `get(index): T?`, `contains(value)`, `indexOf(value): int?`, `find(test): T?`, `any(test)`, `all(test)`, `count(test)`, `filter(test)`, `map(transform)`, `reduce(initial, combine)`, `sortBy(key, descending: bool = false)` (stable), `sorted()` for comparable elements, `reversed()`, `join(separator)` for lists of strings, `sum()` for lists of numbers, `min(): T?`, `max(): T?`, and `pointer` in `unsafe` code. Mutating: `push(value)`, `pop(): T?`, `insert(at: int, value)`, `removeAt(index): T`, `clear()`.
+**Lists (`T[]`):** `length`, `isEmpty`, `first: T?`, `last: T?`, `get(index): T?`, `slice(from: int, to: int? = null)` (like `list[from..<to]`), `contains(value)`, `indexOf(value): int?`, `find(test): T?`, `any(test)`, `all(test)`, `count(test)`, `filter(test)`, `map(transform)`, `reduce(initial, combine)`, `sortBy(key, descending: bool = false)` (stable), `sorted()` for comparable elements, `reversed()`, `join(separator)` for lists of strings, `sum()` for lists of numbers, `min(): T?`, `max(): T?`, and `pointer` in `unsafe` code. Mutating: `push(value)`, `pop(): T?`, `insert(at: int, value)`, `removeAt(index): T`, `clear()`.
 
 **Maps (`Map<K, V>`):** `length`, `isEmpty`, `map[key]: V?`, `get(key): V?`, `containsKey(key)`, `keys: K[]`, `values: V[]`. Mutating: `map[key] = value`, `remove(key): V?`, `clear()`.
 
@@ -2188,8 +2188,8 @@ The standard library should stay small and consistent, and be written in Chimera
 | `std.io` | `readLine(): string?` from standard input |
 | `std.time` | `now(): Instant`, `sleep(milliseconds: int)`, `Instant`, `Duration` |
 | `std.env` | `get(name: string): string?`, `programPath: string` |
-| `std.process` | `exit(code: int)`, which ends the program immediately, without waiting for tasks or running destructors; `run(program: string, arguments: string[] = []): Output or ProcessError`, which runs a program found like a shell finds it, with nothing on its standard input, and returns its `exitCode`, `output` and `errorOutput` once it ends. Other tasks keep running meanwhile. `ProcessError` has the cases `NotFound(program)` and `Failed(program, reason)` |
-| `std.http` | `get(url: string): Response or HttpError`, `post(url: string, body: string): Response or HttpError` |
+| `std.process` | `exit(code: int)`, which ends the program immediately, without waiting for tasks or running destructors; `run(program: string, arguments: string[] = [], input: string = "", directory: string? = null): Output or ProcessError`, which runs a program found like a shell finds it, with `input` as its standard input and `directory` as its working directory, and returns its `exitCode`, `output` and `errorOutput` once it ends. Other tasks keep running meanwhile. `ProcessError` has the cases `NotFound(program)` and `Failed(program, reason)` |
+| `std.http` | `get(url: string): Response or HttpError`, `post(url: string, body: string, contentType: string = "application/json"): Response or HttpError`, and `request(method, url, body = "", headers = [:], timeout = 30)` for any method. A `Response` has `status`, `body`, `headers` (lowercase names) and `ok`; redirects are followed. `HttpError` has the cases `InvalidUrl(url)`, `CouldNotConnect(url, reason)`, `TimedOut(url)` and `Failed(url, reason)`; an error status such as 404 is a response, not an error |
 | `std.json` | `JsonError`, and `JsonValue`, an enum for JSON of unknown shape |
 | `std.math` | `pi`, `e`, `sqrt`, `pow`, `floor`, `ceil`, `round`, `sin`, `cos`, and similar |
 | `std.sync` | `Channel<T>` (17.8) |
@@ -2217,6 +2217,7 @@ The standard library should stay small and consistent, and be written in Chimera
 | `chi doc` | generates documentation from `///` comments |
 | `chi add <package>` | adds a dependency |
 | `chi lsp` | runs a language server for editors (22.5) |
+| `chi doctor` | shows where `chi` finds clang, LLVM and its runtime |
 
 ### 22.2 Package layout [Proposed]
 
@@ -2269,7 +2270,7 @@ frameworks = ["CoreVideo", "IOKit", "Cocoa", "GLUT", "OpenGL"]
 - Braces that open a scope go on their own line (8.1). An empty block may be written `{ }`.
 - Four spaces per indentation level, never tabs.
 - No semicolons at the ends of lines.
-- Lines of up to 100 characters. Longer expressions break after an operator, or before a `.` in a method chain.
+- Lines of up to 100 characters. A longer line puts the items of its outermost bracketed list on lines of their own; **[Proposed]** a longer expression without a list breaks after an operator, or before a `.` in a method chain.
 - Trailing commas in multi-line lists, object literals, argument lists and parameter lists.
 - One blank line between top-level declarations. Imports come first, sorted.
 - One space around binary operators and after commas. No space before `(` in calls and declarations. One space after `if`, `for`, `while`, `switch`, `catch` and `lock`.
@@ -2335,7 +2336,7 @@ The owner must confirm these (they're also in Appendix D):
 - **String interpolation:** the lexer produces a sequence of string pieces and embedded expression token streams. It tracks brace depth and nested string literals.
 - **Line breaks:** the lexer emits a NEWLINE token per line break, collapsing blank lines. The parser decides whether a NEWLINE ends a statement, following 3.2 and 9.4. It needs one line of lookahead for the `.` continuation rule and the switch-arm rule.
 - **Braces:** `{` at the start of a statement opens a block, `{` in expression position opens an object literal, and `{` right after `=>` opens a block (7.8).
-- **Generics:** `<` in an expression is always "less than", because type arguments only appear in type positions (10.3).
+- **Generics:** in an expression, `<` after a name starts type arguments only when the matching `>` is followed by `(` (10.3); otherwise it's "less than".
 - **Enum bodies:** a name followed by a return type, `=>` or a block is a member; anything else is a case (12.4).
 - **Error recovery:** resynchronize at statement and declaration boundaries, so one mistake doesn't hide the rest.
 - **Habits from other languages:** recognize them and give targeted messages: `let` and `const` (CHI0004), `func`, `fn` and `def` (CHI0005), `var x = 0` (CHI0001), `new` (CHI0039), `if (x = 1)` (CHI0029), and `throws` or a `try` in front of a call (CHI0040).
@@ -2447,7 +2448,7 @@ Codes CHI0001 to CHI0099 are errors, CHI0300 to CHI0399 are warnings, and CHI040
 | CHI0030 | a local variable or parameter that shadows another one | a different name |
 | CHI0031 | an `unsafe` operation outside an `unsafe` block | wrap it in `unsafe` |
 | CHI0032 | a duplicate declaration, including a second function with the same name | rename it; use default parameters instead of overloading |
-| CHI0033 | explicit type arguments in an expression | let the compiler infer them, or annotate the variable |
+| CHI0033 | type arguments that don't fit the generic function or type | write one type for each type parameter |
 | CHI0034 | `try` without `catch` or `finally` | add one |
 | CHI0035 | a plain class instance stored in a top-level `mut var` | `shared class` |
 | CHI0036 | a struct that contains itself | a list, an enum, or a class reference |
@@ -3317,7 +3318,7 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 14 | Must thrown values implement `Error`? | Yes | 16.2 |
 | 15 | `finally`, `?? throw`, `capture` and `Outcome` | Included | 7.4, 16.6, 16.10 |
 | 16 | Should exported functions be required to declare their errors? | Recommended, not required | 16.5 |
-| 17 | Explicit type arguments in expressions | Not allowed | 10.3 |
+| 17 | Explicit type arguments in expressions | Allowed directly before a call's parentheses, with C#'s rule for telling them from "less than" (revised from "not allowed" once `sync.Channel<int>()` proved clearer than annotating the variable) | 10.3 |
 | 18 | `spawn` forms and repeated `await` | Calls only; awaiting again returns the same result | 17.1, 17.2 |
 | 19 | How protected globals are implemented | One re-entrant, task-aware lock for all of them | 17.6 |
 | 20 | Numeric conversions, overflow and shift rules | As specified | 6.3 to 6.5 |
@@ -3346,9 +3347,9 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 43 | Interface defaults and interface values | A default member is compiled once with `this` as an interface value; a type that doesn't replace it calls it through a boxed copy. Defaults of generic interfaces must be implemented by each type. Interface values support members and `toString()`, not `==` | 13.3, 13.4 |
 | 44 | Extension scope | Extensions can't target generic instances such as `Pair<int, int>`. An interface added by an extension is part of the type wherever the type is used | 13.7 |
 | 45 | Shared class locking | A `shared class` object's lock is held for each method call (re-entrant within a task). Reading or writing a `mut` field from outside a method doesn't take it, because under note 41 a single access is already one step | 14.6 |
-| 46 | Standard library scope | Implemented: `std.fs` (with `class File`, `FileMode`, `IoError` cases `NotFound`, `PermissionDenied`, `AlreadyExists`, `Failed(path, reason)`), `std.io`, `std.time` (`Instant` and `Duration` in milliseconds, `Instant.since`), `std.env`, `std.process` (with `run`, note 59), `std.math`, `std.json` (`JsonValue`, `parse`, `format`), `std.sync` (`Channel<T>`; copies share one queue) and `std.random` (note 60). `std.http` and `std.c` report CHI0098 | 21.3 |
+| 46 | Standard library scope | Implemented: `std.fs` (with `class File`, `FileMode`, `IoError` cases `NotFound`, `PermissionDenied`, `AlreadyExists`, `Failed(path, reason)`), `std.io`, `std.time` (`Instant` and `Duration` in milliseconds, `Instant.since`), `std.env`, `std.process` (with `run`, note 59), `std.math`, `std.json` (`JsonValue`, `parse`, `format`), `std.sync` (`Channel<T>`; copies share one queue) and `std.random` (note 60) and `std.http` (note 64). `std.c` reports CHI0098 | 21.3 |
 | 47 | Layout attributes | `@packed` removes padding; `@layout("C")` is accepted because fields always keep declaration order; `@align(n)` is validated (a power of two up to 4096) but doesn't change alignment yet. Unknown attributes are errors | 19.1, 19.5 |
-| 48 | `chi fmt` scope | Formats only source that compiles, keeps comments and raw strings as written, and refuses to write a file whose tokens would change. It doesn't yet break lines longer than 100 characters or add trailing commas to multi-line lists | 22.4 |
+| 48 | `chi fmt` scope | Formats only source that compiles, keeps comments and raw strings as written, and refuses to write a file whose tokens would change. A code line longer than 100 characters puts the items of its outermost bracketed list on lines of their own, with trailing commas, and a list already laid out that way is kept; a long expression with no list isn't broken yet | 22.4 |
 | 49 | Comparing optionals with `null` | `x == null` and `x != null` are allowed for every optional, including optionals of classes and of values without equality; they only test presence | 7.3, 7.4 |
 | 50 | Object literal after `=>` in a function body | As for lambdas (7.8), `function f(): T => { field: value }` is CHI0028; write `=> ({ field: value })` | 7.8, 10.1 |
 | 51 | Generic limits | Local functions can't be generic. Generic types can't declare `static var`s. Polymorphic recursion that creates ever larger types is reported after 5000 specializations | 10.4, 11.6, 15.4 |
@@ -3361,4 +3362,7 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 58 | The C runtime on Windows | Programs use the static C runtime unless a package of the program sets `c-runtime = "dynamic"` under `[native.windows]`, which most prebuilt MSVC libraries need. A link failure caused by a library built for the DLL runtime says to add it | 22.3 |
 | 59 | `std.process.run` | The program is found on the `PATH`, gets the null device as its input, and its output and error output are collected separately. It's started while its task holds the scheduler (so no other task's pipes leak into it) and waited for without, so other tasks run meanwhile. An exit by signal reports 128 plus the signal number | 21.3 |
 | 60 | `std.random` | xoshiro256** seeded with SplitMix64, written in Chimera; `between` uses rejection sampling, so it has no bias. The module functions share one generator, seeded from the operating system's random source on first use and kept in a protected module variable | 21.3 |
-| 61 | Language server scope | The compiler stops at a program's first error, so `chi lsp` reports that error, or every warning once the package compiles. While a file doesn't compile, hover, definition and completion use the last version that did for the unchanged start of the file, and member completion compiles a copy without the half-typed member | 22.5 |
+| 61 | Language server scope | `chi lsp` reports every error of a package, or every warning once it has no errors. While a file doesn't compile, hover, definition and completion use the last version that did for the unchanged start of the file, and member completion compiles a copy without the half-typed member | 22.5 |
+| 62 | Reporting every error | The lexer skips the rest of a line with an error; the parser resumes at the next statement, member, or unindented declaration; the binder carries on with the next statement, function or declaration. A name whose declaration failed (a variable, function, type, global or import) is poisoned, so its uses aren't reported again. A file with lexical errors reports only those, syntax errors stop checking before name binding, and error-set inference, concurrency checks and warnings run once there are no other errors | 23.5 |
+| 63 | Installing `chi` | `scripts/install.ps1` publishes a self-contained `chi` with its runtime into `~/.chimera/bin` and records clang and LLVM's C library in `toolchain.json` beside it. `chi` looks for each tool in its `CHIMERA_*` variable, then `toolchain.json`, then beside itself, then the usual LLVM 20 locations and `PATH` | 22.1 |
+| 64 | `std.http` | Windows uses WinHTTP, which the runtime links only into programs that make requests; Linux and macOS load the system's libcurl on the first request, so building and linking need no curl development files. Requests follow redirects, decompress responses, time out after 30 seconds unless told otherwise, and run while other tasks do. Bodies are text | 21.3 |

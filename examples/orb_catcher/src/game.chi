@@ -160,7 +160,14 @@ export struct Game
         var x := radius + generator.fraction() * (width - 2 * radius)
         var speed := (170 + elapsed * 5) * (0.8 + generator.fraction() * 0.45)
         var spin := generator.fraction() * 360
-        falling.push(Falling(kind: kind, x: x, y: -radius, speed: speed, radius: radius, spin: spin))
+        falling.push(Falling(
+            kind: kind,
+            x: x,
+            y: -radius,
+            speed: speed,
+            radius: radius,
+            spin: spin,
+        ))
     }
 
     private mut land(item: Falling)
@@ -233,7 +240,14 @@ export struct Game
 test "catching an orb scores and builds a streak"
 {
     mut var game := Game(width: 800, height: 600, seed: 1)
-    game.falling = [Falling(kind: .Orb, x: game.basket, y: game.basketTop - 30, speed: 600, radius: 15, spin: 0)]
+    game.falling = [Falling(
+        kind: .Orb,
+        x: game.basket,
+        y: game.basketTop - 30,
+        speed: 600,
+        radius: 15,
+        spin: 0,
+    )]
     game.update(0.05, 0)
     assertEqual(game.score, 10)
     assertEqual(game.streak, 1)
@@ -247,7 +261,14 @@ test "rocks cost lives and the third one ends the game"
     game.score = 75
     for (_ in 0..<3)
     {
-        game.falling = [Falling(kind: .Rock, x: game.basket, y: game.basketTop - 30, speed: 600, radius: 20, spin: 0)]
+        game.falling = [Falling(
+            kind: .Rock,
+            x: game.basket,
+            y: game.basketTop - 30,
+            speed: 600,
+            radius: 20,
+            spin: 0,
+        )]
         game.update(0.05, 0)
     }
     assertEqual(game.lives, 0)
