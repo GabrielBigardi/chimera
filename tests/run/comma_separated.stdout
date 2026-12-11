@@ -1,0 +1,33 @@
+[["a", "b", "c"], ["1", "2", "3"]]
+[["a", "b"], ["1", "2"]]
+[["name", "quote"], ["Smith, J.", "She said \"hi\""]]
+[["multi\nline", "x"]]
+[["a", "", "c"], ["", ""]]
+[["a", "b", ""]]
+[["x"], ["y"]]
+[[""]]
+[["é", "ü"]]
+[]
+UnclosedQuote(line: 1)
+TextAfterQuote(line: 1)
+[["plain \"quote\" inside", "ok"]]
+1: Ana from Lisboa
+2: Bo, Jr. from Oslo
+WrongFieldCount(line: 3, expected: 2, found: 1)
+id,note
+1,"has, comma"
+2,"has ""quotes"""
+3,"two
+lines"
+""
+4,
+
+true
+a;"b;c"\r
+
+[["a", "b"], ["1", "2"]]
+id,name
+1,Ana
+,Bo
+
+plain

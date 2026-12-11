@@ -69,7 +69,7 @@ void chi_set_status(int64_t status, const char *message)
     if (length > 0) { memcpy(last_message, message, length); }
     last_message[length] = 0;
 }
-chi_string *chi_std_message(void) { return chi_string_new(last_message, (int64_t)strlen(last_message)); }
+chi_string *chi_std_message(void) { return chi_string_new_lossy(last_message, (int64_t)strlen(last_message)); }
 
 static char *copy_path(chi_string *path)
 {
@@ -98,13 +98,13 @@ static FILE *open_file(const char *path, const char *mode)
 #endif
 }
 
-/* Reads a whole file; the result is empty when the call fails (check chi_std_status). */
-chi_string *chi_fs_read(chi_string *path)
+/* Reads a whole file into a malloc'd buffer; reports a failure and returns NULL. */
+static char *read_whole_file(chi_string *path, int64_t *length)
 {
     char *name = copy_path(path);
     last_status = status_ok;
+    *length = 0;
     char *buffer = NULL;
-    size_t length = 0;
     int error = 0;
     if (!name) { error = ENOENT; }
     else
@@ -114,14 +114,14 @@ chi_string *chi_fs_read(chi_string *path)
         if (!file) { error = errno; }
         else
         {
-            size_t capacity = 4096;
+            size_t capacity = 4096, used = 0;
             buffer = malloc(capacity);
             while (buffer)
             {
-                size_t read = fread(buffer + length, 1, capacity - length, file);
-                length += read;
+                size_t read = fread(buffer + used, 1, capacity - used, file);
+                used += read;
                 if (read == 0) { break; }
-                if (length == capacity)
+                if (used == capacity)
                 {
                     char *grown = realloc(buffer, capacity * 2);
                     if (!grown) { free(buffer); buffer = NULL; break; }
@@ -131,18 +131,44 @@ chi_string *chi_fs_read(chi_string *path)
             }
             if (ferror(file)) { error = errno ? errno : EIO; }
             (void)fclose(file);
+            *length = (int64_t)used;
         }
         chi_blocking_end();
         free(name);
     }
-    if (error) { set_status_from_errno(error); free(buffer); return chi_string_new("", 0); }
+    if (error) { set_status_from_errno(error); free(buffer); return NULL; }
     if (!buffer) { chi_trap("out of memory", 13); }
-    chi_string *text = chi_string_new(buffer, (int64_t)length);
+    return buffer;
+}
+
+/* Reads a whole UTF-8 text file; the result is empty when the call fails (check chi_std_status). */
+chi_string *chi_fs_read(chi_string *path)
+{
+    int64_t length;
+    char *buffer = read_whole_file(path, &length);
+    if (!buffer) { return chi_string_new("", 0); }
+    if (!chi_utf8_valid(buffer, length))
+    {
+        free(buffer);
+        chi_set_status(status_other, "the file isn't UTF-8 text; read it with fs.readBytes");
+        return chi_string_new("", 0);
+    }
+    chi_string *text = chi_string_new(buffer, length);
     free(buffer);
     return text;
 }
 
-static int64_t write_file(chi_string *path, chi_string *text, const char *mode)
+chi_list *chi_fs_read_bytes(chi_string *path)
+{
+    int64_t length;
+    char *buffer = read_whole_file(path, &length);
+    if (!buffer) { return chi_bytes_new("", 0); }
+    chi_list *bytes = chi_bytes_new(buffer, length);
+    free(buffer);
+    return bytes;
+}
+
+static int64_t write_file(chi_string *path, const char *bytes, int64_t length, const char *mode)
 {
     char *name = copy_path(path);
     last_status = status_ok;
@@ -153,7 +179,7 @@ static int64_t write_file(chi_string *path, chi_string *text, const char *mode)
     if (!file) { error = errno; }
     else
     {
-        if (fwrite(text->bytes, 1, (size_t)text->byte_length, file) != (size_t)text->byte_length) { error = errno ? errno : EIO; }
+        if (length > 0 && fwrite(bytes, 1, (size_t)length, file) != (size_t)length) { error = errno ? errno : EIO; }
         if (fclose(file) != 0 && !error) { error = errno ? errno : EIO; }
     }
     chi_blocking_end();
@@ -161,8 +187,10 @@ static int64_t write_file(chi_string *path, chi_string *text, const char *mode)
     if (error) { set_status_from_errno(error); }
     return last_status;
 }
-int64_t chi_fs_write(chi_string *path, chi_string *text) { return write_file(path, text, "wb"); }
-int64_t chi_fs_append(chi_string *path, chi_string *text) { return write_file(path, text, "ab"); }
+int64_t chi_fs_write(chi_string *path, chi_string *text) { return write_file(path, text->bytes, text->byte_length, "wb"); }
+int64_t chi_fs_append(chi_string *path, chi_string *text) { return write_file(path, text->bytes, text->byte_length, "ab"); }
+int64_t chi_fs_write_bytes(chi_string *path, chi_list *bytes) { return write_file(path, chi_list_data(bytes), chi_list_length(bytes), "wb"); }
+int64_t chi_fs_append_bytes(chi_string *path, chi_list *bytes) { return write_file(path, chi_list_data(bytes), chi_list_length(bytes), "ab"); }
 
 int32_t chi_fs_exists(chi_string *path)
 {
@@ -239,6 +267,12 @@ chi_string *chi_file_read_line(int64_t handle)
     if (failed) { set_status_from_errno(errno ? errno : EIO); }
     else if (read == EOF && length == 0) { last_status = status_end; }
     if (length > 0 && buffer[length - 1] == '\r') { length--; }
+    if (!chi_utf8_valid(buffer, (int64_t)length))
+    {
+        free(buffer);
+        chi_set_status(status_other, "the line isn't UTF-8 text");
+        return chi_string_new("", 0);
+    }
     chi_string *line = chi_string_new(buffer, (int64_t)length);
     free(buffer);
     return line;
@@ -324,7 +358,7 @@ chi_string *chi_env_get(chi_string *name)
     const char *value = getenv(name->bytes);
     if (!value) { return chi_string_new("", 0); }
     last_status = status_ok;
-    return chi_string_new(value, (int64_t)strlen(value));
+    return chi_string_new_lossy(value, (int64_t)strlen(value));
 #endif
 }
 chi_string *chi_env_program_path(void)
@@ -343,12 +377,12 @@ chi_string *chi_env_program_path(void)
     char buffer[4096];
     uint32_t size = sizeof buffer;
     if (_NSGetExecutablePath(buffer, &size) != 0) { return chi_string_new("", 0); }
-    return chi_string_new(buffer, (int64_t)strlen(buffer));
+    return chi_string_new_lossy(buffer, (int64_t)strlen(buffer));
 #else
     char buffer[4096];
     ssize_t length = readlink("/proc/self/exe", buffer, sizeof buffer - 1);
     if (length < 0) { return chi_string_new("", 0); }
-    return chi_string_new(buffer, (int64_t)length);
+    return chi_string_new_lossy(buffer, (int64_t)length);
 #endif
 }
 
@@ -520,7 +554,7 @@ chi_list *chi_fs_list(chi_string *path)
     if (!failed && count > 1) { qsort(names, count, sizeof(char *), compare_names); }
     for (size_t i = 0; i < count; i++)
     {
-        chi_string *item = chi_string_new(names[i], (int64_t)strlen(names[i]));
+        chi_string *item = chi_string_new_lossy(names[i], (int64_t)strlen(names[i]));
         chi_list_push(&result, &item);
         chi_release(item);
         free(names[i]);
@@ -1036,7 +1070,7 @@ int64_t chi_process_run(chi_string *program, chi_list *arguments, chi_string *in
 }
 static chi_string *take_captured(int index)
 {
-    chi_string *text = chi_string_new(captured[index] ? captured[index] : "", (int64_t)captured_length[index]);
+    chi_string *text = chi_string_new_lossy(captured[index] ? captured[index] : "", (int64_t)captured_length[index]);
     free(captured[index]);
     captured[index] = NULL;
     captured_length[index] = 0;
@@ -1070,4 +1104,72 @@ uint64_t chi_random_entropy(void)
 #endif
     value = (uint64_t)chi_time_monotonic() ^ ((uint64_t)chi_time_now() << 20) ^ (uint64_t)(uintptr_t)&value;
     return split_mix(&value);
+}
+
+/* std.env: the working directory and the operating system. */
+chi_string *chi_env_current_directory(void)
+{
+#ifdef _WIN32
+    DWORD size = GetCurrentDirectoryW(0, NULL);
+    wchar_t *wide = malloc(((size_t)size + 1) * sizeof(wchar_t));
+    if (!wide) { chi_trap("out of memory", 13); }
+    DWORD length = GetCurrentDirectoryW(size + 1, wide);
+    wide[length] = 0;
+    char *utf8 = narrow_text(wide);
+    free(wide);
+    chi_string *result = chi_string_new(utf8, (int64_t)strlen(utf8));
+    free(utf8);
+    return result;
+#else
+    size_t capacity = 256;
+    char *buffer = NULL;
+    while (1)
+    {
+        char *grown = realloc(buffer, capacity);
+        if (!grown) { free(buffer); chi_trap("out of memory", 13); }
+        buffer = grown;
+        if (getcwd(buffer, capacity)) { break; }
+        if (errno != ERANGE) { buffer[0] = 0; break; }
+        capacity *= 2;
+    }
+    chi_string *result = chi_string_new_lossy(buffer, (int64_t)strlen(buffer));
+    free(buffer);
+    return result;
+#endif
+}
+
+chi_string *chi_env_os(void)
+{
+#ifdef _WIN32
+    return chi_string_new("windows", 7);
+#elif defined(__APPLE__)
+    return chi_string_new("macos", 5);
+#else
+    return chi_string_new("linux", 5);
+#endif
+}
+
+/* std.time: minutes east of UTC that local time is at an instant, from the operating system's
+   time zone rules (so daylight saving time is right); 0 when it can't tell. */
+static int64_t civil_days(int64_t year, int64_t month, int64_t day)
+{
+    year -= month <= 2;
+    int64_t era = (year >= 0 ? year : year - 399) / 400;
+    int64_t of_era = year - era * 400;
+    int64_t of_year = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    int64_t days = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
+    return era * 146097 + days - 719468;
+}
+int64_t chi_time_local_offset(int64_t milliseconds)
+{
+    time_t seconds = (time_t)(milliseconds >= 0 ? milliseconds / 1000 : (milliseconds - 999) / 1000);
+    struct tm local, utc;
+#ifdef _WIN32
+    if (localtime_s(&local, &seconds) != 0 || gmtime_s(&utc, &seconds) != 0) { return 0; }
+#else
+    if (!localtime_r(&seconds, &local) || !gmtime_r(&seconds, &utc)) { return 0; }
+#endif
+    int64_t local_days = civil_days(local.tm_year + 1900, local.tm_mon + 1, local.tm_mday);
+    int64_t utc_days = civil_days(utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday);
+    return (local_days - utc_days) * 1440 + (local.tm_hour - utc.tm_hour) * 60 + (local.tm_min - utc.tm_min);
 }

@@ -173,6 +173,16 @@ internal sealed partial class NativeEmitter
                 result = Own(RawCall("ptr", "chi_string_split", "ptr " + receiver!.Ir, "ptr " + arguments[0].Ir), builtin.Type); break;
             case "string.chars": case "string.bytes":
                 result = Own(RawCall("ptr", "chi_string_chars", "ptr " + receiver!.Ir, "i32 " + (builtin.Name == "string.bytes" ? "1" : "0")), builtin.Type); break;
+            case "string.fromUtf8":
+            {
+                var valid = F.Value($"icmp ne i32 {RawCall("i32", "chi_list_valid_utf8", "ptr " + arguments[0].Ir)}, 0");
+                result = BranchValue(valid, builtin.Type,
+                    () => Optional("true", Own(RawCall("ptr", "chi_string_from_list", "ptr " + arguments[0].Ir, "i32 0"), Types.String), builtin.Type),
+                    () => new("zeroinitializer", builtin.Type));
+                break;
+            }
+            case "string.fromUtf8Lossy":
+                result = Own(RawCall("ptr", "chi_string_from_list", "ptr " + arguments[0].Ir, "i32 1"), Types.String); break;
             case "int.parse": case "float.parse":
             {
                 var type = builtin.Type.Element!;
@@ -210,6 +220,15 @@ internal sealed partial class NativeEmitter
     }
     private Value Optional(string flag, Value element, TypeSymbol type)
     {
+        // A list or map of optionals gives an element that is already optional as it is (`T??` isn't a type).
+        if (element.Type.Kind == TypeKind.Optional)
+        {
+            return BranchValue(flag, type, () => Own(Take(element), type), () =>
+            {
+                Release(element);
+                return new("zeroinitializer", type);
+            });
+        }
         return BranchValue(flag, type, () =>
         {
             var present = F.Value($"insertvalue {T(type)} zeroinitializer, i1 true, 0");

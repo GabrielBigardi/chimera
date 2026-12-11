@@ -47,3 +47,10 @@ Big callBig(Big b) { return chimeraBig(b); }
 Color callColor(Color c) { return chimeraColor(c); }
 Wide callWide(Wide w) { Three t = { 1, 2, 3 }; return chimeraWide(w, t); }
 bool callIsWide(Rectangle r) { return chimeraIsWide(r); }
+
+/* Callbacks: C calls Chimera functions through plain function pointers. */
+int32_t applyTwice(int32_t (*f)(int32_t), int32_t value) { return f(f(value)); }
+Vector2 mapVector(Vector2 (*f)(Vector2, float), Vector2 v) { return f(v, 0.5f); }
+Big mapBig(Big (*f)(Big), Big b) { return f(b); }
+Rectangle mapRectangle(Rectangle (*f)(Rectangle), Rectangle r) { return f(r); }
+void forEachIndex(int32_t count, void (*visit)(int32_t, void *), void *state) { for (int32_t i = 0; i < count; i++) { visit(i, state); } }

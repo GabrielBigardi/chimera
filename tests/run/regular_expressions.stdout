@@ -1,0 +1,57 @@
+/\d+/ on "a1b22c333": 1-2:1[] 3-5:22[] 6-9:333[]
+/(\w+)@(\w+)\.com/ on "x foo@bar.com, baz@qux.com y": 2-13:foo@bar.com["foo", "bar"] 15-26:baz@qux.com["baz", "qux"]
+/a|ab/ on "ab": 0-1:a[]
+/ab|a/ on "ab": 0-2:ab[]
+/a*/ on "baaa": 0-0:[] 1-4:aaa[]
+/a*?b/ on "aaab": 0-4:aaab[]
+/(a)|(b)/ on "ab": 0-1:a["a", null] 1-2:b[null, "b"]
+/^\w+$/ on "hello": 0-5:hello[]
+/(?m)^\w+$/ on "one
+two
+3x": 0-3:one[] 4-7:two[] 8-10:3x[]
+/\bcat\b/ on "cat concat cat.": 0-3:cat[] 11-14:cat[]
+/(?i)straße|ÉTÉ/ on "STRASSE Straße été": 8-14:Straße[] 15-18:été[]
+/[^aeiou\s]+/ on "hello world": 0-1:h[] 2-4:ll[] 6-7:w[] 8-11:rld[]
+/[a-c\d]{2,3}/ on "ab1c99x": 0-3:ab1[] 3-6:c99[]
+/x{2}/ on "xxxxx": 0-2:xx[] 2-4:xx[]
+/colou?r/ on "color colour colouur": 0-5:color[] 6-12:colour[]
+/(?s)a.b/ on "a
+b": 0-3:a
+b[]
+/a.b/ on "a
+b axb": 4-7:axb[]
+/é+/ on "ééé e": 0-3:ééé[]
+/(?<year>\d{4})-(?<month>\d\d)/ on "on 2026-12 and 1999-01": 3-10:2026-12["2026", "12"] 15-22:1999-01["1999", "01"]
+/(a|b)*c/ on "ababc": 0-5:ababc["b"]
+/(a*)*b/ on "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac": 
+// on "abc": 0-0:[] 1-1:[] 2-2:[] 3-3:[]
+/\x41\u{1F600}/ on "A😀": 0-2:A😀[]
+/(/: Invalid(pattern: "(", reason: "missing `)`, at character 2")
+/a)/: Invalid(pattern: "a)", reason: "this `)` has no `(`, at character 2")
+/[z-a]/: Invalid(pattern: "[z-a]", reason: "the range is out of order, at character 5")
+/*a/: Invalid(pattern: "*a", reason: "nothing to repeat, at character 1")
+/a**/: Invalid(pattern: "a**", reason: "repeat a repeat by putting it in a group first, at character 4")
+/\q/: Invalid(pattern: "\\q", reason: "unknown escape `\\q`, at character 3")
+/(?<n>a)(?<n>b)/: Invalid(pattern: "(?<n>a)(?<n>b)", reason: "two groups have the same name, at character 13")
+/a{1001}/: Invalid(pattern: "a{1001}", reason: "a repeat count is over 1000, at character 8")
+/[abc/: Invalid(pattern: "[abc", reason: "missing `]`, at character 5")
+2026 11 2026-12-11 12 -
+11/12/2026 ($) and 02/01/1999 ($)
+[2026-12-11] and 1999-01-02
+["a", "b", "c", "", "d"]
+["a", "b", "c"]
+a<10>b<20>
+false true false true
+1\+1=2\? \(yes\) \[a\] \{b\} \$5 \^ \| \\ \.
+true
+-a-b-c-
+2
+["a", "b", ""]
+[""]
+["abc"]
+4
+1
+a!
+b!
+> a
+> b

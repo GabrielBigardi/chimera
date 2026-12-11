@@ -128,6 +128,19 @@ void chi_list_set(chi_list **place, int64_t index, void *element)
     if (list->retain_element) { list->retain_element(target); }
 }
 
+/* A u8[] holding a copy of `length` bytes. */
+chi_list *chi_bytes_new(const void *bytes, int64_t length)
+{
+    chi_list *list = chi_list_new(1, NULL, NULL);
+    if (length > 0)
+    {
+        reserve(list, length);
+        memcpy(list->elements, bytes, (size_t)length);
+        list->length = length;
+    }
+    return list;
+}
+
 chi_list *chi_list_slice(chi_list *list, int64_t from, int64_t to)
 {
     if (from < 0 || to < from || to > list->length) { chi_trap("list slice out of range", 23); }
@@ -147,7 +160,7 @@ chi_list *chi_args(void)
     chi_list *args = chi_list_new((int64_t)sizeof(chi_string *), chi_string_value_retain, chi_string_value_release);
     for (int64_t i = 1; i < program_argc; i++)
     {
-        chi_string *text = chi_string_new(program_argv[i], (int64_t)strlen(program_argv[i]));
+        chi_string *text = chi_string_new_lossy(program_argv[i], (int64_t)strlen(program_argv[i]));
         chi_list_push(&args, &text);
         chi_release(text);
     }

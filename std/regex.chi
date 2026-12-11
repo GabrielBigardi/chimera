@@ -1,0 +1,292 @@
+/// Regular expressions. A search takes time in proportion to the text's length, whatever the
+/// pattern, so there are no backreferences or lookaround. See 21.4 for the syntax.
+export enum RegexError impl Error
+{
+    Invalid(pattern: string, reason: string)
+}
+
+@intrinsic("chi_std_status")
+function status(): int
+
+@intrinsic("chi_std_message")
+function reason(): string
+
+@intrinsic("chi_regex_compile")
+function compileHandle(pattern: string): int
+
+@intrinsic("chi_regex_groups")
+function groupTotal(handle: int): int
+
+@intrinsic("chi_regex_names")
+function names(handle: int): string
+
+@intrinsic("chi_regex_search")
+function search(handle: int, text: string, start: int, limit: int, whole: bool): int[]
+
+@intrinsic("chi_regex_piece")
+function piece(text: string, start: int, end: int): string
+
+@intrinsic("chi_regex_free")
+function freeHandle(handle: int)
+
+// The compiled pattern, freed when the last copy of its `Regex` goes away.
+shared class Program
+{
+    handle: int
+
+    destructor()
+    {
+        freeHandle(handle)
+    }
+}
+
+/// Where a pattern matched, and what each group captured.
+export struct Match
+{
+    /// The matched text.
+    text: string
+    /// Where the match starts and ends in the searched text, counted in characters.
+    start: int
+    end: int
+    /// What each group captured, from group 1; `null` for a group that took no part.
+    groups: string?[]
+    /// Each group's name, from group 1; empty for a group without one.
+    groupNames: string[]
+
+    /// The whole match for 0, or what group `number` captured.
+    group(number: int): string? => number == 0 ? text : groups.get(number - 1)
+
+    /// What the group written `(?<name>...)` captured.
+    named(name: string): string?
+    {
+        for (index in 0..<groupNames.length)
+        {
+            if (groupNames[index] == name)
+            {
+                return groups[index]
+            }
+        }
+        return null
+    }
+}
+
+/// A compiled pattern. Compile it once and use it many times; copies share it, across tasks too.
+export struct Regex
+{
+    pattern: string
+    program: Program
+    /// Each group's name, from group 1; empty for a group without one.
+    groupNames: string[]
+
+    /// Whether the pattern matches anywhere in `text`.
+    isMatch(text: string): bool => !search(program.handle, text, 0, 1, false).isEmpty
+
+    /// The first match at or after character `start`.
+    find(text: string, start: int = 0): Match?
+    {
+        var spans := search(program.handle, text, start, 1, false)
+        return spans.isEmpty ? null : matchAt(text, spans, 0)
+    }
+
+    /// Every match, left to right, without overlaps.
+    findAll(text: string): Match[] => matches(text, search(program.handle, text, 0, 0, false))
+
+    /// The match of all of `text`, or `null` when the pattern doesn't cover it from start to end.
+    fullMatch(text: string): Match?
+    {
+        var spans := search(program.handle, text, 0, 1, true)
+        return spans.isEmpty ? null : matchAt(text, spans, 0)
+    }
+
+    /// `text` with every match replaced. In `replacement`, `$1` or `${1}` is a group's text,
+    /// `${name}` a named group's, `$0` the whole match and `$$` a dollar sign.
+    replace(text: string, replacement: string): string
+    {
+        return replaceWith(text, found => expand(replacement, found))
+    }
+
+    /// `text` with the first match replaced, as in `replace`.
+    replaceFirst(text: string, replacement: string): string
+    {
+        return rewrite(text, 1, found => expand(replacement, found))
+    }
+
+    /// `text` with every match replaced by what `change` returns for it.
+    replaceWith(text: string, change: (Match) => string): string => rewrite(text, 0, change)
+
+    /// The pieces of `text` between matches. An empty match at the very start or end doesn't
+    /// make an empty piece there.
+    split(text: string): string[]
+    {
+        var spans := search(program.handle, text, 0, 0, false)
+        var size := (groupNames.length + 1) * 4
+        var bytes := size / 2
+        mut var pieces: string[] = []
+        mut var last := 0
+        mut var end := 0
+        mut var at := 0
+        while (at < spans.length)
+        {
+            end = spans[at]
+            if (spans[at + 1] != 0)
+            {
+                pieces.push(piece(text, last, spans[at + bytes]))
+            }
+            last = spans[at + bytes + 1]
+            at += size
+        }
+        if (end != text.length || pieces.isEmpty)
+        {
+            pieces.push(piece(text, last, -1))
+        }
+        return pieces
+    }
+
+    // Matches, each as the start and end of the match and its groups in characters, then the
+    // same in bytes; `piece` cuts the text at byte positions without counting characters.
+    private matches(text: string, spans: int[]): Match[]
+    {
+        mut var all: Match[] = []
+        var size := (groupNames.length + 1) * 4
+        mut var at := 0
+        while (at < spans.length)
+        {
+            all.push(matchAt(text, spans, at))
+            at += size
+        }
+        return all
+    }
+
+    private matchAt(text: string, spans: int[], at: int): Match
+    {
+        var bytes := at + (groupNames.length + 1) * 2
+        mut var groups: string?[] = []
+        for (number in 1..=groupNames.length)
+        {
+            var first := spans[bytes + number * 2]
+            groups.push(first < 0 ? null : piece(text, first, spans[bytes + number * 2 + 1]))
+        }
+        return Match(
+            text: piece(text, spans[bytes], spans[bytes + 1]),
+            start: spans[at],
+            end: spans[at + 1],
+            groups: groups,
+            groupNames: groupNames,
+        )
+    }
+
+    private rewrite(text: string, limit: int, change: (Match) => string): string
+    {
+        var spans := search(program.handle, text, 0, limit, false)
+        if (spans.isEmpty)
+        {
+            return text
+        }
+        var size := (groupNames.length + 1) * 4
+        var bytes := size / 2
+        mut var pieces: string[] = []
+        mut var last := 0
+        mut var at := 0
+        while (at < spans.length)
+        {
+            pieces.push(piece(text, last, spans[at + bytes]))
+            pieces.push(change(matchAt(text, spans, at)))
+            last = spans[at + bytes + 1]
+            at += size
+        }
+        pieces.push(piece(text, last, -1))
+        return pieces.join("")
+    }
+
+    private expand(replacement: string, found: Match): string
+    {
+        if (replacement.indexOf("$") == null)
+        {
+            return replacement
+        }
+        var characters := replacement.chars()
+        mut var pieces: string[] = []
+        mut var index := 0
+        while (index < characters.length)
+        {
+            var character := characters[index]
+            if (character != '$' || index + 1 == characters.length)
+            {
+                pieces.push("{character}")
+                index += 1
+                continue
+            }
+            var next := characters[index + 1]
+            if (next == '$')
+            {
+                pieces.push("$")
+                index += 2
+                continue
+            }
+            mut var name := ""
+            mut var end := index + 1
+            if (next == '{')
+            {
+                end = index + 2
+                while (end < characters.length && characters[end] != '}')
+                {
+                    name = name + "{characters[end]}"
+                    end += 1
+                }
+                if (end == characters.length)
+                {
+                    pieces.push("$")
+                    index += 1
+                    continue
+                }
+                end += 1
+            }
+            else
+            {
+                while (end < characters.length && characters[end] >= '0' && characters[end] <= '9')
+                {
+                    name = name + "{characters[end]}"
+                    end += 1
+                }
+                if (name.isEmpty)
+                {
+                    pieces.push("$")
+                    index += 1
+                    continue
+                }
+            }
+            var number := int.parse(name)
+            pieces.push((number != null ? found.group(number) : found.named(name)) ?? "")
+            index = end
+        }
+        return pieces.join("")
+    }
+}
+
+/// Compiles `pattern`.
+export function compile(pattern: string): Regex or RegexError
+{
+    var handle := compileHandle(pattern)
+    if (handle == 0)
+    {
+        throw RegexError.Invalid(pattern, reason())
+    }
+    var count := groupTotal(handle)
+    var groupNames: string[] = count == 0 ? [] : names(handle).split("\n")
+    return Regex(pattern: pattern, program: Program(handle: handle), groupNames: groupNames)
+}
+
+/// `text` with every character that means something in a pattern escaped, to match it literally.
+export function escape(text: string): string
+{
+    mut var pieces: string[] = []
+    for (character in text.chars())
+    {
+        if ("\\.+*?()|[]\{\}^$#&-~".indexOf("{character}") != null)
+        {
+            pieces.push("\\")
+        }
+        pieces.push("{character}")
+    }
+    return pieces.join("")
+}

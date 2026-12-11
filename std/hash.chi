@@ -1,0 +1,87 @@
+/// Message digests and checksums of bytes. Hash text through its UTF-8 bytes, as in
+/// `hash.sha256(text.bytes())`, and show a digest with `encoding.hex`.
+export enum Algorithm
+{
+    Md5
+    Sha1
+    Sha256
+    Sha512
+}
+
+@intrinsic("chi_hash_digest")
+function digestBytes(algorithm: int, bytes: u8[]): u8[]
+
+function number(algorithm: Algorithm): int => switch (algorithm)
+{
+    .Md5 => 0
+    .Sha1 => 1
+    .Sha256 => 2
+    .Sha512 => 3
+}
+
+/// The digest of `bytes`: 16 bytes for MD5, 20 for SHA-1, 32 for SHA-256 and 64 for SHA-512.
+/// MD5 and SHA-1 are broken for security and fit only checksums and old formats.
+export function digest(algorithm: Algorithm, bytes: u8[]): u8[]
+{
+    return digestBytes(number(algorithm), bytes)
+}
+
+export function md5(bytes: u8[]): u8[] => digestBytes(0, bytes)
+
+export function sha1(bytes: u8[]): u8[] => digestBytes(1, bytes)
+
+export function sha256(bytes: u8[]): u8[] => digestBytes(2, bytes)
+
+export function sha512(bytes: u8[]): u8[] => digestBytes(3, bytes)
+
+/// The CRC-32 checksum that zip, gzip and PNG use, from 0 to 2^32 - 1.
+@intrinsic("chi_hash_crc32")
+export function crc32(bytes: u8[]): int
+
+/// The 64-bit FNV-1a hash: fast and well spread for hash tables, but not for security.
+@intrinsic("chi_hash_fnv1a")
+export function fnv1a(bytes: u8[]): int
+
+/// The HMAC of `message` with a secret `key` (RFC 2104), which proves a message came from someone
+/// who knows the key. Check one with `equal`.
+export function hmac(algorithm: Algorithm, key: u8[], message: u8[]): u8[]
+{
+    var size := algorithm == Algorithm.Sha512 ? 128 : 64
+    mut var block := key.length > size ? digest(algorithm, key) : key
+    while (block.length < size)
+    {
+        block.push(0)
+    }
+    mut var inner: u8[] = []
+    mut var outer: u8[] = []
+    for (byte in block)
+    {
+        inner.push(byte ^ 0x36)
+        outer.push(byte ^ 0x5C)
+    }
+    for (byte in message)
+    {
+        inner.push(byte)
+    }
+    for (byte in digest(algorithm, inner))
+    {
+        outer.push(byte)
+    }
+    return digest(algorithm, outer)
+}
+
+/// Whether two digests are the same, in a time that doesn't depend on where they differ, so
+/// checking a secret HMAC this way doesn't leak it.
+export function equal(left: u8[], right: u8[]): bool
+{
+    if (left.length != right.length)
+    {
+        return false
+    }
+    mut var difference: u8 = 0
+    for (index in 0..<left.length)
+    {
+        difference = difference | (left[index] ^ right[index])
+    }
+    return difference == 0
+}

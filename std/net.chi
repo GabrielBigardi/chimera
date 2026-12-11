@@ -1,0 +1,212 @@
+/// TCP connections. Waiting to connect, accept, read or write blocks only the task that waits,
+/// so a server can `spawn` a task for each connection.
+export enum NetError impl Error
+{
+    /// The host name couldn't be looked up, or the port isn't from 0 to 65535.
+    BadAddress(host: string, reason: string)
+    CouldNotConnect(host: string, port: int, reason: string)
+    /// Another program, or another listener, already has the port.
+    AddressInUse(port: int)
+    TimedOut
+    Failed(reason: string)
+}
+
+@intrinsic("chi_std_status")
+function status(): int
+
+@intrinsic("chi_std_message")
+function reason(): string
+
+@intrinsic("chi_net_connect")
+function connectHandle(host: string, port: int, timeout: int): int
+
+@intrinsic("chi_net_listen")
+function listenHandle(host: string, port: int): int
+
+@intrinsic("chi_net_local_port")
+function localPort(handle: int): int
+
+@intrinsic("chi_net_accept")
+function acceptHandle(handle: int): int
+
+@intrinsic("chi_net_peer")
+function peer(handle: int): string
+
+@intrinsic("chi_net_set_timeout")
+function setHandleTimeout(handle: int, timeout: int)
+
+@intrinsic("chi_net_read")
+function readHandle(handle: int, limit: int): u8[]
+
+@intrinsic("chi_net_read_line")
+function readHandleLine(handle: int): string
+
+@intrinsic("chi_net_write")
+function writeHandle(handle: int, bytes: u8[]): int
+
+@intrinsic("chi_net_finish")
+function finishHandle(handle: int)
+
+@intrinsic("chi_net_close")
+function closeHandle(handle: int)
+
+@intrinsic("chi_net_free")
+function freeHandle(handle: int)
+
+// The native socket, freed when the last copy of its `Connection` or `Listener` goes away. Its
+// handle never changes, so reading it takes no lock, and one task can write to a connection
+// while another waits to read from it.
+shared class Socket
+{
+    handle: int
+
+    destructor()
+    {
+        freeHandle(handle)
+    }
+}
+
+function failure(): NetError => status() == 8 ? .TimedOut : .Failed(reason())
+
+/// A TCP connection. Copies, such as one given to a spawned task, use the same connection, which
+/// closes on `close()` or when the last copy goes away. One task at a time should read it, and
+/// one at a time write it.
+export struct Connection
+{
+    /// The other side's address and port, such as `127.0.0.1:8080` or `[::1]:8080`.
+    remoteAddress: string
+    socket: Socket
+
+    /// Up to `limit` bytes, waiting until some arrive. Empty once the other side has finished
+    /// sending and everything it sent has been read.
+    read(limit: int = 65536): u8[] or NetError
+    {
+        var bytes := readHandle(socket.handle, limit)
+        var code := status()
+        if (code != 0 && code != 5)
+        {
+            throw failure()
+        }
+        return bytes
+    }
+
+    /// Everything the other side sends until it finishes.
+    readAll(): u8[] or NetError
+    {
+        mut var all: u8[] = []
+        mut var bytes := read()
+        while (!bytes.isEmpty)
+        {
+            for (byte in bytes)
+            {
+                all.push(byte)
+            }
+            bytes = read()
+        }
+        return all
+    }
+
+    /// The next line of UTF-8 text without its line break (`\n` or `\r\n`), or `null` once the
+    /// other side has finished sending.
+    readLine(): string? or NetError
+    {
+        var line := readHandleLine(socket.handle)
+        var code := status()
+        if (code == 5)
+        {
+            return null
+        }
+        if (code != 0)
+        {
+            throw failure()
+        }
+        return line
+    }
+
+    write(bytes: u8[]): void or NetError
+    {
+        if (writeHandle(socket.handle, bytes) == 0)
+        {
+            throw failure()
+        }
+    }
+
+    /// Writes `text` as UTF-8.
+    writeText(text: string): void or NetError => write(text.bytes())
+
+    /// Writes `text` and a line break.
+    writeLine(text: string): void or NetError => write("{text}\n".bytes())
+
+    /// Gives up on reads and writes that wait longer than `seconds`, with `NetError.TimedOut`;
+    /// 0 waits as long as it takes, as connections do at first.
+    setTimeout(seconds: float) { setHandleTimeout(socket.handle, (seconds * 1000) as int) }
+
+    /// Tells the other side nothing more is coming, so its reads end, while this side can still
+    /// read what it sends back.
+    finishWriting() { finishHandle(socket.handle) }
+
+    /// Closes the connection. A task waiting to read or write it stops within a quarter of a
+    /// second, with an error.
+    close() { closeHandle(socket.handle) }
+}
+
+/// Accepts TCP connections on a port. Copies use the same listener, which closes on `close()`
+/// or when the last copy goes away.
+export struct Listener
+{
+    /// The port it listens on: the one the system picked when `listen` was given port 0.
+    port: int
+    socket: Socket
+
+    /// Waits for the next connection.
+    accept(): Connection or NetError
+    {
+        var handle := acceptHandle(socket.handle)
+        if (handle == 0)
+        {
+            throw failure()
+        }
+        return Connection(remoteAddress: peer(handle), socket: Socket(handle: handle))
+    }
+
+    /// Stops listening. A task waiting in `accept` stops within a quarter of a second, with an
+    /// error.
+    close()
+    {
+        closeHandle(socket.handle)
+    }
+}
+
+/// Connects to `port` on `host`, a name such as `example.com` or an address such as `127.0.0.1`,
+/// giving up after `timeout` seconds (0 waits as long as the system does).
+export function connect(host: string, port: int, timeout: float = 30): Connection or NetError
+{
+    var handle := connectHandle(host, port, (timeout * 1000) as int)
+    if (handle == 0)
+    {
+        throw switch (status())
+        {
+            6 => NetError.BadAddress(host, reason())
+            8 => NetError.TimedOut
+            _ => NetError.CouldNotConnect(host, port, reason())
+        }
+    }
+    return Connection(remoteAddress: peer(handle), socket: Socket(handle: handle))
+}
+
+/// Listens for connections on `port` at `host`: `127.0.0.1` for this computer only, or an empty
+/// host for every address it has. Port 0 lets the system pick a free port; see `Listener.port`.
+export function listen(host: string, port: int): Listener or NetError
+{
+    var handle := listenHandle(host, port)
+    if (handle == 0)
+    {
+        throw switch (status())
+        {
+            3 => NetError.AddressInUse(port)
+            6 => NetError.BadAddress(host, reason())
+            _ => NetError.Failed(reason())
+        }
+    }
+    return Listener(port: localPort(handle), socket: Socket(handle: handle))
+}

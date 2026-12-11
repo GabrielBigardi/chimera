@@ -1,0 +1,15 @@
+listening: true
+server: from true
+echo: HELLO
+echo: WÖRLD
+echo: ROUND 1
+[0, 1, 255] end
+server: from true
+echo: HELLO
+echo: WÖRLD
+echo: ROUND 2
+[0, 1, 255] end
+after close: Failed(reason: "it's closed")
+127.0.0.1: the connection was refused
+BadAddress(host: "no-such-host.invalid", reason: "couldn't find the address of `no-such-host.invalid`")
+BadAddress(host: "127.0.0.1", reason: "the port must be from 0 to 65535")

@@ -94,4 +94,39 @@ public sealed partial class Binder
             throw Silent();
         }
     }
+
+    // Functions passed to C as callbacks (19.3). C has no room for captured values or errors.
+    private readonly List<(FunctionSymbol Function, SourceSpan Span, ModuleSymbol Module)> callbacks = [];
+
+    internal static FunctionSymbol? CallbackFunction(BoundExpression value) => value switch
+    {
+        BoundConversion conversion => CallbackFunction(conversion.Value),
+        BoundFunction function => function.Function,
+        _ => null
+    };
+
+    private void RequireCallback(BoundExpression value, SourceSpan span)
+    {
+        var function = CallbackFunction(value);
+        if (function is null)
+        { throw Error(span, "a C callback must be a function, written by name or as a lambda", "pass the function itself rather than a variable that holds one"); }
+        if (function.Captures.Count > 0)
+        {
+            throw Error(span, $"a C callback can't capture values, and this one uses \u0060{function.Captures[0].Original.Name}\u0060",
+                "pass state through the C function's user-data pointer, or use a top-level variable");
+        }
+        if (function.Generic || function.HasThis) { throw Error(span, "a C callback must be a plain function", "use a top-level function or a lambda"); }
+        callbacks.Add((function, span, module));
+    }
+
+    private void CheckCallbacks()
+    {
+        foreach (var (function, span, owner) in callbacks.Where(callback => callback.Function.Errors.Count > 0))
+        {
+            module = owner;
+            Recover(() => throw Error(span, $"a C callback can't throw, but this one can throw \u0060{Display(function.Errors.First())}\u0060",
+                "catch its errors inside the function, since C can't handle them", "CHI0038"));
+        }
+        ThrowErrors();
+    }
 }

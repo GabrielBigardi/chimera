@@ -1,0 +1,214 @@
+/// Comma-separated values (RFC 4180): fields in double quotes can hold separators, line breaks
+/// and doubled `""` quotes. Lines end in `\n` or `\r\n`, blank lines are skipped, and a leading
+/// UTF-8 byte order mark, as Excel writes, is ignored.
+export enum CsvError impl Error
+{
+    /// A quoted field that starts on this line never ends.
+    UnclosedQuote(line: int)
+    /// Something other than a separator or line break follows a closing quote.
+    TextAfterQuote(line: int)
+    /// A row with a different number of fields from the header, in `records`.
+    WrongFieldCount(line: int, expected: int, found: int)
+}
+
+/// The rows of `text`, each a list of fields.
+export function parse(text: string, separator: string = ","): string[][] or CsvError
+{
+    var (rows, _) := parseRows(text, separator)
+    return rows
+}
+
+/// The rows after the first, each a map from the first row's names to its fields.
+export function records(text: string, separator: string = ","): Map<string, string>[] or CsvError
+{
+    var (rows, lines) := parseRows(text, separator)
+    mut var result: Map<string, string>[] = []
+    if (rows.isEmpty)
+    {
+        return result
+    }
+    var header := rows[0]
+    for (index in 1..<rows.length)
+    {
+        var row := rows[index]
+        if (row.length != header.length)
+        {
+            throw CsvError.WrongFieldCount(lines[index], header.length, row.length)
+        }
+        mut var record: Map<string, string> = [:]
+        for (column in 0..<header.length)
+        {
+            record[header[column]] = row[column]
+        }
+        result.push(record)
+    }
+    return result
+}
+
+/// CSV text for `rows`, quoting only the fields that need it, with `lineBreak` after each row.
+export function format(rows: string[][], separator: string = ",", lineBreak: string = "\n"): string
+{
+    mut var lines: string[] = []
+    for (row in rows)
+    {
+        // A row of one empty field would read back as a blank line, which is skipped.
+        if (row.length == 1 && row[0].isEmpty)
+        {
+            lines.push("\"\"")
+            continue
+        }
+        mut var fields: string[] = []
+        for (field in row)
+        {
+            fields.push(quote(field, separator))
+        }
+        lines.push(fields.join(separator))
+    }
+    return rows.isEmpty ? "" : lines.join(lineBreak) + lineBreak
+}
+
+/// CSV text with a header row of `header`, then a row for each record; a missing field is empty.
+export function formatRecords(
+    header: string[],
+    records: Map<string, string>[],
+    separator: string = ",",
+    lineBreak: string = "\n",
+): string
+{
+    mut var rows: string[][] = [header]
+    for (record in records)
+    {
+        mut var row: string[] = []
+        for (name in header)
+        {
+            row.push(record[name] ?? "")
+        }
+        rows.push(row)
+    }
+    return format(rows, separator: separator, lineBreak: lineBreak)
+}
+
+/// `field` as it's written in CSV: in double quotes, with its quotes doubled, when it holds the
+/// separator, a quote or a line break.
+export function quote(field: string, separator: string = ","): string
+{
+    var special := field.contains("\"") || field.contains("\n") || field.contains("\r")
+    if (special || field.contains(separator))
+    {
+        return "\"" + field.replace("\"", "\"\"") + "\""
+    }
+    return field
+}
+
+// The rows, and the line each one starts on. The separator and quotes are ASCII, so scanning
+// bytes finds them, and each field is decoded once.
+function parseRows(text: string, separator: string): (string[][], int[]) or CsvError
+{
+    if (separator.byteLength != 1 || separator == "\"" || separator == "\n" || separator == "\r")
+    {
+        panic("a CSV separator is one ASCII character other than a quote or line break")
+    }
+    var split := separator.bytes()[0]
+    var bytes := text.bytes()
+    var count := bytes.length
+    mut var rows: string[][] = []
+    mut var lines: int[] = []
+    mut var row: string[] = []
+    mut var line := 1
+    mut var rowLine := 1
+    // A UTF-8 byte order mark.
+    mut var index := count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0
+    while (index < count)
+    {
+        if (row.isEmpty && (bytes[index] == 10 || bytes[index] == 13))
+        {
+            // A blank line.
+            index += bytes[index] == 13 && index + 1 < count && bytes[index + 1] == 10 ? 2 : 1
+            line += 1
+            continue
+        }
+        if (row.isEmpty)
+        {
+            rowLine = line
+        }
+        mut var field := ""
+        if (bytes[index] == 34)
+        {
+            var opened := line
+            mut var parts: string[] = []
+            index += 1
+            mut var start := index
+            mut var closed := false
+            while (!closed)
+            {
+                if (index >= count)
+                {
+                    throw CsvError.UnclosedQuote(opened)
+                }
+                var byte := bytes[index]
+                if (byte == 34)
+                {
+                    if (index + 1 < count && bytes[index + 1] == 34)
+                    {
+                        // A doubled quote stands for one: keep the first.
+                        parts.push(string.fromUtf8Lossy(bytes.slice(start, index + 1)))
+                        index += 2
+                        start = index
+                        continue
+                    }
+                    parts.push(string.fromUtf8Lossy(bytes.slice(start, index)))
+                    index += 1
+                    closed = true
+                    continue
+                }
+                if (byte == 10)
+                {
+                    line += 1
+                }
+                index += 1
+            }
+            field = parts.join("")
+            if (index < count && !ends(bytes[index], split))
+            {
+                throw CsvError.TextAfterQuote(line)
+            }
+        }
+        else
+        {
+            var start := index
+            while (index < count && !ends(bytes[index], split))
+            {
+                index += 1
+            }
+            field = string.fromUtf8Lossy(bytes.slice(start, index))
+        }
+        row.push(field)
+        if (index < count && bytes[index] == split)
+        {
+            index += 1
+            if (index == count)
+            {
+                // A separator at the very end leaves one more, empty field.
+                row.push("")
+            }
+            continue
+        }
+        if (index < count)
+        {
+            index += bytes[index] == 13 && index + 1 < count && bytes[index + 1] == 10 ? 2 : 1
+            line += 1
+        }
+        rows.push(row)
+        lines.push(rowLine)
+        row = []
+    }
+    if (!row.isEmpty)
+    {
+        rows.push(row)
+        lines.push(rowLine)
+    }
+    return (rows, lines)
+}
+
+// Whether `byte` ends a field: the separator, or a line break.
+function ends(byte: u8, split: u8): bool => byte == split || byte == 10 || byte == 13

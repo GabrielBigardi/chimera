@@ -67,6 +67,11 @@ public sealed partial class Binder
             var error = CaptureErrorType(action);
             return new BoundBuiltin("capture", null, [action], Instantiate(outcome, [result, error]), span);
         }
+        if (name is "string.fromUtf8" or "string.fromUtf8Lossy")
+        {
+            var bytes = BuiltinArguments(["bytes"], [Types.List(Types.Names["u8"])], arguments, span);
+            return new BoundBuiltin(name, null, bytes, name == "string.fromUtf8" ? Types.Optional(Types.String) : Types.String, span);
+        }
         if (name is "int.parse" or "float.parse")
         {
             var args = BuiltinArguments(["text"], [Types.String], arguments, span);
@@ -98,9 +103,9 @@ public sealed partial class Binder
             TypeSymbol result;
             switch (name)
             {
-                case "get": names = ["key"]; types = [key]; result = Types.Optional(value); break;
+                case "get": names = ["key"]; types = [key]; result = Maybe(value); break;
                 case "containsKey": names = ["key"]; types = [key]; result = Types.Bool; break;
-                case "remove": names = ["key"]; types = [key]; result = Types.Optional(value); break;
+                case "remove": names = ["key"]; types = [key]; result = Maybe(value); break;
                 case "clear": names = []; types = []; result = Types.Void; break;
                 default: throw Error(span, $"map has no method \u0060{name}\u0060", "use a map method listed in section 21.2");
             }
@@ -178,11 +183,11 @@ public sealed partial class Binder
             switch (name)
             {
                 case "push": names = ["value"]; types = [element]; result = Types.Void; break;
-                case "pop": names = []; types = []; result = Types.Optional(element); break;
+                case "pop": names = []; types = []; result = Maybe(element); break;
                 case "clear": names = []; types = []; result = Types.Void; break;
                 case "insert": names = ["at", "value"]; types = [Types.Int, element]; result = Types.Void; break;
                 case "removeAt": names = ["index"]; types = [Types.Int]; result = element; break;
-                case "get": names = ["index"]; types = [Types.Int]; result = Types.Optional(element); break;
+                case "get": names = ["index"]; types = [Types.Int]; result = Maybe(element); break;
                 case "slice":
                 {
                     // Like `string.slice`; `list[a..<b]` is the same with a range.
@@ -194,7 +199,7 @@ public sealed partial class Binder
                 case "indexOf": RequireEquality(element, span); names = ["value"]; types = [element]; result = Types.Optional(Types.Int); break;
                 case "filter": case "find": case "any": case "all": case "count":
                     names = ["test"]; types = [Types.Function([element], Types.Bool)];
-                    result = name == "filter" ? receiver.Type : name == "find" ? Types.Optional(element) : name == "count" ? Types.Int : Types.Bool; break;
+                    result = name == "filter" ? receiver.Type : name == "find" ? Maybe(element) : name == "count" ? Types.Int : Types.Bool; break;
                 case "map":
                     names = ["transform"]; types = [Types.Function([element], Types.Never)]; result = Types.Never; break;
                 case "reduce":

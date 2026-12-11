@@ -56,17 +56,19 @@ public sealed class HttpTests
                 if (count == 0) { break; }
                 received.AddRange(buffer.AsSpan(0, count).ToArray());
             }
-            var body = Encoding.UTF8.GetString(received.Skip(headerEnd + 4).Take(length).ToArray());
+            var raw = received.Skip(headerEnd + 4).Take(length).ToArray();
+            var body = Encoding.UTF8.GetString(raw);
             var (status, extra, text) = path switch
             {
                 "/hello" => ("200 OK", "X-Test: yes\r\n", "hello from the test server"),
                 "/echo" => ("200 OK", "", $"{method} {headers.GetValueOrDefault("content-type", "none")} {headers.GetValueOrDefault("x-note", "none")} {body}"),
                 "/redirect" => ("302 Found", "Location: /hello\r\n", ""),
                 "/slow" => ("200 OK", "", "too late"),
+                "/size" => ("200 OK", "", $"{raw.Length} bytes, first {(raw.Length > 0 ? raw[0] : -1)}, last {(raw.Length > 0 ? raw[^1] : -1)}"),
                 _ => ("404 Not Found", "", "not here")
             };
             if (path == "/slow") { await Task.Delay(5000); }
-            var bytes = Encoding.UTF8.GetBytes(text);
+            var bytes = path == "/binary" ? Enumerable.Range(0, 256).Select(value => (byte)value).ToArray() : Encoding.UTF8.GetBytes(text);
             var response = $"HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\n{extra}Content-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
             try
             {
@@ -119,6 +121,10 @@ public sealed class HttpTests
                     show(http.request("PUT", base + "/echo", body: "café", headers: ["Content-Type": "text/plain", "X-Note": "hi"]))
                     show(http.get(base + "/missing"))
                     show(http.get(base + "/redirect"))
+                    var binary := http.get(base + "/binary")
+                    print("{binary.bytes.length} {binary.bytes[0]} {binary.bytes[255]} {binary.body.length}")
+                    var upload: u8[] = [0, 200, 255]
+                    print(http.request("POST", base + "/size", content: upload).body)
                 }
                 catch (error: http.HttpError)
                 {
@@ -152,6 +158,8 @@ public sealed class HttpTests
             200 true [PUT text/plain hi café] - text/plain; charset=utf-8
             404 false [not here] - text/plain; charset=utf-8
             200 true [hello from the test server] yes text/plain; charset=utf-8
+            256 0 255 256
+            3 bytes, first 0, last 255
             timed out
             could not connect
             invalid url

@@ -1,0 +1,86 @@
+// std.regex (21.4): leftmost-first matching, groups, flags, replacing, splitting and errors.
+// A brace in a pattern is written \{ in a string, since { starts interpolation.
+import std.regex
+
+function show(pattern: string, text: string)
+{
+    try
+    {
+        var compiled := regex.compile(pattern)
+        var found := compiled.findAll(text)
+        mut var parts: string[] = []
+        for (item in found)
+        {
+            parts.push("{item.start}-{item.end}:{item.text}{item.groups}")
+        }
+        print("/{pattern}/ on \"{text}\": {parts.join(" ")}")
+    }
+    catch (error: regex.RegexError)
+    {
+        print("/{pattern}/: {error}")
+    }
+}
+
+function main(): void or regex.RegexError
+{
+    show("\\d+", "a1b22c333")
+    show("(\\w+)@(\\w+)\\.com", "x foo@bar.com, baz@qux.com y")
+    show("a|ab", "ab")
+    show("ab|a", "ab")
+    show("a*", "baaa")
+    show("a*?b", "aaab")
+    show("(a)|(b)", "ab")
+    show("^\\w+$", "hello")
+    show("(?m)^\\w+$", "one\ntwo\n3x")
+    show("\\bcat\\b", "cat concat cat.")
+    show("(?i)straße|ÉTÉ", "STRASSE Straße été")
+    show("[^aeiou\\s]+", "hello world")
+    show("[a-c\\d]\{2,3\}", "ab1c99x")
+    show("x\{2\}", "xxxxx")
+    show("colou?r", "color colour colouur")
+    show("(?s)a.b", "a\nb")
+    show("a.b", "a\nb axb")
+    show("é+", "ééé e")
+    show("(?<year>\\d\{4\})-(?<month>\\d\\d)", "on 2026-12 and 1999-01")
+    show("(a|b)*c", "ababc")
+    show("(a*)*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac")
+    show("", "abc")
+    show("\\x41\\u\{1F600\}", "A😀")
+    show("(", "")
+    show("a)", "")
+    show("[z-a]", "")
+    show("*a", "")
+    show("a**", "")
+    show("\\q", "")
+    show("(?<n>a)(?<n>b)", "")
+    show("a\{1001\}", "")
+    show("[abc", "")
+    var date := regex.compile("(?<year>\\d\{4\})-(?<month>\\d\\d)-(?<day>\\d\\d)")
+    var found := date.find("due 2026-12-11!")
+    if (found != null)
+    {
+        print("{found.named("year") ?? "-"} {found.named("day") ?? "-"} {found.group(0) ?? "-"} {found.group(2) ?? "-"} {found.group(9) ?? "-"}")
+    }
+    print(date.replace("2026-12-11 and 1999-01-02", "$\{day\}/$\{month\}/$1 ($$)"))
+    print(date.replaceFirst("2026-12-11 and 1999-01-02", "[$0]"))
+    print(regex.compile("\\s*,\\s*").split("a , b,c ,, d"))
+    print(regex.compile("x*").split("axbxxc"))
+    print(regex.compile("\\d").replaceWith("a1b2", item => "<{(int.parse(item.text) ?? 0) * 10}>"))
+    print("{date.isMatch("2026-1-1")} {date.isMatch("x2026-01-01x")} {date.fullMatch("x2026-01-01x") != null} {date.fullMatch("2026-01-01") != null}")
+    print(regex.escape("1+1=2? (yes) [a] \{b\} $5 ^ | \\ ."))
+    print(regex.compile(regex.escape("a.b*c")).isMatch("a.b*c"))
+    print(regex.compile("x*").replace("abc", "-"))
+    print(regex.compile("(?i)[a-z]+").findAll("ABC dEf").length)
+    more()
+}
+
+function more(): void or regex.RegexError
+{
+    print(regex.compile(",").split("a,b,"))
+    print(regex.compile(",").split(""))
+    print(regex.compile("x").split("abc"))
+    print(regex.compile("\\b").findAll("ab cd").length)
+    print(regex.compile("$").findAll("ab").length)
+    print(regex.compile("(?m)$").replace("a\nb", "!"))
+    print(regex.compile("(?m)^").replace("a\nb", "> "))
+}

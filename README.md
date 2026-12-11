@@ -39,7 +39,8 @@ Supported features include:
   protected top-level `mut var`s, `lock`, and deadlock detection.
 - `unsafe` blocks, pointers, `@extern("C")` and `@extern("C", "Symbol")`,
   `@export("name")`, `@packed`, `@layout("C")` structs passed to and from C by value
-  with each platform's calling convention, `sizeOf`/`alignOf` and `cString`.
+  with each platform's calling convention, Chimera functions passed to C as callbacks,
+  `sizeOf`/`alignOf` and `cString`.
 - Module aliases and selective imports, exported declarations, `chimera.toml`
   packages with local path dependencies and C libraries (`[native]`), and executable
   or library builds.
@@ -51,19 +52,30 @@ Supported features include:
   `chi lsp`, a language server, with a [VS Code extension](editors/vscode).
 
 The standard library lives in [`std/`](std) as Chimera source embedded in the compiler,
-on top of C runtime functions: `std.fs` (files, `File`, `IoError`, and directories:
-`listDirectory`, `createDirectory`, `deleteDirectory`, `rename`, `copy`, `size`),
-`std.io` (`readLine`), `std.time` (`now`, `sleep`, `Instant`, `Duration`), `std.env`
-(`get`, `programPath`), `std.process` (`run`, which runs a program and collects its
-output, and `exit`), `std.math`, `std.json` (`JsonValue`, `parse`, `format`,
-`JsonError`), `std.sync` (`Channel<T>`), `std.random` (`between`, `below`,
-`fraction`, `chance`, `pick`, `shuffle`, and a seeded `Generator`) and `std.http`
-(`get`, `post` and `request` over HTTP and HTTPS, through WinHTTP on Windows and the
-system's libcurl on Linux and macOS). Strings have
-`padStart` and `padEnd`, floats `format(decimals:)`, integers `format(radix:)`, and lists
-`slice(from:, to:)` as well as `list[a..<b]`. `process.run` can give the program input
-and a working directory. Calls can write type arguments: `make<string>()`,
-`sync.Channel<int>()`.
+on top of C runtime functions:
+
+| Module | What it does |
+|---|---|
+| `std.fs` | text and binary files (`read`, `write`, `readBytes`, `writeBytes`, `File`), directories, `rename`, `copy`, `size` |
+| `std.path` | `join`, `fileName`, `stem`, `fileExtension`, `parent`, `normalize`, `absolute`, `relative`, with Windows drives and shares |
+| `std.io` | `readLine` from standard input |
+| `std.time` | `now`, `sleep`, `Instant`, `Duration`, and calendar dates: `DateTime` in UTC, local time or any offset, ISO 8601 with `iso` and `parseIso`, `format(pattern)`, adding days and months |
+| `std.env` | `get`, `programPath`, `currentDirectory`, `os` |
+| `std.process` | `run` (a program's output, with input and a working directory) and `exit` |
+| `std.http` | `get`, `post` and `request` over HTTP and HTTPS, with text or binary bodies, through WinHTTP on Windows and the system's libcurl on Linux and macOS |
+| `std.net` | TCP: `connect`, `listen`, `accept`, and connections that read and write bytes or lines while other tasks run |
+| `std.json` | `JsonValue`, `parse`, `format`, `JsonError` |
+| `std.csv` | RFC 4180 `parse`, `records` keyed by the header row, `format` and `formatRecords` |
+| `std.regex` | linear-time regular expressions: `find`, `findAll`, named groups, `replace`, `split` |
+| `std.hash` | MD5, SHA-1, SHA-256, SHA-512, HMAC, CRC-32 and FNV-1a |
+| `std.encoding` | hexadecimal and base64 (standard and URL-safe) |
+| `std.args` | command-line flags, options and arguments, with generated `--help` |
+| `std.random` | `between`, `below`, `fraction`, `chance`, `pick`, `shuffle`, and a seeded `Generator` |
+| `std.math`, `std.sync` | math functions; `Channel<T>` |
+
+Strings have `padStart` and `padEnd` and read bytes with `string.fromUtf8`, floats
+`format(decimals:)`, integers `format(radix:)`, and lists `slice(from:, to:)` as well as
+`list[a..<b]`. Calls can write type arguments: `make<string>()`, `sync.Channel<int>()`.
 `Outcome` is always available. `std.c` is future work; importing it reports CHI0098. Appendix D of the specification
 records the decisions this implementation made where the specification left a choice.
 
@@ -213,7 +225,10 @@ operating system; macOS can list `frameworks`, and Windows can choose
 `subsystem = "windows"` for a program without a console and `c-runtime = "dynamic"`
 for libraries built for the DLL C runtime (most prebuilt MSVC libraries).
 `@layout("C")` structs cross C calls by value, following the C calling convention of
-each supported platform; [`tests/interop`](tests/interop/structs) checks them in both
+each supported platform. A function-typed parameter of an `@extern` function, such as
+`compare: (u8*, u8*) => i32`, takes a Chimera function or a lambda without captures as
+a C callback, so `qsort` or a library's event handlers can call back into Chimera;
+[`tests/interop`](tests/interop/structs) checks structs and callbacks in both
 directions on every CI target. See [`examples/orb_catcher`](examples/orb_catcher) for
 a game built on raylib.
 

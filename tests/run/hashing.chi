@@ -1,0 +1,57 @@
+// std.hash and std.encoding (21.3). The digests were checked against Python's hashlib, hmac and zlib.
+import std.encoding
+import std.hash
+
+function main()
+{
+    var fox := "The quick brown fox jumps over the lazy dog".bytes()
+    var empty: u8[] = []
+    mut var million: u8[] = []
+    for (_ in 0..<1_000_000)
+    {
+        million.push(97)
+    }
+    for (input in [
+        empty,
+        "abc".bytes(),
+        fox,
+        "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".bytes(),
+        million,
+    ])
+    {
+        print("{encoding.hex(hash.md5(input))} {encoding.hex(hash.sha1(input))}")
+        print("{encoding.hex(hash.sha256(input))}")
+        print("{encoding.hex(hash.sha512(input))}")
+        print("{hash.crc32(input)} {hash.fnv1a(input)}")
+    }
+    // Lengths around the padding boundaries: 55, 56, 63, 64, 111, 112, 127 and 128 bytes.
+    for (size in [55, 56, 63, 64, 111, 112, 127, 128])
+    {
+        mut var bytes: u8[] = []
+        for (index in 0..<size)
+        {
+            bytes.push((index % 251) as u8)
+        }
+        print("{size} {encoding.hex(hash.sha256(bytes)).slice(0, 16)} {encoding.hex(hash.sha512(bytes)).slice(0, 16)} {encoding.hex(hash.md5(bytes)).slice(0, 16)} {encoding.hex(hash.sha1(bytes)).slice(0, 16)}")
+    }
+    var key := "key".bytes()
+    print(encoding.hex(hash.hmac(.Sha256, key, fox)))
+    print(encoding.hex(hash.hmac(.Sha512, key, fox)))
+    print(encoding.hex(hash.hmac(.Md5, key, fox)))
+    mut var longKey: u8[] = []
+    for (_ in 0..<200)
+    {
+        longKey.push(0xAA)
+    }
+    print(encoding.hex(hash.hmac(.Sha256, longKey, fox)))
+    print("{hash.equal(hash.sha256(fox), hash.sha256(fox))} {hash.equal(hash.sha256(fox), hash.sha256(key))} {hash.equal(key, fox)}")
+    for (text in ["", "f", "fo", "foo", "foob", "fooba", "foobar"])
+    {
+        var bytes := text.bytes()
+        print("[{encoding.base64(bytes)}] [{encoding.base64Url(bytes)}] {string.fromUtf8(encoding.fromBase64(encoding.base64(bytes)) ?? [1]) ?? "?"} {string.fromUtf8(encoding.fromBase64(encoding.base64Url(bytes)) ?? [1]) ?? "?"}")
+    }
+    var binary: u8[] = [0xFB, 0xFF, 0xBF, 0x00]
+    print("{encoding.base64(binary)} {encoding.base64Url(binary)} {encoding.fromBase64("+/+/") ?? []} {encoding.fromBase64("-_-_") ?? []} {encoding.fromBase64("Zm9v\nYmFy") ?? []}")
+    print("{encoding.fromBase64("Zg=") == null} {encoding.fromBase64("Z") == null} {encoding.fromBase64("Zm9v!") == null} {encoding.fromBase64("Zg==Zg==") == null} {encoding.fromBase64("") ?? [9]}")
+    print("{encoding.hex(binary)} {encoding.fromHex("fbFFbf00") ?? []} {encoding.fromHex("abc") == null} {encoding.fromHex("zz") == null} {encoding.fromHex("") ?? [9]}")
+}

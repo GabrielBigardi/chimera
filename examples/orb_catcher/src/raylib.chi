@@ -233,18 +233,18 @@ export function roundedRectangle(
     roundness: float,
     color: Color,
 )
+{
+    unsafe
     {
-        unsafe
-        {
-            var bounds := Rectangle(
-                x: x as f32,
-                y: y as f32,
-                width: width as f32,
-                height: height as f32,
-            )
-            drawRectangleRounded(bounds, roundness as f32, 12, color)
-        }
+        var bounds := Rectangle(
+            x: x as f32,
+            y: y as f32,
+            width: width as f32,
+            height: height as f32,
+        )
+        drawRectangleRounded(bounds, roundness as f32, 12, color)
     }
+}
 
 export function verticalGradient(x: int, y: int, width: int, height: int, top: Color, bottom: Color)
 {
@@ -288,13 +288,13 @@ export function polygon(
     fill: Color,
     outline: Color,
 )
+{
+    unsafe
     {
-        unsafe
-        {
-            drawPoly(point(x, y), sides as i32, radius as f32, rotation as f32, fill)
-            drawPolyLinesEx(point(x, y), sides as i32, radius as f32, rotation as f32, 2, outline)
-        }
+        drawPoly(point(x, y), sides as i32, radius as f32, rotation as f32, fill)
+        drawPolyLinesEx(point(x, y), sides as i32, radius as f32, rotation as f32, 2, outline)
     }
+}
 
 export function line(x1: float, y1: float, x2: float, y2: float, thickness: float, color: Color)
 {

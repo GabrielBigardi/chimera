@@ -138,6 +138,7 @@ public sealed partial class Binder
         // Error sets, concurrency and warnings need complete bodies, so they wait for a clean program.
         ThrowErrors();
         InferErrors();
+        CheckCallbacks();
         CheckConcurrency();
         var mains = Functions.Where(callable => callable.Declaration?.Name == "main" && callable.Parent is null && callable.OwnerType is null &&
             callable.Module.Syntax.EntryPackage && !callable.Module.Syntax.Standard).ToArray();
@@ -190,6 +191,9 @@ public sealed partial class Binder
     private static bool CStruct(TypeSymbol type) =>
         type.Kind == TypeKind.Struct && (type.Root.CLayout || type.Root.Packed) && type.Fields.Count > 0 && type.Fields.All(field => CField(field.Type));
     private static bool CField(TypeSymbol type) => CCompatible(type) || type.Kind == TypeKind.Array && type.Length > 0 && CField(type.Element!);
+    // A C function may take a callback: a function type of C types, with no `mut` and no errors.
+    internal static bool CCallback(TypeSymbol type) => type.Kind == TypeKind.Function && type.Elements.All(CCompatible) &&
+        (type.Result == Types.Void || type.Result is { } result && CCompatible(result)) && !type.MutableParameters.Any(mutable => mutable) && type.Errors.Count == 0;
     private string CTypeHelp(TypeSymbol type) => type.Kind == TypeKind.Struct
         ? (type.Root.CLayout || type.Root.Packed ? $"give \u0060{Display(type)}\u0060 only fields of C types (19.6)" : $"mark \u0060{Display(type)}\u0060 with \u0060@layout(\"C\")\u0060 and give it only fields of C types")
         : "use the types from section 19.6: sized integers, floats, bool, pointers and \u0060@layout(\"C\")\u0060 structs";
@@ -367,8 +371,12 @@ public sealed partial class Binder
             }
             if (callable.ExternName is not null || callable.ExportName is not null)
             {
-                foreach (var parameter in callable.Parameters.Where(parameter => !CCompatible(parameter.Type)))
-                { throw Error(parameter.Span, $"\u0060{Display(parameter.Type)}\u0060 isn't a C type", CTypeHelp(parameter.Type)); }
+                foreach (var parameter in callable.Parameters.Where(parameter => !CCompatible(parameter.Type) && !(callable.ExternName is not null && CCallback(parameter.Type))))
+                {
+                    throw Error(parameter.Span, $"\u0060{Display(parameter.Type)}\u0060 isn't a C type", parameter.Type.Kind == TypeKind.Function
+                        ? callable.ExternName is not null ? "a callback's parameters and result must be C types, with no `mut` and no errors" : "only `@extern` functions take callbacks"
+                        : CTypeHelp(parameter.Type));
+                }
                 if (callable.ReturnType != Types.Void && !CCompatible(callable.ReturnType))
                 { throw Error(syntax.Span, $"\u0060{Display(callable.ReturnType)}\u0060 isn't a C type", callable.ReturnType.Kind == TypeKind.Struct ? CTypeHelp(callable.ReturnType) : "return a sized integer, float, bool, pointer, \u0060@layout(\"C\")\u0060 struct or nothing"); }
                 if (callable.Parameters.Any(parameter => parameter.Mutable)) { throw Error(syntax.Span, "C functions take values", "use a pointer parameter instead of \u0060mut\u0060"); }

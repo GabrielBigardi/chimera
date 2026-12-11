@@ -1,0 +1,59 @@
+// std.csv (21.3): quoting, line breaks in fields, blank lines, errors, records and round trips.
+import std.csv
+
+function show(text: string)
+{
+    try
+    {
+        print(csv.parse(text))
+    }
+    catch (error: csv.CsvError)
+    {
+        print(error)
+    }
+}
+
+function main(): void or csv.CsvError
+{
+    show("a,b,c\n1,2,3\n")
+    show("a,b\r\n1,2\r\n")
+    show("name,quote\n\"Smith, J.\",\"She said \"\"hi\"\"\"\n")
+    show("\"multi\nline\",x\n")
+    show("a,,c\n,\n")
+    show("a,b,")
+    show("x\n\n\ny\n")
+    show("\"\"\n")
+    show("\u{FEFF}é,ü\n")
+    show("")
+    show("\"open,1\n2")
+    show("\"a\"b,c")
+    show("plain \"quote\" inside,ok")
+    var data := "id,name,city\n1,Ana,Lisboa\n2,\"Bo, Jr.\",Oslo\n"
+    for (record in csv.records(data))
+    {
+        print("{record["id"] ?? "-"}: {record["name"] ?? "-"} from {record["city"] ?? "-"}")
+    }
+    try
+    {
+        csv.records("a,b\n1,2\n3\n")
+    }
+    catch (error: csv.CsvError)
+    {
+        print(error)
+    }
+    var rows: string[][] = [
+        ["id", "note"],
+        ["1", "has, comma"],
+        ["2", "has \"quotes\""],
+        ["3", "two\nlines"],
+        [""],
+        ["4", ""],
+    ]
+    var text := csv.format(rows)
+    print(text)
+    print(csv.parse(text) == rows)
+    print(csv.format([["a", "b;c"]], separator: ";", lineBreak: "\r\n").replace("\r", "\\r"))
+    print(csv.parse("a;b\n1;2", separator: ";"))
+    print(csv.formatRecords(["id", "name"], [["id": "1", "name": "Ana"], ["name": "Bo"]]))
+    print(csv.quote("plain"))
+}

@@ -268,6 +268,8 @@ public sealed partial class Binder
             !actual.MutableParameters.SequenceEqual(expected.MutableParameters))
         { throw Error(span, "this function doesn't match the expected parameter and return types", "use the expected function signature", "CHI0021"); }
     }
+    // `T??` isn't a type (6.7): an element that is already optional is given as it is.
+    internal static TypeSymbol Maybe(TypeSymbol type) => type.Kind == TypeKind.Optional ? type : Types.Optional(type);
     private TypeSymbol CommonType(TypeSymbol left, TypeSymbol right, SourceSpan span)
     {
         if (Types.Lossless(left, right)) { return right; }

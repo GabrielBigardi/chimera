@@ -55,6 +55,67 @@ static uint32_t decode(const unsigned char *bytes, int64_t length, int64_t *offs
     return value;
 }
 
+/* The length of the valid UTF-8 sequence at `offset`, or 0 when it isn't valid. */
+static int utf8_sequence(const unsigned char *bytes, int64_t length, int64_t offset)
+{
+    unsigned char first = bytes[offset];
+    if (first < 0x80) { return 1; }
+    int count;
+    uint32_t value, minimum;
+    if (first >= 0xc2 && first <= 0xdf) { value = first & 31; count = 1; minimum = 0x80; }
+    else if (first >= 0xe0 && first <= 0xef) { value = first & 15; count = 2; minimum = 0x800; }
+    else if (first >= 0xf0 && first <= 0xf4) { value = first & 7; count = 3; minimum = 0x10000; }
+    else { return 0; }
+    if (offset + count >= length) { return 0; }
+    for (int i = 1; i <= count; i++)
+    {
+        if ((bytes[offset + i] & 0xc0) != 0x80) { return 0; }
+        value = (value << 6) | (bytes[offset + i] & 63);
+    }
+    if (value < minimum || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) { return 0; }
+    return count + 1;
+}
+
+int32_t chi_utf8_valid(const char *bytes, int64_t length)
+{
+    for (int64_t offset = 0; offset < length;)
+    {
+        int step = utf8_sequence((const unsigned char *)bytes, length, offset);
+        if (step == 0) { return 0; }
+        offset += step;
+    }
+    return 1;
+}
+
+/* Text from bytes that may not be UTF-8: each invalid byte becomes U+FFFD. */
+chi_string *chi_string_new_lossy(const char *bytes, int64_t length)
+{
+    if (chi_utf8_valid(bytes, length)) { return chi_string_new(bytes, length); }
+    if (length > (INT64_MAX - 17) / 3) { chi_trap("string size overflow", 20); }
+    char *buffer = malloc((size_t)length * 3 + 1);
+    if (!buffer) { chi_trap("out of memory", 13); }
+    int64_t written = 0;
+    for (int64_t offset = 0; offset < length;)
+    {
+        int step = utf8_sequence((const unsigned char *)bytes, length, offset);
+        if (step == 0) { memcpy(buffer + written, "\xEF\xBF\xBD", 3); written += 3; offset++; continue; }
+        memcpy(buffer + written, bytes + offset, (size_t)step);
+        written += step;
+        offset += step;
+    }
+    chi_string *text = chi_string_new(buffer, written);
+    free(buffer);
+    return text;
+}
+
+int32_t chi_list_valid_utf8(chi_list *bytes) { return chi_utf8_valid((const char *)chi_list_data(bytes), chi_list_length(bytes)); }
+chi_string *chi_string_from_list(chi_list *bytes, int32_t lossy)
+{
+    const char *data = (const char *)chi_list_data(bytes);
+    int64_t length = chi_list_length(bytes);
+    return lossy ? chi_string_new_lossy(data ? data : "", length) : chi_string_new(data ? data : "", length);
+}
+
 static int64_t char_count(const char *bytes, int64_t length)
 {
     int64_t offset = 0;
@@ -84,6 +145,16 @@ static void append_scalar(char *buffer, int64_t *length, uint32_t value)
         buffer[(*length)++] = (char)(0x80 | ((value >> 6) & 63));
         buffer[(*length)++] = (char)(0x80 | (value & 63));
     }
+}
+
+/* One character's simple case mapping, for std.regex: itself when it has none, or when it maps to
+   several characters (as "ß" does to "SS"). */
+uint32_t chi_simple_case(uint32_t value, int32_t upper)
+{
+    const case_map *mapping = upper ? case_mapping(value, upper_map, sizeof(upper_map) / sizeof(case_map)) :
+        case_mapping(value, lower_map, sizeof(lower_map) / sizeof(case_map));
+    if (!mapping || mapping->length != 1) { return value; }
+    return (upper ? upper_values : lower_values)[mapping->offset];
 }
 
 chi_string *chi_string_case(chi_string *text, int32_t upper)
@@ -132,6 +203,37 @@ chi_string *chi_string_new(const char *bytes, int64_t length)
     text->byte_length = length;
     text->char_length = char_count(bytes, length);
     if (length > 0) { memcpy(text->bytes, bytes, (size_t)length); }
+    text->bytes[length] = 0;
+    return text;
+}
+
+/* list.join(separator): sizes the result once, so joining n pieces copies each byte once. */
+chi_string *chi_list_join(chi_list *list, chi_string *separator)
+{
+    int64_t count = chi_list_length(list);
+    chi_string **items = (chi_string **)chi_list_data(list);
+    int64_t length = 0, characters = 0;
+    for (int64_t i = 0; i < count; i++)
+    {
+        int64_t extra = items[i]->byte_length + (i > 0 ? separator->byte_length : 0);
+        if (length > INT64_MAX - 17 - extra) { chi_trap("string size overflow", 20); }
+        length += extra;
+        characters += items[i]->char_length + (i > 0 ? separator->char_length : 0);
+    }
+    chi_string *text = chi_alloc(16 + length + 1, NULL);
+    text->byte_length = length;
+    text->char_length = characters;
+    int64_t written = 0;
+    for (int64_t i = 0; i < count; i++)
+    {
+        if (i > 0 && separator->byte_length > 0)
+        {
+            memcpy(text->bytes + written, separator->bytes, (size_t)separator->byte_length);
+            written += separator->byte_length;
+        }
+        if (items[i]->byte_length > 0) { memcpy(text->bytes + written, items[i]->bytes, (size_t)items[i]->byte_length); }
+        written += items[i]->byte_length;
+    }
     text->bytes[length] = 0;
     return text;
 }
@@ -337,6 +439,7 @@ _Noreturn void chi_trap_string(chi_string *text) { chi_trap(text->bytes, text->b
 static int64_t byte_offset(chi_string *text, int64_t index)
 {
     if (index < 0 || index > text->char_length) { chi_trap("string slice out of range", 25); }
+    if (text->byte_length == text->char_length) { return index; } /* ASCII: one byte a character. */
     int64_t offset = 0;
     for (int64_t i = 0; i < index; i++) { (void)decode((const unsigned char *)text->bytes, text->byte_length, &offset); }
     return offset;

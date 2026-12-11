@@ -166,6 +166,53 @@ function callWide(w: Wide): Wide
 @extern("C")
 function callIsWide(r: Rectangle): bool
 
+@extern("C")
+function applyTwice(f: (i32) => i32, value: i32): i32
+
+@extern("C")
+function mapVector(f: (Vector2, f32) => Vector2, v: Vector2): Vector2
+
+@extern("C")
+function mapBig(f: (Big) => Big, b: Big): Big
+
+@extern("C")
+function mapRectangle(f: (Rectangle) => Rectangle, r: Rectangle): Rectangle
+
+@extern("C")
+function forEachIndex(count: i32, visit: (i32, u8*) => void, state: u8*)
+
+@extern("C")
+function qsort(base: u8*, count: usize, size: usize, compare: (u8*, u8*) => i32)
+
+function triple(value: i32): i32 => value * 3
+
+function shrink(r: Rectangle): Rectangle => Rectangle(
+    x: r.x + 1,
+    y: r.y + 1,
+    width: r.width - 2,
+    height: r.height - 2,
+)
+
+function compareInts(left: u8*, right: u8*): i32
+{
+    unsafe
+    {
+        var a := * (left as i32*)
+        var b := * (right as i32*)
+        return a < b ? -1 : a > b ? 1 : 0
+    }
+}
+
+// C passes the state pointer back, as C libraries do for callbacks that need context.
+function addIndex(index: i32, state: u8*)
+{
+    unsafe
+    {
+        var total := state as i64*
+            total[0] = total[0] + index as i64
+    }
+}
+
 @export("chimeraScale")
 function scale(v: Vector2, factor: f32): Vector2 => Vector2(x: v.x * factor, y: v.y * factor)
 
@@ -215,5 +262,15 @@ function main()
         print(callColor(Color(r: 0, g: 100, b: 255, a: 9)))
         print(callWide(Wide(a: 40, b: 5)))
         print("{callIsWide(Rectangle(x: 0, y: 0, width: 3, height: 2))} {callIsWide(Rectangle(x: 0, y: 0, width: 1, height: 2))}")
+        print("{applyTwice(triple, 2)} {applyTwice(value => value + 10, 1)}")
+        print(mapVector(scale, Vector2(x: 2, y: 4)))
+        print(mapBig(reverseBig, Big(a: 1, b: 2, c: 3, d: 4, e: 5)))
+        print(mapRectangle(shrink, Rectangle(x: 0, y: 0, width: 10, height: 6)))
+        mut var numbers: i32[] = [5, 3, 9, 1, 7]
+        qsort(numbers.pointer as u8*, numbers.length as usize, 4, compareInts)
+        print(numbers)
+        mut var total: i64 = 0
+        forEachIndex(5, addIndex, &total as u8*)
+        print(total)
     }
 }

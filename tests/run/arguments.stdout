@@ -1,0 +1,39 @@
+["in.txt"] -> loud false verbose 0 name world count -1 tags [] source in.txt rest []
+["-l", "--name", "Ana", "in.txt", "a", "b"] -> loud true verbose 0 name Ana count -1 tags [] source in.txt rest ["a", "b"]
+["--name=Bo", "-vvv", "-c", "3", "in.txt"] -> loud false verbose 3 name Bo count 3 tags [] source in.txt rest []
+["-lvnCy", "in.txt"] -> loud true verbose 1 name Cy count -1 tags [] source in.txt rest []
+["-c3", "--tag", "x", "--tag=y", "in.txt", "--", "-not-an-option", "--loud"] -> loud false verbose 0 name world count 3 tags ["x", "y"] source in.txt rest ["-not-an-option", "--loud"]
+["in.txt", "-5", "-2.5"] -> loud false verbose 0 name world count -1 tags [] source in.txt rest ["-5", "-2.5"]
+[] -> missing <source>
+["--nope", "in.txt"] -> unknown option --nope
+["-x"] -> unknown option -x
+["--name"] -> --name needs a value
+["in.txt", "-n"] -> -n needs a value
+["--loud=yes", "in.txt"] -> --loud doesn't take a value
+["--count", "many", "in.txt"] -> --count needs a whole number, not `many`
+["-h"] -> help requested
+["in.txt", "--help"] -> help requested
+Usage: greet [options] <source> [<files>...]
+
+Says hello to people.
+
+Arguments:
+  <source>             Where to read from
+  <files>...           Files to greet
+
+Options:
+  -l, --loud           Shout the greeting
+  -v, --verbose        Say more; repeat for even more
+  -n, --name <who>     Who to greet (default: world)
+  -c, --count <value>  How many times
+      --tag <value>    A tag to add
+  -h, --help           Show this help
+["a", "b", "c"] -> unexpected argument `c`
+Usage: copy <from> <to>
+
+Arguments:
+  <from>
+  <to>
+
+Options:
+  -h, --help  Show this help
