@@ -283,6 +283,32 @@ public sealed class LanguageServerTests
     }
 
     [Fact]
+    public async Task DocumentsOpenWithTheUrisVisualStudioCodeSends()
+    {
+        var (temp, mainUri, _) = await Package();
+        using var directory = temp;
+        var main = EditorUri(new Uri(mainUri).LocalPath);
+        await using var client = new Client(temp.Path);
+        await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
+        await Open(client, main, Main);
+        // Only the package's deliberate unused import, not a failure to find the package.
+        Assert.Equal("CHI0301", (string?)Assert.Single(await client.Diagnostics(main))!["code"]);
+        var definition = await client.Request("textDocument/definition", At(main, Main, "origin"));
+        Assert.Equal("shapes.chi", Path.GetFileName(new Uri((string)definition!["uri"]!).LocalPath));
+        Assert.Equal(0, await client.Stop());
+    }
+
+    // A file URI as VS Code writes it: a drive letter in lower case with its colon escaped
+    // (file:///c%3A/...), and spaces and other reserved characters escaped.
+    private static string EditorUri(string path)
+    {
+        var parts = path.Replace('\\', '/').Split('/').Select((part, index) =>
+            index == 0 && part.Length == 2 && part[1] == ':' ? $"{char.ToLowerInvariant(part[0])}%3A" : Uri.EscapeDataString(part));
+        var joined = string.Join('/', parts);
+        return "file://" + (joined.StartsWith('/') ? joined : "/" + joined);
+    }
+
+    [Fact]
     public async Task DefinitionsInTheStandardLibraryOpenACopyOfIt()
     {
         using var temp = new TemporaryDirectory();

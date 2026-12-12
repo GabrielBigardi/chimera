@@ -157,7 +157,20 @@ public sealed class LanguageServer
         }
     }
 
-    private static string? LocalPath(string uri) => Uri.TryCreate(uri, UriKind.Absolute, out var parsed) && parsed.IsFile ? Path.GetFullPath(parsed.LocalPath) : null;
+    // VS Code escapes a drive's colon (file:///c%3A/src/main.chi), which Uri.LocalPath doesn't
+    // read as a drive, so the path is taken from the escaped form: `/c:/src/main.chi` becomes
+    // `c:/src/main.chi`, and a host becomes a UNC share.
+    internal static string? LocalPath(string uri)
+    {
+        if (!Uri.TryCreate(uri, UriKind.Absolute, out var parsed) || !parsed.IsFile) { return null; }
+        var path = Uri.UnescapeDataString(parsed.AbsolutePath);
+        if (OperatingSystem.IsWindows())
+        {
+            if (path.Length >= 3 && path[0] == '/' && char.IsAsciiLetter(path[1]) && path[2] == ':') { path = path[1..]; }
+            else if (parsed.Host.Length > 0) { path = $"//{parsed.Host}{path}"; }
+        }
+        return Path.GetFullPath(path);
+    }
     private static string Root(string path) => Packages.FindManifest(Path.GetDirectoryName(path)!) ?? path;
     private string UriOf(string path) => documents.TryGetValue(path, out var document) ? document.Uri : new Uri(path).AbsoluteUri;
     private static string Normalized(string text) => text.Replace("\r\n", "\n", StringComparison.Ordinal);
