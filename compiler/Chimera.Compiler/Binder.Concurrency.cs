@@ -8,7 +8,8 @@ public sealed partial class Binder
         "chi_time_sleep", "chi_fs_read", "chi_fs_write", "chi_fs_append", "chi_fs_delete", "chi_fs_exists", "chi_io_read_line",
         "chi_file_open", "chi_file_read_line", "chi_file_write", "chi_fs_list", "chi_fs_create_directory", "chi_fs_delete_directory",
         "chi_fs_rename", "chi_fs_copy", "chi_process_run", "chi_http_request", "chi_fs_read_bytes", "chi_fs_write_bytes", "chi_fs_append_bytes",
-        "chi_net_connect", "chi_net_listen", "chi_net_accept", "chi_net_read", "chi_net_read_line", "chi_net_write"
+        "chi_net_connect", "chi_net_listen", "chi_net_accept", "chi_net_read", "chi_net_read_line", "chi_net_write", "chi_net_udp", "chi_net_send_to", "chi_net_receive_from", "chi_net_connect_tls",
+        "chi_child_write", "chi_child_read", "chi_child_read_line", "chi_child_wait"
     };
     private HashSet<FunctionSymbol> waiting = [];
 

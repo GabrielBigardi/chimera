@@ -1,0 +1,57 @@
+/// Compressed data in the formats the web and most tools use: gzip (`.gz` files, HTTP's `gzip`
+/// encoding), zlib (PNG, HTTP's `deflate` encoding) and raw DEFLATE. Compressing and
+/// decompressing let other tasks run meanwhile.
+export enum CompressError impl Error
+{
+    /// The data isn't in the format, is damaged, or expands past the limit.
+    Invalid(reason: string)
+
+    message: string => switch (this)
+    {
+        .Invalid(reason) => "can't decompress: {reason}"
+    }
+}
+
+@intrinsic("chi_std_status")
+function status(): int
+
+@intrinsic("chi_std_message")
+function reason(): string
+
+@intrinsic("chi_compress")
+function compressBytes(bytes: u8[], format: int): u8[]
+
+@intrinsic("chi_decompress")
+function decompressBytes(bytes: u8[], format: int, limit: int): u8[]
+
+function decompress(bytes: u8[], format: int, limit: int): u8[] or CompressError
+{
+    var result := decompressBytes(bytes, format, limit)
+    if (status() != 0)
+    {
+        throw CompressError.Invalid(reason())
+    }
+    return result
+}
+
+/// `bytes` in the gzip format.
+export function gzip(bytes: u8[]): u8[] => compressBytes(bytes, 2)
+
+/// The bytes that gzip data holds, at most `limit` of them (1 GiB unless given), which guards
+/// against data that expands enormously.
+export function fromGzip(bytes: u8[], limit: int = 1_073_741_824): u8[] or CompressError =>
+    decompress(bytes, 2, limit)
+
+/// `bytes` in the zlib format.
+export function zlib(bytes: u8[]): u8[] => compressBytes(bytes, 1)
+
+/// The bytes that zlib data holds, at most `limit` of them.
+export function fromZlib(bytes: u8[], limit: int = 1_073_741_824): u8[] or CompressError =>
+    decompress(bytes, 1, limit)
+
+/// `bytes` as raw DEFLATE data, without a header or checksum.
+export function deflate(bytes: u8[]): u8[] => compressBytes(bytes, 0)
+
+/// The bytes that raw DEFLATE data holds, at most `limit` of them.
+export function fromDeflate(bytes: u8[], limit: int = 1_073_741_824): u8[] or CompressError =>
+    decompress(bytes, 0, limit)

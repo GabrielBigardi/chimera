@@ -1,0 +1,13 @@
+started: true true
+child said HELLO
+child said WÖRLD
+child said CHIMERA
+after input closed: end
+errors: done end
+exit code: 3 false
+merged: ["to errors", "to output"] 0
+discarded: to output 0
+sleeping: true
+killed: true false
+not captured: the program's error output isn't captured
+error: NotFound(program: "no-such-program-for-chimera")

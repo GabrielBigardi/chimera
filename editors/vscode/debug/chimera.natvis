@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- How the Visual Studio debugger, and VS Code's C/C++ debugger (cppvsdbg), show Chimera values:
+     strings as their text, and lists, maps and sets by length, with a list's elements below. -->
+<AutoVisualizer xmlns="http://schemas.microsoft.com/vstudio/debugger/natvis/2010">
+  <Type Name="chimera::string">
+    <DisplayString>{(char*)text,[byteLength]s8}</DisplayString>
+    <StringView>(char*)text,[byteLength]s8</StringView>
+    <Expand>
+      <Item Name="length">length</Item>
+      <Item Name="byteLength">byteLength</Item>
+    </Expand>
+  </Type>
+  <Type Name="chimera::list&lt;*&gt;">
+    <DisplayString>{{ length={length} }}</DisplayString>
+    <Expand>
+      <Item Name="length">length</Item>
+      <ArrayItems>
+        <Size>length</Size>
+        <ValuePointer>elements</ValuePointer>
+      </ArrayItems>
+    </Expand>
+  </Type>
+  <Type Name="chimera::map&lt;*&gt;">
+    <DisplayString>{{ length={length} }}</DisplayString>
+  </Type>
+  <Type Name="chimera::set&lt;*&gt;">
+    <DisplayString>{{ length={length} }}</DisplayString>
+  </Type>
+</AutoVisualizer>

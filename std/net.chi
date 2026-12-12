@@ -10,6 +10,9 @@ export enum NetError impl Error
     TimedOut
     /// The connection or listener was closed, by this program or, while writing, by the other side.
     Closed
+    /// The TLS session couldn't start or broke: the server's certificate isn't trusted or is for
+    /// another host, the two sides share no TLS version, or what came isn't TLS.
+    Tls(reason: string)
     Failed(reason: string)
 }
 
@@ -21,6 +24,9 @@ function reason(): string
 
 @intrinsic("chi_net_connect")
 function connectHandle(host: string, port: int, timeout: int): int
+
+@intrinsic("chi_net_connect_tls")
+function connectTlsHandle(host: string, port: int, timeout: int, verify: bool): int
 
 @intrinsic("chi_net_listen")
 function listenHandle(host: string, port: int): int
@@ -55,6 +61,21 @@ function closeHandle(handle: int)
 @intrinsic("chi_net_free")
 function freeHandle(handle: int)
 
+@intrinsic("chi_net_udp")
+function udpHandle(host: string, port: int): int
+
+@intrinsic("chi_net_send_to")
+function sendTo(handle: int, bytes: u8[], host: string, port: int): int
+
+@intrinsic("chi_net_receive_from")
+function receiveFrom(handle: int, limit: int): u8[]
+
+@intrinsic("chi_net_peer_host")
+function peerHost(handle: int): string
+
+@intrinsic("chi_net_peer_port")
+function peerPort(handle: int): int
+
 // The native socket, freed when the last copy of its `Connection` or `Listener` goes away. Its
 // handle never changes, so reading it takes no lock, and one task can write to a connection
 // while another waits to read from it.
@@ -72,6 +93,7 @@ function failure(): NetError => switch (status())
 {
     8 => NetError.TimedOut
     9 => NetError.Closed
+    10 => NetError.Tls(reason())
     _ => NetError.Failed(reason())
 }
 
@@ -185,16 +207,33 @@ export struct Listener
 }
 
 /// Connects to `port` on `host`, a name such as `example.com` or an address such as `127.0.0.1`,
-/// giving up after `timeout` seconds (0 waits as long as the system does).
-export function connect(host: string, port: int, timeout: float = 30): Connection or NetError
+/// giving up after `timeout` seconds (0 waits as long as the system does). With `tls`, what's
+/// written and read is encrypted with TLS, as HTTPS does on port 443, and the server's
+/// certificate must be valid for `host` and issued by an authority the system trusts, unless
+/// `verify` is false (only for testing: anyone on the way could then read the connection).
+/// TLS uses Schannel on Windows and the system's OpenSSL 3 on Linux and macOS.
+export function connect(
+    host: string,
+    port: int,
+    timeout: float = 30,
+    tls: bool = false,
+    verify: bool = true,
+): Connection or NetError
 {
-    var handle := connectHandle(host, port, (timeout * 1000) as int)
+    var milliseconds := (timeout * 1000) as int
+    var handle := tls ? connectTlsHandle(
+        host,
+        port,
+        milliseconds,
+        verify,
+    ) : connectHandle(host, port, milliseconds)
     if (handle == 0)
     {
         throw switch (status())
         {
             6 => NetError.BadAddress(host, reason())
             8 => NetError.TimedOut
+            10 => NetError.Tls(reason())
             _ => NetError.CouldNotConnect(host, port, reason())
         }
     }
@@ -216,4 +255,77 @@ export function listen(host: string, port: int): Listener or NetError
         }
     }
     return Listener(port: localPort(handle), socket: Socket(handle: handle))
+}
+
+/// A message that a UDP socket received.
+export struct Datagram
+{
+    bytes: u8[]
+    /// The sender's address, such as `127.0.0.1` or `::1`; reply with `send(bytes, host, port)`.
+    host: string
+    port: int
+
+    /// The message as text; bytes that aren't UTF-8 become U+FFFD.
+    text: string => string.fromUtf8Lossy(bytes)
+}
+
+/// A UDP socket: whole messages, sent to any address and received from any, without a
+/// connection. A message can be lost, arrive twice, or arrive out of order. Copies use the same
+/// socket, which closes on `close()` or when the last copy goes away.
+export struct UdpSocket
+{
+    /// The port it's bound to: the one the system picked when `udp` was given port 0.
+    port: int
+    private socket: Socket
+
+    /// Sends `bytes` as one message to `port` on `host`.
+    send(bytes: u8[], host: string, port: int): void or NetError
+    {
+        if (sendTo(socket.handle, bytes, host, port) == 0)
+        {
+            throw switch (status())
+            {
+                6 => NetError.BadAddress(host, reason())
+                _ => failure()
+            }
+        }
+    }
+
+    /// Sends `text` as UTF-8.
+    sendText(text: string, host: string, port: int): void or NetError =>
+        send(text.bytes(), host, port)
+
+    /// Waits for the next message, keeping up to `limit` bytes of it.
+    receive(limit: int = 65536): Datagram or NetError
+    {
+        var bytes := receiveFrom(socket.handle, limit)
+        if (status() != 0)
+        {
+            throw failure()
+        }
+        return Datagram(bytes: bytes, host: peerHost(socket.handle), port: peerPort(socket.handle))
+    }
+
+    /// Gives up on waits longer than `seconds`, with `NetError.TimedOut`; 0 waits as long as it takes.
+    setTimeout(seconds: float) { setHandleTimeout(socket.handle, (seconds * 1000) as int) }
+
+    /// Closes the socket. A task waiting in `receive` stops within a quarter of a second.
+    close() { closeHandle(socket.handle) }
+}
+
+/// A UDP socket bound to `port` at `host`: an empty host for every address, and port 0 to let the
+/// system pick one, as a client usually does.
+export function udp(host: string = "", port: int = 0): UdpSocket or NetError
+{
+    var handle := udpHandle(host, port)
+    if (handle == 0)
+    {
+        throw switch (status())
+        {
+            3 => NetError.AddressInUse(port)
+            6 => NetError.BadAddress(host, reason())
+            _ => NetError.Failed(reason())
+        }
+    }
+    return UdpSocket(port: localPort(handle), socket: Socket(handle: handle))
 }

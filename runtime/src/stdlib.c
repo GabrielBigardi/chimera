@@ -1079,6 +1079,403 @@ static chi_string *take_captured(int index)
 chi_string *chi_process_output(void) { return take_captured(0); }
 chi_string *chi_process_error_output(void) { return take_captured(1); }
 
+/* std.process.start: a program running alongside this one, with pipes to its input and output.
+   Reading and writing wait without the task baton; its error output can go to this program's,
+   be merged into its output, be kept for reading, or be thrown away. */
+enum { errors_inherit = 0, errors_merge = 1, errors_capture = 2, errors_discard = 3 };
+
+typedef struct
+{
+#ifdef _WIN32
+    HANDLE process, input, streams[2];
+#else
+    pid_t pid;
+    int input, streams[2];
+#endif
+    int64_t id;
+    byte_buffer pending[2];
+    int finished;
+    int64_t exit_code;
+} child_process;
+
+int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *directory, int64_t errors)
+{
+    last_status = status_ok;
+    int64_t count = chi_list_length(arguments);
+    char **argv = calloc((size_t)count + 2, sizeof(char *));
+    if (!argv) { chi_trap("out of memory", 13); }
+    argv[0] = copy_path(program);
+    int valid = argv[0] != NULL && argv[0][0] != 0;
+    for (int64_t i = 0; i < count; i++)
+    {
+        argv[i + 1] = copy_path(*(chi_string **)chi_list_at(arguments, i));
+        if (!argv[i + 1]) { valid = 0; }
+    }
+    char *folder = directory->byte_length > 0 ? copy_path(directory) : NULL;
+    child_process *child = NULL;
+    if (!valid)
+    {
+        last_status = status_other;
+        (void)snprintf(last_message, sizeof last_message, "the program name and its arguments can't be empty or contain NUL characters");
+    }
+    else if (directory->byte_length > 0 && (!folder || !is_directory(folder)))
+    {
+        last_status = status_other;
+        (void)snprintf(last_message, sizeof last_message, "the working directory doesn't exist");
+    }
+    else
+    {
+        child = calloc(1, sizeof *child);
+        if (!child) { chi_trap("out of memory", 13); }
+#ifdef _WIN32
+        size_t length = 0, capacity = 256;
+        wchar_t *line = malloc(capacity * sizeof(wchar_t));
+        if (!line) { chi_trap("out of memory", 13); }
+        int converted = 1;
+        for (int64_t i = 0; i <= count && converted; i++)
+        {
+            wchar_t *wide = wide_text(argv[i]);
+            if (!wide) { converted = 0; break; }
+            append_argument(&line, &length, &capacity, wide);
+            free(wide);
+        }
+        line[length] = 0;
+        wchar_t *wide_folder = folder ? wide_text(folder) : NULL;
+        SECURITY_ATTRIBUTES inherit = { sizeof inherit, NULL, TRUE };
+        HANDLE input_read = NULL, input_write = NULL, output_read = NULL, output_write = NULL, error_read = NULL, error_write = NULL;
+        BOOL ready = converted && CreatePipe(&input_read, &input_write, &inherit, 0) && SetHandleInformation(input_write, HANDLE_FLAG_INHERIT, 0) &&
+            CreatePipe(&output_read, &output_write, &inherit, 0) && SetHandleInformation(output_read, HANDLE_FLAG_INHERIT, 0);
+        if (ready && errors == errors_capture) { ready = CreatePipe(&error_read, &error_write, &inherit, 0) && SetHandleInformation(error_read, HANDLE_FLAG_INHERIT, 0); }
+        else if (ready && errors == errors_discard)
+        {
+            error_write = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING, 0, NULL);
+            ready = error_write != INVALID_HANDLE_VALUE;
+            if (!ready) { error_write = NULL; }
+        }
+        else if (ready && errors == errors_inherit)
+        {
+            /* This program's own error stream, as an inheritable copy (it may be a pipe that isn't). */
+            HANDLE own = GetStdHandle(STD_ERROR_HANDLE);
+            if (own && own != INVALID_HANDLE_VALUE) { ready = DuplicateHandle(GetCurrentProcess(), own, GetCurrentProcess(), &error_write, 0, TRUE, DUPLICATE_SAME_ACCESS); }
+        }
+        PROCESS_INFORMATION process = { 0 };
+        BOOL started = FALSE;
+        if (ready)
+        {
+            STARTUPINFOW startup = { 0 };
+            startup.cb = sizeof startup;
+            startup.dwFlags = STARTF_USESTDHANDLES;
+            startup.hStdInput = input_read;
+            startup.hStdOutput = output_write;
+            startup.hStdError = errors == errors_merge ? output_write : error_write;
+            started = CreateProcessW(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, wide_folder, &startup, &process);
+        }
+        DWORD failure = started ? 0 : GetLastError();
+        if (input_read) { CloseHandle(input_read); }
+        if (output_write) { CloseHandle(output_write); }
+        if (error_write) { CloseHandle(error_write); }
+        free(line);
+        free(wide_folder);
+        if (!started)
+        {
+            if (input_write) { CloseHandle(input_write); }
+            if (output_read) { CloseHandle(output_read); }
+            if (error_read) { CloseHandle(error_read); }
+            free(child);
+            child = NULL;
+            if (!converted) { set_status_from_errno(ENOENT); } else { set_status_from_windows(failure); }
+        }
+        else
+        {
+            CloseHandle(process.hThread);
+            child->process = process.hProcess;
+            child->id = process.dwProcessId;
+            child->input = input_write;
+            child->streams[0] = output_read;
+            child->streams[1] = error_read;
+        }
+#else
+        int input_pipe[2] = { -1, -1 }, output_pipe[2] = { -1, -1 }, error_pipe[2] = { -1, -1 };
+        int error = 0;
+        if (pipe(input_pipe) != 0 || pipe(output_pipe) != 0 || (errors == errors_capture && pipe(error_pipe) != 0)) { error = errno; }
+        for (int i = 0; i < 2 && !error; i++)
+        {
+            (void)fcntl(input_pipe[i], F_SETFD, FD_CLOEXEC);
+            (void)fcntl(output_pipe[i], F_SETFD, FD_CLOEXEC);
+            if (errors == errors_capture) { (void)fcntl(error_pipe[i], F_SETFD, FD_CLOEXEC); }
+        }
+        /* Writing to a program that stopped reading is an error to report, not a reason to quit. */
+        static int ignoring_broken_pipes;
+        if (!ignoring_broken_pipes) { (void)signal(SIGPIPE, SIG_IGN); ignoring_broken_pipes = 1; }
+        pid_t pid = 0;
+        if (!error)
+        {
+            posix_spawn_file_actions_t actions;
+            (void)posix_spawn_file_actions_init(&actions);
+            (void)posix_spawn_file_actions_adddup2(&actions, input_pipe[0], 0);
+            (void)posix_spawn_file_actions_adddup2(&actions, output_pipe[1], 1);
+            if (errors == errors_merge) { (void)posix_spawn_file_actions_adddup2(&actions, output_pipe[1], 2); }
+            else if (errors == errors_capture) { (void)posix_spawn_file_actions_adddup2(&actions, error_pipe[1], 2); }
+            else if (errors == errors_discard) { (void)posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0); }
+            if (folder) { (void)posix_spawn_file_actions_addchdir_np(&actions, folder); }
+            error = posix_spawnp(&pid, argv[0], &actions, NULL, argv, environ);
+            (void)posix_spawn_file_actions_destroy(&actions);
+        }
+        if (input_pipe[0] >= 0) { (void)close(input_pipe[0]); }
+        if (output_pipe[1] >= 0) { (void)close(output_pipe[1]); }
+        if (error_pipe[1] >= 0) { (void)close(error_pipe[1]); }
+        if (error)
+        {
+            if (input_pipe[1] >= 0) { (void)close(input_pipe[1]); }
+            if (output_pipe[0] >= 0) { (void)close(output_pipe[0]); }
+            if (error_pipe[0] >= 0) { (void)close(error_pipe[0]); }
+            free(child);
+            child = NULL;
+            set_status_from_errno(error);
+        }
+        else
+        {
+            child->pid = pid;
+            child->id = pid;
+            child->input = input_pipe[1];
+            child->streams[0] = output_pipe[0];
+            child->streams[1] = error_pipe[0];
+        }
+#endif
+    }
+    for (int64_t i = 0; i <= count; i++) { free(argv[i]); }
+    free(argv);
+    free(folder);
+    return (int64_t)(intptr_t)child;
+}
+
+int64_t chi_child_id(int64_t handle) { return ((child_process *)(intptr_t)handle)->id; }
+
+int64_t chi_child_write(int64_t handle, chi_list *bytes)
+{
+    child_process *child = (child_process *)(intptr_t)handle;
+    last_status = status_ok;
+#ifdef _WIN32
+    int open = child->input != NULL;
+#else
+    int open = child->input >= 0;
+#endif
+    if (!open)
+    {
+        last_status = status_other;
+        (void)snprintf(last_message, sizeof last_message, "the program's input is closed");
+        return 0;
+    }
+    size_t length = (size_t)chi_list_length(bytes), written = 0;
+    char *copy = malloc(length ? length : 1);
+    if (!copy) { chi_trap("out of memory", 13); }
+    memcpy(copy, chi_list_data(bytes), length);
+    int failed = 0;
+    chi_blocking_begin();
+    while (written < length)
+    {
+#ifdef _WIN32
+        DWORD step = 0, chunk = length - written > 65536 ? 65536 : (DWORD)(length - written);
+        if (!WriteFile(child->input, copy + written, chunk, &step, NULL) || step == 0) { failed = 1; break; }
+#else
+        ssize_t step = write(child->input, copy + written, length - written);
+        if (step < 0 && errno == EINTR) { continue; }
+        if (step <= 0) { failed = 1; break; }
+#endif
+        written += (size_t)step;
+    }
+    chi_blocking_end();
+    free(copy);
+    if (failed)
+    {
+        last_status = status_other;
+        (void)snprintf(last_message, sizeof last_message, "the program stopped reading its input");
+        return 0;
+    }
+    return 1;
+}
+
+void chi_child_close_input(int64_t handle)
+{
+    child_process *child = (child_process *)(intptr_t)handle;
+#ifdef _WIN32
+    if (child->input) { CloseHandle(child->input); child->input = NULL; }
+#else
+    if (child->input >= 0) { (void)close(child->input); child->input = -1; }
+#endif
+}
+
+/* Reads more of a stream into its pending bytes: 1 when some came, 0 at its end, -1 when it
+   can't be read (it isn't captured, or failed). */
+static int child_fill(child_process *child, int stream)
+{
+#ifdef _WIN32
+    HANDLE pipe = child->streams[stream];
+    if (!pipe) { return -1; }
+#else
+    int pipe = child->streams[stream];
+    if (pipe < 0) { return -1; }
+#endif
+    char chunk[4096];
+    chi_blocking_begin();
+#ifdef _WIN32
+    DWORD count = 0;
+    BOOL read = ReadFile(pipe, chunk, sizeof chunk, &count, NULL);
+    int result = read && count > 0 ? 1 : (!read && GetLastError() != ERROR_BROKEN_PIPE ? -1 : 0);
+#else
+    ssize_t count;
+    do { count = read(pipe, chunk, sizeof chunk); } while (count < 0 && errno == EINTR);
+    int result = count > 0 ? 1 : count == 0 ? 0 : -1;
+#endif
+    chi_blocking_end();
+    if (result > 0) { buffer_append(&child->pending[stream], chunk, (size_t)count); }
+    return result;
+}
+
+static void child_consume(byte_buffer *buffer, size_t count)
+{
+    memmove(buffer->bytes, buffer->bytes + count, buffer->length - count);
+    buffer->length -= count;
+}
+
+/* Up to `limit` bytes of its output (0) or error output (1), waiting for some; empty with
+   status 5 at the end. */
+chi_list *chi_child_read(int64_t handle, int64_t stream, int64_t limit)
+{
+    child_process *child = (child_process *)(intptr_t)handle;
+    last_status = status_ok;
+    byte_buffer *pending = &child->pending[stream ? 1 : 0];
+    if (limit <= 0) { limit = 65536; }
+    if (pending->length == 0)
+    {
+        int filled = child_fill(child, stream ? 1 : 0);
+        if (filled < 0)
+        {
+            last_status = status_other;
+            (void)snprintf(last_message, sizeof last_message, stream ? "the program's error output isn't captured" : "the program's output can't be read");
+            return chi_bytes_new("", 0);
+        }
+        if (filled == 0) { last_status = status_end; return chi_bytes_new("", 0); }
+    }
+    size_t count = pending->length < (size_t)limit ? pending->length : (size_t)limit;
+    chi_list *bytes = chi_bytes_new(pending->bytes, (int64_t)count);
+    child_consume(pending, count);
+    return bytes;
+}
+
+/* The next line of a stream without its line break, decoded with U+FFFD for bytes that aren't
+   UTF-8; status 5 at the end. */
+chi_string *chi_child_read_line(int64_t handle, int64_t stream)
+{
+    child_process *child = (child_process *)(intptr_t)handle;
+    last_status = status_ok;
+    byte_buffer *pending = &child->pending[stream ? 1 : 0];
+    size_t searched = 0;
+    int ended = 0;
+    for (;;)
+    {
+        char *end = pending->length > searched ? memchr(pending->bytes + searched, '\n', pending->length - searched) : NULL;
+        if (end || ended)
+        {
+            size_t count = end ? (size_t)(end - pending->bytes) : pending->length;
+            size_t line = count > 0 && pending->bytes[count - 1] == '\r' ? count - 1 : count;
+            chi_string *text = chi_string_new_lossy(pending->bytes ? pending->bytes : "", (int64_t)line);
+            child_consume(pending, end ? count + 1 : count);
+            return text;
+        }
+        searched = pending->length;
+        int filled = child_fill(child, stream ? 1 : 0);
+        if (filled < 0)
+        {
+            last_status = status_other;
+            (void)snprintf(last_message, sizeof last_message, stream ? "the program's error output isn't captured" : "the program's output can't be read");
+            return chi_string_new("", 0);
+        }
+        if (filled == 0)
+        {
+            if (pending->length == 0) { last_status = status_end; return chi_string_new("", 0); }
+            ended = 1;
+        }
+    }
+}
+
+static void child_finish(child_process *child, int64_t code)
+{
+    child->finished = 1;
+    child->exit_code = code;
+}
+
+/* Waits for the program to end, closing its input first, and gives its exit code. */
+int64_t chi_child_wait(int64_t handle)
+{
+    child_process *child = (child_process *)(intptr_t)handle;
+    last_status = status_ok;
+    chi_child_close_input(handle);
+    if (child->finished) { return child->exit_code; }
+    chi_blocking_begin();
+#ifdef _WIN32
+    (void)WaitForSingleObject(child->process, INFINITE);
+    DWORD code = 0;
+    (void)GetExitCodeProcess(child->process, &code);
+    int64_t exit_code = (int64_t)(int32_t)code;
+#else
+    int status = 0;
+    while (waitpid(child->pid, &status, 0) < 0 && errno == EINTR) { }
+    int64_t exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+#endif
+    chi_blocking_end();
+    child_finish(child, exit_code);
+    return exit_code;
+}
+
+int32_t chi_child_running(int64_t handle)
+{
+    child_process *child = (child_process *)(intptr_t)handle;
+    if (child->finished) { return 0; }
+#ifdef _WIN32
+    if (WaitForSingleObject(child->process, 0) == WAIT_TIMEOUT) { return 1; }
+    DWORD code = 0;
+    (void)GetExitCodeProcess(child->process, &code);
+    child_finish(child, (int64_t)(int32_t)code);
+#else
+    int status = 0;
+    pid_t done = waitpid(child->pid, &status, WNOHANG);
+    if (done == 0) { return 1; }
+    child_finish(child, done < 0 ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
+#endif
+    return 0;
+}
+
+/* Ends the program at once. */
+void chi_child_kill(int64_t handle)
+{
+    child_process *child = (child_process *)(intptr_t)handle;
+    if (child->finished) { return; }
+#ifdef _WIN32
+    (void)TerminateProcess(child->process, 1);
+#else
+    (void)kill(child->pid, SIGKILL);
+#endif
+}
+
+/* Runs when the last reference to the child goes away: its pipes close, and the program, if
+   still running, carries on by itself. */
+void chi_child_free(int64_t handle)
+{
+    child_process *child = (child_process *)(intptr_t)handle;
+    if (!child) { return; }
+    chi_child_close_input(handle);
+#ifdef _WIN32
+    for (int i = 0; i < 2; i++) { if (child->streams[i]) { CloseHandle(child->streams[i]); } }
+    CloseHandle(child->process);
+#else
+    for (int i = 0; i < 2; i++) { if (child->streams[i] >= 0) { (void)close(child->streams[i]); } }
+    if (!child->finished) { int status; (void)waitpid(child->pid, &status, WNOHANG); }
+#endif
+    for (int i = 0; i < 2; i++) { free(child->pending[i].bytes); }
+    free(child);
+}
+
 /* std.random seeds its generators from the operating system's random source. */
 static uint64_t split_mix(uint64_t *value)
 {

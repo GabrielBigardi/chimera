@@ -112,8 +112,8 @@ internal sealed class SemanticModel
         BoundEnum value => [value.Case.Name],
         BoundCasePattern pattern => [pattern.Case.Name],
         BoundBindingPattern { Variable: { } variable } => [variable.Name],
-        BoundAggregate aggregate when aggregate.Type.Kind is TypeKind.Struct => [aggregate.Type.Root.Name],
-        BoundNew created => [created.Type.Root.Name],
+        BoundAggregate aggregate when aggregate.Type.Kind is TypeKind.Struct => [ShortName(aggregate.Type)],
+        BoundNew created => [ShortName(created.Type)],
         BoundBuiltin builtin => [builtin.Name[(builtin.Name.LastIndexOf('.') + 1)..]],
         BoundFor loop => new[] { loop.Variable.Name, loop.Index?.Name }.OfType<string>(),
         BoundCatch { Variable: { } variable } => [variable.Name],
@@ -121,6 +121,9 @@ internal sealed class SemanticModel
         BoundWith with => with.Changes.Select(change => change.Field.Name),
         _ => []
     };
+
+    // A type's name as its declaration writes it: a type from another module is known as `module.Name`.
+    private static string ShortName(TypeSymbol type) => type.Root.Declaration?.Name ?? type.Root.Name[(type.Root.Name.LastIndexOf('.') + 1)..];
 
     // Whether only a member chain, such as `a.b(x)[i]?.`, lies between a node's anchor and a name.
     private static bool Chain(string text, int anchor, int name)
@@ -182,7 +185,155 @@ internal sealed class SemanticModel
             _ => null
         };
         var type = node switch { BoundExpression expression => expression.Type, BoundVariableStatement statement => statement.Variable.Type, _ => null };
-        return (target ?? Declared(path, name, word.Start), word, type);
+        return (target ?? Declared(path, name, word.Start) ?? Label(path, source.Text, word, name), word, type);
+    }
+
+    // `name:` in an argument list names a parameter of the function called, or a field of the
+    // struct or class built, so hover, references and rename treat it as that.
+    private SemanticTarget? Label(string path, string text, SourceSpan word, string name)
+    {
+        var after = word.Start + word.Length;
+        while (after < text.Length && text[after] == ' ') { after++; }
+        if (after >= text.Length || text[after] != ':' || after + 1 < text.Length && text[after + 1] is ':' or '=') { return null; }
+        if (EnclosingCall(text, word.Start) is not { } call || WordAt(text, call.Open) is not { } callee) { return null; }
+        return Resolve(path, callee.Start).Target switch
+        {
+            FunctionTarget { Function: var function } => Parameter(function, name),
+            VariableTarget { Variable: var variable } when LocalFunction(variable) is { } local => Parameter(local, name),
+            TypeTarget { Type: var type } when type.Fields.FirstOrDefault(field => field.Name == name) is { } field => new FieldTarget(field, type),
+            CaseTarget { Case: var item } when item.Fields.FirstOrDefault(field => field.Name == name) is { } field => new FieldTarget(field, item.Type),
+            _ => null
+        };
+        SemanticTarget? Parameter(FunctionSymbol function, string parameter) =>
+            (function.Definition ?? function).Parameters.FirstOrDefault(item => !item.IsThis && item.Name == parameter) is { } found
+                ? new VariableTarget(found, Source(path)!) : null;
+    }
+
+    // The `(` of the call whose argument list holds `offset`, and how many of its commas come before it.
+    public static (int Open, int Commas)? EnclosingCall(string text, int offset)
+    {
+        var depth = 0;
+        var commas = 0;
+        for (var index = Math.Min(offset, text.Length) - 1; index >= 0; index--)
+        {
+            var character = text[index];
+            if (character == '"')
+            {
+                // Skip back over a string literal.
+                index--;
+                while (index >= 0 && !(text[index] == '"' && (index == 0 || text[index - 1] != '\\'))) { index--; }
+                continue;
+            }
+            if (character is ')' or ']' or '}') { depth++; }
+            else if (character is '(' or '[' or '{')
+            {
+                if (depth == 0) { return character == '(' ? (index, commas) : null; }
+                depth--;
+            }
+            else if (character == ',' && depth == 0) { commas++; }
+            else if (character == ';') { return null; }
+        }
+        return null;
+    }
+
+    private Dictionary<VariableSymbol, FunctionSymbol>? closures;
+
+    // The local function whose closure `variable` holds, if it holds one.
+    private FunctionSymbol? LocalFunction(VariableSymbol variable)
+    {
+        if (closures is null)
+        {
+            closures = new Dictionary<VariableSymbol, FunctionSymbol>(ReferenceEqualityComparer.Instance);
+            foreach (var function in Unit.Functions) { if (function.LocalVariable is { } held) { closures.TryAdd(held, function); } }
+        }
+        return closures.GetValueOrDefault(variable);
+    }
+
+    // What makes two targets the same symbol, whatever generic instance or closure names it.
+    private object? Identity(SemanticTarget target) => target switch
+    {
+        VariableTarget { Variable: var variable } => LocalFunction(variable) is { } local ? local.Definition ?? local : variable,
+        FunctionTarget { Function: var function } => function.Definition ?? function,
+        FieldTarget { Field: var field, Owner: var owner } => (object?)field.Syntax ?? (owner.Root, field.Name),
+        CaseTarget { Case: var item } => (item.Type.Root, item.Name),
+        TypeTarget { Type: var type } => type.Root,
+        ModuleTarget { Module: var module } => module,
+        _ => null
+    };
+
+    // Every place in the package's own source that names `target`: its declaration, its uses,
+    // and argument labels for it, including names inside string interpolations.
+    public List<(SourceText Source, SourceSpan Span)> References(SemanticTarget target)
+    {
+        var found = new List<(SourceText, SourceSpan)>();
+        if (Identity(target) is not { } identity) { return found; }
+        var name = target switch
+        {
+            VariableTarget { Variable: var variable } => variable.Name,
+            FunctionTarget { Function: var function } => function.Declaration?.Name ?? function.Name,
+            FieldTarget { Field: var field } => field.Name,
+            CaseTarget { Case: var item } => item.Name,
+            TypeTarget { Type: var type } => ShortName(type),
+            ModuleTarget { Module: var module } => module.Syntax.Name.Split('.')[^1],
+            _ => ""
+        };
+        foreach (var module in Unit.Modules.Where(module => !module.Syntax.Standard))
+        {
+            var source = module.Syntax.Source;
+            IReadOnlyList<Token> tokens;
+            try { tokens = new Lexer(source).Lex(); }
+            catch (CompilationException) { continue; }
+            foreach (var token in Identifiers(tokens).Where(token => token.Text == name))
+            {
+                if (Resolve(source.Path, token.Span.Start).Target is { } other && Equals(Identity(other), identity)) { found.Add((source, token.Span)); }
+            }
+        }
+        return found;
+    }
+
+    private static IEnumerable<Token> Identifiers(IEnumerable<Token> tokens)
+    {
+        foreach (var token in tokens)
+        {
+            if (token.Kind == TokenKind.Identifier) { yield return token; }
+            foreach (var piece in token.Pieces ?? [])
+            {
+                foreach (var inner in Identifiers(piece.Tokens ?? [])) { yield return inner; }
+            }
+        }
+    }
+
+    // A call's signature for parameter hints: the label, and each parameter's place in it.
+    public (string Label, List<(int Start, int End, string Name)> Parameters, string Documentation)? CallSignature(SemanticTarget? callee)
+    {
+        (string, List<(int, int, string)>, string) Build(string name, IEnumerable<(string Name, string Text)> parameters, string result, string documentation)
+        {
+            var label = new System.Text.StringBuilder(name).Append('(');
+            var places = new List<(int, int, string)>();
+            foreach (var (parameter, text) in parameters)
+            {
+                if (places.Count > 0) { label.Append(", "); }
+                places.Add((label.Length, label.Length + text.Length, parameter));
+                label.Append(text);
+            }
+            label.Append(')').Append(result);
+            return (label.ToString(), places, documentation);
+        }
+        IEnumerable<(string, string)> Parameters(FunctionSymbol function) => function.Parameters.Where(parameter => !parameter.IsThis).Select((parameter, index) =>
+            (parameter.Name, $"{(parameter.Mutable ? "mut " : "")}{parameter.Name}: {Types.Display(parameter.Type)}" +
+                (function.Defaults.Count > function.Parameters.IndexOf(parameter) && function.Defaults[function.Parameters.IndexOf(parameter)] is not null ? " = …" : "")));
+        string Result(FunctionSymbol function) => function.ReturnType == Types.Void ? "" : ": " + Types.Display(function.ReturnType);
+        return callee switch
+        {
+            FunctionTarget { Function: var function } => Build(function.Declaration?.Name ?? function.Name, Parameters(function), Result(function), Comment(function)),
+            VariableTarget { Variable: var variable } when LocalFunction(variable) is { } local => Build(local.Name, Parameters(local), Result(local), Comment(local)),
+            TypeTarget { Type: var type } when type.Kind is TypeKind.Struct or TypeKind.Class =>
+                Build(ShortName(type), type.Fields.Select(field => (field.Name, $"{field.Name}: {Types.Display(field.Type)}" + (field.Default is not null || field.Syntax?.Default is not null ? " = …" : ""))), "",
+                    type.Declaration is not null && type.Module is not null ? Documentation.Comment(type.Module.Syntax.Source, type.Declaration.Span) : ""),
+            CaseTarget { Case: var item } when item.Fields.Count > 0 =>
+                Build($"{ShortName(item.Type)}.{item.Name}", item.Fields.Select(field => (field.Name, $"{field.Name}: {Types.Display(field.Type)}")), "", CaseComment(item)),
+            _ => null
+        };
     }
 
     // Names the bound tree doesn't record: declarations themselves, type annotations and modules.

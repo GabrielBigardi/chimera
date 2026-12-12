@@ -1,4 +1,4 @@
-/// Failures of `run`.
+/// Failures of `run` and `start`, and of reading and writing a started program.
 export enum ProcessError impl Error
 {
     NotFound(program: string)
@@ -17,7 +17,7 @@ export struct Output
 }
 
 @intrinsic("chi_process_run")
-function start(program: string, arguments: string[], input: string, directory: string): int
+function runProgram(program: string, arguments: string[], input: string, directory: string): int
 
 @intrinsic("chi_process_output")
 function takeOutput(): string
@@ -42,7 +42,7 @@ export function run(
     directory: string? = null,
 ): Output or ProcessError
 {
-    var exitCode := start(program, arguments, input, directory ?? "")
+    var exitCode := runProgram(program, arguments, input, directory ?? "")
     var code := status()
     var output := takeOutput()
     var errorOutput := takeErrorOutput()
@@ -60,3 +60,166 @@ export function run(
 /// Ends the program at once with `code`, without waiting for tasks or running destructors.
 @intrinsic("chi_process_exit")
 export function exit(code: int): never
+
+/// Where a started program's error output goes.
+export enum ErrorOutput
+{
+    /// To this program's error output.
+    Inherit
+    /// Into its output, so `readLine` and `read` see both in the order written.
+    Merge
+    /// Kept for `readErrorLine` and `readError`. Read both streams (for example from two tasks),
+    /// or a program that fills one while the other is read can stall.
+    Capture
+    /// Nowhere.
+    Discard
+}
+
+@intrinsic("chi_child_start")
+function startChild(program: string, arguments: string[], directory: string, errors: int): int
+
+@intrinsic("chi_child_id")
+function childId(handle: int): int
+
+@intrinsic("chi_child_write")
+function writeChild(handle: int, bytes: u8[]): int
+
+@intrinsic("chi_child_close_input")
+function closeChildInput(handle: int)
+
+@intrinsic("chi_child_read")
+function readChild(handle: int, stream: int, limit: int): u8[]
+
+@intrinsic("chi_child_read_line")
+function readChildLine(handle: int, stream: int): string
+
+@intrinsic("chi_child_wait")
+function waitChild(handle: int): int
+
+@intrinsic("chi_child_running")
+function childRunning(handle: int): bool
+
+@intrinsic("chi_child_kill")
+function killChild(handle: int)
+
+@intrinsic("chi_child_free")
+function freeChild(handle: int)
+
+// The running program's handles, released when the last copy of its `Child` goes away.
+shared class ChildHandle
+{
+    handle: int
+
+    destructor()
+    {
+        freeChild(handle)
+    }
+}
+
+/// A program started with `start`, running alongside this one. Copies are the same program.
+/// Reading and writing wait for the program without stopping other tasks.
+export struct Child
+{
+    /// What was started, for messages.
+    program: string
+    /// The process ID the operating system gave it.
+    id: int
+    private child: ChildHandle
+
+    /// Writes `bytes` to the program's input.
+    write(bytes: u8[]): void or ProcessError
+    {
+        if (writeChild(child.handle, bytes) == 0)
+        {
+            throw .Failed(program, reason())
+        }
+    }
+
+    /// Writes `text` as UTF-8.
+    writeText(text: string): void or ProcessError => write(text.bytes())
+
+    /// Writes `text` and a line break.
+    writeLine(text: string): void or ProcessError => write("{text}\n".bytes())
+
+    /// Ends the program's input, so it sees the end of what it reads.
+    closeInput()
+    {
+        closeChildInput(child.handle)
+    }
+
+    /// The next line of its output without the line break, or `null` once it has finished
+    /// writing; bytes that aren't UTF-8 become U+FFFD.
+    readLine(): string? or ProcessError => line(0)
+
+    /// Up to `limit` bytes of its output, waiting for some; empty once it has finished writing.
+    read(limit: int = 65536): u8[] or ProcessError => bytes(0, limit)
+
+    /// The next line of its error output, when started with `errorOutput: .Capture`.
+    readErrorLine(): string? or ProcessError => line(1)
+
+    /// Up to `limit` bytes of its error output, when started with `errorOutput: .Capture`.
+    readError(limit: int = 65536): u8[] or ProcessError => bytes(1, limit)
+
+    /// Ends its input, waits for it to end, and gives its exit code.
+    wait(): int => waitChild(child.handle)
+
+    /// Whether it's still running.
+    running(): bool => childRunning(child.handle)
+
+    /// Ends it at once.
+    kill() { killChild(child.handle) }
+
+    private line(stream: int): string? or ProcessError
+    {
+        var text := readChildLine(child.handle, stream)
+        var code := status()
+        if (code == 5)
+        {
+            return null
+        }
+        if (code != 0)
+        {
+            throw .Failed(program, reason())
+        }
+        return text
+    }
+
+    private bytes(stream: int, limit: int): u8[] or ProcessError
+    {
+        var data := readChild(child.handle, stream, limit)
+        var code := status()
+        if (code != 0 && code != 5)
+        {
+            throw .Failed(program, reason())
+        }
+        return data
+    }
+}
+
+/// Starts `program` with `arguments` and returns at once, with pipes to its input and output, so
+/// this program can talk to it while it runs. It's found the way a shell finds commands, and
+/// runs in `directory` when one is given; `errorOutput` says where its errors go.
+export function start(
+    program: string,
+    arguments: string[] = [],
+    directory: string? = null,
+    errorOutput: ErrorOutput = .Inherit,
+): Child or ProcessError
+{
+    var errors := switch (errorOutput)
+    {
+        .Inherit => 0
+        .Merge => 1
+        .Capture => 2
+        .Discard => 3
+    }
+    var handle := startChild(program, arguments, directory ?? "", errors)
+    if (handle == 0)
+    {
+        throw status() == 1 ? ProcessError.NotFound(program) : ProcessError.Failed(
+            program,
+            reason(),
+        )
+    }
+    return Child(program: program, id: childId(handle), child: ChildHandle(handle: handle))
+}

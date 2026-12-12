@@ -80,7 +80,13 @@ public sealed class NativeTests
             var unit = new Parser(source).Parse();
             var ir = LlvmBackend.EmitObject(unit, TargetPlatform.Get(runtimeIdentifier), Path.Combine(temporary.Path, name + ".o"), TestSupport.Release);
             Assert.Contains("chi.main.main", ir);
-            if (!TestSupport.Release) { Assert.Contains("!DILocation(line:", ir); }
+            if (!TestSupport.Release)
+            {
+                // Debug builds describe variables, so debuggers can show them; LLVM verifies the metadata.
+                Assert.Contains("!DILocation(line:", ir);
+                Assert.Contains("!DILocalVariable(name: \"", ir);
+                Assert.Contains("llvm.dbg.declare", ir);
+            }
         }
     }
 

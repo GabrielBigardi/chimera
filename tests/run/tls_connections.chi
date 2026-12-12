@@ -1,0 +1,63 @@
+// TLS in net.connect (21.3), offline: servers that aren't TLS fail the handshake with
+// NetError.Tls, and the handshake gives up at the timeout. Connections to real HTTPS servers
+// are checked by hand, since tests can't count on the internet.
+import std.net
+import std.time
+
+// Serves `count` connections, reading the client's TLS hello and then answering with `reply`:
+// text that isn't TLS, nothing at all before closing, or (for "wait") silence long enough for
+// the client to time out.
+function serve(listener: net.Listener, count: int, reply: string): void or net.NetError
+{
+    for (_ in 1..=count)
+    {
+        var connection := listener.accept()
+        connection.read()
+        if (reply == "wait")
+        {
+            time.sleep(1500)
+        }
+        else if (reply.length > 0)
+        {
+            connection.writeText(reply)
+        }
+        connection.close()
+    }
+}
+
+function attempt(port: int, timeout: float = 10, verify: bool = true): string
+{
+    try
+    {
+        net.connect("127.0.0.1", port, timeout: timeout, tls: true, verify: verify)
+        return "connected"
+    }
+    catch (error: net.NetError)
+    {
+        return switch (error)
+        {
+            .Tls(reason) => "TLS refused it ({reason.length > 0})"
+            .CouldNotConnect(_, _, _) => "couldn't connect"
+            _ => "{error}"
+        }
+    }
+}
+
+function main(): void or net.NetError
+{
+    var plain := net.listen("127.0.0.1", 0)
+    var answering := spawn serve(plain, 2, "HTTP/1.1 400 Bad Request\r\n\r\nthis isn't TLS\r\n")
+    print("plain text: {attempt(plain.port)}")
+    print("plain text, unverified: {attempt(plain.port, verify: false)}")
+    await answering
+    var closing := spawn serve(plain, 1, "")
+    print("closed at once: {attempt(plain.port)}")
+    await closing
+    var silent := spawn serve(plain, 1, "wait")
+    var started := time.now()
+    print("silent server: {attempt(plain.port, timeout: 0.3)}")
+    print("gave up in time: {time.now().since(started).milliseconds < 1400}")
+    await silent
+    plain.close()
+    print("nothing listening: {attempt(plain.port)}")
+}

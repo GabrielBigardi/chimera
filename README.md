@@ -64,10 +64,11 @@ on top of C runtime functions:
 | `std.io` | `readLine` from standard input |
 | `std.time` | `now`, `sleep`, `Instant`, `Duration`, and calendar dates: `DateTime` in UTC, local time or any offset, ISO 8601 with `iso` and `parseIso`, `format(pattern)`, adding days and months |
 | `std.env` | `get`, `programPath`, `currentDirectory`, `os` |
-| `std.process` | `run` (a program's output, with input and a working directory) and `exit` |
+| `std.process` | `run` (a program's output, with input and a working directory), `start` (a running program with pipes to talk to it while it runs) and `exit` |
 | `std.http` | `get`, `post` and `request` over HTTP and HTTPS, with text or binary bodies, through WinHTTP on Windows and the system's libcurl on Linux and macOS; and an HTTP/1.1 server, `listen` and `serve`, with a task per connection |
-| `std.net` | TCP: `connect`, `listen`, `accept`, and connections that read and write bytes or lines while other tasks run |
+| `std.net` | TCP: `connect` (optionally over TLS, with certificate checks), `listen`, `accept`, and connections that read and write bytes or lines while other tasks run; UDP sockets with `udp` |
 | `std.json` | `JsonValue`, `parse`, `format`, `JsonError` |
+| `std.compress` | gzip, zlib and raw deflate, both ways |
 | `std.csv` | RFC 4180 `parse`, `records` keyed by the header row, `format` and `formatRecords` |
 | `std.regex` | linear-time regular expressions: `find`, `findAll`, named groups, `replace`, `split` |
 | `std.hash` | MD5, SHA-1, SHA-256, SHA-512, HMAC, CRC-32 and FNV-1a |
@@ -240,8 +241,10 @@ a game built on raylib.
 
 `chi lsp` is a Language Server Protocol server on standard input and output. It reports
 diagnostics as you type, shows types, signatures and `///` comments on hover, goes to
-definitions (including into the standard library), completes members, module members,
-names in scope and keywords, formats documents and provides an outline.
+definitions (including into the standard library), finds references, renames names
+across the package (refusing a rename that would break it), shows parameter hints while
+you type a call, completes members, module members, names in scope and keywords, formats
+documents and provides an outline.
 
 [`editors/vscode`](editors/vscode) is a VS Code extension with highlighting and a client
 for the server and no dependencies. `editors/vscode/package.ps1` packages it as
@@ -250,6 +253,29 @@ for the server and no dependencies. `editors/vscode/package.ps1` packages it as
 that `scripts/install.ps1` installed, or `chi` on `PATH`; the `chimera.server.command`
 setting can name another command, such as `["dotnet", "C:/path/to/chi.dll", "lsp"]`.
 Other editors can run `chi lsp` for files with the `.chi` extension.
+
+### Debugging
+
+Debug builds (the default for `chi build` and `chi run`) describe every local variable and
+parameter to debuggers, with Chimera's type names: structs, tuples, optionals, enums (by case
+name), classes, arrays, and strings, lists and maps through small formatters. In VS Code, add a
+launch configuration of type `chimera` (or press F5 in a Chimera file), set breakpoints in
+`.chi` files, and debug: the extension builds the package with `chi build` and starts a native
+debugger, the C/C++ extension's on Windows (with `editors/vscode/debug/chimera.natvis`) or
+CodeLLDB or LLDB DAP anywhere (with `editors/vscode/debug/chimera_lldb.py`).
+
+```json
+{
+  "type": "chimera",
+  "request": "launch",
+  "name": "Debug Chimera program",
+  "program": "${workspaceFolder}",
+  "args": []
+}
+```
+
+From a terminal, `lldb ./program` followed by
+`command script import editors/vscode/debug/chimera_lldb.py` gives the same views.
 
 ## Packages and Chimera tests
 

@@ -38,6 +38,12 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             return slot;
         }
         public void Mark(string label) { instructions.Add(label + ":"); Label = label; Dead = false; }
+        // A debug declaration, at the function's entry or at the current point.
+        public void Declare(string instruction, bool entry)
+        {
+            if (entry) { allocations.Add("  " + instruction); }
+            else if (!Dead) { instructions.Add("  " + instruction); }
+        }
         public void Branch(string label) => Emit("br label %" + label);
         public void Branch(string condition, string then, string otherwise) => Emit($"br i1 {condition}, label %{then}, label %{otherwise}");
         public override string ToString() => $"define {result} {Global(name)}({parameters})" + (Subprogram is { } subprogram ? $" !dbg !{subprogram}" : "") + " {\nentry:\n" +
@@ -241,10 +247,15 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             var environmentType = "{ " + string.Join(", ", symbol.Captures.Select(item => T(item.Copy.Type))) + " }";
             var address = F.Value($"getelementptr {environmentType}, ptr {data}, i32 0, i32 {capture.index}");
             current.Variables.Add(capture.capture.Copy, new(address, capture.capture.Copy.Type));
+            DeclareVariable(capture.capture.Copy, address, false);
         }
         foreach (var (parameter, index) in symbol.Parameters.Select((parameter, index) => (parameter, index)))
         {
-            if (parameter.Mutable) { current.Variables.Add(parameter, new("%p" + index, parameter.Type)); }
+            if (parameter.Mutable)
+            {
+                current.Variables.Add(parameter, new("%p" + index, parameter.Type));
+                DeclareVariable(parameter, "%p" + index, true);
+            }
             else
             {
                 var address = AllocateLocal(parameter);
@@ -364,6 +375,7 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         var slot = F.Slot(T(variable.Type));
         current.Variables[variable] = new(slot, variable.Type);
         current.Scopes[^1].Add(new(slot, variable.Type));
+        DeclareVariable(variable, slot, true);
         return slot;
     }
     private void Store(Place place, Value value)

@@ -1,0 +1,10 @@
+text: 1070429 bytes, gzip smaller than a tenth: true
+round trips: true true true
+noise grows by under 100 bytes: true, back: true
+empty: 0 0
+Hello from Python, hello again, hello!
+zlib data from Python zlib data
+can't decompress: the data isn't gzip
+can't decompress: the data ends early
+can't decompress: the data is damaged: its checksum doesn't match
+can't decompress: the data expands past the limit

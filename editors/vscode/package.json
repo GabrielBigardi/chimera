@@ -1,8 +1,8 @@
 {
   "name": "chimera",
   "displayName": "Chimera",
-  "description": "Chimera language support: highlighting, plus diagnostics, hover, go to definition, completion, formatting and an outline from `chi lsp`.",
-  "version": "0.3.1",
+  "description": "Chimera language support: highlighting, plus diagnostics, hover, go to definition, find references, rename, parameter hints, completion, formatting and an outline from `chi lsp`, and debugging with breakpoints and variables.",
+  "version": "0.4.0",
   "publisher": "chimera",
   "private": true,
   "engines": {
@@ -10,11 +10,14 @@
   },
   "categories": [
     "Programming Languages",
-    "Formatters"
+    "Formatters",
+    "Debuggers"
   ],
   "main": "./extension.js",
   "activationEvents": [
-    "onLanguage:chimera"
+    "onLanguage:chimera",
+    "onDebugResolve:chimera",
+    "onDebugInitialConfigurations"
   ],
   "contributes": {
     "languages": [
@@ -51,6 +54,80 @@
           "description": "The command and arguments that start the Chimera language server. Without a setting, the extension runs chi from ~/.chimera/bin (where scripts/install.ps1 puts it) or from PATH."
         }
       }
-    }
+    },
+    "breakpoints": [
+      {
+        "language": "chimera"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "chimera",
+        "label": "Chimera",
+        "languages": [
+          "chimera"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "The package directory, or a .chi file, to build and debug.",
+                "default": "${workspaceFolder}"
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Arguments for the program.",
+                "default": []
+              },
+              "cwd": {
+                "type": "string",
+                "description": "The directory the program runs in; the package's by default."
+              },
+              "debugger": {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "cppvsdbg",
+                  "codelldb",
+                  "lldb-dap"
+                ],
+                "enumDescriptions": [
+                  "The C/C++ extension's debugger on Windows, else CodeLLDB, else LLDB DAP",
+                  "Microsoft's C/C++ extension (Windows)",
+                  "The CodeLLDB extension",
+                  "The LLDB DAP extension"
+                ],
+                "default": "auto",
+                "description": "Which installed debugger extension runs the program."
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "chimera",
+            "request": "launch",
+            "name": "Debug Chimera program",
+            "program": "${workspaceFolder}"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Chimera: Debug program",
+            "description": "Build a Chimera package with chi and debug it",
+            "body": {
+              "type": "chimera",
+              "request": "launch",
+              "name": "Debug Chimera program",
+              "program": "^\"\\${workspaceFolder}\""
+            }
+          }
+        ]
+      }
+    ]
   }
 }

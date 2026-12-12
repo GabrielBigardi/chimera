@@ -1,0 +1,85 @@
+// process.start (21.3): a conversation over pipes, captured, merged and discarded errors, kill and exit codes.
+import std.env
+import std.io
+import std.process
+import std.time
+
+function main(arguments: string[]): int
+{
+    if (arguments == ["--upper"])
+    {
+        mut var line := io.readLine()
+        while (line != null)
+        {
+            print(line.toUpper())
+            line = io.readLine()
+        }
+        printError("done")
+        return 3
+    }
+    if (arguments == ["--both"])
+    {
+        print("to output")
+        printError("to errors")
+        return 0
+    }
+    if (arguments == ["--sleep"])
+    {
+        time.sleep(30_000)
+        return 0
+    }
+    try
+    {
+        // A conversation: each line it prints comes back before the next is sent.
+        var upper := process.start(env.programPath, ["--upper"], errorOutput: .Capture)
+        print("started: {upper.id > 0} {upper.running()}")
+        for (word in ["hello", "wörld", "chimera"])
+        {
+            upper.writeLine(word)
+            print("child said {upper.readLine() ?? "nothing"}")
+        }
+        upper.closeInput()
+        print("after input closed: {upper.readLine() ?? "end"}")
+        print("errors: {upper.readErrorLine() ?? "none"} {upper.readErrorLine() ?? "end"}")
+        print("exit code: {upper.wait()} {upper.running()}")
+
+        var merged := process.start(env.programPath, ["--both"], errorOutput: .Merge)
+        mut var lines: string[] = []
+        mut var next := merged.readLine()
+        while (next != null)
+        {
+            lines.push(next)
+            next = merged.readLine()
+        }
+        print("merged: {lines.sorted()} {merged.wait()}")
+
+        var quiet := process.start(env.programPath, ["--both"], errorOutput: .Discard)
+        print("discarded: {string.fromUtf8Lossy(quiet.read()).trim()} {quiet.wait()}")
+
+        var sleeper := process.start(env.programPath, ["--sleep"])
+        print("sleeping: {sleeper.running()}")
+        sleeper.kill()
+        print("killed: {sleeper.wait() != 0} {sleeper.running()}")
+
+        try
+        {
+            upper.readErrorLine()
+            var plain := process.start(env.programPath, ["--both"], errorOutput: .Discard)
+            plain.readErrorLine()
+        }
+        catch (error: process.ProcessError)
+        {
+            print(switch (error)
+            {
+                .Failed(_, reason) => "not captured: {reason}"
+                _ => "{error}"
+            })
+        }
+        process.start("no-such-program-for-chimera")
+    }
+    catch (error: process.ProcessError)
+    {
+        print("error: {error}")
+    }
+    return 0
+}

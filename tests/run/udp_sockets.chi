@@ -1,0 +1,65 @@
+// UDP sockets in std.net (21.3): echoes, truncation, timeouts, closing and bad addresses.
+import std.net
+
+function echo(server: net.UdpSocket): void or net.NetError
+{
+    for (_ in 1..=3)
+    {
+        var message := server.receive()
+        server.sendText("echo: {message.text.toUpper()}", message.host, message.port)
+    }
+}
+
+function waitForever(socket: net.UdpSocket): string
+{
+    try
+    {
+        socket.receive()
+        return "received"
+    }
+    catch (error: net.NetError)
+    {
+        return "{error}"
+    }
+}
+
+function main(): void or net.NetError
+{
+    var server := net.udp("127.0.0.1", 0)
+    var serving := spawn echo(server)
+    var client := net.udp()
+    client.setTimeout(10)
+    print("bound: {server.port > 0} {client.port > 0} {client.port != server.port}")
+    for (word in ["hello", "wörld", "udp"])
+    {
+        client.sendText(word, "127.0.0.1", server.port)
+        var reply := client.receive()
+        print("{reply.text} from {reply.host} {reply.port == server.port}")
+    }
+    await serving
+    var big: u8[] = [1, 2, 3, 4, 5, 6, 7, 8]
+    client.send(big, "127.0.0.1", client.port)
+    var cut := client.receive(limit: 3)
+    print("{cut.bytes} {cut.host}")
+    var quiet := net.udp("127.0.0.1", 0)
+    quiet.setTimeout(0.3)
+    try
+    {
+        quiet.receive()
+    }
+    catch (error: net.NetError)
+    {
+        print("quiet: {error}")
+    }
+    var waiting := spawn waitForever(server)
+    server.close()
+    print("after close: {await waiting}")
+    try
+    {
+        client.send([1], "no-such-host.invalid", 9)
+    }
+    catch (error: net.NetError)
+    {
+        print(error)
+    }
+}

@@ -1,0 +1,6 @@
+plain text: TLS refused it (true)
+plain text, unverified: TLS refused it (true)
+closed at once: TLS refused it (true)
+silent server: TimedOut
+gave up in time: true
+nothing listening: couldn't connect

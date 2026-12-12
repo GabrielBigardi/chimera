@@ -114,7 +114,10 @@ public sealed class LanguageServer
                         ["definitionProvider"] = true,
                         ["completionProvider"] = new JsonObject { ["triggerCharacters"] = new JsonArray(".") },
                         ["documentFormattingProvider"] = true,
-                        ["documentSymbolProvider"] = true
+                        ["documentSymbolProvider"] = true,
+                        ["referencesProvider"] = true,
+                        ["renameProvider"] = new JsonObject { ["prepareProvider"] = true },
+                        ["signatureHelpProvider"] = new JsonObject { ["triggerCharacters"] = new JsonArray("(", ","), ["retriggerCharacters"] = new JsonArray(",") }
                     },
                     ["serverInfo"] = new JsonObject { ["name"] = "chi", ["version"] = Toolchain.Version }
                 };
@@ -144,6 +147,10 @@ public sealed class LanguageServer
             case "textDocument/completion": return Query(parameters!, Completion);
             case "textDocument/formatting": return Formatting(parameters!);
             case "textDocument/documentSymbol": return Symbols(parameters!);
+            case "textDocument/references": return Query(parameters!, References);
+            case "textDocument/prepareRename": return Query(parameters!, PrepareRename);
+            case "textDocument/rename": return Query(parameters!, (path, text, offset) => Rename(path, text, offset, (string)parameters!["newName"]!));
+            case "textDocument/signatureHelp": return Query(parameters!, SignatureHelp);
             default:
                 if (request && !method.StartsWith("$/", StringComparison.Ordinal)) { throw new MethodNotFoundException(method); }
                 return null;
@@ -210,10 +217,13 @@ public sealed class LanguageServer
     }
 
     // Compiles a package (or a single file) with the open documents, optionally with one file's text replaced.
-    private (SemanticModel? Model, Exception? Error) Compile(string root, (string Path, string Text)? replacement)
+    private (SemanticModel? Model, Exception? Error) Compile(string root, (string Path, string Text)? replacement) =>
+        CompileWith(root, replacement is { } changed ? new Dictionary<string, string>(PathComparer) { [changed.Path] = changed.Text } : null);
+
+    private (SemanticModel? Model, Exception? Error) CompileWith(string root, IReadOnlyDictionary<string, string>? replacements)
     {
         var overlay = documents.Values.ToDictionary(document => document.Path, document => document.Text, PathComparer);
-        if (replacement is { } changed) { overlay[changed.Path] = changed.Text; }
+        foreach (var (file, changed) in replacements ?? new Dictionary<string, string>()) { overlay[file] = changed; }
         try
         {
             var package = Packages.Load(root, overlay, fetch: false);
@@ -308,6 +318,90 @@ public sealed class LanguageServer
         if (target is null || SemanticModel.Location(target, module) is not var (source, name)) { return null; }
         var file = source.Path.StartsWith('<') ? StandardSource(source) : Path.GetFullPath(source.Path);
         return new JsonObject { ["uri"] = UriOf(file), ["range"] = Range(source.Text, name) };
+    }
+
+    // The symbol at `offset`, in a model of the current text (renaming needs one that compiles).
+    private (SemanticModel Model, SemanticTarget Target, SourceSpan Word)? TargetAt(string path, string text, int offset, bool current)
+    {
+        if (SemanticModel.WordAt(text, offset) is not { } word) { return null; }
+        var model = current ? analyses.GetValueOrDefault(Root(path))?.Current : ModelFor(path, text, word.Start + word.Length);
+        if (model is null) { return null; }
+        var module = model.Unit.Modules.FirstOrDefault(item => !item.Syntax.Standard && PathComparer.Equals(Path.GetFullPath(item.Syntax.Source.Path), path));
+        if (module is null || model.Resolve(module.Syntax.Source.Path, offset).Target is not { } target) { return null; }
+        return (model, target, word);
+    }
+
+    private JsonNode? References(string path, string text, int offset)
+    {
+        if (TargetAt(path, text, offset, false) is not var (model, target, _)) { return null; }
+        var locations = new JsonArray();
+        foreach (var (source, span) in model.References(target))
+        { locations.Add(new JsonObject { ["uri"] = UriOf(Path.GetFullPath(source.Path)), ["range"] = Range(source.Text, span) }); }
+        return locations;
+    }
+
+    // Only names declared in the package's own source can be renamed, while it compiles.
+    private JsonNode? PrepareRename(string path, string text, int offset)
+    {
+        if (TargetAt(path, text, offset, true) is not var (_, target, word)) { return null; }
+        if (target is BuiltinTarget || SemanticModel.Location(target, null) is not var (source, _) || source.Path.StartsWith('<')) { return null; }
+        return new JsonObject { ["range"] = Range(text, word), ["placeholder"] = text.Substring(word.Start, word.Length) };
+    }
+
+    private JsonNode? Rename(string path, string text, int offset, string newName)
+    {
+        if (!System.Text.RegularExpressions.Regex.IsMatch(newName, "^[A-Za-z_][A-Za-z0-9_]*$") || Binder.Reserved.Contains(newName) || Types.Names.ContainsKey(newName))
+        { throw new InvalidOperationException($"`{newName}` can't be a name: use letters, digits and `_`, and not a keyword or built-in type"); }
+        if (TargetAt(path, text, offset, true) is not var (model, target, _))
+        { throw new InvalidOperationException("there's nothing to rename here, or the package doesn't compile yet"); }
+        if (target is BuiltinTarget || SemanticModel.Location(target, null) is not var (declared, _) || declared.Path.StartsWith('<'))
+        { throw new InvalidOperationException("only names declared in this package can be renamed"); }
+        var edits = new Dictionary<string, List<(SourceSpan Span, SourceText Source)>>(PathComparer);
+        foreach (var (source, span) in model.References(target))
+        {
+            var file = Path.GetFullPath(source.Path);
+            if (!edits.TryGetValue(file, out var list)) { edits[file] = list = []; }
+            list.Add((span, source));
+        }
+        // The renamed package must still compile: a new name can't collide with another.
+        var renamed = edits.ToDictionary(pair => pair.Key, pair =>
+        {
+            var builder = new System.Text.StringBuilder(pair.Value[0].Source.Text);
+            foreach (var (span, _) in pair.Value.OrderByDescending(item => item.Span.Start)) { builder.Remove(span.Start, span.Length).Insert(span.Start, newName); }
+            return builder.ToString();
+        }, PathComparer);
+        var (check, error) = CompileWith(Root(path), renamed);
+        if (check is null)
+        {
+            var reason = error is CompilationException failure ? failure.Diagnostic.Message : error?.Message ?? "it no longer compiles";
+            throw new InvalidOperationException($"renaming to `{newName}` would break the package: {reason}");
+        }
+        var changes = new JsonObject();
+        foreach (var (file, list) in edits)
+        {
+            changes[UriOf(file)] = new JsonArray(list.Select(item => (JsonNode)new JsonObject
+                { ["range"] = Range(item.Source.Text, item.Span), ["newText"] = newName }).ToArray());
+        }
+        return new JsonObject { ["changes"] = changes };
+    }
+
+    private JsonNode? SignatureHelp(string path, string text, int offset)
+    {
+        if (SemanticModel.EnclosingCall(text, offset) is not { } call || SemanticModel.WordAt(text, call.Open) is not { } callee) { return null; }
+        if (ModelFor(path, text, callee.Start + callee.Length) is not { } model) { return null; }
+        var module = model.Unit.Modules.FirstOrDefault(item => !item.Syntax.Standard && PathComparer.Equals(Path.GetFullPath(item.Syntax.Source.Path), path));
+        if (module is null || model.CallSignature(model.Resolve(module.Syntax.Source.Path, callee.Start).Target) is not var (label, parameters, documentation)) { return null; }
+        // A named argument selects its parameter; otherwise the commas count.
+        var argumentStart = text.LastIndexOfAny(['(', ','], Math.Max(0, offset - 1)) + 1;
+        var named = System.Text.RegularExpressions.Regex.Match(text[argumentStart..offset], "^\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*:(?![:=])");
+        var active = named.Success ? parameters.FindIndex(item => item.Name == named.Groups[1].Value) : call.Commas;
+        var signature = new JsonObject
+        {
+            ["label"] = label,
+            ["parameters"] = new JsonArray(parameters.Select(item => (JsonNode)new JsonObject { ["label"] = new JsonArray(item.Start, item.End) }).ToArray())
+        };
+        if (documentation.Length > 0) { signature["documentation"] = new JsonObject { ["kind"] = "markdown", ["value"] = documentation }; }
+        return new JsonObject { ["signatures"] = new JsonArray(signature), ["activeSignature"] = 0, ["activeParameter"] = Math.Max(0, active) };
     }
 
     // `std` lives inside the compiler; a read-only copy on disk lets editors open it.

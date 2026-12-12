@@ -1,0 +1,63 @@
+// std.compress (21.3): gzip, zlib and raw DEFLATE round trips, data from Python's gzip and
+// zlib, incompressible data, damaged data and the expansion limit.
+import std.compress
+import std.encoding
+
+function main(): void or compress.CompressError
+{
+    mut var log: string[] = []
+    for (index in 0..<20_000)
+    {
+        log.push("line {index % 300} of a log with repeated words and numbers {index * 7 % 1000}")
+    }
+    var text := log.join("\n").bytes()
+    var packed := compress.gzip(text)
+    print("text: {text.length} bytes, gzip smaller than a tenth: {packed.length * 10 < text.length}")
+    print("round trips: {compress.fromGzip(packed) == text} {compress.fromZlib(compress.zlib(text)) == text} {compress.fromDeflate(compress.deflate(text)) == text}")
+
+    // Bytes that don't compress grow by only a few bytes a block.
+    mut var noise: u8[] = []
+    mut var state := 12_345
+    for (_ in 0..<70_000)
+    {
+        state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+        noise.push((state / 65_536 % 256) as u8)
+    }
+    var packedNoise := compress.gzip(noise)
+    print("noise grows by under 100 bytes: {packedNoise.length - noise.length < 100}, back: {compress.fromGzip(packedNoise) == noise}")
+
+    var empty: u8[] = []
+    print("empty: {compress.fromGzip(compress.gzip(empty)).length} {compress.fromZlib(compress.zlib(empty)).length}")
+
+    // Written by Python's gzip and zlib modules.
+    var fromPython := encoding.fromHex(
+        "1f8b08000000000002fff348cdc9c957482bcacf5508a82cc9c8cfd351c8000b25a62766c2388a00249b6de626000000"
+    ) ?? []
+    print(string.fromUtf8Lossy(compress.fromGzip(fromPython)))
+    var zlibFromPython := encoding.fromHex("78daabcac94c5248492c4954482bcacf5508a82cc9c8cf53a882890200b7250b6d") ??
+        []
+    print(string.fromUtf8Lossy(compress.fromZlib(zlibFromPython)))
+
+    var junk: u8[] = [1, 2, 3]
+    mut var damaged := packed
+    damaged[packed.length / 2] = damaged[packed.length / 2] ^ 0xFF
+    for (broken in [junk, packed.slice(0, 100), damaged])
+    {
+        try
+        {
+            compress.fromGzip(broken)
+        }
+        catch (error: compress.CompressError)
+        {
+            print(error.message)
+        }
+    }
+    try
+    {
+        compress.fromGzip(packed, limit: 1000)
+    }
+    catch (error: compress.CompressError)
+    {
+        print(error.message)
+    }
+}

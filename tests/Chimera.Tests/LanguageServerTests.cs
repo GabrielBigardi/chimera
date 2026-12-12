@@ -70,6 +70,23 @@ public sealed class LanguageServerTests
             }
         }
 
+        // The error message a request fails with.
+        public async Task<string> Fails(string method, JsonObject? parameters = null)
+        {
+            var id = ++nextId;
+            await Send(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters });
+            while (true)
+            {
+                var message = await Receive();
+                if (message["id"] is { } received && (int)received == id)
+                {
+                    Assert.NotNull(message["error"]);
+                    return (string)message["error"]!["message"]!;
+                }
+                Notifications.Add(message);
+            }
+        }
+
         public Task Notify(string method, JsonObject parameters) => Send(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = method, ["params"] = parameters });
 
         // The diagnostics most recently published for `uri`, after every message sent so far was handled.
@@ -189,6 +206,79 @@ public sealed class LanguageServerTests
         // A file the editor hasn't opened is part of the package too.
         var annotation = await client.Request("textDocument/definition", At(shapesUri, Shapes, "Point => ", 1));
         Assert.Equal(3, (int)annotation!["range"]!["start"]!["line"]!);
+        Assert.Equal(0, await client.Stop());
+    }
+
+    private static List<(string File, int Line, int Character)> Places(JsonNode? locations) =>
+        ((JsonArray)locations!).Select(location => (Path.GetFileName(new Uri((string)location!["uri"]!).LocalPath),
+            (int)location["range"]!["start"]!["line"]!, (int)location["range"]!["start"]!["character"]!)).OrderBy(place => place.Item1).ThenBy(place => place.Item2).ToList();
+
+    [Fact]
+    public async Task ReferencesFindUsesLabelsAndDeclarations()
+    {
+        var (temp, mainUri, shapesUri) = await Package();
+        using var _ = temp;
+        await using var client = new Client(temp.Path);
+        var capabilities = await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
+        Assert.True((bool)capabilities!["capabilities"]!["referencesProvider"]!);
+        await Open(client, mainUri, Main);
+        await client.Diagnostics(mainUri);
+
+        // A field: its declaration, a use in a method, the label that builds it, and a use in another module.
+        var field = Places(await client.Request("textDocument/references", At(mainUri, Main, "start.y)", 6)));
+        Assert.Equal([("main.chi", 7, 22), ("shapes.chi", 7, 4), ("shapes.chi", 10, 24), ("shapes.chi", 14, 47)], field);
+        // A function used from another module, and a local variable.
+        Assert.Equal([("main.chi", 5, 24), ("shapes.chi", 14, 16)], Places(await client.Request("textDocument/references", At(mainUri, Main, "origin()"))));
+        Assert.Equal(3, Places(await client.Request("textDocument/references", At(mainUri, Main, "start :="))).Count);
+        Assert.Equal(0, await client.Stop());
+    }
+
+    [Fact]
+    public async Task RenameChangesEveryReferenceOrRefuses()
+    {
+        var (temp, mainUri, shapesUri) = await Package();
+        using var _ = temp;
+        await using var client = new Client(temp.Path);
+        await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
+        await Open(client, mainUri, Main);
+        await client.Diagnostics(mainUri);
+
+        var prepared = await client.Request("textDocument/prepareRename", At(mainUri, Main, "start :="));
+        Assert.Equal("start", (string?)prepared!["placeholder"]);
+        Assert.Null(await client.Request("textDocument/prepareRename", At(mainUri, Main, "print(")));
+
+        // Renaming a field changes its declaration, the label that sets it, and its uses.
+        var rename = At(shapesUri, Shapes, "x: int");
+        rename["newName"] = "column";
+        var changes = (JsonObject)(await client.Request("textDocument/rename", rename))!["changes"]!;
+        var edits = changes.Single().Value!.AsArray();
+        Assert.Equal(3, edits.Count);
+        Assert.All(edits, edit => Assert.Equal("column", (string?)edit!["newText"]));
+
+        var collision = At(mainUri, Main, "sum :=");
+        collision["newName"] = "start";
+        Assert.Contains("would break the package", await client.Fails("textDocument/rename", collision));
+        var keyword = At(mainUri, Main, "sum :=");
+        keyword["newName"] = "while";
+        Assert.Contains("can't be a name", await client.Fails("textDocument/rename", keyword));
+        Assert.Equal(0, await client.Stop());
+    }
+
+    [Fact]
+    public async Task SignatureHelpFollowsTheArgumentBeingTyped()
+    {
+        var (temp, mainUri, _) = await Package();
+        using var _ = temp;
+        await using var client = new Client(temp.Path);
+        await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
+        var text = Main.Replace("    print(sum + start.y)\n", "    print(sum + start.y)\n    print(shapes.Point(x: 1, y: 2))\n", StringComparison.Ordinal);
+        await Open(client, mainUri, text);
+        await client.Diagnostics(mainUri);
+        var first = await client.Request("textDocument/signatureHelp", At(mainUri, text, "x: 1"));
+        Assert.Equal("Point(x: int, y: int)", (string?)first!["signatures"]![0]!["label"]);
+        Assert.Equal(0, (int)first["activeParameter"]!);
+        var second = await client.Request("textDocument/signatureHelp", At(mainUri, text, " y: 2", 1));
+        Assert.Equal(1, (int)second!["activeParameter"]!);
         Assert.Equal(0, await client.Stop());
     }
 

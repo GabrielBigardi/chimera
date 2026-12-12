@@ -1,0 +1,8 @@
+bound: true true true
+echo: HELLO from 127.0.0.1 true
+echo: WÖRLD from 127.0.0.1 true
+echo: UDP from 127.0.0.1 true
+[1, 2, 3] 127.0.0.1
+quiet: TimedOut
+after close: Closed
+BadAddress(host: "no-such-host.invalid", reason: "couldn't find the address of `no-such-host.invalid`")
