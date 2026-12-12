@@ -205,6 +205,7 @@ chi_list *chi_http_body(void);
 chi_string *chi_http_headers(void);
 int64_t chi_time_monotonic(void);
 int64_t chi_time_now(void);
+void chi_flush_output(void);
 void chi_blocking_begin(void);
 void chi_blocking_end(void);
 void chi_time_sleep(int64_t milliseconds);

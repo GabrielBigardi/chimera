@@ -468,6 +468,9 @@ public sealed partial class Binder
             if (resolved is BuiltinSymbol builtin) { return BindBuiltin(builtin.Key, null, call.Arguments, call.Span, expected); }
             if (resolved is FunctionSymbol { LocalVariable: null, HasThis: false } named && named.Kind != FunctionKind.Property)
             { return BindDirectCall(named, null, call.Arguments, call.Span, expected, null, false); }
+            // A local function is called through its closure, with its own parameter names and defaults (10.4).
+            if (resolved is FunctionSymbol { LocalVariable: not null, HasThis: false } local && local.TypeParameters.Count == 0)
+            { return BindLocalCall(local, BindExpression(call.Callee), call); }
             if (resolved is ThisMemberSymbol member)
             {
                 var self = BindSymbolValue(member.Self, name.Span);
@@ -881,6 +884,23 @@ public sealed partial class Binder
             return BindDirectCall(function, null, call.Arguments, call.Span, expected, map, false);
         }
         throw Error(call.Span, "only generic functions and generic types take type arguments", "remove the type arguments", "CHI0033");
+    }
+
+    private BoundExpression BindLocalCall(FunctionSymbol local, BoundExpression callee, CallExpression call)
+    {
+        var names = local.Parameters.Select(parameter => parameter.Name).ToArray();
+        var indexes = MapArguments(names, call.Arguments, call.Span);
+        var values = new BoundExpression?[names.Length];
+        var roots = new HashSet<VariableSymbol>();
+        for (var index = 0; index < call.Arguments.Count; index++)
+        { values[indexes[index]] = BindArgument(call.Arguments[index], callee.Type.Elements[indexes[index]], callee.Type.MutableParameters[indexes[index]], names[indexes[index]], roots); }
+        // A parameter left out takes its default, which the function evaluates itself.
+        for (var index = 0; index < values.Length; index++)
+        {
+            if (values[index] is null && (index >= local.Defaults.Count || local.Defaults[index] is null))
+            { throw Error(call.Span, $"missing required argument \u0060{names[index]}\u0060", "provide this argument"); }
+        }
+        return new BoundCall(callee, null, values, indexes, call.Span);
     }
 
     private BoundExpression BindCallOnValue(BoundExpression callee, CallExpression call)

@@ -1,3 +1,6 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "chi_runtime.h"
 
 #include <inttypes.h>
@@ -7,7 +10,16 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
+
+/* Whether each printed line is written out at once: yes for a terminal or a pipe, where someone
+   may be watching, such as a log viewer. Output to a regular file keeps a buffer, which is written
+   out whenever the program waits (chi_flush_output), so bulk output stays fast (21.1). */
+static int flush_lines = 1;
 
 _Static_assert(sizeof(void *) == 8, "Chimera requires a 64-bit target");
 _Static_assert(sizeof(int64_t) == 8, "Chimera int must be 64 bits");
@@ -21,6 +33,10 @@ void chi_runtime_init(void)
     {
         exit(70);
     }
+    flush_lines = GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) != FILE_TYPE_DISK;
+#else
+    struct stat info;
+    flush_lines = fstat(STDOUT_FILENO, &info) != 0 || !S_ISREG(info.st_mode);
 #endif
 }
 
@@ -28,6 +44,14 @@ static FILE *output_stream(int32_t to_stderr)
 {
     return to_stderr ? stderr : stdout;
 }
+
+static void end_line(FILE *stream)
+{
+    (void)fputc('\n', stream);
+    if (stream == stdout && flush_lines) { (void)fflush(stream); }
+}
+
+void chi_flush_output(void) { (void)fflush(stdout); }
 
 void chi_print_text(const char *text, int64_t length, int32_t to_stderr)
 {
@@ -40,12 +64,14 @@ void chi_print_text(const char *text, int64_t length, int32_t to_stderr)
     {
         (void)fwrite(text, 1, (size_t)length, stream);
     }
-    (void)fputc('\n', stream);
+    end_line(stream);
 }
 
 void chi_print_int(int64_t value, int32_t to_stderr)
 {
-    (void)fprintf(output_stream(to_stderr), "%" PRId64 "\n", value);
+    FILE *stream = output_stream(to_stderr);
+    (void)fprintf(stream, "%" PRId64, value);
+    end_line(stream);
 }
 
 void chi_print_bool(int32_t value, int32_t to_stderr)

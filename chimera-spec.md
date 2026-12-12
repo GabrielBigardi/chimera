@@ -1231,7 +1231,7 @@ printAll(items: pending, numbered: false)
 
 ### 10.4 Local functions [Proposed]
 
-Functions may be declared inside other functions. They follow the same capture rules as lambdas (10.7).
+Functions may be declared inside other functions. They follow the same capture rules as lambdas (10.7). Calls to a local function by its name use its parameter names and default values, like calls to any other function, recursive calls included.
 
 ### 10.5 No overloading [Proposed]
 
@@ -2225,7 +2225,7 @@ The standard library should stay small and consistent, and be written in Chimera
 | `Task<T>`, `Outcome<T, E>` | core types |
 | `Error`, `Comparable<T>`, `Equatable`, `Hashable` | core interfaces (13.6) |
 
-`print` writes through the same C `stdout` stream that C code uses, so output from Chimera and from C functions appears in order.
+`print` writes through the same C `stdout` stream that C code uses, so output from Chimera and from C functions appears in order. **[Proposed]** When standard output is a terminal or a pipe, each printed line is written out at once, so whatever is watching, such as a log viewer, sees it as it happens. When it's a regular file, output is buffered for speed and written out whenever the program waits (for input, the network, a sleep or another task) and when it ends.
 
 ### 21.2 Members of built-in types
 

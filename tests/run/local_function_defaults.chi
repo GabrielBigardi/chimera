@@ -1,0 +1,31 @@
+// Local functions (10.4) with default values, named arguments, mut parameters and recursion.
+function main()
+{
+    var prefix := ">>"
+    function show(label: string, value: int = 0, suffix: string = "!"): string =>
+        "{prefix} {label}={value}{suffix}"
+    print(show("a"))
+    print(show("b", 2))
+    print(show("c", suffix: "?"))
+    print(show(label: "d", value: 4, suffix: "."))
+    mut var total := 0
+    function add(mut sum: int, amount: int = 1)
+    {
+        sum += amount
+    }
+    add(mut total)
+    add(mut total, amount: 10)
+    print(total)
+    function countdown(start: int, step: int = 1): int[]
+    {
+        if (start <= 0)
+        {
+            return []
+        }
+        mut var rest := step == 1 ? countdown(start - 1) : countdown(start - step, step: step)
+        rest.insert(0, start)
+        return rest
+    }
+    print(countdown(6, step: 2))
+    print(countdown(3))
+}

@@ -50,7 +50,7 @@ function demo(): void or net.NetError or http.HttpError
     var server := http.listen("127.0.0.1", 0)
     var serving := spawn serve(server, notes.Notes())
     var base := "http://127.0.0.1:{server.port}"
-    function show(method: string, path: string, body: string): void or http.HttpError
+    function show(method: string, path: string, body: string = ""): void or http.HttpError
     {
         var response := http.request(
             method,
@@ -60,14 +60,14 @@ function demo(): void or net.NetError or http.HttpError
         )
         print("{method} {path} -> {response.status} {response.body}")
     }
-    show("GET", "/notes", "")
+    show("GET", "/notes")
     show("POST", "/notes", """{"text": "Buy milk"}""")
     show("POST", "/notes", """{"text": "Write an HTTP server"}""")
-    show("POST", "/notes/2/done", "")
-    show("DELETE", "/notes/1", "")
-    show("GET", "/notes", "")
+    show("POST", "/notes/2/done")
+    show("DELETE", "/notes/1")
+    show("GET", "/notes")
     show("POST", "/notes", "not json")
-    show("POST", "/notes/7/done", "")
+    show("POST", "/notes/7/done")
     server.close()
     await serving
 }
