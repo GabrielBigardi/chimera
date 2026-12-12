@@ -312,6 +312,8 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         var ir = new IrFunction("chi_main", "i64", "");
         var error = ir.Slot("ptr");
         current = new(entry, ir, error);
+        // Debug builds report objects still alive when the program ends (18.5).
+        if (!release) { RawCall("void", "chi_leak_start"); }
         var arguments = new List<Value>();
         if (entry.Parameters.Count == 1) { arguments.Add(Own(RawCall("ptr", "chi_args"), entry.Parameters[0].Type)); }
         var callArguments = new List<string> { "ptr null", "ptr " + error };

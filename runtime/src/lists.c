@@ -11,6 +11,7 @@ static void destroy_list(void *object)
         for (int64_t i = 0; i < list->length; i++)
         { list->release_element(list->elements + (size_t)(i * list->element_size)); }
     }
+    if (chi_leak_tracing_active) { return; }
     free(list->elements);
 }
 

@@ -299,6 +299,23 @@ CodeLLDB or LLDB DAP anywhere (with `editors/vscode/debug/chimera_lldb.py`).
 }
 ```
 
+Chimera frees memory by reference counting, so class instances that hold each other in a
+cycle are never freed. Debug builds check for that when the program ends, and name the
+cycles with where each object was created and the fields that hold it:
+
+```text
+leak report: 5 objects were never freed, because of a reference cycle:
+  Node created at main.chi:30:19 in main
+    .children holds Node created at main.chi:31:18 in main
+    .parent holds the first Node
+  kept alive by it: Label created at main.chi:34:20 in main
+  and 2 values (strings, lists, maps, closures) that they hold
+help: objects that hold each other are never freed; make one reference in each cycle `weak`, such as a child's reference to its parent (14.5)
+note: debug builds report leaks when the program ends; CHIMERA_LEAK_REPORT=0 turns this off
+```
+
+`CHIMERA_LEAK_REPORT=0` turns the report off; release builds never make it.
+
 From a terminal, `lldb ./program` followed by
 `command script import editors/vscode/debug/chimera_lldb.py` gives the same views.
 

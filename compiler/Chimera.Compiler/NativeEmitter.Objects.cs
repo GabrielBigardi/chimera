@@ -51,20 +51,33 @@ internal sealed partial class NativeEmitter
         return Global(entry.Raw);
     }
     // Runs the destructor, clears weak references to the object, then releases its fields (14.4, 14.5).
+    // In debug builds, the leak report also runs it as a dry run that only finds what the fields
+    // hold (18.5): the destructor and weak clearing are skipped, and each field is named first.
     private void EmitClassDestroy((TypeSymbol Type, string Raw) item)
     {
         var type = item.Type;
         current = new(null, new(item.Raw, "void", "ptr %object"), "null");
+        var fields = F.Fresh("fields");
+        if (!release)
+        {
+            var dying = F.Fresh("dying");
+            F.Branch(F.Value($"icmp ne i32 {RawCall("i32", "chi_leak_tracing")}, 0"), fields, dying);
+            F.Mark(dying);
+        }
         if (type.Destructor is { } destructor)
         {
             var slot = F.Slot("ptr");
             F.Emit($"call void {Global(destructor.LinkName)}(ptr null, ptr {slot}, ptr %object, i1 true)");
             RawCall("void", "chi_release", "ptr " + F.Value($"load ptr, ptr {slot}"));
         }
+        if (!release) { RawCall("void", "chi_leak_untrack", "ptr %object"); }
         RawCall("void", "chi_weak_clear", "ptr %object");
+        F.Branch(fields);
+        F.Mark(fields);
         for (var index = 0; index < type.Fields.Count; index++)
         {
             if (!NeedsRelease(type.Fields[index].Type)) { continue; }
+            if (!release) { RawCall("void", "chi_leak_field", "ptr " + String(type.Fields[index].Name)); }
             var address = ClassFieldAddress("%object", type, index);
             F.Emit($"call void {ReleaseHelper(type.Fields[index].Type)}(ptr {address})");
         }
@@ -77,6 +90,7 @@ internal sealed partial class NativeEmitter
         var values = new Value[created.Values.Count];
         foreach (var index in created.EvaluationOrder ?? Enumerable.Range(0, values.Length).ToArray()) { values[index] = EmitExpression(created.Values[index]); }
         var instance = RawCall("ptr", "chi_alloc", "i64 " + SizeOf(ClassType(type)), "ptr " + ClassDestroy(type));
+        if (!release) { RawCall("void", "chi_leak_track", "ptr " + instance, "ptr " + String(Types.Display(type)), "ptr " + String(CreationSite(created.Span))); }
         var owned = Own(instance, type);
         for (var index = 0; index < values.Length; index++)
         {
@@ -85,6 +99,14 @@ internal sealed partial class NativeEmitter
             F.Emit($"store {T(field.Type)} {(field.Weak ? Take(WeakValue(values[index])) : Take(values[index]))}, ptr {address}");
         }
         return owned;
+    }
+    // Where an instance is created, for the leak report: `main.chi:12:16 in makeTree`.
+    private string CreationSite(SourceSpan span)
+    {
+        if (current.Symbol is not { } symbol) { return "an unknown place"; }
+        var source = symbol.Module.Syntax.Source;
+        var (line, column, _) = source.GetLine(span);
+        return $"{source.Path}:{line}:{column} in {symbol.Test?.Name ?? symbol.DisplayName}";
     }
     // A weak field stores a reference to the object's weak cell, which the object clears when it is freed.
     private Value WeakValue(Value strong)

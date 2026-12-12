@@ -2,18 +2,10 @@
 
 #include <stdlib.h>
 
-#ifdef CHI_TEST_LIFETIME_CHECKS
+/* Objects allocated and not yet freed, for the leak report (leaks.c). */
 static int64_t live_objects;
-#endif
 
-int64_t chi_live_objects(void)
-{
-#ifdef CHI_TEST_LIFETIME_CHECKS
-    return live_objects;
-#else
-    return -1;
-#endif
-}
+int64_t chi_live_objects(void) { return live_objects; }
 
 void *chi_alloc(int64_t size, chi_value_fn destroy)
 {
@@ -25,9 +17,7 @@ void *chi_alloc(int64_t size, chi_value_fn destroy)
     if (!header) { chi_trap("out of memory", 13); }
     header->references = 1;
     header->destroy = destroy;
-#ifdef CHI_TEST_LIFETIME_CHECKS
     live_objects++;
-#endif
     return header;
 }
 
@@ -40,7 +30,7 @@ void chi_retain(void *object)
 {
     if (!object) { return; }
     chi_header *header = object;
-    if (header->references < 0) { return; }
+    if (header->references < 0 || chi_leak_tracing_active) { return; }
     if (header->references == INT64_MAX) { chi_trap("reference count overflow", 24); }
     header->references++;
 }
@@ -50,14 +40,14 @@ void chi_release(void *object)
     if (!object) { return; }
     chi_header *header = object;
     if (header->references < 0) { return; }
+    /* While the leak report traces references, releasing only records them. */
+    if (chi_leak_tracing_active) { chi_leak_reach(object); return; }
     if (--header->references == 0)
     {
         /* Retains and releases of the object during its own destruction are ignored. */
         header->references = -2;
         if (header->destroy) { header->destroy(object); }
         free(header);
-#ifdef CHI_TEST_LIFETIME_CHECKS
         live_objects--;
-#endif
     }
 }

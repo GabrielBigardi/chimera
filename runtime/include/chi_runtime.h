@@ -63,6 +63,14 @@ void chi_retain(void *object);
 void chi_release(void *object);
 /* Returns -1 unless the runtime was built with lifetime test instrumentation. */
 int64_t chi_live_objects(void);
+extern int32_t chi_leak_tracing_active;
+void chi_leak_start(void);
+void chi_leak_track(void *object, chi_string *type, chi_string *where);
+void chi_leak_untrack(void *object);
+void chi_leak_field(chi_string *name);
+int32_t chi_leak_tracing(void);
+void chi_leak_reach(void *object);
+void chi_leak_report(void);
 chi_string *chi_string_new(const char *bytes, int64_t length);
 chi_string *chi_string_concat(chi_string *left, chi_string *right);
 chi_string *chi_string_quote(chi_string *text);

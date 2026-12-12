@@ -127,6 +127,40 @@ public sealed class NativeTests
     }
 
     [Fact]
+    public async Task DebugBuildsReportTheCyclesThatLeak()
+    {
+        // A parent and child that hold each other, an object that holds itself, and a label that
+        // only the cycle keeps alive (18.5). Destructors print, to show the report runs none.
+        const string Leaking = "class Label\n{\n    text: string\n\n    destructor()\n    {\n        print(\"label freed\")\n    }\n}\n\n" +
+            "class Node\n{\n    mut children: Node[] = []\n    mut parent: Node? = null\n    mut label: Label? = null\n\n" +
+            "    destructor()\n    {\n        print(\"node freed\")\n    }\n}\n\nclass Loop\n{\n    mut me: Loop? = null\n}\n\n" +
+            "function main()\n{\n    var parent := Node()\n    var child := Node()\n    child.parent = parent\n    parent.children.push(child)\n" +
+            "    parent.label = Label(text: \"kept\")\n    var loop := Loop()\n    loop.me = loop\n    print(\"done\")\n}\n";
+        using var temporary = new TemporaryDirectory();
+        await File.WriteAllTextAsync(Path.Combine(temporary.Path, "main.chi"), Leaking);
+        var output = Path.Combine(temporary.Path, OperatingSystem.IsWindows() ? "program.exe" : "program");
+        var leaking = await TestSupport.Cli(["run", "main.chi", "-o", output], temporary.Path);
+        Assert.Equal("done\n", leaking.Output);
+        Assert.Matches(@"^leak report: \d+ objects were never freed, because of reference cycles:\n", leaking.Error);
+        Assert.Contains("  Node created at main.chi:30:19 in main\n    .children holds Node created at main.chi:31:18 in main\n    .parent holds the first Node\n", leaking.Error);
+        Assert.Contains("  Loop created at main.chi:35:17 in main\n    .me holds itself\n", leaking.Error);
+        Assert.Contains("  kept alive by them: Label created at main.chi:34:20 in main\n", leaking.Error);
+        Assert.Contains("help: objects that hold each other are never freed; make one reference in each cycle `weak`", leaking.Error);
+
+        // With weak references back, everything is freed and there's nothing to report; release
+        // builds never report.
+        await File.WriteAllTextAsync(Path.Combine(temporary.Path, "main.chi"),
+            Leaking.Replace("    mut parent:", "    weak mut parent:", StringComparison.Ordinal).Replace("    mut me:", "    weak mut me:", StringComparison.Ordinal));
+        var fixedRun = await TestSupport.Cli(["run", "main.chi", "-o", output], temporary.Path);
+        Assert.Equal(0, fixedRun.ExitCode);
+        Assert.Equal("", fixedRun.Error);
+        Assert.Equal(["done", "label freed", "node freed", "node freed"], fixedRun.Output.TrimEnd('\n').Split('\n').Order().ToArray());
+        await File.WriteAllTextAsync(Path.Combine(temporary.Path, "main.chi"), Leaking);
+        var release = await TestSupport.Cli(["run", "main.chi", "--release", "-o", output], temporary.Path);
+        Assert.DoesNotContain("leak report", release.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task EmbeddedNulSurvivesNativeCodeGeneration()
     {
         using var temporary = new TemporaryDirectory();

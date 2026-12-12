@@ -19,6 +19,7 @@ static void destroy_map(void *object)
         if (map->release_key) { map->release_key(key_at(map, i)); }
         if (map->release_value) { map->release_value(value_at(map, i)); }
     }
+    if (chi_leak_tracing_active) { return; }
     free(map->keys);
     free(map->values);
     free(map->slots);

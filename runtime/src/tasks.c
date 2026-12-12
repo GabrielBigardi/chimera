@@ -134,9 +134,10 @@ static void destroy_task(void *object)
 {
     chi_task *task = object;
     if (task->result && !task->error && task->release_result) { task->release_result(task->result); }
-    free(task->result);
     chi_release(task->error);
     chi_release(task->arguments);
+    if (chi_leak_tracing_active) { return; }
+    free(task->result);
     free(task->waiters);
     free(task->children);
     condition_destroy(&task->wake);

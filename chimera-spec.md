@@ -2057,7 +2057,9 @@ When the last reference to a class instance goes away, its `destructor()` runs i
 
 ### 18.5 Reference cycles
 
-Two class instances that refer to each other keep each other alive forever. Break cycles with `weak` (14.5). **[Proposed]** Debug builds may include a leak checker that reports cycles when the program exits.
+Two class instances that refer to each other keep each other alive forever. Break cycles with `weak` (14.5).
+
+**[Proposed]** Debug builds check for leaks when `main` returns: by then every object should be freed (17.3). If some aren't, the program writes a leak report to standard error, without changing its exit code. The report shows each reference cycle as the objects in it, each with its type and where it was created, and the field of each that holds the next; groups cycles that read alike; and lists the objects that cycles keep alive, and those held from outside Chimera code, such as by a C library. `CHIMERA_LEAK_REPORT=0` turns the report off. It isn't made when the program ends through `process.exit` or a trap, or in release builds.
 
 ---
 
@@ -3489,3 +3491,4 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 75 | `std.net` UDP and TLS | A `UdpSocket` with an empty host is an IPv6 socket that also takes IPv4, and it ignores the ICMP "port unreachable" that Windows would otherwise report on the next receive. TLS runs over the same non-blocking socket: Schannel on Windows (TLS 1.3 from Windows 10 1809, where `SCH_CREDENTIALS` exists), and OpenSSL 3 loaded with `dlopen` on Linux and macOS (`libssl.so.3`, or Homebrew's `openssl@3`), so programs don't link it. A server closing without TLS's `close_notify` ends the stream rather than failing, as HTTP/1.1 servers often do; a connection reset during the handshake is reported as `Tls`. There's no server side yet | 21.3 |
 | 76 | `std.compress` | Deflate is written in C in the runtime: LZ77 with hash chains and lazy matching, and Huffman coding that picks stored, fixed or dynamic blocks, within a few percent of zlib's level 6. The inflater checks every code and the CRC-32 or Adler-32 trailer | 21.3 |
 | 77 | `std.process.start` | The child gets pipes for its input and output (and error output when captured); the read ends are not inherited by later children. `wait()` closes its input first, so a program reading to the end finishes. On POSIX, `SIGPIPE` is ignored so writing to a child that ended gives an error instead of ending this program | 21.3 |
+| 78 | Leak report | A debug build records each class instance it creates, with its type and source position, in a table whose index the instance keeps in its reserved hidden word, so forgetting a freed instance takes constant time. At exit, the runtime runs each leaked instance's destroy function as a dry run, in which releasing records a reference instead, the destructor and weak clearing are skipped, and lists, maps and boxes are looked inside; Tarjan's algorithm then finds the cycles among the references, and a breadth-first search the shortest loop to show for each | 18.5 |
