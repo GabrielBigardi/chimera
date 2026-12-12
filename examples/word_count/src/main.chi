@@ -20,7 +20,8 @@ struct Count
 
 /// Letters, digits and anything beyond ASCII (such as `ß` or `é`) belong to words.
 function isWordCharacter(character: char): bool =>
-    character is 'a'..='z' || character is 'A'..='Z' || character is '0'..='9' || character >= '\u{C0}'
+    character is 'a'..='z' || character is 'A'..='Z' || character is '0'..='9' ||
+    character >= '\u{C0}'
 
 /// Splits text into lowercase words; everything else separates them.
 function words(text: string): string[]

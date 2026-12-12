@@ -60,8 +60,8 @@ export struct Parser
     /// The program's name, for the help.
     name: string
     description: string = ""
-    options: OptionRule[] = []
-    arguments: ArgumentRule[] = []
+    private options: OptionRule[] = []
+    private arguments: ArgumentRule[] = []
 
     /// A flag, true when given, such as `--verbose` or `-v`.
     flag(long: string, short: string = "", help: string = ""): Parser
@@ -256,8 +256,6 @@ export struct Parser
             printError("{name}: {error.message}")
             printError("Run `{name} --help` to see how to use it.")
             process.exit(2)
-            // Not reached: `exit` ends the program.
-            return Parsed(values: [:], fallbacks: [:], named: [:], positionals: [])
         }
     }
 
@@ -326,9 +324,9 @@ export struct Parser
 /// What a command line said, read by `Parser.parse`.
 export struct Parsed
 {
-    values: Map<string, string[]>
-    fallbacks: Map<string, string>
-    named: Map<string, string[]>
+    private values: Map<string, string[]>
+    private fallbacks: Map<string, string>
+    private named: Map<string, string[]>
     /// Every positional argument, in order.
     positionals: string[]
 

@@ -178,12 +178,33 @@ public sealed class Lexer(SourceText source)
             value.ToString(), pieces.Count == 0 ? null : pieces);
     }
 
+    // `"""` and three or more quotes start a raw string: on one line, the content runs to the same
+    // number of quotes; otherwise the content starts on the next line and ends at a line that starts
+    // with the quotes (3.6). Raw strings have no escapes and no interpolation.
     private Token ReadRawString()
     {
         var start = position;
-        position += 3;
-        if (position >= Text.Length || Text[position++] != '\n') { throw Error(start, 3, "a raw string must start with a line break", "put its content on the next line"); }
-        var contentStart = position;
+        while (position < Text.Length && Text[position] == '"') { position++; }
+        var quotes = position - start;
+        var delimiter = new string('"', quotes);
+        if (position < Text.Length && Text[position] is not ('\n' or '\r'))
+        {
+            var contentStart = position;
+            while (position < Text.Length && Text[position] is not ('\n' or '\r'))
+            {
+                if (Text[position] != '"') { position++; continue; }
+                var run = position;
+                while (position < Text.Length && Text[position] == '"') { position++; }
+                // A longer run of quotes ends the string with its last ones, so the content can end in a quote.
+                if (position - run >= quotes)
+                {
+                    return new(TokenKind.String, Text[start..position], new(start, position - start), Text[contentStart..(position - quotes)]);
+                }
+            }
+            throw Error(start, quotes, "a one-line raw string must end on its line", $"close it with {quotes} quotes, or start the content on the next line");
+        }
+        if (position >= Text.Length || Text[position++] != '\n') { throw Error(start, quotes, "a raw string must start with a line break", "put its content on the next line"); }
+        var firstLine = position;
         while (position < Text.Length)
         {
             var lineStart = position;
@@ -191,24 +212,24 @@ public sealed class Lexer(SourceText source)
             if (end < 0) { end = Text.Length; }
             var line = Text[lineStart..end];
             var trimmed = line.TrimStart(' ', '\t');
-            if (trimmed.StartsWith("\"\"\"", StringComparison.Ordinal))
+            if (trimmed.StartsWith(delimiter, StringComparison.Ordinal))
             {
                 var indent = line[..(line.Length - trimmed.Length)];
-                var raw = Text[contentStart..lineStart];
+                var raw = Text[firstLine..lineStart];
                 if (raw.EndsWith('\n')) { raw = raw[..^1]; }
                 var lines = raw.Split('\n');
                 for (var i = 0; i < lines.Length; i++)
                 {
                     if (string.IsNullOrWhiteSpace(lines[i])) { lines[i] = ""; }
                     else if (lines[i].StartsWith(indent, StringComparison.Ordinal)) { lines[i] = lines[i][indent.Length..]; }
-                    else { throw Error(contentStart, 1, "raw string content has less indentation than its closing delimiter", "align the content with the closing delimiter"); }
+                    else { throw Error(firstLine, 1, "raw string content has less indentation than its closing delimiter", "align the content with the closing delimiter"); }
                 }
-                position = lineStart + indent.Length + 3;
+                position = lineStart + indent.Length + quotes;
                 return new(TokenKind.String, Text[start..position], new(start, position - start), string.Join('\n', lines));
             }
             position = end < Text.Length ? end + 1 : end;
         }
-        throw Error(start, 3, "raw string isn't closed", "add a closing triple quote on its own line");
+        throw Error(start, quotes, "raw string isn't closed", $"add {quotes} closing quotes on a line of their own");
     }
 
     private string ReadUnicodeEscape()

@@ -156,6 +156,10 @@ public static class Types
 {
     public static readonly TypeSymbol Void = new("void", TypeKind.Void);
     public static readonly TypeSymbol Never = new("<never>", TypeKind.Never);
+    /// `never`, written for a function that doesn't return, such as `process.exit`. Like the
+    /// internal `Never` of `panic` and `throw`, it converts to every type; `Never` alone also
+    /// marks a result type still to be inferred.
+    public static readonly TypeSymbol NoReturn = new("never", TypeKind.Never);
     public static readonly TypeSymbol Null = new("null", TypeKind.Null);
     public static readonly TypeSymbol Bool = new("bool", TypeKind.Boolean);
     public static readonly TypeSymbol Char = new("char", TypeKind.Character) { Bits = 32, Unsigned = true };
@@ -170,7 +174,7 @@ public static class Types
     private static Dictionary<string, TypeSymbol> CreateBuiltins()
     {
         var result = new Dictionary<string, TypeSymbol>(StringComparer.Ordinal)
-        { ["void"] = Void, ["bool"] = Bool, ["char"] = Char, ["string"] = String, ["Error"] = Error };
+        { ["void"] = Void, ["never"] = NoReturn, ["bool"] = Bool, ["char"] = Char, ["string"] = String, ["Error"] = Error };
         foreach (var bits in new[] { 8, 16, 32, 64 })
         {
             result[$"i{bits}"] = new($"i{bits}", TypeKind.Integer) { Bits = bits };
@@ -216,7 +220,7 @@ public static class Types
     }
     public static bool Lossless(TypeSymbol from, TypeSymbol to)
     {
-        if (Same(from, to) || from == Never) { return true; }
+        if (Same(from, to) || from.Kind == TypeKind.Never) { return true; }
         if (to.Kind == TypeKind.Optional) { return from == Null || Lossless(from.Kind == TypeKind.Optional ? from.Element! : from, to.Element!); }
         if (to.Kind == TypeKind.Pointer && from == Null) { return false; }
         if (to.Kind == TypeKind.Interface) { return Implements(from, to); }

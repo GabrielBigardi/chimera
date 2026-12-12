@@ -27,6 +27,8 @@ public static class Program
                     "       chi doctor   (shows where chi finds clang, LLVM and the runtime)\n" +
                     "       chi new <name>\n" +
                     "       chi add <alias> --path <local-package>\n" +
+                    "       chi add <alias> --git <url> [--tag|--branch|--rev <name>]\n" +
+                    "       chi update   (moves git dependencies to their newest commits in chimera.lock)\n" +
                     "       chi --version\n" +
                     "With no source argument, commands use the nearest chimera.toml.\n" +
                     "Set CHIMERA_LLVM_LIBRARY, CHIMERA_CLANG and CHIMERA_RUNTIME_LIBRARY for your toolchain.");
@@ -53,9 +55,22 @@ public static class Program
             if (args[0] == "doc") { return Document(args[1..]); }
             if (args[0] == "add")
             {
-                if (args.Length != 4 || args[2] != "--path") { throw new ArgumentException("usage: chi add <alias> --path <local-package>"); }
-                Packages.Add(args[1], args[3]);
+                const string usage = "usage: chi add <alias> --path <local-package>, or chi add <alias> --git <url> [--tag|--branch|--rev <name>]";
+                if (args.Length == 4 && args[2] == "--path") { Packages.Add(args[1], args[3]); }
+                else if (args.Length is 4 or 6 && args[2] == "--git")
+                {
+                    if (args.Length == 6 && args[4] is not ("--tag" or "--branch" or "--rev")) { throw new ArgumentException(usage); }
+                    Packages.AddGit(args[1], args[3], args.Length == 6 ? args[4][2..] : null, args.Length == 6 ? args[5] : null);
+                }
+                else { throw new ArgumentException(usage); }
                 Console.WriteLine($"Added {args[1]}");
+                return 0;
+            }
+            if (args[0] == "update")
+            {
+                if (args.Length != 1) { throw new ArgumentException("usage: chi update"); }
+                Packages.Update();
+                Console.WriteLine("Updated chimera.lock");
                 return 0;
             }
             var command = args[0];

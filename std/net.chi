@@ -8,6 +8,8 @@ export enum NetError impl Error
     /// Another program, or another listener, already has the port.
     AddressInUse(port: int)
     TimedOut
+    /// The connection or listener was closed, by this program or, while writing, by the other side.
+    Closed
     Failed(reason: string)
 }
 
@@ -66,7 +68,12 @@ shared class Socket
     }
 }
 
-function failure(): NetError => status() == 8 ? .TimedOut : .Failed(reason())
+function failure(): NetError => switch (status())
+{
+    8 => NetError.TimedOut
+    9 => NetError.Closed
+    _ => NetError.Failed(reason())
+}
 
 /// A TCP connection. Copies, such as one given to a spawned task, use the same connection, which
 /// closes on `close()` or when the last copy goes away. One task at a time should read it, and
@@ -75,7 +82,7 @@ export struct Connection
 {
     /// The other side's address and port, such as `127.0.0.1:8080` or `[::1]:8080`.
     remoteAddress: string
-    socket: Socket
+    private socket: Socket
 
     /// Up to `limit` bytes, waiting until some arrive. Empty once the other side has finished
     /// sending and everything it sent has been read.
@@ -156,7 +163,7 @@ export struct Listener
 {
     /// The port it listens on: the one the system picked when `listen` was given port 0.
     port: int
-    socket: Socket
+    private socket: Socket
 
     /// Waits for the next connection.
     accept(): Connection or NetError

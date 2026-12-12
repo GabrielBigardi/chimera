@@ -1,5 +1,5 @@
 // std.regex (21.4): leftmost-first matching, groups, flags, replacing, splitting and errors.
-// A brace in a pattern is written \{ in a string, since { starts interpolation.
+// Patterns are ordinary strings here, with escaped braces; one-line raw strings ("""...""") avoid that.
 import std.regex
 
 function show(pattern: string, text: string)
@@ -55,7 +55,7 @@ function main(): void or regex.RegexError
     show("(?<n>a)(?<n>b)", "")
     show("a\{1001\}", "")
     show("[abc", "")
-    var date := regex.compile("(?<year>\\d\{4\})-(?<month>\\d\\d)-(?<day>\\d\\d)")
+    var date := regex.compile("""(?<year>\d{4})-(?<month>\d\d)-(?<day>\d\d)""")
     var found := date.find("due 2026-12-11!")
     if (found != null)
     {

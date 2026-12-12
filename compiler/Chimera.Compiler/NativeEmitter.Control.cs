@@ -95,6 +95,7 @@ internal sealed partial class NativeEmitter
     private void EmitAssignment(BoundAssignment assignment)
     {
         if (assignment.Place is BoundMapEntry entry) { EmitMapAssignment(entry, assignment); return; }
+        if (TryEmitAppend(assignment)) { return; }
         switch (assignment)
         {
             case { } :
@@ -137,6 +138,48 @@ internal sealed partial class NativeEmitter
             }
         }
     }
+    // `text += more` and `text = text + a + b` on a local string append in place when nothing else
+    // holds the text, so building a string in a loop takes linear time. The pieces are evaluated
+    // first, which can't change a local, and each is held while it's appended, so appending a
+    // string to itself copies it.
+    private bool TryEmitAppend(BoundAssignment assignment)
+    {
+        if (assignment.Place is not BoundVariable { Variable: { Global: false, Parameter: false } variable } || variable.Type != Types.String) { return false; }
+        var pieces = new List<BoundExpression>();
+        if (assignment.Operator == "+=") { pieces.Add(assignment.Value); }
+        else if (assignment.Operator == "=")
+        {
+            var value = assignment.Value;
+            var right = new Stack<BoundExpression>();
+            while (value is BoundBinary { Operator: "+" } binary && binary.Type == Types.String) { right.Push(binary.Right); value = binary.Left; }
+            if (value is not BoundVariable { Variable: var source } || !ReferenceEquals(source, variable) || right.Count == 0) { return false; }
+            pieces.AddRange(right);
+        }
+        else { return false; }
+        var anchors = current.Anchors.Count;
+        var values = new List<Value>();
+        foreach (var piece in pieces)
+        {
+            var value = EmitExpression(piece);
+            if (value.Owner is null)
+            {
+                RetainRaw(value.Ir, Types.String);
+                value = Own(value.Ir, Types.String);
+            }
+            values.Add(value);
+        }
+        var place = VariablePlace(variable);
+        var text = F.Value($"load ptr, ptr {place.Ir}");
+        foreach (var value in values)
+        {
+            text = RawCall("ptr", "chi_string_append", "ptr " + text, "ptr " + value.Ir);
+            Release(value);
+        }
+        F.Emit($"store ptr {text}, ptr {place.Ir}");
+        ReleaseAnchors(anchors);
+        return true;
+    }
+
     private void EmitMapAssignment(BoundMapEntry entry, BoundAssignment assignment)
     {
         var anchors = current.Anchors.Count;

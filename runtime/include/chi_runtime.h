@@ -185,6 +185,7 @@ chi_string *chi_regex_names(int64_t handle);
 chi_list *chi_regex_search(int64_t handle, chi_string *text, int64_t start, int64_t limit, int32_t whole);
 chi_string *chi_regex_piece(chi_string *text, int64_t from, int64_t to);
 chi_string *chi_list_join(chi_list *list, chi_string *separator);
+chi_string *chi_string_append(chi_string *left, chi_string *right);
 chi_list *chi_hash_digest(int64_t algorithm, chi_list *bytes);
 int64_t chi_hash_crc32(chi_list *bytes);
 int64_t chi_hash_fnv1a(chi_list *bytes);

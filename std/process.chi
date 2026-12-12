@@ -59,4 +59,4 @@ export function run(
 
 /// Ends the program at once with `code`, without waiting for tasks or running destructors.
 @intrinsic("chi_process_exit")
-export function exit(code: int)
+export function exit(code: int): never

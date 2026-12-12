@@ -1,5 +1,7 @@
-/// HTTP and HTTPS requests. A request waits for the whole response while other tasks keep
-/// running; redirects are followed, and compressed responses are decompressed.
+/// HTTP and HTTPS requests, and HTTP servers. A request waits for the whole response while other
+/// tasks keep running; redirects are followed, and compressed responses are decompressed. A
+/// server answers each connection in a task of its own.
+import std.net
 
 /// Failures of a request. A response with an error status, such as 404, isn't a failure: check
 /// `Response.ok` or `Response.status`.
@@ -11,16 +13,17 @@ export enum HttpError impl Error
     Failed(url: string, reason: string)
 }
 
-/// A server's answer.
+/// A server's answer: one that `request` received, or one a server's handler gives.
 export struct Response
 {
     status: int
     /// The body as text; bytes that aren't UTF-8 become U+FFFD.
-    body: string
-    /// The body exactly as it arrived, for images, archives and other binary data.
-    bytes: u8[]
+    body: string = ""
+    /// The body exactly as it arrived, for images, archives and other binary data. A server sends
+    /// these bytes when there are any, and `body` otherwise.
+    bytes: u8[] = []
     /// Header names are lowercase; a header that appears more than once keeps its last value.
-    headers: Map<string, string>
+    headers: Map<string, string> = [:]
 
     /// Whether the status is a success, from 200 to 299.
     ok: bool => status >= 200 && status < 300
@@ -42,7 +45,7 @@ function takeBody(): u8[]
 function takeHeaders(): string
 
 @intrinsic("chi_std_status")
-function status(): int
+function lastStatus(): int
 
 @intrinsic("chi_std_message")
 function reason(): string
@@ -81,7 +84,7 @@ export function request(
         lines,
         (timeout * 1000) as int,
     )
-    var failure := status()
+    var failure := lastStatus()
     var data := takeBody()
     var raw := takeHeaders()
     switch (failure)
@@ -112,4 +115,378 @@ function parseHeaders(raw: string): Map<string, string>
         }
     }
     return headers
+}
+
+/// A request that a server received.
+export struct Request
+{
+    method: string
+    /// The path without its query, decoded, such as `/users/42`.
+    path: string
+    /// The query's parameters, decoded: `?q=chimera+lang&page=2` gives `q` and `page`.
+    query: Map<string, string>
+    /// Header names are lowercase; a header that appears more than once keeps its last value.
+    headers: Map<string, string>
+    /// The body as text; bytes that aren't UTF-8 become U+FFFD.
+    body: string
+    bytes: u8[]
+    /// `HTTP/1.1` or `HTTP/1.0`.
+    version: string
+    remoteAddress: string
+}
+
+/// A text response, as `text/plain` in UTF-8.
+export function text(body: string, status: int = 200): Response =>
+    Response(status: status, body: body, headers: ["content-type": "text/plain; charset=utf-8"])
+
+/// An HTML page.
+export function html(body: string, status: int = 200): Response =>
+    Response(status: status, body: body, headers: ["content-type": "text/html; charset=utf-8"])
+
+/// JSON text, such as `json.format(value)` writes.
+export function json(body: string, status: int = 200): Response =>
+    Response(status: status, body: body, headers: ["content-type": "application/json"])
+
+/// A server listening for HTTP/1.1 requests. Copies, such as one given to a task, are the same
+/// server.
+export struct Server
+{
+    /// The port it listens on: the one the system picked when `listen` was given port 0.
+    port: int
+    private listener: net.Listener
+    private connections: Connections
+
+    /// Answers every request with what `handler` returns, serving each connection in a task of
+    /// its own, until `close()`. A handler can't throw: it answers errors with a response, such
+    /// as `http.text("...", status: 500)`.
+    serve(handler: (Request) => Response)
+    {
+        mut var listening := true
+        while (listening)
+        {
+            try
+            {
+                var connection := listener.accept()
+                spawn answer(connection, handler, connections)
+            }
+            catch (error: net.NetError)
+            {
+                // Closing the server ends the loop; anything else is the client's problem.
+                listening = switch (error)
+                {
+                    .Closed => false
+                    _ => true
+                }
+            }
+        }
+    }
+
+    /// Stops listening and closes open connections, so `serve` returns.
+    close()
+    {
+        listener.close()
+        connections.closeAll()
+    }
+}
+
+/// Listens for HTTP requests on `port` at `host`: `127.0.0.1` for this computer only, or an
+/// empty host for every address. Port 0 lets the system pick a free port; see `Server.port`.
+export function listen(host: string, port: int): Server or net.NetError
+{
+    var listener := net.listen(host, port)
+    return Server(port: listener.port, listener: listener, connections: Connections())
+}
+
+// The connections a server has open, so closing it ends them too.
+shared class Connections
+{
+    mut open: Map<int, net.Connection> = [:]
+    mut count: int = 0
+    mut closed: bool = false
+
+    // A number for the connection, or `null` when the server has already closed.
+    add(connection: net.Connection): int?
+    {
+        if (closed)
+        {
+            return null
+        }
+        count += 1
+        open[count] = connection
+        return count
+    }
+
+    remove(number: int)
+    {
+        open.remove(number)
+    }
+
+    closeAll()
+    {
+        closed = true
+        for ((_, connection) in open)
+        {
+            connection.close()
+        }
+        open.clear()
+    }
+}
+
+// A request that can't be answered normally: the status to answer it with, and why.
+enum Unreadable impl Error
+{
+    Refused(status: int, reason: string)
+}
+
+// Serves one connection: a request at a time, keeping the connection open between them as
+// HTTP/1.1 does, until the client closes it, asks to, or stays idle for 30 seconds.
+function answer(connection: net.Connection, handler: (Request) => Response, connections: Connections)
+{
+    var number := connections.add(connection)
+    if (number == null)
+    {
+        connection.close()
+        return
+    }
+    connection.setTimeout(30)
+    try
+    {
+        mut var open := true
+        while (open)
+        {
+            var request := readRequest(connection)
+            if (request == null)
+            {
+                open = false
+            }
+            else
+            {
+                var requested := request.headers["connection"]?.toLower() ?? ""
+                open = request.version == "HTTP/1.1" ? requested != "close" : requested == "keep-alive"
+                writeResponse(connection, handler(request), request.method, open)
+            }
+        }
+    }
+    catch (error: net.NetError)
+    { }
+    catch (error: Unreadable)
+    {
+        try
+        {
+            switch (error)
+            {
+                .Refused(status, reason) => writeResponse(connection, text(reason, status: status), "GET", false)
+            }
+        }
+        catch (ignored: net.NetError)
+        { }
+    }
+    connection.close()
+    connections.remove(number)
+}
+
+// The next request, or `null` once the client has closed the connection.
+function readRequest(connection: net.Connection): Request? or net.NetError or Unreadable
+{
+    mut var line := connection.readLine()
+    // Blank lines before a request are allowed.
+    while (line != null && line.isEmpty)
+    {
+        line = connection.readLine()
+    }
+    if (line == null)
+    {
+        return null
+    }
+    var parts := line.split(" ")
+    if (parts.length != 3 || !parts[2].startsWith("HTTP/1.") || parts[1].isEmpty)
+    {
+        throw Unreadable.Refused(400, "that isn't an HTTP/1.1 request line")
+    }
+    mut var headers: Map<string, string> = [:]
+    mut var header := connection.readLine()
+    while (header != null && !header.isEmpty)
+    {
+        var colon := header.indexOf(":")
+        if (colon == null || colon == 0)
+        {
+            throw Unreadable.Refused(400, "a header line has no name")
+        }
+        if (headers.length == 100)
+        {
+            throw Unreadable.Refused(431, "the request has too many headers")
+        }
+        headers[header.slice(0, colon).trim().toLower()] = header.slice(colon + 1).trim()
+        header = connection.readLine()
+    }
+    if (headers.containsKey("transfer-encoding"))
+    {
+        throw Unreadable.Refused(411, "send the body with a Content-Length")
+    }
+    var length := int.parse(headers["content-length"] ?? "0")
+    if (length == null || length < 0)
+    {
+        throw Unreadable.Refused(400, "the Content-Length isn't a number")
+    }
+    if (length > 16_777_216)
+    {
+        throw Unreadable.Refused(413, "the body is over 16 MiB")
+    }
+    var bytes := readExactly(connection, length)
+    var target := parts[1]
+    var mark := target.indexOf("?")
+    var path := mark == null ? target : target.slice(0, mark)
+    var query := mark == null ? "" : target.slice(mark + 1)
+    return Request(
+        method: parts[0],
+        path: decode(path, false),
+        query: parseQuery(query),
+        headers: headers,
+        body: string.fromUtf8Lossy(bytes),
+        bytes: bytes,
+        version: parts[2],
+        remoteAddress: connection.remoteAddress,
+    )
+}
+
+function readExactly(connection: net.Connection, count: int): u8[] or net.NetError or Unreadable
+{
+    mut var bytes: u8[] = []
+    while (bytes.length < count)
+    {
+        var chunk := connection.read(count - bytes.length)
+        if (chunk.isEmpty)
+        {
+            throw Unreadable.Refused(400, "the body ended early")
+        }
+        for (byte in chunk)
+        {
+            bytes.push(byte)
+        }
+    }
+    return bytes
+}
+
+function writeResponse(connection: net.Connection, response: Response, method: string, keepOpen: bool): void or net.NetError
+{
+    var payload := response.bytes.isEmpty ? response.body.bytes() : response.bytes
+    mut var head := "HTTP/1.1 {response.status} {reasonPhrase(response.status)}\r\n"
+    mut var typed := false
+    for ((name, value) in response.headers)
+    {
+        var lower := name.toLower()
+        if (lower != "content-length" && lower != "connection" && lower != "transfer-encoding")
+        {
+            typed = typed || lower == "content-type"
+            // A line break in a header would let it start another one.
+            head += "{clean(name)}: {clean(value)}\r\n"
+        }
+    }
+    if (!typed && !payload.isEmpty)
+    {
+        head += "Content-Type: text/plain; charset=utf-8\r\n"
+    }
+    head += "Content-Length: {payload.length}\r\nConnection: {keepOpen ? "keep-alive" : "close"}\r\n\r\n"
+    connection.writeText(head)
+    if (method != "HEAD" && !payload.isEmpty)
+    {
+        connection.write(payload)
+    }
+}
+
+function clean(text: string): string => text.replace("\r", "").replace("\n", "")
+
+function reasonPhrase(status: int): string => switch (status)
+{
+    200 => "OK"
+    201 => "Created"
+    202 => "Accepted"
+    204 => "No Content"
+    301 => "Moved Permanently"
+    302 => "Found"
+    303 => "See Other"
+    304 => "Not Modified"
+    307 => "Temporary Redirect"
+    308 => "Permanent Redirect"
+    400 => "Bad Request"
+    401 => "Unauthorized"
+    403 => "Forbidden"
+    404 => "Not Found"
+    405 => "Method Not Allowed"
+    409 => "Conflict"
+    411 => "Length Required"
+    413 => "Content Too Large"
+    415 => "Unsupported Media Type"
+    422 => "Unprocessable Content"
+    429 => "Too Many Requests"
+    431 => "Request Header Fields Too Large"
+    500 => "Internal Server Error"
+    501 => "Not Implemented"
+    502 => "Bad Gateway"
+    503 => "Service Unavailable"
+    _ => "Status"
+}
+
+function parseQuery(query: string): Map<string, string>
+{
+    mut var parameters: Map<string, string> = [:]
+    for (pair in query.split("&"))
+    {
+        if (!pair.isEmpty)
+        {
+            var equals := pair.indexOf("=")
+            var name := equals == null ? pair : pair.slice(0, equals)
+            parameters[decode(name, true)] = equals == null ? "" : decode(pair.slice(equals + 1), true)
+        }
+    }
+    return parameters
+}
+
+// Percent-decoding, as in `%20`, and in a query `+` for a space.
+function decode(text: string, plusIsSpace: bool): string
+{
+    if (text.indexOf("%") == null && !(plusIsSpace && text.indexOf("+") != null))
+    {
+        return text
+    }
+    var bytes := text.bytes()
+    var space: u8 = 32
+    mut var decoded: u8[] = []
+    mut var index := 0
+    while (index < bytes.length)
+    {
+        var byte := bytes[index]
+        if (byte == 37 && index + 2 < bytes.length)
+        {
+            var high := hexValue(bytes[index + 1])
+            var low := hexValue(bytes[index + 2])
+            if (high >= 0 && low >= 0)
+            {
+                decoded.push((high * 16 + low) as u8)
+                index += 3
+                continue
+            }
+        }
+        decoded.push(plusIsSpace && byte == 43 ? space : byte)
+        index += 1
+    }
+    return string.fromUtf8Lossy(decoded)
+}
+
+function hexValue(byte: u8): int
+{
+    var value := byte as int
+    if (value >= 48 && value <= 57)
+    {
+        return value - 48
+    }
+    if (value >= 97 && value <= 102)
+    {
+        return value - 87
+    }
+    if (value >= 65 && value <= 70)
+    {
+        return value - 55
+    }
+    return -1
 }

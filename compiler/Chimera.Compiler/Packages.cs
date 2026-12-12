@@ -47,8 +47,10 @@ public static partial class Packages
         public string Key(string name) => Id == 0 ? name : $"package{Id}.{name}";
     }
 
-    // `overlay` holds unsaved editor text by full path; other sources are read from disk.
-    public static PackageInput Load(string? path = null, IReadOnlyDictionary<string, string>? overlay = null)
+    // `overlay` holds unsaved editor text by full path; other sources are read from disk. Git
+    // dependencies are fetched when `fetch` is set (the language server only uses what's there),
+    // and `update` resolves them again instead of using chimera.lock.
+    public static PackageInput Load(string? path = null, IReadOnlyDictionary<string, string>? overlay = null, bool fetch = true, bool update = false)
     {
         SourceText Read(string file) => overlay is not null && overlay.TryGetValue(Path.GetFullPath(file), out var text) ? new SourceText(file, text) : ReadSource(file);
         var fullPath = Path.GetFullPath(path ?? Environment.CurrentDirectory);
@@ -64,6 +66,7 @@ public static partial class Packages
             return new(Path.GetFileNameWithoutExtension(fullPath), Path.GetDirectoryName(fullPath)!, null, [module]);
         }
         var graph = new Dictionary<string, Node>(PathComparer);
+        var lockFile = ReadLock(Path.GetDirectoryName(manifest)!);
         Node ReadPackage(string directory)
         {
             directory = CanonicalDirectory(directory);
@@ -94,14 +97,21 @@ public static partial class Packages
                 foreach (var (alias, value) in table.OrderBy(pair => pair.Key, StringComparer.Ordinal))
                 {
                     if (!Identifier().IsMatch(alias) || alias == "std") { throw new ArgumentException($"invalid dependency alias: {alias}"); }
+                    if (value is TomlTable { } source && source.ContainsKey("git"))
+                    {
+                        var git = ParseGitSource(alias, source, Path.Combine(directory, "chimera.toml"));
+                        node.Dependencies.Add(alias, ReadPackage(ResolveGit(alias, git, lockFile, fetch, update)));
+                        continue;
+                    }
                     if (value is not TomlTable dependency || !dependency.TryGetValue("path", out var location) || location is not string localPath || localPath.Length == 0 || dependency.Count != 1)
-                    { throw new ArgumentException($"dependency {alias} must use {{ path = \"../package\" }}; this compiler supports local path dependencies"); }
+                    { throw new ArgumentException($"dependency {alias} must use {{ path = \"../package\" }} or {{ git = \"url\", tag = \"v1.0.0\" }}"); }
                     node.Dependencies.Add(alias, ReadPackage(Path.GetFullPath(localPath, directory)));
                 }
             }
             return node;
         }
         var root = ReadPackage(Path.GetDirectoryName(manifest)!);
+        if (fetch) { WriteLock(lockFile); }
         var modules = new List<ModuleSyntax>();
         foreach (var node in graph.Values.OrderBy(node => node.Id))
         {
@@ -251,6 +261,34 @@ public static partial class Packages
             "test \"arithmetic\"\n{\n    assertEqual(1 + 1, 2)\n}\n", Utf8);
         return directory;
     }
+    // `chi update`: resolves every git dependency's tag, branch or default branch again and
+    // records the commits in chimera.lock.
+    public static void Update(string? path = null) => _ = Load(path, update: true);
+
+    // `chi add <alias> --git <url> [--tag|--branch|--rev <name>]`.
+    public static void AddGit(string alias, string url, string? kind, string? name)
+    {
+        if (!Identifier().IsMatch(alias) || alias == "std") { throw new ArgumentException("dependency aliases must be identifiers other than std"); }
+        var manifest = FindManifest(Environment.CurrentDirectory) ?? throw new FileNotFoundException("no chimera.toml was found");
+        var dependency = new TomlTable { ["git"] = url };
+        if (kind is not null) { dependency[kind] = name!; }
+        _ = ParseGitSource(alias, dependency, manifest);
+        var model = ReadManifest(manifest);
+        if (!model.TryGetValue("dependencies", out var value)) { value = new TomlTable(); model.Add("dependencies", value); }
+        if (value is not TomlTable dependencies) { throw new ArgumentException("dependencies must be a TOML table"); }
+        if (dependencies.ContainsKey(alias)) { throw new ArgumentException($"dependency {alias} already exists"); }
+        dependencies.Add(alias, dependency);
+        // Fetching it checks the URL and reference; a dependency that can't be fetched isn't added.
+        var original = File.ReadAllText(manifest, Utf8);
+        File.WriteAllText(manifest, Toml.FromModel(model), Utf8);
+        try { _ = Load(manifest); }
+        catch
+        {
+            File.WriteAllText(manifest, original, Utf8);
+            throw;
+        }
+    }
+
     public static void Add(string alias, string localPath)
     {
         if (!Identifier().IsMatch(alias) || alias == "std") { throw new ArgumentException("dependency aliases must be identifiers other than std"); }

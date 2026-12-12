@@ -1,5 +1,6 @@
 /// Regular expressions. A search takes time in proportion to the text's length, whatever the
-/// pattern, so there are no backreferences or lookaround. See 21.4 for the syntax.
+/// pattern, so there are no backreferences or lookaround. See 21.4 for the syntax; one-line raw
+/// strings such as `"""\d{4}-\d{2}"""` hold patterns without escapes.
 export enum RegexError impl Error
 {
     Invalid(pattern: string, reason: string)
@@ -74,7 +75,7 @@ export struct Match
 export struct Regex
 {
     pattern: string
-    program: Program
+    private program: Program
     /// Each group's name, from group 1; empty for a group without one.
     groupNames: string[]
 

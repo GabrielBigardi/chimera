@@ -21,6 +21,8 @@ internal sealed class TemporaryDirectory : IDisposable
         {
             throw new InvalidOperationException("test directory escaped its temporary root");
         }
+        // Git marks its object files read-only, which Windows won't delete.
+        foreach (var file in Directory.EnumerateFiles(resolved, "*", SearchOption.AllDirectories)) { File.SetAttributes(file, FileAttributes.Normal); }
         Directory.Delete(resolved, recursive: true);
     }
 }
@@ -30,7 +32,8 @@ internal static class TestSupport
     public static bool Release => Environment.GetEnvironmentVariable("CHIMERA_TEST_CONFIGURATION") == "Release";
     public static string[] BuildOptions => Release ? ["--release"] : [];
 
-    public static async Task<(int ExitCode, string Output, string Error)> Run(string command, string[] args, string? workingDirectory = null)
+    public static async Task<(int ExitCode, string Output, string Error)> Run(string command, string[] args, string? workingDirectory = null,
+        IReadOnlyDictionary<string, string>? environment = null)
     {
         var start = new ProcessStartInfo(command)
         {
@@ -43,6 +46,7 @@ internal static class TestSupport
         };
         foreach (var arg in args) { start.ArgumentList.Add(arg); }
         start.Environment["CHIMERA_TEST_CHECK_LEAKS"] = "1";
+        foreach (var (name, value) in environment ?? new Dictionary<string, string>()) { start.Environment[name] = value; }
         using var process = Process.Start(start) ?? throw new InvalidOperationException($"failed to start {command}");
         var output = process.StandardOutput.ReadToEndAsync();
         var error = process.StandardError.ReadToEndAsync();
@@ -60,9 +64,10 @@ internal static class TestSupport
         return (process.ExitCode, await output, await error);
     }
 
-    public static Task<(int ExitCode, string Output, string Error)> Cli(string[] args, string? workingDirectory = null) =>
+    public static Task<(int ExitCode, string Output, string Error)> Cli(string[] args, string? workingDirectory = null,
+        IReadOnlyDictionary<string, string>? environment = null) =>
         Run(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet",
-            [typeof(Chimera.Cli.Program).Assembly.Location, .. args], workingDirectory);
+            [typeof(Chimera.Cli.Program).Assembly.Location, .. args], workingDirectory, environment);
 
     public static string Clang => Environment.GetEnvironmentVariable("CHIMERA_CLANG") ?? "clang";
 

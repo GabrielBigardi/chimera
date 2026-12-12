@@ -7,6 +7,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include "unicode_case.h"
+#if defined(_WIN32)
+#include <malloc.h>
+#elif defined(__APPLE__)
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
+#endif
 
 static int in_ranges(uint32_t value, const code_range *ranges, size_t count)
 {
@@ -236,6 +243,48 @@ chi_string *chi_list_join(chi_list *list, chi_string *separator)
     }
     text->bytes[length] = 0;
     return text;
+}
+
+/* The size of a heap block, so a string that only one variable holds can grow in place. */
+static size_t block_size(void *block)
+{
+#if defined(_WIN32)
+    return _msize(block);
+#elif defined(__APPLE__)
+    return malloc_size(block);
+#else
+    return malloc_usable_size(block);
+#endif
+}
+
+/* `text += more` and `text = text + more` for a local variable: takes over the variable's
+   reference to `left`. When nothing else holds it, `more` is copied onto its end, growing the
+   block to twice its size when it's full, so building a string piece by piece takes linear time. */
+chi_string *chi_string_append(chi_string *left, chi_string *right)
+{
+    if (right->byte_length == 0) { return left; }
+    if (left->header.references != 1)
+    {
+        chi_string *joined = chi_string_concat(left, right);
+        chi_release(left);
+        return joined;
+    }
+    if (left->byte_length > INT64_MAX - 17 - right->byte_length) { chi_trap("string size overflow", 20); }
+    int64_t length = left->byte_length + right->byte_length;
+    size_t needed = sizeof(chi_header) + 16 + (size_t)length + 1;
+    size_t available = block_size(left);
+    if (available < needed)
+    {
+        size_t grown = available > SIZE_MAX / 2 || available * 2 < needed ? needed : available * 2;
+        chi_string *moved = realloc(left, grown);
+        if (!moved) { chi_trap("out of memory", 13); }
+        left = moved;
+    }
+    memcpy(left->bytes + left->byte_length, right->bytes, (size_t)right->byte_length);
+    left->byte_length = length;
+    left->char_length += right->char_length;
+    left->bytes[length] = 0;
+    return left;
 }
 
 chi_string *chi_string_concat(chi_string *left, chi_string *right)

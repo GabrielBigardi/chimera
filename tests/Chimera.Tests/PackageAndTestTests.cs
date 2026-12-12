@@ -111,12 +111,83 @@ public sealed class PackageAndTestTests
     }
 
     [Fact]
+    public async Task GitDependenciesAreLockedUntilUpdated()
+    {
+        using var temp = new TemporaryDirectory();
+        var library = Path.Combine(temp.Path, "greetings");
+        var app = Path.Combine(temp.Path, "app");
+        var environment = new Dictionary<string, string> { ["CHIMERA_PACKAGES"] = Path.Combine(temp.Path, "cache") };
+        async Task Git(params string[] arguments)
+        {
+            var result = await TestSupport.Run("git", ["-c", "user.name=Chimera", "-c", "user.email=tests@example.com", "-c", "core.autocrlf=false", .. arguments], library);
+            Assert.True(result.ExitCode == 0, result.Error);
+        }
+        async Task Release(string version)
+        {
+            Source(library, "main", $"export function hello(name: string): string => \"Hello, {{name}}! ({version})\"\n");
+            await Git("add", "-A");
+            await Git("commit", "-q", "-m", version);
+        }
+        Package(library, "greetings");
+        await Git("init", "-q", "-b", "main");
+        await Release("v1");
+        await Git("tag", "v1.0.0");
+        await Release("v2");
+        var url = library.Replace('\\', '/');
+        Package(app, "app", $"tagged = {{ git = \"{url}\", tag = \"v1.0.0\" }}\nlatest = {{ git = \"{url}\" }}\n");
+        Source(app, "main", "import tagged\nimport latest\n\nfunction main()\n{\n    print(tagged.hello(\"a\"))\n    print(latest.hello(\"b\"))\n}\n");
+
+        var first = await TestSupport.Cli(["run"], app, environment);
+        Assert.True(first.ExitCode == 0, first.Error);
+        Assert.Equal("Hello, a! (v1)\nHello, b! (v2)\n", first.Output);
+        var lockText = await File.ReadAllTextAsync(Path.Combine(app, "chimera.lock"));
+        Assert.Equal(2, lockText.Split("[[git]]").Length - 1);
+        Assert.Contains("reference = \"tag:v1.0.0\"", lockText);
+
+        // A new commit doesn't change the build until `chi update`.
+        await Release("v3");
+        var locked = await TestSupport.Cli(["run"], app, environment);
+        Assert.Equal("Hello, a! (v1)\nHello, b! (v2)\n", locked.Output);
+        Assert.Equal(lockText, await File.ReadAllTextAsync(Path.Combine(app, "chimera.lock")));
+        var update = await TestSupport.Cli(["update"], app, environment);
+        Assert.True(update.ExitCode == 0, update.Error);
+        var updated = await TestSupport.Cli(["run"], app, environment);
+        Assert.Equal("Hello, a! (v1)\nHello, b! (v3)\n", updated.Output);
+
+        // A reference that doesn't exist isn't added.
+        var manifest = await File.ReadAllTextAsync(Path.Combine(app, "chimera.toml"));
+        var missing = await TestSupport.Cli(["add", "other", "--git", url, "--tag", "v9"], app, environment);
+        Assert.Equal(1, missing.ExitCode);
+        Assert.Contains("no such tag", missing.Error);
+        Assert.Equal(manifest, await File.ReadAllTextAsync(Path.Combine(app, "chimera.toml")));
+    }
+
+    [Fact]
+    public async Task PrivateMembersAreVisibleOnlyInTheirTypesModule()
+    {
+        using var temp = new TemporaryDirectory();
+        Package(temp.Path, "app");
+        Source(temp.Path, "vault", "export struct Box\n{\n    private secret: int\n}\n\nexport function make(): Box => Box(secret: 7)\n\n" +
+            "export function peek(box: Box): int => box.secret\n");
+        Source(temp.Path, "main", "import vault\n\nfunction main()\n{\n    print(vault.peek(vault.make()))\n}\n");
+        var run = await TestSupport.Cli(["run"], temp.Path);
+        Assert.True(run.ExitCode == 0, run.Error);
+        Assert.Equal("7\n", run.Output);
+        Source(temp.Path, "main", "import vault\n\nfunction main()\n{\n    print(vault.make().secret)\n}\n");
+        var check = await TestSupport.Cli(["check"], temp.Path);
+        Assert.Equal(1, check.ExitCode);
+        Assert.Contains("`secret` is private to `Box`", check.Error);
+    }
+
+    [Fact]
     public void RejectsMalformedManifestsAndUnsupportedDependencySources()
     {
         using var temp = new TemporaryDirectory();
-        Package(temp.Path, "app", "bad = { git = \"https://example.com/repo\" }\n");
+        Package(temp.Path, "app", "bad = { url = \"https://example.com/repo\" }\n");
         Source(temp.Path, "main", "function main()\n{}\n");
-        Assert.Contains("local path", Assert.Throws<ArgumentException>(() => Packages.Load(temp.Path)).Message);
+        Assert.Contains("{ git = \"url\"", Assert.Throws<ArgumentException>(() => Packages.Load(temp.Path)).Message);
+        Package(temp.Path, "app", "bad = { git = \"https://example.com/repo\", tag = \"v1\", branch = \"main\" }\n");
+        Assert.Contains("only one of tag, branch and rev", Assert.Throws<ArgumentException>(() => Packages.Load(temp.Path)).Message);
         File.WriteAllText(Path.Combine(temp.Path, "chimera.toml"), "[package\n");
         Assert.Contains("invalid package manifest", Assert.Throws<ArgumentException>(() => Packages.Load(temp.Path)).Message);
     }

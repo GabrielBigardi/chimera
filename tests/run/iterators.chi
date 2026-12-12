@@ -1,0 +1,121 @@
+// Iterator<T> (8.4, 13.6): struct, class and generic iterators, copies, indexes, destructuring and labels.
+/// Counts down from `current` to 1.
+struct Countdown impl Iterator<int>
+{
+    current: int
+
+    mut next(): int?
+    {
+        if (current == 0)
+        {
+            return null
+        }
+        current -= 1
+        return current + 1
+    }
+}
+
+/// The nodes of a linked list, followed through a class.
+class Node
+{
+    value: string
+    next: Node?
+}
+
+class Walker impl Iterator<string>
+{
+    mut at: Node?
+
+    next(): string?
+    {
+        var node := at
+        if (node == null)
+        {
+            return null
+        }
+        at = node.next
+        return node.value
+    }
+}
+
+struct Pairs impl Iterator<(string, int)>
+{
+    items: (string, int)[]
+
+    mut next(): (string, int)?
+    {
+        return items.isEmpty ? null : items.removeAt(0)
+    }
+}
+
+/// A generic iterator over a list, backwards.
+struct Backwards<T> impl Iterator<T>
+{
+    items: T[]
+    index: int
+
+    mut next(): T?
+    {
+        if (index == 0)
+        {
+            return null
+        }
+        index -= 1
+        return items[index]
+    }
+}
+
+function total<I impl Iterator<int>>(values: I): int
+{
+    mut var sum := 0
+    for (value in values)
+    {
+        sum += value
+    }
+    return sum
+}
+
+function main()
+{
+    var countdown := Countdown(current: 5)
+    for (value in countdown)
+    {
+        if (value == 4)
+        {
+            continue
+        }
+        if (value == 1)
+        {
+            break
+        }
+        print(value)
+    }
+    print("again, from a copy: {countdown.current}")
+    for (value, index in Countdown(current: 3))
+    {
+        print("{index}: {value}")
+    }
+    var list := Node(value: "a", next: Node(value: "b", next: Node(value: "c", next: null)))
+    mut var letters: string[] = []
+    for (letter in Walker(at: list))
+    {
+        letters.push(letter)
+    }
+    print(letters)
+    for ((name, score) in Pairs(items: [("ana", 3), ("bo", 5)]))
+    {
+        print("{name} has {score}")
+    }
+    outer: for (word in Backwards(items: ["x", "y", "z"], index: 3))
+    {
+        for (number in Countdown(current: 3))
+        {
+            if (number == 2)
+            {
+                continue outer
+            }
+            print("{word}{number}")
+        }
+    }
+    print(total(Countdown(current: 4)))
+}

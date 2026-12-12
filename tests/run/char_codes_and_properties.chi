@@ -1,0 +1,61 @@
+// Character codes (6.6) and computed properties with block bodies (11.5).
+struct Rectangle
+{
+    width: float
+    height: float
+
+    area: float => width * height
+
+    /// A text picture of the rectangle's shape.
+    shape: string
+    {
+        if (width == height)
+        {
+            return "square"
+        }
+        return width > height ? "wide" : "tall"
+    }
+}
+
+interface Named
+{
+    name: string
+
+    greeting: string
+    {
+        return "Hello, {name}!"
+    }
+}
+
+struct Person impl Named
+{
+    name: string
+}
+
+function caesar(text: string, shift: int): string
+{
+    mut var result: string[] = []
+    for (character in text.chars())
+    {
+        var code := character.code
+        if (code >= 'a'.code && code <= 'z'.code)
+        {
+            var moved := (code - 'a'.code + shift) % 26 + 'a'.code
+            result.push("{char.fromCode(moved) ?? '?'}")
+        }
+        else
+        {
+            result.push("{character}")
+        }
+    }
+    return result.join("")
+}
+
+function main()
+{
+    print("{Rectangle(width: 2, height: 2).shape} {Rectangle(width: 3, height: 1).shape} {Rectangle(width: 1, height: 5).shape}")
+    print(Person(name: "Ada").greeting)
+    print("{'A'.code} {'é'.code} {'😀'.code} {char.fromCode(65) ?? '?'} {char.fromCode(0x1F600) ?? '?'}")
+    print("{char.fromCode(0xD800) == null} {char.fromCode(0x110000) == null} {char.fromCode(-1) == null}")
+    print(caesar("hello, world", 3))
+}

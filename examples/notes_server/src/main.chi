@@ -1,0 +1,73 @@
+/// A small JSON notes service on Chimera's HTTP server.
+///
+/// `chi run -- --serve` keeps it running on port 8080 (`--port` picks another). Without
+/// `--serve`, it starts on a free port, sends itself a few requests to show the API, and stops.
+import std.args
+import std.http
+import std.net
+import notes
+
+function main(arguments: string[]): int
+{
+    var options := args.Parser(name: "notes_server", description: "A small JSON notes service.")
+        .flag("serve", help: "Keep serving until stopped, instead of showing a demo")
+        .option("port", short: "p", help: "The port to listen on with --serve", fallback: "8080")
+        .parseOrExit(arguments)
+    try
+    {
+        if (options.flag("serve"))
+        {
+            var server := http.listen("", options.integer("port") ?? 8080)
+            print("Listening on http://localhost:{server.port}; press Ctrl+C to stop")
+            serve(server, notes.Notes())
+            return 0
+        }
+        demo()
+        return 0
+    }
+    catch (problem: args.ArgsError)
+    {
+        printError(problem.message)
+    }
+    catch (problem: net.NetError)
+    {
+        printError("couldn't listen: {problem}")
+    }
+    catch (problem: http.HttpError)
+    {
+        printError("a request failed: {problem}")
+    }
+    return 1
+}
+
+function serve(server: http.Server, store: notes.Notes)
+{
+    server.serve(request => notes.route(request, store))
+}
+
+function demo(): void or net.NetError or http.HttpError
+{
+    var server := http.listen("127.0.0.1", 0)
+    var serving := spawn serve(server, notes.Notes())
+    var base := "http://127.0.0.1:{server.port}"
+    function show(method: string, path: string, body: string): void or http.HttpError
+    {
+        var response := http.request(
+            method,
+            base + path,
+            body: body,
+            headers: ["Content-Type": "application/json"],
+        )
+        print("{method} {path} -> {response.status} {response.body}")
+    }
+    show("GET", "/notes", "")
+    show("POST", "/notes", """{"text": "Buy milk"}""")
+    show("POST", "/notes", """{"text": "Write an HTTP server"}""")
+    show("POST", "/notes/2/done", "")
+    show("DELETE", "/notes/1", "")
+    show("GET", "/notes", "")
+    show("POST", "/notes", "not json")
+    show("POST", "/notes/7/done", "")
+    server.close()
+    await serving
+}

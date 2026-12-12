@@ -437,7 +437,7 @@ Interpolation rules [Proposed]:
 - There are no format specifiers in version 1. Format with methods instead, such as `price.format(decimals: 2)`.
 - A regular string can't contain a raw line break. Use `\n` or a raw string.
 
-**Raw strings [Proposed]**, based on C# raw string literals: `"""` followed by a line break, the content, and a closing `"""` on its own line. The closing delimiter's indentation is removed from every content line. Raw strings have no escapes and no interpolation, which suits JSON, regular expressions and templates.
+**Raw strings [Proposed]**, based on C# raw string literals: `"""` followed by a line break, the content, and a closing `"""` on its own line. The closing delimiter's indentation is removed from every content line. Raw strings have no escapes and no interpolation, which suits JSON, regular expressions and templates. A raw string can also fit on one line: `"""` followed by content ends at the next `"""` on the same line, as in `"""\d{4}-\d{2}"""`. To put `"""` inside a raw string, open and close it with more quotes: `""""a """ inside""""`. On one line, a longer run of quotes closes the string with its last ones, so the content can end with a quote.
 
 ```chimera
 var sample := """
@@ -654,6 +654,7 @@ No type inherits from another.
 | `char` | one Unicode scalar value (32 bits) |
 | `string` | immutable UTF-8 text |
 | `void` | no value; used only as a return type and in `Task<void>` |
+| `never` | **[Proposed]** the result of a function that never returns, such as `process.exit`: a call to it ends the path it's on, like `throw`, so code after it needs no `return`, and it fits wherever any type is expected. A `never` function must end every path with such a call, a `throw` or a `while (true)` loop without `break` |
 
 ### 6.3 Integer arithmetic
 
@@ -698,8 +699,10 @@ Conversions that can never lose information happen automatically:
 - `text.length` is the number of `char`s (Unicode scalar values). `text.byteLength` is the number of UTF-8 bytes.
 - Strings can't be indexed with `text[i]`, which would hide a slow walk through the text and could split characters. Use `text.chars()`, `text.slice(from:, to:)` or `text.bytes()`.
 - `+` joins two strings. Adding a string and a non-string is compile error CHI0020, which suggests interpolation (`"total: {count}"`), so `"1" + 1` can never quietly produce `"11"`.
+- **[Proposed]** `text += more` and `text = text + more` on a local variable add to the string in place when nothing else holds it, so building a string piece by piece in a loop takes time in proportion to its final length. `list.join(separator)` also copies each piece once.
 - `==` compares contents. `<`, `>`, `<=` and `>=` compare by Unicode scalar values, not by locale.
 - `toLower()` and `toUpper()` use the culture-independent Unicode case mapping.
+- **[Proposed]** `character.code` is a `char`'s Unicode scalar value as an `int`, and `char.fromCode(code)` is the `char` for a scalar value, or `null` for a surrogate or a number outside 0 to 0x10FFFF.
 
 ### 6.7 Optionals [Decided]
 
@@ -1024,6 +1027,29 @@ for ((name, age) in ages)           // map entries are (key, value) tuples
 - **[Proposed]** Ranges are always written with `..<` (end excluded) or `..=` (end included). There is no bare `..`, so it's always obvious whether the end is included.
 - Loop variables are immutable.
 - The loop iterates over the value the collection had when the loop started. Changing the collection inside the loop doesn't affect the iteration, because values are copied (cheaply, 18.2).
+- **[Proposed]** A loop also works on any type that implements the prelude's `Iterator<T>`, whose `mut next(): T?` gives the next value or `null` at the end. The loop calls `next` on a copy of the value until it gives `null`, so looping over a struct iterator doesn't use it up, while a class iterator, being a reference, is used up. An iterator of optional values can't be looped over, since `null` would end it.
+
+```chimera
+struct Countdown impl Iterator<int>
+{
+    current: int
+
+    mut next(): int?
+    {
+        if (current == 0)
+        {
+            return null
+        }
+        current -= 1
+        return current + 1
+    }
+}
+
+for (n in Countdown(current: 3))    // 3, 2, 1
+{
+    print(n)
+}
+```
 
 ### 8.5 `break`, `continue` and labels
 
@@ -1334,7 +1360,18 @@ function main()
 
 ### 11.5 Computed properties
 
-`name: Type => expression` declares a read-only property, computed on every read and used without parentheses (`todo.isDone`).
+`name: Type => expression` declares a read-only property, computed on every read and used without parentheses (`todo.isDone`). **[Proposed]** A property that needs statements has a block instead, which returns its value:
+
+```chimera
+shape: string
+{
+    if (width == height)
+    {
+        return "square"
+    }
+    return width > height ? "wide" : "tall"
+}
+```
 
 ### 11.6 Static members [Proposed]
 
@@ -1362,7 +1399,7 @@ var start: Version = .zero
 
 ### 11.7 Private members [Proposed]
 
-`private` makes a field, method or property usable only inside the type's own declaration, and in its extensions in the same module (13.7). Test blocks in the same module can use private members too (20).
+`private` makes a field, method or property usable only in the module that declares its type: in the type's own declaration, its extensions there (13.7), the module's other functions and types, and its test blocks (20). Other modules can't use it, so a module's functions can build values with private fields that its users can't see or set.
 
 ### 11.8 Value semantics [Decided]
 
@@ -1512,6 +1549,7 @@ interface Describable
 ```
 
 - An interface lists method signatures without bodies. **[Proposed]** It may also list read-only properties (`name: Type`), which a type satisfies with a field or a computed property.
+- **[Proposed]** An interface method may be `mut`. A struct or enum implements it with a `mut` method or a plain one; a class with a plain one, since class methods are never `mut`. A `mut` method can be called on a concrete type or through a generic type parameter, but not through a value of the interface type, which can't change the value it holds.
 - Interface names have no `I` prefix.
 
 ### 13.2 Implementing interfaces with `impl` [Decided]
@@ -1576,6 +1614,7 @@ Implementations may throw those errors or fewer. Throwing anything else is CHI00
 | `Comparable<T>` | `compareTo(other: T): int` returns a negative number, zero or a positive number; enables `<`, `>`, `<=`, `>=` and sorting | numbers, `char`, `string`, enums without data, and types that implement it |
 | `Equatable` | supports `==` | generated automatically for eligible types (11.9) |
 | `Hashable` | can be a map key or set element | generated automatically for eligible types; `float` isn't hashable |
+| `Iterator<T>` | `mut next(): T?` gives the next value, or `null` at the end; enables `for` loops (8.4) | types that implement it |
 
 `Equatable` and `Hashable` can be used as generic constraints (`<K impl Hashable>`) but are never written in `impl` lists.
 
@@ -2192,6 +2231,8 @@ The standard library should stay small and consistent, and be written in Chimera
 
 **Strings:** `length`, `byteLength`, `isEmpty`, `chars()`, `bytes()`, `contains(text)`, `startsWith(text)`, `endsWith(text)`, `indexOf(text): int?`, `slice(from: int, to: int? = null)`, `split(separator: string): string[]`, `replace(old: string, new: string)`, `trim()`, `trimStart()`, `trimEnd()`, `toLower()`, `toUpper()`, `repeat(count: int)`, `padStart(width: int, fill: string = " ")` and `padEnd(width: int, fill: string = " ")` (which repeat `fill` until the string is `width` characters long), and `cString` in `unsafe` code. `string.fromUtf8(bytes: u8[]): string?` reads UTF-8 bytes as text, or gives `null` when they aren't valid UTF-8; `string.fromUtf8Lossy(bytes: u8[]): string` replaces each invalid byte with U+FFFD instead.
 
+**Characters:** `code: int`, and `char.fromCode(code: int): char?` as a static member.
+
 **Numbers:** `int.parse(text): int?`, `float.parse(text): float?`, `abs()`, `min(other)`, `max(other)`, for floats `format(decimals: int)`, and for integers `format(radix: int)`, which writes the number in base 2 to 36 (`255.format(radix: 16)` is `"ff"`).
 
 **Lists (`T[]`):** `length`, `isEmpty`, `first: T?`, `last: T?`, `get(index): T?`, `slice(from: int, to: int? = null)` (like `list[from..<to]`), `contains(value)`, `indexOf(value): int?`, `find(test): T?`, `any(test)`, `all(test)`, `count(test)`, `filter(test)`, `map(transform)`, `reduce(initial, combine)`, `sortBy(key, descending: bool = false)` (stable), `sorted()` for comparable elements, `reversed()`, `join(separator)` for lists of strings, `sum()` for lists of numbers, `min(): T?`, `max(): T?`, and `pointer` in `unsafe` code. Mutating: `push(value)`, `pop(): T?`, `insert(at: int, value)`, `removeAt(index): T`, `clear()`.
@@ -2211,8 +2252,8 @@ The standard library should stay small and consistent, and be written in Chimera
 | `std.time` | `now(): Instant`, `sleep(milliseconds: int)`, `Instant` (milliseconds since 1970 UTC, with `since`, `plus`, `minus`, and `utc`, `local` and `at(offsetMinutes)` for the calendar), `Duration` and `seconds`, `minutes`, `hours` and `days`. `DateTime` is a date and time of day at an offset from UTC, with `instant`, `weekday` (1 for Monday), `dayOfYear`, `isValid`, `iso` (ISO 8601 text), `format(pattern)` (`yyyy`, `MM`, `MMM`, `MMMM`, `dd`, `EEE`, `EEEE`, `HH`, `mm`, `ss`, `SSS`, `Z` and `'quoted text'`), `addingDays(count)` and `addingMonths(count)`; `parseIso(text): DateTime?`, `isLeapYear(year)` and `daysInMonth(year, month)` |
 | `std.env` | `get(name: string): string?`, `programPath: string`, `currentDirectory: string`, `os: string` (`"windows"`, `"macos"` or `"linux"`) |
 | `std.process` | `exit(code: int)`, which ends the program immediately, without waiting for tasks or running destructors; `run(program: string, arguments: string[] = [], input: string = "", directory: string? = null): Output or ProcessError`, which runs a program found like a shell finds it, with `input` as its standard input and `directory` as its working directory, and returns its `exitCode`, `output` and `errorOutput` once it ends. Other tasks keep running meanwhile. `ProcessError` has the cases `NotFound(program)` and `Failed(program, reason)` |
-| `std.http` | `get(url: string): Response or HttpError`, `post(url: string, body: string, contentType: string = "application/json"): Response or HttpError`, and `request(method, url, body = "", headers = [:], timeout = 30, content: u8[] = [])` for any method, where a non-empty `content` is sent as the body instead, for binary data. A `Response` has `status`, `bytes` (the body), `body` (its text, with invalid UTF-8 replaced), `headers` (lowercase names) and `ok`; redirects are followed. `HttpError` has the cases `InvalidUrl(url)`, `CouldNotConnect(url, reason)`, `TimedOut(url)` and `Failed(url, reason)`; an error status such as 404 is a response, not an error |
-| `std.net` | TCP: `connect(host, port, timeout = 30): Connection or NetError` and `listen(host, port): Listener or NetError` (an empty host listens on every address; port 0 lets the system pick one, given back in `port`). `Listener.accept(): Connection or NetError`. A `Connection` has `remoteAddress`, `read(limit = 65536): u8[]` (empty once the other side has finished), `readAll()`, `readLine(): string?`, `write(bytes)`, `writeText(text)`, `writeLine(text)`, `setTimeout(seconds)`, `finishWriting()` and `close()`. Both are values that can be sent to tasks; copies share the socket, which closes on `close()` or when the last copy goes away, and `close()` ends another task's wait within a quarter of a second. Waiting blocks only the task that waits. `NetError` has the cases `BadAddress(host, reason)`, `CouldNotConnect(host, port, reason)`, `AddressInUse(port)`, `TimedOut` and `Failed(reason)` |
+| `std.http` | `get(url: string): Response or HttpError`, `post(url: string, body: string, contentType: string = "application/json"): Response or HttpError`, and `request(method, url, body = "", headers = [:], timeout = 30, content: u8[] = [])` for any method, where a non-empty `content` is sent as the body instead, for binary data. A `Response` has `status`, `bytes` (the body), `body` (its text, with invalid UTF-8 replaced), `headers` (lowercase names) and `ok`; redirects are followed. `HttpError` has the cases `InvalidUrl(url)`, `CouldNotConnect(url, reason)`, `TimedOut(url)` and `Failed(url, reason)`; an error status such as 404 is a response, not an error. **[Proposed]** As a server: `listen(host, port): Server or NetError`, then `server.serve(handler)` answers each `Request` (`method`, decoded `path` and `query`, lowercase `headers`, `body`, `bytes`, `version`, `remoteAddress`) with the `Response` its `(Request) => Response` handler returns, serving each connection in a task of its own and keeping HTTP/1.1 connections open between requests, until `server.close()`. `text(body, status = 200)`, `html` and `json` build responses with their content type; a `Response`'s `body`, `bytes` and `headers` default to empty |
+| `std.net` | TCP: `connect(host, port, timeout = 30): Connection or NetError` and `listen(host, port): Listener or NetError` (an empty host listens on every address; port 0 lets the system pick one, given back in `port`). `Listener.accept(): Connection or NetError`. A `Connection` has `remoteAddress`, `read(limit = 65536): u8[]` (empty once the other side has finished), `readAll()`, `readLine(): string?`, `write(bytes)`, `writeText(text)`, `writeLine(text)`, `setTimeout(seconds)`, `finishWriting()` and `close()`. Both are values that can be sent to tasks; copies share the socket, which closes on `close()` or when the last copy goes away, and `close()` ends another task's wait within a quarter of a second. Waiting blocks only the task that waits. `NetError` has the cases `BadAddress(host, reason)`, `CouldNotConnect(host, port, reason)`, `AddressInUse(port)`, `TimedOut`, `Closed` and `Failed(reason)` |
 | `std.path` | Paths as text, with `/` (and on Windows also `\\`) as separators: `join(base, name)`, `joinAll(parts)`, `fileName`, `stem`, `fileExtension` (without the dot), `withExtension(path, extension)`, `parent(path): string?`, `isAbsolute`, `normalize` (which removes `.` and `..` and writes `/`), `absolute` and `relative(path, base): string?`. Drive letters and UNC shares are understood on Windows, where names compare without regard to case |
 | `std.regex` | `compile(pattern): Regex or RegexError` (21.4) and `escape(text)`. A `Regex` has `isMatch(text)`, `find(text, start = 0): Match?`, `findAll(text): Match[]`, `fullMatch(text): Match?`, `replace(text, replacement)` and `replaceFirst` (where `$1`, `${1}`, `${name}`, `$0` and `$$` stand for what was matched), `replaceWith(text, change)` and `split(text)`. A `Match` has `text`, `start` and `end` (in characters), `groups: string?[]` from group 1, `group(number)` and `named(name)` |
 | `std.hash` | `md5`, `sha1`, `sha256` and `sha512` of `u8[]`, or `digest(algorithm, bytes)`; `hmac(algorithm, key, message)`, `equal(left, right)` (in constant time, for comparing secrets), `crc32(bytes): int` and `fnv1a(bytes): int` |
@@ -2245,7 +2286,7 @@ The standard library should stay small and consistent, and be written in Chimera
 | `(x)`, `(?<name>x)`, `(?:x)` | a group that captures, one with a name, one that doesn't |
 | `(?i)`, `(?m)`, `(?s)`, `(?i:x)` | flags for the rest of the group or for `x`: `i` ignores case, `m` makes `^` and `$` match at lines, `s` lets `.` match `\n` |
 
-Positions count characters, as strings do. In an ordinary string literal a brace starts interpolation, so a repeat count is written `"\\d\{4\}"`.
+Positions count characters, as strings do. Patterns are easiest to write as one-line raw strings (3.6), which have no escapes and no interpolation: `regex.compile("""(?<year>\d{4})-(?<month>\d{2})""")`. In an ordinary string, a backslash must be doubled and a brace escaped, as in `"\\d\{4\}"`.
 
 ---
 
@@ -2264,7 +2305,8 @@ Positions count characters, as strings do. In an ordinary string literal a brace
 | `chi check` | type-checks without generating code |
 | `chi fmt` | formats every file in the canonical style |
 | `chi doc` | generates documentation from `///` comments |
-| `chi add <package>` | adds a dependency |
+| `chi add <package>` | adds a dependency: `--path` for a local package, `--git <url>` with `--tag`, `--branch` or `--rev` for one in a git repository |
+| `chi update` | moves git dependencies to the newest commits of their branches and tags, in `chimera.lock` |
 | `chi lsp` | runs a language server for editors (22.5) |
 | `chi doctor` | shows where `chi` finds clang, LLVM and its runtime |
 
@@ -2291,6 +2333,18 @@ edition = "2026"
 ```
 
 Editions let later versions of Chimera fix mistakes without breaking existing code: each package states the edition it was written for, and packages of different editions work together.
+
+**[Proposed]** A dependency is a local package or a package in a git repository:
+
+```toml
+[dependencies]
+greeter = { path = "../greeter" }
+json5 = { git = "https://github.com/someone/json5-chi", tag = "v1.2.0" }
+nightly = { git = "https://github.com/someone/tools", branch = "main" }
+pinned = { git = "https://github.com/someone/other", rev = "4f1c2e9" }
+```
+
+A git dependency names at most one of `tag`, `branch` and `rev` (a commit), or none for the repository's default branch, whose root holds the package's `chimera.toml`. The first build fetches it with the `git` program and records the commit it found in `chimera.lock` beside the application's manifest; later builds use that commit, so they don't change when the repository does, until `chi update` looks again. Commit `chimera.lock` with the application. Fetched packages are kept by commit in `~/.chimera/packages`, or the directory `CHIMERA_PACKAGES` names, and a build that finds everything there needs no network. A library's own `chimera.lock` is ignored: the application's decides.
 
 **[Proposed]** `[native]` lists the C libraries a package calls (19.3), with the linker's names for them and the directories that hold them, relative to the manifest. `[native.windows]`, `[native.linux]` and `[native.macos]` add to it on one operating system; they can also list macOS `frameworks`, and on Windows choose `subsystem = "windows"` for a program without a console (only in the application's own manifest) and `c-runtime = "dynamic"` for libraries built for the DLL C runtime:
 
@@ -3384,7 +3438,7 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 31 | Task cancellation | Not in version 1 | 1.3 |
 | 32 | Concrete M0 build toolchain and CI targets | C# on .NET 10; LLVMSharp.Interop 20.1.2 with LLVM major 20 (Windows release 20.1.8); Clang linking and a C11 runtime; native Debug/Release builds and tests on Windows, Linux and macOS, each on x64 and ARM64, as requested by the owner | 23.2, 23.10 |
 | 33 | CLI compatibility and diagnostics during implementation | Source-file arguments, `-o`, and `--emit-object --target <RID>` remain available alongside manifest-based commands; CHI0098 reports recognized features not implemented yet, and CHI0099 reports lexical/syntax errors, invalid literals or semantic rules without a dedicated code. README.md describes the implemented subset | 22.1, 23.8, 23.10 |
-| 34 | Dependency sources and manifest syntax | The owner confirmed local path dependencies first. `[dependencies] alias = { path = "../package" }` (or an equivalent TOML subtable) binds `alias`; paths are relative to the containing manifest. `import alias.module` selects that dependency's `src/module.chi`; `import alias` selects its `src/main.chi`. An exact module in the current package takes precedence over a dependency prefix. Canonical package directories are loaded once, including cyclic dependency graphs. Git/registry sources and multiple editions follow later | 4.1, 4.2, 22.3 |
+| 34 | Dependency sources and manifest syntax | The owner confirmed local path dependencies first. `[dependencies] alias = { path = "../package" }` (or an equivalent TOML subtable) binds `alias`; paths are relative to the containing manifest. `import alias.module` selects that dependency's `src/module.chi`; `import alias` selects its `src/main.chi`. An exact module in the current package takes precedence over a dependency prefix. Canonical package directories are loaded once, including cyclic dependency graphs. Git sources are supported with `tag`, `branch` or `rev`, locked in the application's `chimera.lock` and fetched with the `git` program into a cache kept by commit; a registry and multiple editions follow later | 4.1, 4.2, 22.3 |
 | 35 | Package test order, capture and timeout | Modules are ordered by ordinal source path, then tests run in declaration order. Only the root package's tests run. Each test runs in a fresh process, with captured output printed on failure; each has a 60-second timeout adjustable with `chi test --timeout seconds`. A timeout fails that test and later tests continue | 20, 22.1 |
 | 36 | Scope of parameter defaults and function value calls | Defaults run in the callee, in parameter order, after explicit arguments have been evaluated in source order; they can read earlier parameters, globals and captured values. `mut` parameters cannot have defaults. Function types carry parameter types without names/defaults, so calls through stored function values use positional arguments and provide every parameter | 7.2, 10.2, 10.3 |
 | 37 | Unicode casing and parsing/formatting boundaries | Default locale-independent full casing uses pinned Unicode 15.0.0 data, including expansions and final sigma. Numeric `parse` is provided on `int` and `float`, consumes the whole text except surrounding ASCII whitespace, returns null for invalid/out-of-range input and uses the C locale; sized conversions use `as`. `float.format(decimals)` accepts 0–100 decimal places, using the platform's C fixed-point formatter | 6.4, 6.6, 21.2 |
@@ -3398,7 +3452,7 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 45 | Shared class locking | A `shared class` object's lock is held for each method call (re-entrant within a task). Reading or writing a `mut` field from outside a method doesn't take it, because under note 41 a single access is already one step | 14.6 |
 | 46 | Standard library scope | Implemented: `std.fs` (with `class File`, `FileMode`, `IoError` cases `NotFound`, `PermissionDenied`, `AlreadyExists`, `Failed(path, reason)`), `std.io`, `std.time` (`Instant` and `Duration` in milliseconds, `Instant.since`), `std.env`, `std.process` (with `run`, note 59), `std.math`, `std.json` (`JsonValue`, `parse`, `format`), `std.sync` (`Channel<T>`; copies share one queue) and `std.random` (note 60) and `std.http` (note 64). `std.c` reports CHI0098 | 21.3 |
 | 47 | Layout attributes | `@packed` removes padding; `@layout("C")` is accepted because fields always keep declaration order; `@align(n)` is validated (a power of two up to 4096) but doesn't change alignment yet. Unknown attributes are errors | 19.1, 19.5 |
-| 48 | `chi fmt` scope | Formats only source that compiles, keeps comments and raw strings as written, and refuses to write a file whose tokens would change. A code line longer than 100 characters puts the items of its outermost bracketed list on lines of their own, with trailing commas, and a list already laid out that way is kept; a long expression with no list isn't broken yet | 22.4 |
+| 48 | `chi fmt` scope | Formats only source that compiles, keeps comments and raw strings as written, and refuses to write a file whose tokens would change. A code line longer than 100 characters breaks, in this order of preference: after the `=>` of a declaration whose head fits; after the `&&`, `||` or `??` of a chain at the top of the line or in an `if` or `while` condition, packing as much as fits on each line; before each call of a method chain; and otherwise by putting the items of its outermost bracketed list on lines of their own, with trailing commas. A list already laid out that way is kept, and a long line with none of these stays as it is | 22.4 |
 | 49 | Comparing optionals with `null` | `x == null` and `x != null` are allowed for every optional, including optionals of classes and of values without equality; they only test presence | 7.3, 7.4 |
 | 50 | Object literal after `=>` in a function body | As for lambdas (7.8), `function f(): T => { field: value }` is CHI0028; write `=> ({ field: value })` | 7.8, 10.1 |
 | 51 | Generic limits | Local functions can't be generic. Generic types can't declare `static var`s. Polymorphic recursion that creates ever larger types is reported after 5000 specializations | 10.4, 11.6, 15.4 |
@@ -3420,7 +3474,7 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 67 | Calendar dates | `DateTime` is a struct of calendar fields and an offset from UTC in minutes, using the proleptic Gregorian calendar for every year and no leap seconds. The local offset comes from the operating system's rules for the computer's time zone. Named time zones aren't supported yet, since they need a time zone database | 21.3 |
 | 68 | `std.net` | TCP only for now. `Connection` and `Listener` are structs sharing a `shared class` that owns the socket, so they can be sent to tasks, one task can write while another reads, and the socket closes when the last copy goes away. Sockets don't block: each wait polls in quarter-second slices, so `close()` from another task ends it on every system. Connections set TCP_NODELAY, and a listener on `::` also takes IPv4 connections | 21.3 |
 | 69 | `std.regex` | A Pike virtual machine in the runtime, with leftmost-first matching, no backreferences or lookaround, and at most 100,000 instructions a pattern. `\d`, `\w`, `\s` and `\b` are ASCII; `(?i)` uses one-character case mappings, so `ß` doesn't match `SS`. An empty match right after the previous match is skipped, as in Go | 21.4 |
-| 70 | Braces in patterns | Interpolation makes a regex repeat count `\{2,3\}` in an ordinary string. A single-line raw string form would remove the need; until one is decided, the escape is documented | 3.6, 21.4 |
+| 70 | Braces in patterns | One-line raw strings, `"""\d{2,3}"""`, hold patterns as written; three or more quotes delimit them, as in C#, so `"""` itself can appear inside four | 3.6, 21.4 |
 | 71 | `std.hash` and `std.encoding` | MD5, SHA-1, SHA-256, SHA-512, CRC-32, FNV-1a, hex and base64 are written in C in the runtime for speed, and HMAC in Chimera on top of them. Decoding bad hex or base64 gives `null` rather than an error type | 21.3 |
 | 72 | `std.csv` | RFC 4180, plus: blank lines are skipped, a UTF-8 byte order mark is ignored, and a lone `\r` ends a line. `records` requires every row to have as many fields as the header; `format` quotes only fields that need it, and writes a row of one empty field as `""` so it reads back | 21.3 |
 | 73 | `std.args` | Parsers are values built a rule at a time. `-h` and `--help` come back as `ArgsError.HelpRequested(help)` so that `parse` never prints, while `parseOrExit` prints the help and exits with 0, or prints the mistake with a hint and exits with 2. A negative number such as `-5` is a value, not an option | 21.3 |

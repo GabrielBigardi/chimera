@@ -1,0 +1,12 @@
+200 Hello from Chimera [text/plain; charset=utf-8]
+200 POST Ada Lovelace [posted body] yes
+200 <h1>Hi</h1> [text/html; charset=utf-8]
+201 {"ok": true} [application/json]
+200 [0, 1, 255]
+404 false no page at /nowhere/café
+HTTP/1.1 200 OK
+Hello from Chimera
+HTTP/1.1 200 OK
+GET again [] -
+HTTP/1.1 400 Bad Request
+server stopped

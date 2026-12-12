@@ -1,0 +1,8 @@
+main.chi:1:10: error CHI0023: `stop` is declared `never`, but it can reach its end
+    1 | function stop(): never
+      |          ^^^^
+  help: end every path with a call that doesn't return, a `throw` or an endless loop
+main.chi:8:5: error CHI0099: `halt` is declared `never`, so it can't return
+    8 |     return
+      |     ^^^^^^
+  help: end it with a call that doesn't return, a `throw` or an endless loop, or give it a result type

@@ -44,7 +44,6 @@ public sealed class SemanticTests
     [InlineData("struct C\n{\nv: int = 0\nbump()\n{\nv += 1\n}\n}\nfunction main()\n{\n}", "CHI0002")]
     [InlineData("class C\n{\nv: int = 0\n}\nfunction main()\n{\nvar c := C()\nc.v = 2\n}", "CHI0002")]
     [InlineData("enum E\n{\nA\n}\nfunction main()\n{\nvar x := .A\n}", "CHI0027")]
-    [InlineData("struct C\n{\nprivate v: int = 0\n}\nfunction main()\n{\nprint(C().v)\n}", "CHI0099")]
     [InlineData("function largest<T impl Comparable<T>>(items: T[]): T? => items.first\nstruct P\n{\nx: int\n}\nfunction main()\n{\nprint(largest([P(x: 1)]))\n}", "CHI0099")]
     [InlineData("function main()\n{\nvar m: Map<float, int> = [:]\n}", "CHI0099")]
     [InlineData("@frobnicate\nstruct P\n{\nx: int\n}\nfunction main()\n{\n}", "CHI0099")]

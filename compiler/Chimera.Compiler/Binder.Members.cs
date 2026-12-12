@@ -377,11 +377,12 @@ public sealed partial class Binder
             { throw Error(implementation.Span, $"`{requirement.Name}` must be a {(requirement.Kind == FunctionKind.Property ? "property" : "method")} to implement `{Display(contract)}`", "match the interface declaration", "CHI0037"); }
             var expected = requirement.Parameters.Skip(1).Select(parameter => Substitute(parameter.Type, map)).ToArray();
             var actual = implementation.Parameters.Skip(1).Select(parameter => parameter.Type).ToArray();
-            if (implementation.Mutating || implementation.Static || implementation.Generic && implementation.TypeParameters.Count > 0 || expected.Length != actual.Length ||
+            // A `mut` requirement can be met with or without `mut`; other requirements can't be met with it.
+            if (implementation.Mutating && !requirement.Mutating || implementation.Static || implementation.Generic && implementation.TypeParameters.Count > 0 || expected.Length != actual.Length ||
                 !expected.Zip(actual).All(pair => Types.Same(pair.First, pair.Second)) || !Types.Same(Substitute(requirement.ReturnType, map), implementation.ReturnType))
             {
                 throw Error(implementation.Span, $"`{implementation.Name}` doesn't match `{Display(contract)}`",
-                    "use the parameter and return types the interface declares, without `mut`", "CHI0037");
+                    "use the parameter and return types the interface declares, and `mut` only where it does", "CHI0037");
             }
         }
         if (missing.Count > 0)
