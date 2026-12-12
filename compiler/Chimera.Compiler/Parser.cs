@@ -390,6 +390,15 @@ public sealed class Parser
         }
         Expect(":");
         var type = ParseType();
+        // `name: Type` followed by a block is a computed property with statements (11.5).
+        if (At("{") || Current.Kind == TokenKind.Newline && NextAfterLines("{"))
+        {
+            if (weak || mutable) { throw Error(name.Span, "a computed property can't be weak or mutable", "remove the modifier"); }
+            var block = ParseBlock();
+            members.Add(new FunctionDeclaration(name.Text, [], type, [], block, null, false, name.Span)
+            { Kind = FunctionKind.Property, Private = isPrivate, Static = isStatic, Attributes = attributes });
+            return;
+        }
         if (Match("=>"))
         {
             if (weak || mutable) { throw Error(name.Span, "a computed property can't be weak or mutable", "remove the modifier"); }
@@ -509,9 +518,9 @@ public sealed class Parser
         }
         Expect("}");
         if (statics.Count != 0) { throw Error(statics[0].Span, "interfaces can't declare variables", "move the variable into an implementing type"); }
-        var properties = members.Where(member => member.Kind == FunctionKind.Property && member.ExpressionBody is null)
+        var properties = members.Where(member => member.Kind == FunctionKind.Property && member.ExpressionBody is null && member.Body is null)
             .Select(member => new FieldSyntax(member.Name, member.ReturnType!, null, member.Span)).ToArray();
-        return new(name.Text, typeParameters, members.Where(member => member.Kind != FunctionKind.Property || member.ExpressionBody is not null).ToArray(),
+        return new(name.Text, typeParameters, members.Where(member => member.Kind != FunctionKind.Property || member.ExpressionBody is not null || member.Body is not null).ToArray(),
             properties, exported, name.Span);
     }
 

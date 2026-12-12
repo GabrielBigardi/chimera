@@ -1,0 +1,41 @@
+// never (6.2): functions that don't return end a path, fit any type, and may be endless loops.
+import std.process
+
+function fail(message: string): never
+{
+    printError("fatal: {message}")
+    process.exit(3)
+}
+
+function parsePort(text: string): int
+{
+    var port := int.parse(text)
+    if (port == null)
+    {
+        fail("`{text}` isn't a port")
+    }
+    return port
+}
+
+function pick(flag: bool): string => flag ? "yes" : fail("no choice")
+
+function forever(): never
+{
+    mut var count := 0
+    while (true)
+    {
+        count += 1
+        if (count == 3)
+        {
+            print("stopping the endless loop from inside")
+            process.exit(0)
+        }
+    }
+}
+
+function main()
+{
+    print(parsePort("8080"))
+    print(pick(true))
+    forever()
+}

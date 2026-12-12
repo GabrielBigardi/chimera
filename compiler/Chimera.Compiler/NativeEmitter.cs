@@ -271,9 +271,12 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             RawCall("void", "chi_object_lock", "ptr " + current.SharedThis);
         }
         EmitBlock(symbol.Body!);
+        if (!F.Dead && symbol.ReturnType.Kind == TypeKind.Never) { F.Emit("unreachable"); }
         if (!F.Dead) { CleanupAll(); EmitReturn(symbol.ReturnType == Types.Void ? null : "zeroinitializer"); }
         functions.Add(F.ToString());
     }
+    // `void` and `never` calls give no LLVM value.
+    private static bool NoValue(TypeSymbol type) => type.Kind is TypeKind.Void or TypeKind.Never;
     private bool SharedMethod(FunctionSymbol symbol) => unit.Concurrent && symbol.HasThis && symbol.OwnerType is { Kind: TypeKind.Class, IsShared: true } && symbol.Kind != FunctionKind.Destructor;
     // Every return leaves the function's task scope and releases a shared object's lock first (17.3, 14.6).
     private void EmitReturn(string? value)

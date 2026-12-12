@@ -194,13 +194,14 @@ internal sealed partial class NativeEmitter
                 var receiver = F.Value($"insertvalue {{ ptr, ptr }} zeroinitializer, ptr %env, 0");
                 receiver = F.Value($"insertvalue {{ ptr, ptr }} {receiver}, ptr {name}, 1");
                 var call = $"call {T(returnType)} {Global(target.LinkName)}(ptr null, ptr %error, {{ ptr, ptr }} {receiver}, i1 true{arguments})";
-                if (returnType == Types.Void) { F.Emit(call); F.Emit("ret void"); } else { F.Emit($"ret {T(returnType)} {F.Value(call)}"); }
+                if (NoValue(returnType)) { F.Emit(call); F.Emit("ret void"); } else { F.Emit($"ret {T(returnType)} {F.Value(call)}"); }
             }
             else
             {
-                var value = F.Value($"load {T(table.Type)}, ptr {self}");
-                var call = $"call {T(returnType)} {Global(target.LinkName)}(ptr null, ptr %error, {T(table.Type)} {value}, i1 true{arguments})";
-                if (returnType == Types.Void) { F.Emit(call); F.Emit("ret void"); } else { F.Emit($"ret {T(returnType)} {F.Value(call)}"); }
+                // Interface values can't call `mut` methods, but the table still names them: they get the boxed value's address.
+                var self2 = target.Parameters[0].Mutable ? "ptr " + self : $"{T(table.Type)} {F.Value($"load {T(table.Type)}, ptr {self}")}";
+                var call = $"call {T(returnType)} {Global(target.LinkName)}(ptr null, ptr %error, {self2}, i1 true{arguments})";
+                if (NoValue(returnType)) { F.Emit(call); F.Emit("ret void"); } else { F.Emit($"ret {T(returnType)} {F.Value(call)}"); }
             }
             _ = requirement;
             functions.Add(F.ToString());
@@ -223,8 +224,8 @@ internal sealed partial class NativeEmitter
             values.Add("i1 " + (call.Arguments[index] is null ? "false" : "true"));
         }
         var instruction = $"call {T(call.Type)} {code}({string.Join(", ", values)})";
-        var result = call.Type == Types.Void ? "zeroinitializer" : F.Value(instruction);
-        if (call.Type == Types.Void) { F.Emit(instruction); }
+        var result = NoValue(call.Type) ? "zeroinitializer" : F.Value(instruction);
+        if (NoValue(call.Type)) { F.Emit(instruction); }
         CheckError(call.Span);
         foreach (var argument in arguments) { if (argument is not null) { Release(argument); } }
         Release(receiver);

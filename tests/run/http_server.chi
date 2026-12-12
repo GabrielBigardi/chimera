@@ -1,0 +1,70 @@
+// The HTTP server in std.http (21.3): responses, decoding, keep-alive, malformed requests, closing.
+import std.http
+import std.net
+
+function handle(request: http.Request): http.Response => switch (request.path)
+{
+    "/" => http.text("Hello from Chimera")
+    "/echo" => http.text("{request.method} {request.query["name"] ?? "nobody"} [{request.body}] {request.headers["x-test"] ?? "-"}")
+    "/page" => http.html("<h1>Hi</h1>")
+    "/data" => http.json("""{"ok": true}""", status: 201)
+    "/bytes" => http.Response(
+        status: 200,
+        bytes: [0, 1, 255],
+        headers: ["Content-Type": "application/octet-stream"],
+    )
+    _ => http.text("no page at {request.path}", status: 404)
+}
+
+function run(server: http.Server)
+{
+    server.serve(handle)
+}
+
+function main(): void or http.HttpError or net.NetError
+{
+    var server := http.listen("127.0.0.1", 0)
+    var serving := spawn run(server)
+    var base := "http://127.0.0.1:{server.port}"
+    var home := http.get(base + "/")
+    print("{home.status} {home.body} [{home.headers["content-type"] ?? "-"}]")
+    var echo := http.request(
+        "POST",
+        base + "/echo?name=Ada+Lovelace&x=%C3%A9",
+        body: "posted body",
+        headers: ["X-Test": "yes"],
+    )
+    print("{echo.status} {echo.body}")
+    var page := http.get(base + "/page")
+    print("{page.status} {page.body} [{page.headers["content-type"] ?? "-"}]")
+    var data := http.get(base + "/data")
+    print("{data.status} {data.body} [{data.headers["content-type"] ?? "-"}]")
+    var bytes := http.get(base + "/bytes")
+    print("{bytes.status} {bytes.bytes}")
+    var missing := http.get(base + "/nowhere/caf%C3%A9")
+    print("{missing.status} {missing.ok} {missing.body}")
+    // A raw client: two requests on one connection, then a malformed one.
+    var connection := net.connect("127.0.0.1", server.port)
+    connection.setTimeout(10)
+    connection.writeText("GET / HTTP/1.1\r\nHost: x\r\n\r\nGET /echo?name=again HTTP/1.1\r\nHost: x\r\n\r\n")
+    for (_ in 1..=2)
+    {
+        print(connection.readLine())
+        mut var line := connection.readLine()
+        mut var length := 0
+        while (line != null && !line.isEmpty)
+        {
+            if (line.toLower().startsWith("content-length:"))
+            {
+                length = int.parse(line.slice(15).trim()) ?? 0
+            }
+            line = connection.readLine()
+        }
+        print(string.fromUtf8Lossy(connection.read(length)))
+    }
+    connection.writeText("NONSENSE\r\n\r\n")
+    print(connection.readLine())
+    server.close()
+    await serving
+    print("server stopped")
+}

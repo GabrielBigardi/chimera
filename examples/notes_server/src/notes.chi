@@ -1,0 +1,147 @@
+/// The notes service: a store that many connections share, and the routes that answer requests.
+import std.http
+import std.json
+
+export struct Note
+{
+    id: int
+    text: string
+    done: bool = false
+}
+
+/// What a client posts to add a note.
+struct NewNote
+{
+    text: string
+}
+
+/// The notes, shared by every connection's task. Each method holds the store's lock, so two
+/// requests never change it at once.
+export shared class Notes
+{
+    mut items: Note[] = []
+    mut nextId: int = 1
+
+    all(): Note[] => items
+
+    add(text: string): Note
+    {
+        var note := Note(id: nextId, text: text)
+        nextId += 1
+        items.push(note)
+        return note
+    }
+
+    complete(id: int): Note?
+    {
+        for (note, index in items)
+        {
+            if (note.id == id)
+            {
+                var done := note with { done: true }
+                items[index] = done
+                return done
+            }
+        }
+        return null
+    }
+
+    remove(id: int): bool
+    {
+        var index := items.indexOf(items.find(note => note.id == id) ?? Note(id: -1, text: ""))
+        if (index == null)
+        {
+            return false
+        }
+        items.removeAt(index)
+        return true
+    }
+}
+
+/// Answers one request:
+///
+/// - `GET /notes` lists the notes
+/// - `POST /notes` with `{"text": "..."}` adds one
+/// - `POST /notes/{id}/done` marks one done
+/// - `DELETE /notes/{id}` removes one
+export function route(request: http.Request, notes: Notes): http.Response
+{
+    var parts := request.path.split("/").filter(part => !part.isEmpty)
+    var id := parts.length >= 2 ? int.parse(parts[1]) : null
+    if (parts.isEmpty)
+    {
+        return http.text("A notes service: GET or POST /notes, POST /notes/\{id\}/done, DELETE /notes/\{id\}")
+    }
+    if (parts[0] != "notes")
+    {
+        return http.text("no page at {request.path}", status: 404)
+    }
+    if (parts.length == 1 && request.method == "GET")
+    {
+        return http.json(notes.all().toJson())
+    }
+    if (parts.length == 1 && request.method == "POST")
+    {
+        try
+        {
+            var posted := NewNote.fromJson(request.body)
+            if (posted.text.trim().isEmpty)
+            {
+                return http.json(error("a note needs some text"), status: 422)
+            }
+            return http.json(notes.add(posted.text.trim()).toJson(), status: 201)
+        }
+        catch (_: json.JsonError)
+        {
+            return http.json(error("send JSON such as \{\"text\": \"Buy milk\"\}"), status: 400)
+        }
+    }
+    if (id != null && parts.length == 3 && parts[2] == "done" && request.method == "POST")
+    {
+        var note := notes.complete(id)
+        return note == null ? http.json(
+            error("no note {id}"),
+            status: 404,
+        ) : http.json(note.toJson())
+    }
+    if (id != null && parts.length == 2 && request.method == "DELETE")
+    {
+        return notes.remove(id) ? http.Response(status: 204) : http.json(
+            error("no note {id}"),
+            status: 404,
+        )
+    }
+    return http.json(error("{request.method} doesn't work on {request.path}"), status: 405)
+}
+
+function error(message: string): string => json.format(.Object(["error": .Text(message)]))
+
+function request(method: string, path: string, body: string = ""): http.Request => http.Request(
+    method: method,
+    path: path,
+    query: [:],
+    headers: [:],
+    body: body,
+    bytes: body.bytes(),
+    version: "HTTP/1.1",
+    remoteAddress: "test",
+)
+
+test "notes are added, completed and removed"
+{
+    var notes := Notes()
+    assertEqual(route(request("POST", "/notes", """{"text": " Buy milk "}"""), notes).status, 201)
+    assertEqual(notes.all(), [Note(id: 1, text: "Buy milk")])
+    assertEqual(route(request("POST", "/notes/1/done"), notes).body, """{"id":1,"text":"Buy milk","done":true}""")
+    assertEqual(route(request("DELETE", "/notes/1"), notes).status, 204)
+    assertEqual(route(request("DELETE", "/notes/1"), notes).status, 404)
+}
+
+test "bad requests get a status that says why"
+{
+    var notes := Notes()
+    assertEqual(route(request("POST", "/notes", "not json"), notes).status, 400)
+    assertEqual(route(request("POST", "/notes", """{"text": "  "}"""), notes).status, 422)
+    assertEqual(route(request("PUT", "/notes"), notes).status, 405)
+    assertEqual(route(request("GET", "/elsewhere"), notes).status, 404)
+}

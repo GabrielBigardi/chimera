@@ -216,7 +216,7 @@ public sealed class LanguageServer
         if (replacement is { } changed) { overlay[changed.Path] = changed.Text; }
         try
         {
-            var package = Packages.Load(root, overlay);
+            var package = Packages.Load(root, overlay, fetch: false);
             var unit = package.Bind(requireMain: false, includeTests: true);
             var texts = package.Modules.Where(module => !module.Standard).ToDictionary(module => Path.GetFullPath(module.Source.Path), module => module.Source.Text, PathComparer);
             return (new SemanticModel(unit, texts), null);

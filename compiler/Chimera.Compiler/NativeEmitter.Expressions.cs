@@ -126,7 +126,13 @@ internal sealed partial class NativeEmitter
                 }
                 return result;
             }
-            case BoundCall call: return EmitCall(call);
+            case BoundCall call:
+            {
+                var result = EmitCall(call);
+                // A call to a `never` function doesn't come back.
+                if (call.Type.Kind == TypeKind.Never && !F.Dead) { F.Emit("unreachable"); }
+                return call.Type.Kind == TypeKind.Never ? new("zeroinitializer", call.Type) : result;
+            }
             case BoundBuiltin builtin: return EmitBuiltin(builtin);
             case BoundThrow thrown: return EmitThrow(thrown);
             case BoundSwitch switched: return EmitSwitchValue(switched);
@@ -278,8 +284,8 @@ internal sealed partial class NativeEmitter
             values.Add("i1 " + (call.Arguments[index] is null ? "false" : "true"));
         }
         var instruction = $"call {T(call.Type)} {(call.Direct is { } direct ? Global(direct.LinkName) : code)}({string.Join(", ", values)})";
-        var result = call.Type == Types.Void ? "zeroinitializer" : F.Value(instruction);
-        if (call.Type == Types.Void) { F.Emit(instruction); }
+        var result = NoValue(call.Type) ? "zeroinitializer" : F.Value(instruction);
+        if (NoValue(call.Type)) { F.Emit(instruction); }
         CheckError(call.Span);
         foreach (var argument in arguments) { if (argument is not null) { Release(argument); } }
         Release(callee);
@@ -325,7 +331,7 @@ internal sealed partial class NativeEmitter
     {
         var from = value.Type;
         if (Types.Same(from, to)) { return value; }
-        if (from == Types.Never || F.Dead) { return new("zeroinitializer", to); }
+        if (from.Kind == TypeKind.Never || F.Dead) { return new("zeroinitializer", to); }
         if (to.Kind == TypeKind.Interface && from.Kind != TypeKind.Interface) { return BoxInterface(value, to); }
         if (to == Types.Error && from.IsError) { return Own(ErrorBox(value), Types.Error); }
         if (from.Kind == TypeKind.Pointer && to.Kind == TypeKind.Pointer) { return value with { Type = to }; }
@@ -564,7 +570,7 @@ internal sealed partial class NativeEmitter
         var returnType = IntrinsicType(target.ReturnType);
         var raw = RawCall(returnType, target.Intrinsic!, values);
         foreach (var argument in arguments) { Release(argument); }
-        if (target.ReturnType == Types.Void) { return new("zeroinitializer", Types.Void); }
+        if (NoValue(target.ReturnType)) { return new("zeroinitializer", Types.Void); }
         if (target.ReturnType == Types.Bool) { return new(F.Value($"icmp ne i32 {raw}, 0"), Types.Bool); }
         return Own(raw, target.ReturnType);
     }

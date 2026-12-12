@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Buffers.Binary;
 using Chimera.Compiler;
 using Xunit;
@@ -92,6 +93,31 @@ public sealed class NativeTests
         Assert.Equal(exitCode.Length == 0 ? 1 : int.Parse(exitCode, System.Globalization.CultureInfo.InvariantCulture), result.ExitCode);
         Assert.Equal("", result.Output);
         Assert.Equal(TestSupport.ReadOptional(Path.Combine(directory, "diagnostics.txt")), result.Error);
+    }
+
+    [Fact]
+    public async Task PrintedLinesReachAPipeWhileTheProgramRuns()
+    {
+        // The program keeps running without ever waiting, so only flushing each line gets it out (21.1).
+        using var temporary = new TemporaryDirectory();
+        var source = Path.Combine(temporary.Path, "main.chi");
+        await File.WriteAllTextAsync(source, "import std.time\n\nfunction main()\n{\n    print(\"ready\")\n    var start := time.now()\n" +
+            "    while (time.now().since(start).milliseconds < 30_000)\n    { }\n}\n");
+        var executable = Path.Combine(temporary.Path, OperatingSystem.IsWindows() ? "program.exe" : "program");
+        var build = await TestSupport.Cli(["build", source, "-o", executable, .. TestSupport.BuildOptions]);
+        Assert.True(build.ExitCode == 0, build.Error);
+        using var process = Process.Start(new ProcessStartInfo(executable) { RedirectStandardOutput = true, UseShellExecute = false })!;
+        try
+        {
+            var line = process.StandardOutput.ReadLineAsync();
+            Assert.Same(line, await Task.WhenAny(line, Task.Delay(TimeSpan.FromSeconds(15))));
+            Assert.Equal("ready", await line);
+        }
+        finally
+        {
+            process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync();
+        }
     }
 
     [Fact]

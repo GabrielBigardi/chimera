@@ -1,0 +1,8 @@
+GET /notes -> 200 []
+POST /notes -> 201 {"id":1,"text":"Buy milk","done":false}
+POST /notes -> 201 {"id":2,"text":"Write an HTTP server","done":false}
+POST /notes/2/done -> 200 {"id":2,"text":"Write an HTTP server","done":true}
+DELETE /notes/1 -> 204 
+GET /notes -> 200 [{"id":2,"text":"Write an HTTP server","done":true}]
+POST /notes -> 400 {"error":"send JSON such as {\"text\": \"Buy milk\"}"}
+POST /notes/7/done -> 404 {"error":"no note 7"}

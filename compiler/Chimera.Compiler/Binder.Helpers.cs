@@ -37,9 +37,88 @@ public sealed partial class Binder
         }
         return null;
     }
+    // The values a type gives `for` through the prelude's `Iterator<T>` (8.4), or null.
+    private TypeSymbol? IteratorElement(TypeSymbol type)
+    {
+        if (Modules.FirstOrDefault(item => item.Syntax.Key == "std.prelude")?.Members.GetValueOrDefault("Iterator") is not TypeNameSymbol { Type: var iterator })
+        { return null; }
+        var contracts = new List<TypeSymbol>(type.Interfaces);
+        if (type.Definition is { } definition)
+        {
+            var map = Substitution(definition.TypeParameters, type.Arguments);
+            contracts.AddRange(definition.Interfaces.Select(item => Substitute(item, map)));
+        }
+        if (type.Kind == TypeKind.TypeParameter) { contracts.AddRange(type.Constraints); }
+        if (type.Kind == TypeKind.Interface) { contracts.Add(type); }
+        if (extensionInterfaces.TryGetValue(type.Definition ?? type, out var extended))
+        {
+            contracts.AddRange(type.Definition is null ? extended : extended.Select(item => Substitute(item, Substitution(type.Definition.TypeParameters, type.Arguments))));
+        }
+        return contracts.FirstOrDefault(item => ReferenceEquals(item.Definition ?? item, iterator) && item.Arguments.Count == 1)?.Arguments[0];
+    }
+
+    private int hiddenNames;
+
+    // `for (item in iterator)` runs as this, on a copy of the iterator, so `break`, `continue`,
+    // labels, destructuring and index names work as they do for lists:
+    //
+    //     mut var $iterator := iterator
+    //     while (true)
+    //     {
+    //         var $next := $iterator.next()
+    //         if ($next == null) { break }
+    //         var item := $next
+    //         ...
+    //     }
+    private BoundStatement BindIteratorLoop(ForStatement loop, BoundExpression collection, TypeSymbol element)
+    {
+        if (element.Kind == TypeKind.Optional)
+        {
+            throw Error(loop.Collection.Span, "a loop can't take values from an iterator of optionals",
+                "\u0060next\u0060 can't tell the end from a \u0060null\u0060 value; give values that aren't optional");
+        }
+        var span = loop.Span;
+        var number = ++hiddenNames;
+        var parent = scope;
+        scope = new(parent);
+        var iterator = new VariableSymbol($"$iterator{number}", collection.Type, true, span) { Owner = function, Module = module, Used = true };
+        AddLocal(iterator);
+        var statements = new List<BoundStatement> { new BoundVariableStatement(iterator, collection, span) };
+        var counter = $"$index{number}";
+        if (loop.IndexName is not null)
+        {
+            var index = new VariableSymbol(counter, Types.Int, true, span) { Owner = function, Module = module, Used = true };
+            AddLocal(index);
+            statements.Add(new BoundVariableStatement(index, new BoundConstant(new(Types.Int, System.Numerics.BigInteger.Zero), span), span));
+        }
+        var next = $"$next{number}";
+        var body = new List<Statement>
+        {
+            new VariableStatement(new VariableDeclaration(next, false, null,
+                new CallExpression(new MemberExpression(new NameExpression(iterator.Name, span), "next", false, span), [], span), false, span)),
+            new IfStatement(new BinaryExpression(new NameExpression(next, span), "==", new LiteralExpression(new NullLiteral(), span), span),
+                new BlockStatement([new JumpStatement(true, null, span)], span), null, span),
+            loop.Names is not null
+                ? new DestructureStatement(loop.Names, false, new NameExpression(next, span), span)
+                : new VariableStatement(new VariableDeclaration(loop.Name, false, null, new NameExpression(next, span), false, span)),
+        };
+        if (loop.IndexName is not null)
+        {
+            body.Add(new VariableStatement(new VariableDeclaration(loop.IndexName, false, null, new NameExpression(counter, span), false, span)));
+            body.Add(new AssignmentStatement(new NameExpression(counter, span), "+=", new LiteralExpression(new IntegerLiteral(1), span), span));
+        }
+        body.AddRange(loop.Body.Statements);
+        statements.Add(BindStatement(new WhileStatement(new LiteralExpression(new BooleanLiteral(true), span), new BlockStatement(body, loop.Body.Span), false, loop.Label, span)));
+        var block = new BoundBlock(statements.ToArray(), scope.Locals.ToArray(), span);
+        scope = parent;
+        return block;
+    }
+
+    // `private` members are usable anywhere in the module that declares their type (11.7).
     private bool InsideType(TypeSymbol owner)
     {
         var root = owner.Definition ?? owner;
+        if (root.Module is { } declared && ReferenceEquals(module, declared)) { return true; }
         for (var current = function; current is not null; current = current.Parent)
         {
             if (current.Test is not null && current.Module == root.Module) { return true; }
@@ -50,7 +129,7 @@ public sealed partial class Binder
     private void CheckPrivate(bool isPrivate, TypeSymbol owner, SourceSpan span, string name)
     {
         if (!isPrivate || InsideType(owner)) { return; }
-        throw Error(span, $"\u0060{name}\u0060 is private to \u0060{Display(owner)}\u0060", "use it inside the type's own declaration, or remove \u0060private\u0060");
+        throw Error(span, $"\u0060{name}\u0060 is private to \u0060{Display(owner)}\u0060", "use it in the module that declares the type, or remove \u0060private\u0060");
     }
     private Symbol? TryResolveQualified(MemberExpression member)
     {
@@ -699,6 +778,20 @@ public sealed partial class Binder
         BoundIf conditional => conditional.Else is not null && Terminates(conditional.Then) && Terminates(conditional.Else),
         BoundTry guarded => guarded.Finally is not null && Terminates(guarded.Finally) || Terminates(guarded.Body) && guarded.Catches.All(handler => Terminates(handler.Body)),
         BoundSwitchStatement switched => switched.Arms.All(arm => arm.Body is not null && Terminates(arm.Body)),
+        // `while (true)` with no `break` in it never ends.
+        BoundWhile { Condition: BoundConstant { Constant.Value: true } } loop => !Breaks(loop.Body),
+        _ => false
+    };
+    private static bool Breaks(BoundStatement statement) => statement switch
+    {
+        BoundJump jump => jump.IsBreak,
+        BoundBlock block => block.Statements.Any(Breaks),
+        BoundLock locked => Breaks(locked.Body),
+        BoundIf conditional => Breaks(conditional.Then) || conditional.Else is not null && Breaks(conditional.Else),
+        BoundWhile loop => Breaks(loop.Body),
+        BoundFor loop => Breaks(loop.Body),
+        BoundTry guarded => Breaks(guarded.Body) || guarded.Catches.Any(handler => Breaks(handler.Body)) || guarded.Finally is not null && Breaks(guarded.Finally),
+        BoundSwitchStatement switched => switched.Arms.Any(arm => arm.Body is not null && Breaks(arm.Body)),
         _ => false
     };
     private EnumCaseSymbol FindCase(TypeSymbol type, string name, SourceSpan span) =>

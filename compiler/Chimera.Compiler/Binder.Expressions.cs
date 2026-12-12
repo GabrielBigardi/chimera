@@ -63,7 +63,7 @@ public sealed partial class Binder
                 var then = BindExpression(conditional.Then, expected);
                 narrowed = new(before);
                 ApplyNarrowing(condition, false);
-                var otherwise = BindExpression(conditional.Else, expected ?? (then.Type == Types.Never ? null : then.Type));
+                var otherwise = BindExpression(conditional.Else, expected ?? (then.Type.Kind == TypeKind.Never ? null : then.Type));
                 narrowed = before;
                 var type = CommonType(then.Type, otherwise.Type, conditional.Span);
                 return new BoundConditional(condition, Convert(then, type, then.Span), Convert(otherwise, type, otherwise.Span), type, conditional.Span);
@@ -196,7 +196,7 @@ public sealed partial class Binder
                 if (function is not null) { function.Spawns = true; }
                 Concurrent = true;
                 RequireValueOrVoid(bound.Type, unary.Span);
-                return new BoundSpawn(bound, Types.Task(bound.Type == Types.Never ? Types.Void : bound.Type), unary.Span);
+                return new BoundSpawn(bound, Types.Task(bound.Type.Kind == TypeKind.Never ? Types.Void : bound.Type), unary.Span);
             }
             case "&":
             {
@@ -429,6 +429,8 @@ public sealed partial class Binder
             return BindMethodCall(receiver, null, method, [], span, null);
         }
         if (type.IsError && name == "message") { return new BoundBuiltin("error.message", receiver, [], Types.String, span); }
+        // A character's Unicode code point (6.6).
+        if (type == Types.Char && name == "code") { return new BoundBuiltin("char.code", receiver, [], Types.Int, span); }
         if (type == Types.String && name is "length" or "byteLength" or "isEmpty")
         { return new BoundBuiltin("string." + name, receiver, [], name == "isEmpty" ? Types.Bool : Types.Int, span); }
         if (type == Types.String && name == "cString")
@@ -466,6 +468,9 @@ public sealed partial class Binder
             if (resolved is BuiltinSymbol builtin) { return BindBuiltin(builtin.Key, null, call.Arguments, call.Span, expected); }
             if (resolved is FunctionSymbol { LocalVariable: null, HasThis: false } named && named.Kind != FunctionKind.Property)
             { return BindDirectCall(named, null, call.Arguments, call.Span, expected, null, false); }
+            // A local function is called through its closure, with its own parameter names and defaults (10.4).
+            if (resolved is FunctionSymbol { LocalVariable: not null, HasThis: false } local && local.TypeParameters.Count == 0)
+            { return BindLocalCall(local, BindExpression(call.Callee), call); }
             if (resolved is ThisMemberSymbol member)
             {
                 var self = BindSymbolValue(member.Self, name.Span);
@@ -686,7 +691,7 @@ public sealed partial class Binder
     }
     private static void Unify(TypeSymbol pattern, TypeSymbol actual, HashSet<TypeSymbol> parameters, Dictionary<TypeSymbol, TypeSymbol> map)
     {
-        if (actual == Types.Never || actual == Types.Null) { return; }
+        if (actual.Kind == TypeKind.Never || actual == Types.Null) { return; }
         if (pattern.Kind == TypeKind.TypeParameter)
         {
             if (parameters.Contains(pattern) && !map.ContainsKey(pattern)) { map[pattern] = actual; }
@@ -712,6 +717,11 @@ public sealed partial class Binder
         if (FindMethod(receiver.Type, name) is { } method)
         {
             if (method.Kind == FunctionKind.Property) { throw Error(span, $"`{name}` is a property", $"use it without parentheses: `.{name}`"); }
+            if (method.Mutating && receiver.Type.Kind == TypeKind.Interface)
+            {
+                throw Error(span, $"`{name}` changes its value, so it can't be called through the interface `{Display(receiver.Type)}`",
+                    "use the concrete type, or a generic type parameter constrained by the interface");
+            }
             if (method.Mutating && receiverSyntax is not null && receiver is not BoundUnwrap)
             {
                 receiver = BindPlace(receiverSyntax);
@@ -817,6 +827,7 @@ public sealed partial class Binder
             if (value.Type.Kind != TypeKind.Function) { throw Error(call.Span, "this static member isn't callable", "remove the parentheses"); }
             return BindCallOnValue(value, call);
         }
+        if (type == Types.Char && member.Name == "fromCode") { return BindBuiltin("char.fromCode", null, call.Arguments, call.Span, expected); }
         if (type == Types.String && member.Name is "fromUtf8" or "fromUtf8Lossy")
         { return BindBuiltin("string." + member.Name, null, call.Arguments, call.Span, expected); }
         if (type.Numeric && member.Name == "parse")
@@ -873,6 +884,23 @@ public sealed partial class Binder
             return BindDirectCall(function, null, call.Arguments, call.Span, expected, map, false);
         }
         throw Error(call.Span, "only generic functions and generic types take type arguments", "remove the type arguments", "CHI0033");
+    }
+
+    private BoundExpression BindLocalCall(FunctionSymbol local, BoundExpression callee, CallExpression call)
+    {
+        var names = local.Parameters.Select(parameter => parameter.Name).ToArray();
+        var indexes = MapArguments(names, call.Arguments, call.Span);
+        var values = new BoundExpression?[names.Length];
+        var roots = new HashSet<VariableSymbol>();
+        for (var index = 0; index < call.Arguments.Count; index++)
+        { values[indexes[index]] = BindArgument(call.Arguments[index], callee.Type.Elements[indexes[index]], callee.Type.MutableParameters[indexes[index]], names[indexes[index]], roots); }
+        // A parameter left out takes its default, which the function evaluates itself.
+        for (var index = 0; index < values.Length; index++)
+        {
+            if (values[index] is null && (index >= local.Defaults.Count || local.Defaults[index] is null))
+            { throw Error(call.Span, $"missing required argument \u0060{names[index]}\u0060", "provide this argument"); }
+        }
+        return new BoundCall(callee, null, values, indexes, call.Span);
     }
 
     private BoundExpression BindCallOnValue(BoundExpression callee, CallExpression call)

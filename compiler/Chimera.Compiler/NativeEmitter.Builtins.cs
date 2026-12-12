@@ -173,6 +173,18 @@ internal sealed partial class NativeEmitter
                 result = Own(RawCall("ptr", "chi_string_split", "ptr " + receiver!.Ir, "ptr " + arguments[0].Ir), builtin.Type); break;
             case "string.chars": case "string.bytes":
                 result = Own(RawCall("ptr", "chi_string_chars", "ptr " + receiver!.Ir, "i32 " + (builtin.Name == "string.bytes" ? "1" : "0")), builtin.Type); break;
+            case "char.code": result = new(F.Value($"zext {T(Types.Char)} {receiver!.Ir} to i64"), Types.Int); break;
+            case "char.fromCode":
+            {
+                // A Unicode scalar value: 0 to 0x10FFFF, without the surrogates 0xD800 to 0xDFFF.
+                var code = arguments[0].Ir;
+                var inRange = F.Value($"icmp ule i64 {code}, 1114111");
+                var surrogate = F.Value($"and i1 {F.Value($"icmp uge i64 {code}, 55296")}, {F.Value($"icmp ule i64 {code}, 57343")}");
+                var valid = F.Value($"and i1 {inRange}, {F.Value($"xor i1 {surrogate}, true")}");
+                var character = F.Value($"trunc i64 {code} to {T(Types.Char)}");
+                result = BranchValue(valid, builtin.Type, () => Optional("true", new(character, Types.Char), builtin.Type), () => new("zeroinitializer", builtin.Type));
+                break;
+            }
             case "string.fromUtf8":
             {
                 var valid = F.Value($"icmp ne i32 {RawCall("i32", "chi_list_valid_utf8", "ptr " + arguments[0].Ir)}, 0");

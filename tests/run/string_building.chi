@@ -1,0 +1,34 @@
+// Building strings (6.6): += and text = text + ... on a local append in place, in linear time.
+import std.time
+
+function main()
+{
+    mut var text := ""
+    for (index in 0..<5)
+    {
+        text += "{index}"
+    }
+    print(text)
+    mut var twice := "ab"
+    twice = twice + twice
+    twice += twice
+    print(twice)
+    var kept := twice
+    twice += "!"
+    print("{kept} {twice}")
+    mut var chain := "x"
+    chain = chain + "-" + chain + "é"
+    print("{chain} {chain.length}")
+    mut var big := ""
+    var started := time.now()
+    for (index in 0..<300_000)
+    {
+        big += "word{index % 10} "
+    }
+    mut var other := ""
+    for (_ in 0..<300_000)
+    {
+        other = other + "ab" + "c"
+    }
+    print("{big.length} {other.length} {big.slice(0, 12)} fast: {time.now().since(started).milliseconds < 10_000}")
+}

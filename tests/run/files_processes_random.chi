@@ -52,7 +52,8 @@ function main(args: string[]): int
     for (_ in 0..<1000)
     {
         var value := random.between(-3, 3)
-        inRange = inRange && value >= -3 && value <= 3 && random.below(5) < 5 && random.fraction() < 1.0
+        inRange = inRange && value >= -3 && value <= 3 && random.below(5) < 5 &&
+            random.fraction() < 1.0
     }
     var empty: string[] = []
     mut var cards := [1, 2, 3, 4, 5, 6, 7, 8]

@@ -67,6 +67,11 @@ public sealed partial class Binder
             var error = CaptureErrorType(action);
             return new BoundBuiltin("capture", null, [action], Instantiate(outcome, [result, error]), span);
         }
+        if (name == "char.fromCode")
+        {
+            var code = BuiltinArguments(["code"], [Types.Int], arguments, span);
+            return new BoundBuiltin(name, null, code, Types.Optional(Types.Char), span);
+        }
         if (name is "string.fromUtf8" or "string.fromUtf8Lossy")
         {
             var bytes = BuiltinArguments(["bytes"], [Types.List(Types.Names["u8"])], arguments, span);

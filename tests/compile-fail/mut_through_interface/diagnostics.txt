@@ -1,0 +1,4 @@
+main.chi:19:5: error CHI0099: `next` changes its value, so it can't be called through the interface `Iterator<int>`
+   19 |     for (value in source)
+      |     ^^^
+  help: use the concrete type, or a generic type parameter constrained by the interface

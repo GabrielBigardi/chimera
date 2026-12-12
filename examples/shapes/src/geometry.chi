@@ -19,7 +19,8 @@ export interface Shape
     perimeter(): float
 
     /// A one-line summary. Types may replace it.
-    describe(): string => "{name} with area {area().format(decimals: 2)} and perimeter {perimeter().format(decimals: 2)}"
+    describe(): string =>
+        "{name} with area {area().format(decimals: 2)} and perimeter {perimeter().format(decimals: 2)}"
 }
 
 export struct Circle impl Shape

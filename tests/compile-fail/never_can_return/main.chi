@@ -1,0 +1,12 @@
+function stop(): never
+{
+    print("x")
+}
+
+function halt(): never
+{
+    return
+}
+
+function main()
+{ }

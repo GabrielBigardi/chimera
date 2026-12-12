@@ -107,7 +107,7 @@ internal static class ConstantEvaluator
             else { integer = (BigInteger)value.Value!; }
             return new(target, Check(integer, target));
         }
-        if (value.Type == Types.Never) { return new(target, null); }
+        if (value.Type.Kind == TypeKind.Never) { return new(target, null); }
         throw new InvalidCastException();
     }
     private static BigInteger Check(BigInteger value, TypeSymbol type)

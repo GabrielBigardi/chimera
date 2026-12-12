@@ -1,0 +1,23 @@
+struct Once impl Iterator<int>
+{
+    done: bool
+
+    mut next(): int?
+    {
+        if (done)
+        {
+            return null
+        }
+        done = true
+        return 1
+    }
+}
+
+function main()
+{
+    mut var source: Iterator<int> = Once(done: false)
+    for (value in source)
+    {
+        print(value)
+    }
+}

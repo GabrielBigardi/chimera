@@ -63,7 +63,7 @@ typedef int net_fd;
 #define NET_NOT_AVAILABLE EADDRNOTAVAIL
 #endif
 
-enum { status_ok = 0, status_exists = 3, status_other = 4, status_end = 5, status_address = 6, status_connect = 7, status_timeout = 8 };
+enum { status_ok = 0, status_exists = 3, status_other = 4, status_end = 5, status_address = 6, status_connect = 7, status_timeout = 8, status_closed = 9 };
 
 /* A socket and the bytes read past the last line `readLine` returned. Sockets don't block: each
    wait polls in short slices, so `close` from another task ends a wait on any system. While a
@@ -192,7 +192,7 @@ static void end_wait(net_socket *socket_)
 
 static int closed_status(net_socket *socket_)
 {
-    if (socket_->closed || socket_->fd == NET_INVALID) { chi_set_status(status_other, "it's closed"); return 1; }
+    if (socket_->closed || socket_->fd == NET_INVALID) { chi_set_status(status_closed, "it's closed"); return 1; }
     return 0;
 }
 
@@ -403,7 +403,7 @@ int64_t chi_net_accept(int64_t handle)
     end_wait(listener);
     if (fd == NET_INVALID)
     {
-        if (waited == wait_closed) { chi_set_status(status_other, "it's closed"); }
+        if (waited == wait_closed) { chi_set_status(status_closed, "it's closed"); }
         else { fail(status_other, error); }
         return 0;
     }
@@ -429,7 +429,7 @@ void chi_net_set_timeout(int64_t handle, int64_t timeout_ms)
 static void wait_failed(int waited, int error)
 {
     if (waited == wait_timeout) { chi_set_status(status_timeout, "it timed out"); }
-    else if (waited == wait_closed) { chi_set_status(status_other, "it's closed"); }
+    else if (waited == wait_closed) { chi_set_status(status_closed, "it's closed"); }
     else { fail(is_timeout(error) ? status_timeout : status_other, error); }
 }
 

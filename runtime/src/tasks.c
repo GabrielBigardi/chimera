@@ -329,6 +329,8 @@ void chi_object_unlock(void *object) { lock_release(((void **)chi_data(object))[
 /* Waiting outside the scheduler lets other tasks run (17.7). */
 void chi_blocking_begin(void)
 {
+    /* Output waiting in a buffer goes out before the program waits. */
+    chi_flush_output();
     ensure_initialized();
     mutex_lock(&scheduler);
     external_waits++;

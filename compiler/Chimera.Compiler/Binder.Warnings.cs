@@ -10,7 +10,8 @@ public sealed partial class Binder
             name.All(char.IsAsciiLetterOrDigit);
         void Name(SourceText source, string name, SourceSpan span, bool pascal)
         {
-            if (name == "_") { return; }
+            // `_` discards a value, and names starting with `$` are the compiler's own (8.4).
+            if (name == "_" || name.StartsWith('$')) { return; }
             if (!Correct(name, pascal)) { Report(source, "CHI0300", span, $"name \u0060{name}\u0060 breaks Chimera's naming convention", pascal ? "use PascalCase" : "use camelCase"); }
         }
         foreach (var item in Modules.Where(item => !item.Syntax.Standard))

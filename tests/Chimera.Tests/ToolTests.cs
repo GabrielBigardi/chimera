@@ -64,6 +64,17 @@ public sealed class ToolTests
         // A list split by hand, not one item per line, keeps its commas and line breaks.
         var split = "function make(value: int): Point\n{\n    return Point(x: value, y: value,\n        z: value)\n}\n";
         Assert.Equal(split, Formatter.Format("main.chi", split));
+
+        // A long expression breaks after the `=>` of its declaration, after `&&`, `||` and `??` in
+        // a chain or condition, and before each call of a method chain.
+        var expressions = "function check(hour: int, minute: int, second: int, millisecond: int): bool => hour >= 0 && hour < 24 && minute < 60\n\n" +
+            "function main()\n{\n    if (alpha == 1 && beta == 2 && gamma == 3 && delta == 4 && epsilon == 5 && zeta == 6 && eta == 7)\n    {\n    }\n" +
+            "    var total := [first, second, third].map(value => value * 1000).filter(value => value > 0 && value < 10_000).length\n}\n";
+        var wrapped = Formatter.Format("main.chi", expressions);
+        Assert.Equal("function check(hour: int, minute: int, second: int, millisecond: int): bool =>\n    hour >= 0 && hour < 24 && minute < 60\n\n" +
+            "function main()\n{\n    if (alpha == 1 && beta == 2 && gamma == 3 && delta == 4 && epsilon == 5 && zeta == 6 &&\n        eta == 7)\n    { }\n" +
+            "    var total := [first, second, third]\n        .map(value => value * 1000)\n        .filter(value => value > 0 && value < 10_000)\n        .length\n}\n", wrapped);
+        Assert.Equal(wrapped, Formatter.Format("main.chi", wrapped));
     }
 
     [Fact]

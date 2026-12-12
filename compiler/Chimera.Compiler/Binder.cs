@@ -353,7 +353,6 @@ public sealed partial class Binder
                 if (callable.Extension is { } extension && extension.TypeParameters.Count > 0) { thisType = Instantiate(owner, extension.TypeParameters); }
                 var mutating = callable.Mutating && owner.Kind is not (TypeKind.Class or TypeKind.Interface);
                 if (callable.Mutating && owner.Kind == TypeKind.Class) { throw Error(syntax.Span, "class methods are never \u0060mut\u0060", "declare the fields that change with \u0060mut\u0060 instead"); }
-                if (callable.Mutating && owner.Kind == TypeKind.Interface) { throw Error(syntax.Span, "interface methods can't be \u0060mut\u0060", "remove \u0060mut\u0060"); }
                 callable.This = new("this", thisType, mutating, syntax.Span) { Parameter = true, IsThis = true, Owner = callable, Module = module, Used = true };
                 callable.Parameters.Add(callable.This);
             }
@@ -433,6 +432,11 @@ public sealed partial class Binder
         }
         if (callable.ReturnType == Types.Never) { callable.ReturnType = Types.Void; }
         // A statement that failed may have been the missing return, so only a clean body is checked.
+        if (callable.ReturnType == Types.NoReturn && errors.Count == errorsBefore && !Terminates(callable.Body!))
+        {
+            throw Error(callable.Span, $"\u0060{callable.Name}\u0060 is declared \u0060never\u0060, but it can reach its end",
+                "end every path with a call that doesn't return, a \u0060throw\u0060 or an endless loop", "CHI0023");
+        }
         if (callable.ReturnType != Types.Void && errors.Count == errorsBefore && !Terminates(callable.Body!))
         {
             throw Error(callable.Span, $"\u0060{callable.Name}\u0060 can end without returning a \u0060{Display(callable.ReturnType)}\u0060",
@@ -556,6 +560,9 @@ public sealed partial class Binder
                 if (returned.Value is not null) { throw Error(returned.Span, "a constructor returns the value it builds", "write plain \u0060return\u0060"); }
                 return new BoundReturn(new BoundVariable(function.This!, returned.Span), returned.Span);
             }
+            case ReturnStatement returned when function?.ReturnType == Types.NoReturn:
+                throw Error(returned.Span, $"\u0060{function.Name}\u0060 is declared \u0060never\u0060, so it can't return",
+                    "end it with a call that doesn't return, a \u0060throw\u0060 or an endless loop, or give it a result type");
             case ReturnStatement returned:
             {
                 var value = returned.Value is null ? null : BindExpression(returned.Value, function!.ReturnType == Types.Never ? null : function.ReturnType);
@@ -594,12 +601,15 @@ public sealed partial class Binder
             {
                 var collection = BindExpression(loop.Collection);
                 CheckNotOptional(collection, loop.Collection.Span);
+                if (collection.Type.Kind is not (TypeKind.List or TypeKind.Array or TypeKind.Set or TypeKind.Range or TypeKind.Map) &&
+                    IteratorElement(collection.Type) is { } produced)
+                { return BindIteratorLoop(loop, collection, produced); }
                 var element = collection.Type.Kind switch
                 {
                     TypeKind.List or TypeKind.Array or TypeKind.Set => collection.Type.Element!,
                     TypeKind.Range => Types.Int,
                     TypeKind.Map => Types.Tuple([collection.Type.Elements[0], collection.Type.Elements[1]]),
-                    _ => throw Error(loop.Collection.Span, "this value can't be iterated", "use a list, array, set, map or range")
+                    _ => throw Error(loop.Collection.Span, "this value can't be iterated", "use a list, array, set, map, range, or a type that implements \u0060Iterator<T>\u0060")
                 };
                 VariableSymbol?[]? names = null;
                 var variable = new VariableSymbol(loop.Name, element, false, loop.Span) { Owner = function, Module = module, Used = loop.Names is not null };

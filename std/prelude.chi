@@ -6,3 +6,11 @@ export enum Outcome<T, E>
     Success(value: T)
     Failure(error: E)
 }
+
+/// A source of values for `for` loops: each call to `next` gives the next value, or `null` once
+/// there are no more (8.4). A loop works on a copy, so looping over a struct iterator doesn't
+/// use it up.
+export interface Iterator<T>
+{
+    mut next(): T?
+}

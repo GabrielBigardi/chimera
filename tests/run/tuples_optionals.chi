@@ -4,11 +4,13 @@ struct Contact
 }
 
 mut var calls: int = 0
+
 function index(): int
 {
     calls += 1
     return 0
 }
+
 function bounds(): (low: int, high: int) => (1, 9)
 
 function main()

@@ -142,5 +142,8 @@ export function format(value: JsonValue): string => switch (value)
     .Number(number) => number.toString()
     .Text(text) => quote(text)
     .Array(items) => "[" + items.map(item => format(item)).join(",") + "]"
-    .Object(fields) => "\{" + fields.keys.map(key => quote(key) + ":" + format(fields[key] ?? .Null)).join(",") + "\}"
+    .Object(fields) => "\{" + fields.keys.map(key => member(key, fields)).join(",") + "\}"
 }
+
+function member(key: string, fields: Map<string, JsonValue>): string =>
+    quote(key) + ":" + format(fields[key] ?? .Null)

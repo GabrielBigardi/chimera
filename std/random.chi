@@ -88,9 +88,11 @@ function splitMix(mut state: u64): u64
 }
 
 // Reinterprets the bits of an `int` as a `u64` and back.
-function unsigned(value: int): u64 => value >= 0 ? value as u64 : (value + 9223372036854775807 + 1) as u64 + 0x8000_0000_0000_0000
+function unsigned(value: int): u64 =>
+    value >= 0 ? value as u64 : (value + 9223372036854775807 + 1) as u64 + 0x8000_0000_0000_0000
 
-function signed(bits: u64): int => bits < 0x8000_0000_0000_0000 ? bits as int : (bits - 0x8000_0000_0000_0000) as int - 9223372036854775807 - 1
+function signed(bits: u64): int =>
+    bits < 0x8000_0000_0000_0000 ? bits as int : (bits - 0x8000_0000_0000_0000) as int - 9223372036854775807 - 1
 
 mut var system: Generator?
 

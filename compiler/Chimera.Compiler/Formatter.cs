@@ -33,8 +33,16 @@ public static class Formatter
         if (parsed.Errors.Count > 0) { throw new CompilationException(parsed.Errors[0], parsed.Source) { Errors = parsed.Errors.Select(error => new DiagnosticWithSource(error, parsed.Source)).ToArray() }; }
         var pieces = Scan(text);
         var formatted = Layout(pieces);
-        var wrapped = Wrap(formatted);
-        if (wrapped != formatted && new Parser(new SourceText(path, wrapped)).ParseModule(Path.GetFileNameWithoutExtension(path)).Errors.Count == 0) { formatted = wrapped; }
+        // Wrapping long lines decides only where lines break; laying the result out again gives the
+        // new lines their canonical indentation, which can make another line too long.
+        for (var round = 0; round < 3; round++)
+        {
+            var wrapped = Wrap(formatted);
+            if (wrapped == formatted) { break; }
+            var relaid = Layout(Scan(wrapped));
+            if (relaid == formatted || new Parser(new SourceText(path, relaid)).ParseModule(Path.GetFileNameWithoutExtension(path)).Errors.Count > 0) { break; }
+            formatted = relaid;
+        }
         Verify(path, text, formatted);
         return formatted;
     }
@@ -97,6 +105,45 @@ public static class Formatter
             }
             else if (character == ',' && open.Count > 0 && open.Peek().Index != -1) { open.Peek().Commas.Add(index); }
         }
+        var continuation = indent + "    ";
+        // A declaration's expression body moves to the next line after its `=>`, when the
+        // declaration itself fits on its line.
+        if (BodyArrow(line) is { } arrow && arrow + 3 <= LineLimit)
+        {
+            foreach (var wrapped in WrapLine(line[..(arrow + 3)].TrimEnd())) { yield return wrapped; }
+            foreach (var wrapped in WrapLine(continuation + line[(arrow + 4)..].Trim())) { yield return wrapped; }
+            yield break;
+        }
+        // A chain of `&&`, `||` or `??` breaks after its operators, packing as much as fits on each line.
+        if (ChainBreaks(line) is { Count: > 0 } breaks)
+        {
+            var lines = new List<string>();
+            var text = line[..breaks[0]].TrimEnd();
+            for (var piece = 0; piece < breaks.Count; piece++)
+            {
+                var operand = line[breaks[piece]..(piece + 1 < breaks.Count ? breaks[piece + 1] : line.Length)].Trim();
+                if (text.Length + 1 + operand.Length <= LineLimit) { text += " " + operand; continue; }
+                lines.Add(text);
+                text = continuation + operand;
+            }
+            lines.Add(text);
+            if (lines.Count > 1)
+            {
+                foreach (var item in lines) { foreach (var wrapped in WrapLine(item)) { yield return wrapped; } }
+                yield break;
+            }
+        }
+        // A method chain puts each call after the first on a line of its own, starting with `.`.
+        if (ChainedCalls(line) is { Count: > 0 } calls)
+        {
+            foreach (var wrapped in WrapLine(line[..calls[0]].TrimEnd())) { yield return wrapped; }
+            for (var call = 0; call < calls.Count; call++)
+            {
+                var part = line[calls[call]..(call + 1 < calls.Count ? calls[call + 1] : line.Length)].Trim();
+                foreach (var wrapped in WrapLine(continuation + part)) { yield return wrapped; }
+            }
+            yield break;
+        }
         if (best is not { } list) { yield return line; yield break; }
         yield return line[..(list.Open + 1)].TrimEnd();
         var bounds = new[] { list.Open }.Concat(list.Commas).Append(list.Close).ToArray();
@@ -107,6 +154,85 @@ public static class Formatter
             foreach (var wrapped in WrapLine(indent + "    " + text + ",")) { yield return wrapped; }
         }
         foreach (var wrapped in WrapLine(indent + line[list.Close..].TrimStart())) { yield return wrapped; }
+    }
+
+    // Each character of a line's code, outside strings and comments, with the number of brackets
+    // around it and the index of the innermost one (-1 at the top).
+    private static IEnumerable<(int Index, int Depth, int Owner)> Code(string line)
+    {
+        var open = new Stack<int>();
+        for (var index = 0; index < line.Length; index++)
+        {
+            var character = line[index];
+            if (string.CompareOrdinal(line, index, "//", 0, 2) == 0) { yield break; }
+            if (character is '"' or '\'')
+            {
+                yield return (index, open.Count, open.Count > 0 ? open.Peek() : -1);
+                index = SkipQuoted(line, index) - 1;
+                continue;
+            }
+            if (character is ')' or ']' or '}' && open.Count > 0) { open.Pop(); }
+            yield return (index, open.Count, open.Count > 0 ? open.Peek() : -1);
+            if (character is '(' or '[' or '{') { open.Push(index); }
+        }
+    }
+
+    // The `=>` of a function, method or property declared with an expression body, at the top
+    // of the line. Switch arms, which also use `=>`, start with a pattern instead.
+    private static int? BodyArrow(string line)
+    {
+        var trimmed = line.TrimStart();
+        var declaration = trimmed.StartsWith("function ", StringComparison.Ordinal) || trimmed.StartsWith("export function ", StringComparison.Ordinal) ||
+            trimmed.StartsWith("private ", StringComparison.Ordinal) || trimmed.StartsWith("static ", StringComparison.Ordinal) ||
+            System.Text.RegularExpressions.Regex.IsMatch(trimmed, "^[a-z][A-Za-z0-9]*(\\(|: )");
+        if (!declaration) { return null; }
+        foreach (var (index, depth, _) in Code(line))
+        {
+            if (depth == 0 && string.CompareOrdinal(line, index, " => ", 0, 4) == 0) { return index; }
+        }
+        return null;
+    }
+
+    // Where a long line can break after `&&`, `||` or `??`: after the operators of a chain at the
+    // top of the line, or in the condition of `if` or `while`. An operator inside an argument list
+    // stays, since the list itself breaks between its items.
+    private static List<int>? ChainBreaks(string line)
+    {
+        var trimmed = line.TrimStart();
+        var condition = -1;
+        foreach (var keyword in new[] { "if (", "else if (", "while (", "} while (" })
+        {
+            if (trimmed.StartsWith(keyword, StringComparison.Ordinal)) { condition = line.Length - trimmed.Length + keyword.Length - 1; break; }
+        }
+        var breaks = new List<int>();
+        foreach (var (index, _, owner) in Code(line))
+        {
+            if (owner != -1 && owner != condition) { continue; }
+            foreach (var op in new[] { " && ", " || ", " ?? " })
+            {
+                if (string.CompareOrdinal(line, index, op, 0, op.Length) == 0) { breaks.Add(index + op.Length - 1); break; }
+            }
+        }
+        // The top level and a condition don't mix: a condition's chain is the one to break.
+        if (condition != -1 && breaks.Count > 0)
+        {
+            var inside = Code(line).Where(item => item.Owner == condition).Select(item => item.Index).ToHashSet();
+            breaks.RemoveAll(position => !inside.Contains(position - 3));
+        }
+        return breaks;
+    }
+
+    // The `.` of each call chained on another call's result, as in `items.map(f).filter(g)`, at the
+    // top of the line. A module or type name before the first call isn't split off.
+    private static List<int> ChainedCalls(string line)
+    {
+        var calls = new List<int>();
+        foreach (var (index, depth, _) in Code(line))
+        {
+            if (depth == 0 && line[index] == '.' && index > 0 && line[index - 1] is ')' or ']' && index + 1 < line.Length && char.IsAsciiLetter(line[index + 1]))
+            { calls.Add(index); }
+        }
+        return calls;
     }
 
     // The index after a string or character literal that starts at `start`, through any interpolations.
@@ -217,15 +343,31 @@ public static class Formatter
             }
             else if (text.AsSpan(position).StartsWith("\"\"\""))
             {
-                position += 3;
+                while (position < text.Length && text[position] == '"') { position++; }
+                var quotes = position - start;
+                var delimiter = new string('"', quotes);
+                if (position < text.Length && text[position] is not ('\n' or '\r'))
+                {
+                    // A one-line raw string ends at a run of as many quotes on its line.
+                    while (position < text.Length && text[position] is not ('\n' or '\r'))
+                    {
+                        if (text[position] != '"') { position++; continue; }
+                        var run = position;
+                        while (position < text.Length && text[position] == '"') { position++; }
+                        if (position - run >= quotes) { break; }
+                    }
+                    result.Add(new(Kind.Text, text[start..position], space));
+                    space = false;
+                    continue;
+                }
                 while (position < text.Length)
                 {
                     var lineEnd = text.IndexOf('\n', position);
                     if (lineEnd < 0) { lineEnd = text.Length; }
                     var line = text[position..lineEnd];
-                    if (line.TrimStart().StartsWith("\"\"\"", StringComparison.Ordinal) && position > start + 3)
+                    if (line.TrimStart().StartsWith(delimiter, StringComparison.Ordinal) && position > start + quotes)
                     {
-                        position += line.Length - line.TrimStart().Length + 3;
+                        position += line.Length - line.TrimStart().Length + quotes;
                         break;
                     }
                     position = Math.Min(lineEnd + 1, text.Length);

@@ -46,6 +46,9 @@ Supported features include:
   or library builds.
 - `test` blocks, `assert`, `assertEqual`, and `assertThrows`; tests run in fresh
   native processes, with filtering and failures isolated from later tests.
+- `for` loops over your own types through `Iterator<T>`, `never` for functions that don't
+  return, `private` members visible to their whole module, one-line raw strings
+  (`"""\d{4}"""`), block-bodied computed properties, and `char.code` / `char.fromCode`.
 - Every error in a program reported in one run, without follow-on errors from names
   whose declarations failed.
 - `chi fmt` (canonical style, `--check` for CI), `chi doc` (Markdown from `///`) and
@@ -62,7 +65,7 @@ on top of C runtime functions:
 | `std.time` | `now`, `sleep`, `Instant`, `Duration`, and calendar dates: `DateTime` in UTC, local time or any offset, ISO 8601 with `iso` and `parseIso`, `format(pattern)`, adding days and months |
 | `std.env` | `get`, `programPath`, `currentDirectory`, `os` |
 | `std.process` | `run` (a program's output, with input and a working directory) and `exit` |
-| `std.http` | `get`, `post` and `request` over HTTP and HTTPS, with text or binary bodies, through WinHTTP on Windows and the system's libcurl on Linux and macOS |
+| `std.http` | `get`, `post` and `request` over HTTP and HTTPS, with text or binary bodies, through WinHTTP on Windows and the system's libcurl on Linux and macOS; and an HTTP/1.1 server, `listen` and `serve`, with a task per connection |
 | `std.net` | TCP: `connect`, `listen`, `accept`, and connections that read and write bytes or lines while other tasks run |
 | `std.json` | `JsonValue`, `parse`, `format`, `JsonError` |
 | `std.csv` | RFC 4180 `parse`, `records` keyed by the header row, `format` and `formatRecords` |
@@ -194,6 +197,7 @@ Each directory under [`examples/`](examples) is a package with doc comments and 
 | [`file_tree`](examples/file_tree) | classes as shared references, `weak` parent links, `===`, destructors that run at a predictable point, structs versus classes |
 | [`checksums`](examples/checksums) | wrapping arithmetic and bit operations (FNV-1a, Adler-32, CRC-32), a fixed-size table, `@packed`, pointers and C functions in `unsafe` |
 | [`bank`](examples/bank) | errors with explicit contracts, `try`/`catch`/`finally`, `?? throw`, `mut` parameters and transfers that roll back by changing a copy |
+| [`notes_server`](examples/notes_server) | a JSON notes service: the `std.http` server with a task per connection, a `shared class` store, `toJson`/`fromJson`, `std.args` and one-line raw strings; without `--serve` it starts, sends itself requests and stops |
 | [`orb_catcher`](examples/orb_catcher) | a small game on raylib: a C library linked through `[native]`, `@layout("C")` structs passed by value, a safe binding module, `std.random`; its rules are tested without a window. It needs raylib in its `vendor` folder, so the test suite only checks and format-checks it |
 | [`local-packages`](examples/local-packages) | a package that depends on a local library package |
 
@@ -274,7 +278,15 @@ greeter = { path = "../greeter" }
 
 Paths are relative to the manifest. `import greeter.messages` imports the dependency's
 `src/messages.chi`; only its exported declarations are accessible. Dependencies are
-compiled from source. Git and registry dependencies are not implemented.
+compiled from source.
+
+A package in a git repository works the same way:
+`chi add json5 --git https://github.com/someone/json5-chi --tag v1.2.0` adds
+`json5 = { git = "...", tag = "v1.2.0" }` (or use `branch`, `rev`, or nothing for the
+default branch). The first build fetches it with `git` and records its exact commit in
+`chimera.lock`, so builds stay the same until `chi update` moves to newer commits.
+Commit `chimera.lock` with your application. Fetched packages are cached by commit in
+`~/.chimera/packages`. There is no package registry yet.
 
 Try the [local package example](examples/local-packages/application/src/main.chi):
 

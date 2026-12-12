@@ -132,7 +132,8 @@ export struct Game
     /// Whether `item` is touching the inside of the basket.
     catches(item: Falling): bool
     {
-        var touching := item.y + item.radius >= basketTop && item.y - item.radius <= basketTop + basketHeight
+        var touching := item.y + item.radius >= basketTop &&
+            item.y - item.radius <= basketTop + basketHeight
         return touching && (item.x - basket).abs() <= basketWidth / 2 + item.radius * 0.4
     }
 
@@ -218,7 +219,8 @@ export struct Game
         {
             if (item.kind == .Rock)
             {
-                if (item.y > basketTop - 140 && (item.x - basket).abs() < basketWidth / 2 + item.radius)
+                if (item.y > basketTop - 140 &&
+                    (item.x - basket).abs() < basketWidth / 2 + item.radius)
                 {
                     return item.x > basket ? -1.0 : 1.0
                 }
