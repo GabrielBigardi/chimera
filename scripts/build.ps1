@@ -43,6 +43,7 @@ try {
             '-r', $RuntimeIdentifier, '--self-contained', 'true', '-o', $publishPath,
             "-p:NuGetLockFilePath=packages.$RuntimeIdentifier.lock.json", '-p:RestoreLockedMode=false')
         Copy-Item -LiteralPath $env:CHIMERA_RUNTIME_LIBRARY -Destination (Join-Path $publishPath $runtimeName)
+        Copy-Item -LiteralPath (Join-Path $repoPath 'LICENSE') -Destination (Join-Path $publishPath 'LICENSE.txt')
         Copy-Item -LiteralPath (Join-Path $repoPath 'README.md') -Destination $publishPath
         Copy-Item -LiteralPath (Join-Path $repoPath 'chimera-spec.md') -Destination $publishPath
         Copy-Item -LiteralPath (Join-Path $repoPath 'runtime/UNICODE-LICENSE.txt') -Destination $publishPath

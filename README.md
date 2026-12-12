@@ -396,3 +396,9 @@ native programs release their owned objects at normal exit.
 Unicode casing tables are pinned to Unicode 15.0.0 and checked in, so building needs
 no Unicode download or Python. See [the generator](scripts/generate-unicode.py) and
 [Unicode license](runtime/UNICODE-LICENSE.txt) when regenerating them.
+
+## License
+
+Chimera is under the [MIT License](LICENSE). Releases also include LLVM, under the Apache
+License 2.0 with LLVM Exceptions (`LLVM-LICENSE.txt`), and Unicode data, under the
+[Unicode License](runtime/UNICODE-LICENSE.txt).

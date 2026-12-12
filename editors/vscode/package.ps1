@@ -47,6 +47,7 @@ $types = @'
   <Default Extension=".js" ContentType="application/javascript" />
   <Default Extension=".py" ContentType="text/x-python" />
   <Default Extension=".natvis" ContentType="text/xml" />
+  <Default Extension=".txt" ContentType="text/plain" />
   <Default Extension=".vsixmanifest" ContentType="text/xml" />
 </Types>
 '@
@@ -61,6 +62,8 @@ try {
         $relative = $file.FullName.Substring($root.Length).TrimStart('\', '/').Replace('\', '/')
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, "extension/$relative") | Out-Null
     }
+    $license = Join-Path (Split-Path -Parent (Split-Path -Parent $root)) 'LICENSE'
+    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $license, 'extension/LICENSE.txt') | Out-Null
 }
 finally { $archive.Dispose() }
 Write-Host "Packaged $output"
