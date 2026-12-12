@@ -1,0 +1,52 @@
+// `..` in case patterns (9.1), fields that share a name with an imported module (5.5), and
+// `time.stopwatch` (21.3).
+import std.net
+import std.time
+
+enum Shape
+{
+    Circle(radius: float)
+    Box(width: float, height: float, label: string)
+    Dot
+}
+
+function kind(shape: Shape): string => switch (shape)
+{
+    .Circle(..) => "circle"
+    .Box(width, ..) when width > 10 => "wide box"
+    .Box(label: label, ..) => "box {label}"
+    .Dot => "dot"
+}
+
+// Inside its methods, `net` and `time` are these fields, not the modules.
+struct Link
+{
+    net: int
+    time: string
+
+    describe(): string => "{net} {time.length}"
+
+    static make(): Link => Link(net: 4, time: "abc")
+}
+
+function main()
+{
+    for (shape in [
+        Shape.Circle(1),
+        .Box(width: 20, height: 1, label: "x"),
+        .Box(width: 2, height: 1, label: "small"),
+        .Dot,
+    ])
+    {
+        print(kind(shape))
+    }
+    print(Link.make().describe())
+    print(net.NetError.TimedOut)
+
+    mut var watch := time.stopwatch()
+    time.sleep(50)
+    var first := watch.seconds
+    print("{first >= 0.049 && first < 5} {watch.elapsed.milliseconds >= 49}")
+    watch.restart()
+    print(watch.seconds < first)
+}

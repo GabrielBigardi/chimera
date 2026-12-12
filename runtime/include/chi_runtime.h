@@ -93,6 +93,8 @@ int64_t chi_list_length(chi_list *list);
 void *chi_list_at(chi_list *list, int64_t index);
 void chi_list_unique(chi_list **list);
 void chi_list_push(chi_list **list, void *element);
+void chi_list_append(chi_list **list, chi_list *items);
+chi_list *chi_list_concat(chi_list *left, chi_list *right);
 void chi_list_insert(chi_list **list, int64_t index, void *element);
 void chi_list_remove(chi_list **list, int64_t index, void *result);
 void chi_list_clear(chi_list **list);

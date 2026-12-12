@@ -1,0 +1,169 @@
+name: Release
+
+# Pushing a tag such as v0.4.0 builds, tests and packages chi on every platform, installs each
+# package and builds a program with it, then publishes a GitHub release with the packages, the
+# VS Code extension, the installers and SHA256SUMS. The tag must match Toolchain.Version.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'An existing tag to release, such as v0.4.0'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  DOTNET_NOLOGO: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+
+jobs:
+  build:
+    name: ${{ matrix.platform.rid }}
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        platform:
+          - { runner: windows-2022, rid: win-x64, arch: x64 }
+          - { runner: windows-11-arm, rid: win-arm64, arch: arm64 }
+          - { runner: ubuntu-24.04, rid: linux-x64, arch: x64 }
+          - { runner: ubuntu-24.04-arm, rid: linux-arm64, arch: arm64 }
+          - { runner: macos-15-intel, rid: osx-x64, arch: x64 }
+          - { runner: macos-15, rid: osx-arm64, arch: arm64 }
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CHIMERA_EXPECTED_RID: ${{ matrix.platform.rid }}
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Check that the tag matches chi's version
+        run: |
+          $version = (Select-String -LiteralPath compiler/Chimera.Compiler/Toolchain.cs -Pattern 'Version = "([^"]+)"').Matches[0].Groups[1].Value
+          if ($env:TAG -ne "v$version") { throw "the tag $env:TAG doesn't match chi's version $version in Toolchain.cs" }
+
+      - name: Install .NET 10
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+          architecture: ${{ matrix.platform.arch }}
+
+      - name: Install LLVM 20 on Windows
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        run: ./scripts/setup-llvm-windows.ps1 -Architecture '${{ matrix.platform.arch }}'
+
+      - name: Install LLVM 20 on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' | sudo tee /etc/apt/sources.list.d/llvm20.list
+          sudo apt-get update
+          sudo apt-get install -y clang-20 llvm-20 libllvm20 ninja-build
+          echo "CHIMERA_CLANG=$(command -v clang-20)" >> "$GITHUB_ENV"
+          llvm_library=$(dpkg -L libllvm20 | awk '/\/libLLVM[^/]*\.so/ && !found { print; found = 1 }')
+          test -f "$llvm_library"
+          echo "CHIMERA_LLVM_LIBRARY=$llvm_library" >> "$GITHUB_ENV"
+
+      - name: Install LLVM 20 on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          set -euo pipefail
+          brew install llvm@20 ninja
+          llvm_prefix=$(brew --prefix llvm@20)
+          echo "CHIMERA_CLANG=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
+          echo "CHIMERA_LLVM_LIBRARY=$llvm_prefix/lib/libLLVM.dylib" >> "$GITHUB_ENV"
+
+      - name: Build, test and publish
+        run: ./scripts/build.ps1 -Configuration Release -RuntimeIdentifier '${{ matrix.platform.rid }}' -Publish
+
+      - name: Package
+        run: ./scripts/package-release.ps1 -RuntimeIdentifier '${{ matrix.platform.rid }}'
+
+      - name: Install the package with its installer and build a program
+        run: |
+          foreach ($name in 'CHIMERA_CLANG', 'CHIMERA_LLVM_LIBRARY', 'CHIMERA_RUNTIME_LIBRARY', 'CHIMERA_AR') { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
+          $prefix = Join-Path $env:RUNNER_TEMP 'chimera'
+          if ($IsWindows) {
+            ./scripts/release/install.ps1 -Archive 'artifacts/release/chi-${{ matrix.platform.rid }}.zip' -Prefix $prefix -NoPath
+            $chi = Join-Path $prefix 'bin/chi.exe'
+          } else {
+            $env:CHIMERA_ARCHIVE = 'artifacts/release/chi-${{ matrix.platform.rid }}.tar.gz'
+            $env:CHIMERA_PREFIX = $prefix
+            $env:CHIMERA_NO_PATH = '1'
+            sh ./scripts/release/install.sh
+            if ($LASTEXITCODE -ne 0) { throw "install.sh failed with exit code $LASTEXITCODE" }
+            $chi = Join-Path $prefix 'bin/chi'
+          }
+          & $chi doctor
+          if ($LASTEXITCODE -ne 0) { throw 'chi doctor reports a problem with the installed package' }
+          $output = & $chi run tests/run/hello.chi -o (Join-Path $env:RUNNER_TEMP 'hello')
+          if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -ne 'Hello, world!') { throw 'the installed package failed to build and run tests/run/hello.chi' }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform.rid }}
+          path: artifacts/release/chi-${{ matrix.platform.rid }}.*
+          if-no-files-found: error
+
+  extension:
+    name: VS Code extension
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+      - name: Package the extension
+        shell: pwsh
+        run: ./editors/vscode/package.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-extension
+          path: artifacts/chimera-*.vsix
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    needs: [build, extension]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Add the installers and checksums
+        run: |
+          set -euo pipefail
+          cp scripts/release/install.ps1 scripts/release/install.sh dist/
+          cd dist
+          sha256sum chi-* chimera-*.vsix install.ps1 install.sh > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG" dist/* --verify-tag --title "Chimera ${TAG#v}" --generate-notes

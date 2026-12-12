@@ -320,7 +320,9 @@ int64_t chi_time_monotonic(void)
     LARGE_INTEGER counter, frequency;
     (void)QueryPerformanceCounter(&counter);
     (void)QueryPerformanceFrequency(&frequency);
-    return (int64_t)((double)counter.QuadPart * 1e9 / (double)frequency.QuadPart);
+    /* In whole seconds and the rest, so a large count keeps its nanoseconds. */
+    int64_t seconds = counter.QuadPart / frequency.QuadPart, rest = counter.QuadPart % frequency.QuadPart;
+    return seconds * 1000000000LL + rest * 1000000000LL / frequency.QuadPart;
 #else
     struct timespec now;
     (void)clock_gettime(CLOCK_MONOTONIC, &now);

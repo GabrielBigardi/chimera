@@ -158,6 +158,7 @@ public abstract record PatternSyntax(SourceSpan Span) : SyntaxNode(Span);
 public sealed record BindingPattern(string Name, SourceSpan Span) : PatternSyntax(Span);
 public sealed record LiteralPattern(Literal Value, SourceSpan Span) : PatternSyntax(Span);
 public sealed record RangePattern(Literal Start, Literal End, bool Inclusive, SourceSpan Span) : PatternSyntax(Span);
+// `Rest` is a trailing `..`, which matches the fields not written.
 public sealed record CasePattern(string? TypeName, string Name, IReadOnlyList<(string? Name, PatternSyntax Pattern)> Fields,
-    SourceSpan Span) : PatternSyntax(Span);
+    SourceSpan Span, bool Rest = false) : PatternSyntax(Span);
 public sealed record TuplePattern(IReadOnlyList<PatternSyntax> Elements, SourceSpan Span) : PatternSyntax(Span);

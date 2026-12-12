@@ -1140,20 +1140,23 @@ public sealed class Parser
     {
         var name = Identifier();
         var fields = new List<(string? Name, PatternSyntax Pattern)>();
+        var rest = false;
         if (Match("("))
         {
             if (!At(")"))
             {
                 do
                 {
+                    if (Match("..")) { rest = true; break; }
                     string? label = null;
                     if (Current.Kind == TokenKind.Identifier && Peek(1).Text == ":") { label = Take().Text; Take(); }
                     fields.Add((label, ParsePattern()));
                 } while (Match(","));
             }
+            if (rest && !At(")")) { throw Error(Current.Span, "`..` matches the remaining fields, so it comes last", "move `..` to the end of the pattern"); }
             Expect(")");
         }
-        return new(type, name.Text, fields, span);
+        return new(type, name.Text, fields, span, rest);
     }
 
     private Literal ReadLiteral(Token token)

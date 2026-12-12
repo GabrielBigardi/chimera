@@ -188,6 +188,7 @@ public sealed partial class Binder
             switch (name)
             {
                 case "push": names = ["value"]; types = [element]; result = Types.Void; break;
+                case "append": names = ["items"]; types = [receiver.Type]; result = Types.Void; break;
                 case "pop": names = []; types = []; result = Maybe(element); break;
                 case "clear": names = []; types = []; result = Types.Void; break;
                 case "insert": names = ["at", "value"]; types = [Types.Int, element]; result = Types.Void; break;

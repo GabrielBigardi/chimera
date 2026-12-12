@@ -1,0 +1,31 @@
+// Joining lists (6.8, 21.2): `append` in place, `+` for a new list, and `+=`, which appends in place.
+function main()
+{
+    var start: int[] = [1, 2]
+    var copy := start
+    mut var items := start + [3]
+    items.append([4, 5])
+    items += [6]
+    print("{start} {copy} {items}")
+
+    // A list appended to itself, and a copy that keeps its value when the original grows.
+    var before := items
+    items.append(items)
+    print("{before.length} {items.length} {items[6..<8]}")
+
+    // `+=` in a loop appends in place rather than copying the list each time.
+    mut var bytes: u8[] = []
+    for (round in 0..<100_000)
+    {
+        bytes += [(round % 256) as u8, 0]
+    }
+    print("{bytes.length} {bytes[510..<514]}")
+
+    // In a map entry, a nested list, and with empty lists on either side.
+    mut var groups: Map<string, string[]> = ["vowels": ["a"]]
+    groups["vowels"] += ["e", "i"]
+    mut var grid: int[][] = [[1], [2]]
+    grid[1] += [3]
+    var empty: string[] = []
+    print("{groups} {grid} {empty + ["x"]} {["y"] + empty}")
+}

@@ -538,7 +538,7 @@ public sealed partial class Binder
         return new BoundCall(callee, null, values, indexes, call.Span);
     }
     private bool IsMutatingCall(TypeSymbol type, string name) =>
-        type.Kind == TypeKind.List && name is "push" or "pop" or "insert" or "removeAt" or "clear" ||
+        type.Kind == TypeKind.List && name is "push" or "append" or "pop" or "insert" or "removeAt" or "clear" ||
         type.Kind == TypeKind.Map && name is "remove" or "clear" or "set" ||
         type.Kind == TypeKind.Set && name is "add" or "remove" or "clear" ||
         FindMethod(type, name)?.Mutating == true;

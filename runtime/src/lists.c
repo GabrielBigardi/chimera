@@ -90,6 +90,37 @@ void chi_list_insert(chi_list **place, int64_t index, void *element)
 
 void chi_list_push(chi_list **place, void *element) { chi_list_insert(place, (*place)->length, element); }
 
+/* Appends every element of `items`, which may be the list itself. */
+void chi_list_append(chi_list **place, chi_list *items)
+{
+    int64_t count = items->length;
+    if (count == 0) { return; }
+    if ((*place)->length > INT64_MAX - count) { chi_trap("list size overflow", 18); }
+    chi_list_unique(place);
+    chi_list *list = *place;
+    reserve(list, list->length + count);
+    /* After reserve, a list appended to itself reads from its new storage. */
+    unsigned char *source = items == list ? list->elements : items->elements;
+    unsigned char *target = list->elements + (size_t)(list->length * list->element_size);
+    if (list->element_size != 0) { memcpy(target, source, (size_t)count * (size_t)list->element_size); }
+    if (list->retain_element)
+    {
+        for (int64_t i = 0; i < count; i++) { list->retain_element(target + (size_t)(i * list->element_size)); }
+    }
+    list->length += count;
+}
+
+/* A new list holding the elements of `left` and then those of `right`. */
+chi_list *chi_list_concat(chi_list *left, chi_list *right)
+{
+    if (left->length > INT64_MAX - right->length) { chi_trap("list size overflow", 18); }
+    chi_list *result = chi_list_new(left->element_size, left->retain_element, left->release_element);
+    reserve(result, left->length + right->length);
+    chi_list_append(&result, left);
+    chi_list_append(&result, right);
+    return result;
+}
+
 void chi_list_remove(chi_list **place, int64_t index, void *result)
 {
     (void)chi_list_at(*place, index);

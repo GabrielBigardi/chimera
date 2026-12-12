@@ -62,7 +62,7 @@ on top of C runtime functions:
 | `std.fs` | text and binary files (`read`, `write`, `readBytes`, `writeBytes`, `File`), directories, `rename`, `copy`, `size` |
 | `std.path` | `join`, `fileName`, `stem`, `fileExtension`, `parent`, `normalize`, `absolute`, `relative`, with Windows drives and shares |
 | `std.io` | `readLine` from standard input |
-| `std.time` | `now`, `sleep`, `Instant`, `Duration`, and calendar dates: `DateTime` in UTC, local time or any offset, ISO 8601 with `iso` and `parseIso`, `format(pattern)`, adding days and months |
+| `std.time` | `now`, `sleep`, `stopwatch`, `Instant`, `Duration`, and calendar dates: `DateTime` in UTC, local time or any offset, ISO 8601 with `iso` and `parseIso`, `format(pattern)`, adding days and months |
 | `std.env` | `get`, `programPath`, `currentDirectory`, `os` |
 | `std.process` | `run` (a program's output, with input and a working directory), `start` (a running program with pipes to talk to it while it runs) and `exit` |
 | `std.http` | `get`, `post` and `request` over HTTP and HTTPS, with text or binary bodies, through WinHTTP on Windows and the system's libcurl on Linux and macOS; and an HTTP/1.1 server, `listen` and `serve`, with a task per connection |
@@ -77,7 +77,8 @@ on top of C runtime functions:
 | `std.random` | `between`, `below`, `fraction`, `chance`, `pick`, `shuffle`, and a seeded `Generator` |
 | `std.math`, `std.sync` | math functions; `Channel<T>` |
 
-Strings have `padStart` and `padEnd` and read bytes with `string.fromUtf8`, floats
+Lists join with `+`, `+=` and `append`, and case patterns can end with `..` to skip the
+remaining fields. Strings have `padStart` and `padEnd` and read bytes with `string.fromUtf8`, floats
 `format(decimals:)`, integers `format(radix:)`, and lists `slice(from:, to:)` as well as
 `list[a..<b]`. Calls can write type arguments: `make<string>()`, `sync.Channel<int>()`.
 `Outcome` is always available. `std.c` is future work; importing it reports CHI0098. Appendix D of the specification
@@ -95,6 +96,30 @@ Chimera program needs neither LLVM nor .NET installed. Debug builds include sour
 line information; Release builds optimize LLVM IR with the O2 pipeline.
 
 ## Installing chi
+
+Install a release, which needs no .NET SDK, CMake or LLVM. On Windows, in PowerShell:
+
+```powershell
+irm https://github.com/GabrielBigardi/chimera/releases/latest/download/install.ps1 | iex
+```
+
+On Linux or macOS:
+
+```sh
+curl -fsSL https://github.com/GabrielBigardi/chimera/releases/latest/download/install.sh | sh
+```
+
+Each puts `chi` in `~/.chimera/bin`, adds it to `PATH`, and checks that it can build a
+program. `chi` brings the LLVM it generates code with; linking needs a C toolchain from the
+system: on Windows, Visual Studio or its Build Tools with the C++ workload (the release
+includes clang and lld, which use Microsoft's C runtime and the Windows SDK from there);
+on Linux, `clang` from the distribution (`sudo apt-get install clang`); on macOS, the
+Xcode command-line tools (`xcode-select --install`), and on Intel Macs also Homebrew's
+`llvm@20`. `chi doctor` says what's missing. Set `CHIMERA_VERSION` (such as `0.4.0`) to
+install a release other than the latest. Each release also has the VS Code extension's
+`.vsix` and `SHA256SUMS`, which the installers check downloads against.
+
+### From this repository
 
 With the prerequisites below in place, install `chi` from this repository:
 
@@ -345,6 +370,12 @@ and manual dispatch. Each platform runs both Debug and Release builds:
 | macOS | ARM64 | `macos-15` | `osx-arm64` |
 
 These are [GitHub's standard native runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
+[The release workflow](.github/workflows/release.yml) runs when a tag such as `v0.4.0`
+is pushed (it must match `Toolchain.Version`): on the same six runners it builds and tests
+a Release `chi`, packages it with [`scripts/package-release.ps1`](scripts/package-release.ps1),
+installs the package with [the release installer](scripts/release) and builds a program
+with it, then publishes a GitHub release with the packages, the VS Code extension, the
+installers and `SHA256SUMS`.
 Tests check the compiler process's architecture against the matrix RID, emit and
 inspect COFF/ELF/Mach-O objects for all six targets, then link and execute programs
 on the native host. Release jobs test and upload the published compiler; every job

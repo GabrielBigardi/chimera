@@ -5,10 +5,12 @@ namespace Chimera.Compiler;
 // Where `chi` finds clang (to link programs), LLVM's C library (to generate code), llvm-ar and the
 // Chimera runtime. Each is looked for in order: its CHIMERA_* environment variable, the
 // `toolchain.json` that scripts/install.ps1 writes next to chi, files next to chi, and the usual
-// LLVM 20 install locations and PATH.
+// LLVM 20 install locations and PATH. LLVM's C library also comes with chi itself, from the
+// libLLVM package, as a last resort; linking only needs clang as a driver, so any clang will do on
+// Linux and macOS.
 public static class Toolchain
 {
-    public const string Version = "0.3.0";
+    public const string Version = "0.4.0";
 
     private sealed record Installed(string? Clang, string? Llvm);
     private static readonly Lazy<Installed> Recorded = new(() =>
@@ -80,7 +82,9 @@ public static class Toolchain
         var name = Path.GetFileNameWithoutExtension(clang);
         if (name.StartsWith("clang-", StringComparison.Ordinal) && Existing(Path.Combine(directory, Executable("llvm-ar-" + name[6..]))) is { } versioned) { return (versioned, "next to clang"); }
         if (Existing(Path.Combine(directory, Executable("llvm-ar"))) is { } sibling) { return (sibling, "next to clang"); }
-        return OnPath("llvm-ar-20", "llvm-ar") is { } path ? (path, "PATH") : ("llvm-ar", "not found");
+        if (OnPath("llvm-ar-20", "llvm-ar") is { } path) { return (path, "PATH"); }
+        // The system's ar writes the same archives on Linux and macOS.
+        return !OperatingSystem.IsWindows() && OnPath("ar") is { } system ? (system, "PATH") : ("llvm-ar", "not found");
     }
     public static string Archiver => FindArchiver().Path;
 
@@ -99,7 +103,8 @@ public static class Toolchain
         }
     }
 
-    public static string[] LlvmLibraryNames => OperatingSystem.IsWindows() ? ["LLVM-C.dll"] :
+    // An LLVM install's name first, then the name of the copy published with chi.
+    public static string[] LlvmLibraryNames => OperatingSystem.IsWindows() ? ["LLVM-C.dll", "libLLVM.dll"] :
         OperatingSystem.IsMacOS() ? ["libLLVM.dylib"] : ["libLLVM.so.20.1", "libLLVM.so.20", "libLLVM-20.so", "libLLVM.so"];
 
     public static (string Path, string Source) FindRuntimeLibrary() =>

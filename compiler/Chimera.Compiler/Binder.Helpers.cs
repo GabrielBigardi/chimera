@@ -4,7 +4,7 @@ public sealed partial class Binder
 {
     private sealed class ThisMemberSymbol(string name, VariableSymbol self) : Symbol(name) { public VariableSymbol Self { get; } = self; }
     internal static readonly HashSet<string> StringMembers = ["length", "byteLength", "isEmpty", "chars", "bytes", "contains", "startsWith", "endsWith", "indexOf", "slice", "split", "replace", "trim", "trimStart", "trimEnd", "toLower", "toUpper", "repeat", "padStart", "padEnd", "toString", "cString"];
-    internal static readonly HashSet<string> ListMembers = ["length", "isEmpty", "first", "last", "get", "slice", "contains", "indexOf", "find", "any", "all", "count", "filter", "map", "reduce", "sortBy", "sorted", "reversed", "join", "sum", "min", "max", "push", "pop", "insert", "removeAt", "clear", "toString"];
+    internal static readonly HashSet<string> ListMembers = ["length", "isEmpty", "first", "last", "get", "slice", "contains", "indexOf", "find", "any", "all", "count", "filter", "map", "reduce", "sortBy", "sorted", "reversed", "join", "sum", "min", "max", "push", "append", "pop", "insert", "removeAt", "clear", "toString"];
     internal static readonly HashSet<string> NumberMembers = ["abs", "min", "max", "format", "toString"];
     private Symbol ResolveSymbol(string name, SourceSpan span) => Unpoisoned(FindSymbol(name, span));
     private Symbol FindSymbol(string name, SourceSpan span)
@@ -131,10 +131,23 @@ public sealed partial class Binder
         if (!isPrivate || InsideType(owner)) { return; }
         throw Error(span, $"\u0060{name}\u0060 is private to \u0060{Display(owner)}\u0060", "use it in the module that declares the type, or remove \u0060private\u0060");
     }
+    // Whether `name` means a narrowed binding, a member of `this` or a static member of the type
+    // being declared, which hide imports and the module's own name as they do in FindSymbol: a
+    // field named `net` is the field even where std.net is imported.
+    private bool HidesModuleNames(string name)
+    {
+        foreach (var (root, path) in narrowed) { if (path == "#bind" && root.Name == name) { return true; } }
+        var self = scope?.Find("this") as VariableSymbol;
+        if (self is not null && (self.Type.Kind is TypeKind.Struct or TypeKind.Class && self.Type.Fields.Any(field => field.Name == name) || FindMethod(self.Type, name) is not null))
+        { return true; }
+        return CurrentOwnerType() is { } owner && FindStatic(owner, name) is not null;
+    }
     private Symbol? TryResolveQualified(MemberExpression member)
     {
         if (member.Receiver is not NameExpression name) { return null; }
-        var symbol = Unpoisoned(scope?.Find(name.Name) ?? module.Members.GetValueOrDefault(name.Name) ?? module.Imports.GetValueOrDefault(name.Name));
+        var local = scope?.Find(name.Name);
+        if (local is null && HidesModuleNames(name.Name)) { return null; }
+        var symbol = Unpoisoned(local ?? module.Members.GetValueOrDefault(name.Name) ?? module.Imports.GetValueOrDefault(name.Name));
         if (symbol is null && name.Name == module.Name.Split('.').Last()) { symbol = new ModuleAliasSymbol(name.Name, module); }
         if (symbol is not ModuleAliasSymbol alias) { return null; }
         if (module.Imports.ContainsKey(name.Name)) { module.UsedImports.Add(name.Name); }
@@ -147,7 +160,9 @@ public sealed partial class Binder
     {
         if (expression is NameExpression name)
         {
-            var symbol = Unpoisoned(scope?.Find(name.Name) ?? module.Members.GetValueOrDefault(name.Name) ?? module.Imports.GetValueOrDefault(name.Name));
+            var local = scope?.Find(name.Name);
+            if (local is null && HidesModuleNames(name.Name)) { return null; }
+            var symbol = Unpoisoned(local ?? module.Members.GetValueOrDefault(name.Name) ?? module.Imports.GetValueOrDefault(name.Name));
             if (symbol is not null && module.Imports.ContainsKey(name.Name)) { module.UsedImports.Add(name.Name); }
             if (symbol is TypeNameSymbol type) { return type.Type; }
             if (symbol is null && Types.Names.TryGetValue(name.Name, out var builtin)) { return builtin; }
@@ -378,6 +393,13 @@ public sealed partial class Binder
         }
         if (op is "..<" or "..=")
         { return new BoundBinary(Convert(left, Types.Int, left.Span), op, Convert(right, Types.Int, right.Span), Types.Range, span); }
+        if (op == "+" && (left.Type.Kind == TypeKind.List || right.Type.Kind == TypeKind.List))
+        {
+            if (left.Type.Kind != TypeKind.List || right.Type.Kind != TypeKind.List)
+            { throw Error(span, "a list can only be added to another list", "add one element with \u0060push\u0060, or put it in a list: \u0060items + [item]\u0060"); }
+            var joined = CommonType(left.Type, right.Type, span);
+            return new BoundBinary(Convert(left, joined, left.Span), op, Convert(right, joined, right.Span), joined, span);
+        }
         if (op == "+" && (left.Type == Types.String || right.Type == Types.String))
         {
             if (left.Type != Types.String || right.Type != Types.String)

@@ -12,7 +12,7 @@ public sealed class Lexer(SourceText source)
     [
         "===", "!==", "<<=", ">>=", "??=", "..<", "..=", ":=", "=>", "&+", "&-", "&*",
         "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "<<", ">>", "+=", "-=", "*=",
-        "/=", "%=", "&=", "|=", "^="
+        "/=", "%=", "&=", "|=", "^=", ".."
     ];
 
     // With `recover`, a lexical error is recorded in `Errors` and the rest of its line is

@@ -5,7 +5,7 @@ internal sealed partial class NativeEmitter
     private Value EmitListBuiltin(BoundBuiltin builtin)
     {
         var operation = builtin.Name[5..];
-        var mutating = operation is "push" or "pop" or "insert" or "removeAt" or "clear";
+        var mutating = operation is "push" or "append" or "pop" or "insert" or "removeAt" or "clear";
         var anchorDepth = current.Anchors.Count;
         var place = mutating ? GetPlace(builtin.Receiver!) : null;
         var receiver = mutating ? new Value(F.Value($"load ptr, ptr {place!.Ir}"), builtin.Receiver!.Type) : EmitExpression(builtin.Receiver!);
@@ -18,6 +18,7 @@ internal sealed partial class NativeEmitter
             case "length": result = new(RawCall("i64", "chi_list_length", "ptr " + receiver.Ir), Types.Int); break;
             case "isEmpty": result = new(F.Value($"icmp eq i64 {RawCall("i64", "chi_list_length", "ptr " + receiver.Ir)}, 0"), Types.Bool); break;
             case "push": RawCall("void", "chi_list_push", "ptr " + place!.Ir, "ptr " + Address(args[0])); result = new("zeroinitializer", Types.Void); break;
+            case "append": RawCall("void", "chi_list_append", "ptr " + place!.Ir, "ptr " + args[0].Ir); result = new("zeroinitializer", Types.Void); break;
             case "insert": RawCall("void", "chi_list_insert", "ptr " + place!.Ir, "i64 " + args[0].Ir, "ptr " + Address(args[1])); result = new("zeroinitializer", Types.Void); break;
             case "clear": RawCall("void", "chi_list_clear", "ptr " + place!.Ir); result = new("zeroinitializer", Types.Void); break;
             case "pop":

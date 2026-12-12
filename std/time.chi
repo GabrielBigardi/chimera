@@ -367,6 +367,31 @@ function nowMilliseconds(): int
 @intrinsic("chi_time_sleep")
 function sleepMilliseconds(milliseconds: int)
 
+@intrinsic("chi_time_monotonic")
+function monotonicNanoseconds(): int
+
+/// Measures time on a clock that only moves forward, for timing work: unlike `now()`, it doesn't
+/// jump when the system clock is set. Start one with `stopwatch()`.
+export struct Stopwatch
+{
+    private started: int
+
+    /// The time since it started or was restarted, in whole milliseconds.
+    elapsed: Duration => Duration(milliseconds: (monotonicNanoseconds() - started) / 1_000_000)
+
+    /// The time since it started or was restarted, in seconds, to the nanosecond.
+    seconds: float => (monotonicNanoseconds() - started) as float / 1e9
+
+    /// Starts counting again from zero.
+    mut restart()
+    {
+        started = monotonicNanoseconds()
+    }
+}
+
+/// A stopwatch that starts now.
+export function stopwatch(): Stopwatch => Stopwatch(started: monotonicNanoseconds())
+
 /// The current wall-clock time.
 export function now(): Instant => Instant(milliseconds: nowMilliseconds())
 

@@ -117,6 +117,13 @@ internal sealed partial class NativeEmitter
                     F.Branch(filled);
                     F.Mark(filled);
                 }
+                else if (assignment.Operator == "+=" && place.Type.Kind == TypeKind.List)
+                {
+                    // Appends in place, so a loop of `+=` takes time in proportion to what it adds.
+                    var items = EmitExpression(assignment.Value);
+                    RawCall("void", "chi_list_append", "ptr " + place.Ir, "ptr " + items.Ir);
+                    Release(items);
+                }
                 else
                 {
                     var previous = assignment.Operator == "=" ? null : assignment.Place is BoundField { Field.Weak: true } weak ? WeakRead(F.Value($"load {T(place.Type)}, ptr {place.Ir}"), place.Type) : Read(place);
@@ -194,7 +201,9 @@ internal sealed partial class NativeEmitter
             var previous = Read(new(found, entry.Type));
             var change = EmitExpression(assignment.Value);
             var op = assignment.Operator[..^1];
-            var combined = entry.Type == Types.String ? RawCall("ptr", "chi_string_concat", "ptr " + previous.Ir, "ptr " + change.Ir) : Arithmetic(previous.Ir, change.Ir, entry.Type, op);
+            var combined = entry.Type == Types.String ? RawCall("ptr", "chi_string_concat", "ptr " + previous.Ir, "ptr " + change.Ir) :
+                entry.Type.Kind == TypeKind.List ? RawCall("ptr", "chi_list_concat", "ptr " + previous.Ir, "ptr " + change.Ir) :
+                Arithmetic(previous.Ir, change.Ir, entry.Type, op);
             Release(previous); Release(change);
             value = Own(combined, entry.Type);
         }

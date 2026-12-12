@@ -458,6 +458,7 @@ internal sealed partial class NativeEmitter
         }
         else if (binary.Operator is "<" or ">" or "<=" or ">=") { output = Compare(left.Ir, right.Ir, left.Type, binary.Operator); }
         else if (binary.Type == Types.String) { output = RawCall("ptr", "chi_string_concat", "ptr " + left.Ir, "ptr " + right.Ir); }
+        else if (binary.Type.Kind == TypeKind.List) { output = RawCall("ptr", "chi_list_concat", "ptr " + left.Ir, "ptr " + right.Ir); }
         else if (binary.Type == Types.Range)
         {
             output = F.Value($"insertvalue {T(Types.Range)} zeroinitializer, i64 {left.Ir}, 0");

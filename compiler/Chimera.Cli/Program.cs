@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using Chimera.Compiler;
 
 namespace Chimera.Cli;
@@ -160,6 +161,16 @@ public static class Program
         Console.WriteLine($"chi {Toolchain.Version} for {TargetPlatform.Host.RuntimeIdentifier}, in {AppContext.BaseDirectory}");
         var (clang, clangSource) = Toolchain.FindClang();
         Line("clang", clang, clangSource, clangSource != "not found");
+        if (OperatingSystem.IsWindows() && clangSource != "not found")
+        {
+            // Linking needs MSVC's C runtime and the Windows SDK's import libraries, which clang finds in Visual Studio.
+            var directories = LinkerDirectories(clang);
+            var crt = directories.FirstOrDefault(directory => File.Exists(Path.Combine(directory, "libcmt.lib")));
+            var sdk = directories.Any(directory => File.Exists(Path.Combine(directory, "kernel32.lib")));
+            Line("msvc", crt ?? "Microsoft's C runtime and the Windows SDK", crt is not null && sdk ? "found by clang" : "not found by clang", crt is not null && sdk,
+                crt is not null && sdk ? "" : "\n        install Visual Studio Build Tools with the C++ workload:\n" +
+                "        winget install Microsoft.VisualStudio.2022.BuildTools --override \"--quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended\"");
+        }
         var (archiver, archiverSource) = Toolchain.FindArchiver();
         Line("llvm-ar", archiver, archiverSource, archiverSource != "not found");
         try
@@ -272,12 +283,40 @@ public static class Program
             if (link.ExitCode != 0)
             {
                 var hint = OperatingSystem.IsWindows() && !native.DynamicCRuntime && link.Error.Contains("__declspec(dllimport)", StringComparison.Ordinal)
-                    ? "\nhelp: a library was built for the DLL C runtime (MSVC's /MD); add c-runtime = \"dynamic\" under [native.windows] in chimera.toml" : "";
+                    ? "\nhelp: a library was built for the DLL C runtime (MSVC's /MD); add c-runtime = \"dynamic\" under [native.windows] in chimera.toml" :
+                    OperatingSystem.IsWindows() && MissingWindowsLibraries(link.Error)
+                    ? "\nhelp: linking needs Microsoft's C runtime and the Windows SDK, from Visual Studio or its Build Tools with the C++ workload:\n" +
+                      "  winget install Microsoft.VisualStudio.2022.BuildTools --override \"--quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended\"" : "";
                 throw new InvalidOperationException($"clang failed to link the program:\n{link.Error}{link.Output}{hint}");
             }
         }
         finally { if (File.Exists(objectPath)) { File.Delete(objectPath); } }
     }
+
+    // The library directories clang would give the linker, from a dry run (`-###`) of a link.
+    private static string[] LinkerDirectories(string clang)
+    {
+        var probe = Path.Combine(Path.GetTempPath(), $"chi-probe-{Guid.NewGuid():N}.obj");
+        try
+        {
+            File.WriteAllBytes(probe, []);
+            var start = new ProcessStartInfo(clang) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (var argument in new[] { $"--target={TargetPlatform.Host.Triple}", "-fuse-ld=lld", "-###", probe, "-o", probe + ".exe" }) { start.ArgumentList.Add(argument); }
+            using var process = Process.Start(start)!;
+            var output = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            _ = output.Result;
+            return Regex.Matches(error, "\"-libpath:([^\"]*)\"").Select(match => match.Groups[1].Value.Replace("\\\\", "\\", StringComparison.Ordinal)).ToArray();
+        }
+        catch (Exception error) when (error is Win32Exception or IOException or UnauthorizedAccessException) { return []; }
+        finally { File.Delete(probe); }
+    }
+
+    // lld-link's message when MSVC's C runtime or the Windows SDK's import libraries aren't installed.
+    private static bool MissingWindowsLibraries(string error) =>
+        new[] { "libcmt.lib", "msvcrt.lib", "kernel32.lib", "oldnames.lib", "libucrt.lib", "ucrt.lib" }
+            .Any(name => error.Contains("could not open '" + name, StringComparison.OrdinalIgnoreCase));
 
     private static async Task<int> RunTests(PackageInput input, CompilationUnit unit, string filter, bool release, TimeSpan timeout)
     {

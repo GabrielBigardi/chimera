@@ -624,6 +624,7 @@ For a class instance, `var` means the variable always refers to the same object.
 - A variable is visible from its declaration to the end of the enclosing block.
 - Declaring a local variable or parameter with the same name as another local variable or parameter that is still in scope is compile error CHI0030, as in C#.
 - A local may share its name with a top-level declaration or a field; the local wins. Use `this.name` for the field, or the module name for the top-level declaration.
+- Inside a type's methods, its fields, methods and static members hide imported modules and the module's own name, even before a `.`: in a struct with a field `net`, `net.port` reads the field where `std.net` is imported. Import the module under another name (`import std.net as network`) to use both.
 
 ---
 
@@ -739,6 +740,7 @@ var maybe := scores.get(10)      // int?: null when out of range
 - Mutating operations (`push`, `pop`, `insert`, `removeAt`, `clear`, assigning to `list[i]`) need a mutable list: a `mut var`, a `mut` parameter, or `this` inside a `mut` method.
 - Methods such as `filter`, `map` and `sortBy` return new lists and never change the original. `sortBy` is stable.
 - `list[1..<3]` returns a new list with the elements at indexes 1 and 2. It traps if the range is out of bounds.
+- `a + b` is a new list with the elements of `a` and then those of `b`, which must be a list of the same type. `list.append(items)` adds every element of `items` in place, and `list += items` does the same, so building a list with `+=` in a loop takes time in proportion to its final length.
 
 **Fixed-size arrays `T[N]` [Proposed]** have a length fixed at compile time and are stored inline, with no heap allocation. They are mainly for low-level code.
 
@@ -1097,6 +1099,7 @@ outer: for (row in grid)
 - Leading-dot cases such as `.Open` work because the subject's type is known.
 - Names bound by patterns are immutable.
 - **[Proposed]** Data in an enum case pattern can be matched by position (`.Doing(p)`) or by label (`.Doing(progress: p)`).
+- **[Proposed]** A trailing `..` matches the fields not written: `.Failed(..)` matches the case whatever its data, and `.Box(width, ..)` or `.Box(label: name, ..)` match some fields and ignore the rest.
 - **[Proposed]** When the subject is optional, `null` matches the empty case and other patterns match the unwrapped value. In `switch (todo.assignee)`, an arm `name => ...` binds `name` as a `string`.
 
 ### 9.2 `switch` statements and `switch` expressions
@@ -2235,7 +2238,7 @@ The standard library should stay small and consistent, and be written in Chimera
 
 **Numbers:** `int.parse(text): int?`, `float.parse(text): float?`, `abs()`, `min(other)`, `max(other)`, for floats `format(decimals: int)`, and for integers `format(radix: int)`, which writes the number in base 2 to 36 (`255.format(radix: 16)` is `"ff"`).
 
-**Lists (`T[]`):** `length`, `isEmpty`, `first: T?`, `last: T?`, `get(index): T?`, `slice(from: int, to: int? = null)` (like `list[from..<to]`), `contains(value)`, `indexOf(value): int?`, `find(test): T?`, `any(test)`, `all(test)`, `count(test)`, `filter(test)`, `map(transform)`, `reduce(initial, combine)`, `sortBy(key, descending: bool = false)` (stable), `sorted()` for comparable elements, `reversed()`, `join(separator)` for lists of strings, `sum()` for lists of numbers, `min(): T?`, `max(): T?`, and `pointer` in `unsafe` code. Mutating: `push(value)`, `pop(): T?`, `insert(at: int, value)`, `removeAt(index): T`, `clear()`.
+**Lists (`T[]`):** `length`, `isEmpty`, `first: T?`, `last: T?`, `get(index): T?`, `slice(from: int, to: int? = null)` (like `list[from..<to]`), `contains(value)`, `indexOf(value): int?`, `find(test): T?`, `any(test)`, `all(test)`, `count(test)`, `filter(test)`, `map(transform)`, `reduce(initial, combine)`, `sortBy(key, descending: bool = false)` (stable), `sorted()` for comparable elements, `reversed()`, `join(separator)` for lists of strings, `sum()` for lists of numbers, `min(): T?`, `max(): T?`, and `pointer` in `unsafe` code. Mutating: `push(value)`, `append(items)`, `pop(): T?`, `insert(at: int, value)`, `removeAt(index): T`, `clear()`. Lists join with `+` and `+=` (6.8).
 
 **Maps (`Map<K, V>`):** `length`, `isEmpty`, `map[key]: V?`, `get(key): V?`, `containsKey(key)`, `keys: K[]`, `values: V[]`. Mutating: `map[key] = value`, `remove(key): V?`, `clear()`.
 
@@ -2249,7 +2252,7 @@ The standard library should stay small and consistent, and be written in Chimera
 |---|---|
 | `std.fs` | `read(path: string): string or IoError`, `write(path: string, text: string): void or IoError`, `append(path: string, text: string): void or IoError`, `exists(path: string): bool`, `delete(path: string): void or IoError`, `open(path: string, mode: FileMode): File or IoError`, and `class File` with `readLine(): string? or IoError` and `write(text: string): void or IoError`; files close in their destructor, `listDirectory(path): string[] or IoError` (sorted names), `isDirectory(path): bool`, `createDirectory(path): void or IoError` (with any missing parents), `deleteDirectory(path, recursive: bool = false): void or IoError` (links inside are removed, never followed), `rename(path, destination)`, `copy(path, destination)`, `size(path): int or IoError`. `read` and `readLine` fail for text that isn't UTF-8; binary files use `readBytes(path): u8[] or IoError`, `writeBytes(path, bytes: u8[]): void or IoError` and `appendBytes(path, bytes: u8[]): void or IoError` |
 | `std.io` | `readLine(): string?` from standard input |
-| `std.time` | `now(): Instant`, `sleep(milliseconds: int)`, `Instant` (milliseconds since 1970 UTC, with `since`, `plus`, `minus`, and `utc`, `local` and `at(offsetMinutes)` for the calendar), `Duration` and `seconds`, `minutes`, `hours` and `days`. `DateTime` is a date and time of day at an offset from UTC, with `instant`, `weekday` (1 for Monday), `dayOfYear`, `isValid`, `iso` (ISO 8601 text), `format(pattern)` (`yyyy`, `MM`, `MMM`, `MMMM`, `dd`, `EEE`, `EEEE`, `HH`, `mm`, `ss`, `SSS`, `Z` and `'quoted text'`), `addingDays(count)` and `addingMonths(count)`; `parseIso(text): DateTime?`, `isLeapYear(year)` and `daysInMonth(year, month)` |
+| `std.time` | `now(): Instant`, `sleep(milliseconds: int)`, `stopwatch(): Stopwatch` (a clock that only moves forward, for timing: `elapsed: Duration`, `seconds: float` to the nanosecond, and `restart()`), `Instant` (milliseconds since 1970 UTC, with `since`, `plus`, `minus`, and `utc`, `local` and `at(offsetMinutes)` for the calendar), `Duration` and `seconds`, `minutes`, `hours` and `days`. `DateTime` is a date and time of day at an offset from UTC, with `instant`, `weekday` (1 for Monday), `dayOfYear`, `isValid`, `iso` (ISO 8601 text), `format(pattern)` (`yyyy`, `MM`, `MMM`, `MMMM`, `dd`, `EEE`, `EEEE`, `HH`, `mm`, `ss`, `SSS`, `Z` and `'quoted text'`), `addingDays(count)` and `addingMonths(count)`; `parseIso(text): DateTime?`, `isLeapYear(year)` and `daysInMonth(year, month)` |
 | `std.env` | `get(name: string): string?`, `programPath: string`, `currentDirectory: string`, `os: string` (`"windows"`, `"macos"` or `"linux"`) |
 | `std.process` | `exit(code: int)`, which ends the program immediately, without waiting for tasks or running destructors; `run(program: string, arguments: string[] = [], input: string = "", directory: string? = null): Output or ProcessError`, which runs a program found like a shell finds it, with `input` as its standard input and `directory` as its working directory, and returns its `exitCode`, `output` and `errorOutput` once it ends. Other tasks keep running meanwhile. `start(program, arguments = [], directory = null, errorOutput: ErrorOutput = .Inherit): Child or ProcessError` returns while the program runs, with pipes to it: a `Child` has `id`, `write(bytes)`, `writeText(text)`, `writeLine(text)`, `closeInput()`, `readLine(): string?` (`null` once it has finished writing), `read(limit = 65536): u8[]`, `readErrorLine()` and `readError(limit)`, `wait(): int` (its exit code), `running(): bool` and `kill()`. `ErrorOutput` sends its error output to this program's (`Inherit`), into its output (`Merge`), to `readErrorLine` (`Capture`) or nowhere (`Discard`). `ProcessError` has the cases `NotFound(program)` and `Failed(program, reason)` |
 | `std.http` | `get(url: string): Response or HttpError`, `post(url: string, body: string, contentType: string = "application/json"): Response or HttpError`, and `request(method, url, body = "", headers = [:], timeout = 30, content: u8[] = [])` for any method, where a non-empty `content` is sent as the body instead, for binary data. A `Response` has `status`, `bytes` (the body), `body` (its text, with invalid UTF-8 replaced), `headers` (lowercase names) and `ok`; redirects are followed. `HttpError` has the cases `InvalidUrl(url)`, `CouldNotConnect(url, reason)`, `TimedOut(url)` and `Failed(url, reason)`; an error status such as 404 is a response, not an error. **[Proposed]** As a server: `listen(host, port): Server or NetError`, then `server.serve(handler)` answers each `Request` (`method`, decoded `path` and `query`, lowercase `headers`, `body`, `bytes`, `version`, `remoteAddress`) with the `Response` its `(Request) => Response` handler returns, serving each connection in a task of its own and keeping HTTP/1.1 connections open between requests, until `server.close()`. `text(body, status = 200)`, `html` and `json` build responses with their content type; a `Response`'s `body`, `bytes` and `headers` default to empty |
@@ -2309,7 +2312,7 @@ Positions count characters, as strings do. Patterns are easiest to write as one-
 | `chi add <package>` | adds a dependency: `--path` for a local package, `--git <url>` with `--tag`, `--branch` or `--rev` for one in a git repository |
 | `chi update` | moves git dependencies to the newest commits of their branches and tags, in `chimera.lock` |
 | `chi lsp` | runs a language server for editors (22.5) |
-| `chi doctor` | shows where `chi` finds clang, LLVM and its runtime |
+| `chi doctor` | shows where `chi` finds clang, LLVM and its runtime, and on Windows whether clang finds Visual Studio's C libraries |
 
 ### 22.2 Package layout [Proposed]
 
@@ -2774,9 +2777,10 @@ pattern         = "_"
                 | literal
                 | "null"
                 | IDENT                                        (* binding *)
-                | [ typePath ] "." IDENT [ "(" casePattern { "," casePattern } ")" ]
+                | [ typePath ] "." IDENT [ "(" casePatterns ")" ]
                 | "(" pattern "," pattern { "," pattern } ")"   (* tuple *)
                 | literal ( "..<" | "..=" ) literal ;          (* range *)
+casePatterns    = ".." | casePattern { "," casePattern } [ "," ".." ] ;
 casePattern     = [ IDENT ":" ] pattern ;
 ```
 
@@ -3470,7 +3474,7 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 60 | `std.random` | xoshiro256** seeded with SplitMix64, written in Chimera; `between` uses rejection sampling, so it has no bias. The module functions share one generator, seeded from the operating system's random source on first use and kept in a protected module variable | 21.3 |
 | 61 | Language server scope | `chi lsp` reports every error of a package, or every warning once it has no errors. While a file doesn't compile, hover, definition and completion use the last version that did for the unchanged start of the file, and member completion compiles a copy without the half-typed member | 22.5 |
 | 62 | Reporting every error | The lexer skips the rest of a line with an error; the parser resumes at the next statement, member, or unindented declaration; the binder carries on with the next statement, function or declaration. A name whose declaration failed (a variable, function, type, global or import) is poisoned, so its uses aren't reported again. A file with lexical errors reports only those, syntax errors stop checking before name binding, and error-set inference, concurrency checks and warnings run once there are no other errors | 23.5 |
-| 63 | Installing `chi` | `scripts/install.ps1` publishes a self-contained `chi` with its runtime into `~/.chimera/bin` and records clang and LLVM's C library in `toolchain.json` beside it. `chi` looks for each tool in its `CHIMERA_*` variable, then `toolchain.json`, then beside itself, then the usual LLVM 20 locations and `PATH` | 22.1 |
+| 63 | Installing `chi` | `scripts/install.ps1` publishes a self-contained `chi` with its runtime into `~/.chimera/bin` and records clang and LLVM's C library in `toolchain.json` beside it. `chi` looks for each tool in its `CHIMERA_*` variable, then `toolchain.json`, then beside itself, then the usual LLVM 20 locations and `PATH`. A release (`install.ps1` or `install.sh` from GitHub) needs none of that: `chi` is published with the libLLVM package's LLVM 20, found beside it last, so an installed LLVM 20 still wins; on Windows it also brings clang, lld-link and llvm-ar, and links with MSVC's C runtime and the Windows SDK from Visual Studio, which `chi doctor` checks; on Linux and macOS any system clang links, and the system `ar` stands in for llvm-ar | 22.1 |
 | 64 | `std.http` | Windows uses WinHTTP, which the runtime links only into programs that make requests; Linux and macOS load the system's libcurl on the first request, so building and linking need no curl development files. Requests follow redirects, decompress responses, time out after 30 seconds unless told otherwise, and run while other tasks do. Bodies are bytes; `body` is their text with invalid UTF-8 replaced | 21.3 |
 | 65 | Text that isn't UTF-8 | Strings are always valid UTF-8. `fs.read` and `File.readLine` fail on other bytes and point to `fs.readBytes`. Text a program can't choose to read as bytes (arguments, environment variables, file names, process output, HTTP headers and bodies) has each invalid byte replaced with U+FFFD | 21.2, 21.3 |
 | 66 | C callbacks | A function type made of C types is allowed as an `@extern` parameter. The compiler passes a generated C-ABI wrapper around the function; the argument must be a function or a lambda without captures, it can't throw, and C must call it on the calling task's thread during a call into C | 19.3 |

@@ -88,7 +88,8 @@ public sealed partial class Binder
                 if (item.TypeName is not null && TryResolveTypeValue(new NameExpression(item.TypeName, item.Span))?.Root != core.Root)
                 { throw Error(item.Span, "this enum case belongs to a different type", "use a case of the subject's type"); }
                 var enumCase = FindCase(core, item.Name, item.Span);
-                if (item.Fields.Count != enumCase.Fields.Count) { throw Error(item.Span, "enum case pattern has the wrong number of fields", "match every associated field"); }
+                if (item.Rest ? item.Fields.Count > enumCase.Fields.Count : item.Fields.Count != enumCase.Fields.Count)
+                { throw Error(item.Span, "enum case pattern has the wrong number of fields", item.Rest ? "remove fields the case doesn't have" : "match every associated field, or end the pattern with `..`"); }
                 var used = new HashSet<int>();
                 var fields = new BoundPattern[enumCase.Fields.Count];
                 for (var index = 0; index < item.Fields.Count; index++)
@@ -97,6 +98,9 @@ public sealed partial class Binder
                     if (fieldIndex < 0 || !used.Add(fieldIndex)) { throw Error(item.Span, "enum pattern field names must match and be unique", "match each case field once"); }
                     fields[fieldIndex] = BindPattern(item.Fields[index].Pattern, enumCase.Fields[fieldIndex].Type, shared, bindings);
                 }
+                // `..` matches each field not written with a discard.
+                for (var index = 0; index < fields.Length; index++)
+                { fields[index] ??= BindPattern(new BindingPattern("_", item.Span), enumCase.Fields[index].Type, shared, bindings); }
                 return new BoundCasePattern(enumCase, fields, item.Span);
             }
             case TuplePattern tuple:

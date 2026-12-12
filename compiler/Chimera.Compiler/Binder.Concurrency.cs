@@ -142,7 +142,7 @@ public sealed partial class Binder
         foreach (var node in Nodes(expression))
         {
             if (node is BoundVariable { Variable: { Global: true, Mutable: true } variable } && !(skipRoot && ReferenceEquals(node, RootNode(expression)))) { read.Add(variable); }
-            if (node is BoundBuiltin { Receiver: { } receiver } builtin && builtin.Name.Split('.')[^1] is "push" or "pop" or "insert" or "removeAt" or "clear" or "add" or "remove" &&
+            if (node is BoundBuiltin { Receiver: { } receiver } builtin && builtin.Name.Split('.')[^1] is "push" or "append" or "pop" or "insert" or "removeAt" or "clear" or "add" or "remove" &&
                 RootVariable(receiver) is { Global: true, Mutable: true } changed)
             { written.Add(changed); }
             if (node is BoundCall call)
