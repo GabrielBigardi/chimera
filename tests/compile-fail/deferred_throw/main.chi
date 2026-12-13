@@ -1,0 +1,15 @@
+enum SaveError impl Error
+{
+    Full
+}
+
+function save(): void or SaveError
+{
+    throw .Full
+}
+
+function main()
+{
+    defer save()
+    print("playing")
+}

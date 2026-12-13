@@ -75,7 +75,7 @@
     },
     "keywords": {
       "patterns": [
-        { "name": "keyword.control.chimera", "match": "\\b(if|else|for|while|do|switch|when|return|break|continue|throw|try|catch|finally|await|spawn|lock|unsafe|in)\\b" },
+        { "name": "keyword.control.chimera", "match": "\\b(if|else|for|while|do|switch|when|return|break|continue|throw|try|catch|finally|defer|await|spawn|lock|unsafe|in)\\b" },
         { "name": "keyword.declaration.chimera", "match": "\\b(function|struct|class|enum|interface|extension|import|export|var|mut|static|private|constructor|destructor|impl|weak|shared)\\b" },
         { "name": "keyword.operator.word.chimera", "match": "\\b(is|as|or|with|from)\\b" },
         { "name": "constant.language.chimera", "match": "\\b(true|false|null)\\b" },

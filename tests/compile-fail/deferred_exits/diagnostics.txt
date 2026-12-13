@@ -1,0 +1,8 @@
+main.chi:12:13: error CHI0041: deferred code can't `return`
+   12 |             return
+      |             ^^^^^^
+  help: deferred code always runs to its end; move the decision before `defer`
+main.chi:28:13: error CHI0041: deferred code can't `continue` out of itself
+   28 |             continue
+      |             ^^^^^^^^
+  help: deferred code always runs to its end; move the decision before `defer`

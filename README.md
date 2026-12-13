@@ -78,7 +78,8 @@ on top of C runtime functions:
 | `std.math`, `std.sync` | math functions; `Channel<T>` |
 
 Lists join with `+`, `+=` and `append`, and case patterns can end with `..` to skip the
-remaining fields. Strings have `padStart` and `padEnd` and read bytes with `string.fromUtf8`, floats
+remaining fields. `defer` runs cleanup when the block ends, however it ends, last deferred
+first: `var scene := load(level)` then `defer scene.unload()`. Strings have `padStart` and `padEnd` and read bytes with `string.fromUtf8`, floats
 `format(decimals:)`, integers `format(radix:)`, and lists `slice(from:, to:)` as well as
 `list[a..<b]`. Calls can write type arguments: `make<string>()`, `sync.Channel<int>()`.
 `Outcome` is always available. `std.c` is future work; importing it reports CHI0098. Appendix D of the specification

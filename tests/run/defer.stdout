@@ -1,0 +1,18 @@
+loaded level 1
+final score 42
+saving level 1
+unloaded level 1
+returned 42
+loaded level 2
+saving level 2
+unloaded level 2
+caught Missing(name: "level 2 assets")
+round 1
+end of round 1
+end of round 2
+round 3
+end of round 3
+end of round 4
+inside the block
+inner block ends
+after the block

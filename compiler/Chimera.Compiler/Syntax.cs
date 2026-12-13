@@ -126,6 +126,8 @@ public sealed record TryStatement(BlockStatement Body, IReadOnlyList<CatchSyntax
 public sealed record SwitchStatement(Expression Subject, IReadOnlyList<SwitchArmSyntax> Arms, SourceSpan Span) : Statement(Span);
 public sealed record LockStatement(IReadOnlyList<Token> Names, BlockStatement Body, SourceSpan Span) : Statement(Span);
 public sealed record UnsafeStatement(BlockStatement Body, SourceSpan Span) : Statement(Span);
+// `defer statement`: runs the statement when the enclosing block ends, however it ends (16.6).
+public sealed record DeferStatement(Statement Body, SourceSpan Span) : Statement(Span);
 
 public abstract record Expression(SourceSpan Span) : SyntaxNode(Span);
 public sealed record LiteralExpression(Literal Value, SourceSpan Span) : Expression(Span);

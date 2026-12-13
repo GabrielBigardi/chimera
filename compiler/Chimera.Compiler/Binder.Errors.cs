@@ -16,6 +16,63 @@ public sealed partial class Binder
         return result;
     }
 
+    // Deferred statements, checked once errors are inferred: none may let an error out (16.6).
+    private readonly List<(BoundBlock Body, SourceText Source, FunctionSymbol? Owner, SourceSpan Span)> defers = [];
+
+    private BoundTry BindDefer(DeferStatement deferred, BlockStatement rest)
+    {
+        CheckDeferredExits(deferred.Body, [], false);
+        var cleanup = deferred.Body as BlockStatement ?? new BlockStatement([deferred.Body], deferred.Body.Span);
+        var bound = BindTry(new TryStatement(rest, [], cleanup, deferred.Span));
+        defers.Add((bound.Finally!, module.Syntax.Source, function, deferred.Span));
+        return bound;
+    }
+
+    // Deferred code runs to its end: a `return`, or a `break` or `continue` for a loop outside it,
+    // would leave the block in the middle of its cleanup. Lambdas and local functions inside are
+    // their own functions, so their statements aren't looked at.
+    private void CheckDeferredExits(Statement statement, HashSet<string> labels, bool inLoop)
+    {
+        const string Help = "deferred code always runs to its end; move the decision before `defer`";
+        switch (statement)
+        {
+            case ReturnStatement returned:
+                throw Error(returned.Span, "deferred code can't `return`", Help, "CHI0041");
+            case JumpStatement jump when !inLoop || jump.Label is not null && !labels.Contains(jump.Label):
+                throw Error(jump.Span, $"deferred code can't `{(jump.IsBreak ? "break" : "continue")}` out of itself", Help, "CHI0041");
+            case BlockStatement block:
+                foreach (var inner in block.Statements) { CheckDeferredExits(inner, labels, inLoop); }
+                break;
+            case IfStatement branch:
+                CheckDeferredExits(branch.Then, labels, inLoop);
+                if (branch.Else is not null) { CheckDeferredExits(branch.Else, labels, inLoop); }
+                break;
+            case WhileStatement loop:
+                CheckDeferredExits(loop.Body, loop.Label is null ? labels : [.. labels, loop.Label], true);
+                break;
+            case ForStatement loop:
+                CheckDeferredExits(loop.Body, loop.Label is null ? labels : [.. labels, loop.Label], true);
+                break;
+            case TryStatement guarded:
+                CheckDeferredExits(guarded.Body, labels, inLoop);
+                foreach (var handler in guarded.Catches) { CheckDeferredExits(handler.Body, labels, inLoop); }
+                if (guarded.Finally is not null) { CheckDeferredExits(guarded.Finally, labels, inLoop); }
+                break;
+            case SwitchStatement switched:
+                foreach (var arm in switched.Arms) { if (arm.Body is not null) { CheckDeferredExits(arm.Body, labels, inLoop); } }
+                break;
+            case LockStatement locked:
+                CheckDeferredExits(locked.Body, labels, inLoop);
+                break;
+            case UnsafeStatement unsafeBlock:
+                CheckDeferredExits(unsafeBlock.Body, labels, inLoop);
+                break;
+            case DeferStatement nested:
+                CheckDeferredExits(nested.Body, labels, inLoop);
+                break;
+        }
+    }
+
     private BoundTry BindTry(TryStatement syntax)
     {
         var before = new HashSet<(VariableSymbol Root, string Path)>(narrowed);
@@ -94,6 +151,16 @@ public sealed partial class Binder
                         $"declare it on the interface member with \u0060or {Display(extra[0])}\u0060, or catch it", "CHI0013");
                 }
             }
+        }
+        foreach (var (body, source, owner, span) in defers)
+        {
+            spawnErrors = owner is null ? [] : SpawnErrors(owner);
+            var escaping = new HashSet<TypeSymbol>();
+            CollectErrors(body, escaping, []);
+            if (escaping.Count == 0) { continue; }
+            throw new CompilationException(new("CHI0042", span,
+                $"deferred code can throw {string.Join(", ", escaping.Select(type => $"\u0060{Display(type)}\u0060").Order(StringComparer.Ordinal))}",
+                "catch it inside the deferred code, with `try` and `catch`; an error there would replace the one that may be ending the block"), source);
         }
         foreach (var (guarded, source, owner) in tries)
         {

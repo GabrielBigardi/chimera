@@ -738,6 +738,13 @@ public sealed class Parser
             return new LockStatement(names, ParseBlock(), start.Span);
         }
         if (Match("unsafe")) { return new UnsafeStatement(ParseBlock(), start.Span); }
+        if (Match("defer"))
+        {
+            var body = NextAfterLines("{") ? ParseBlock() : ParseStatement();
+            if (body is VariableStatement or DestructureStatement or FunctionStatement)
+            { throw Error(body.Span, "`defer` runs its statement when the block ends, so a declaration there would be gone at once", "declare it before `defer`, and defer what uses it"); }
+            return new DeferStatement(body, start.Span);
+        }
         if (Match("break") || Match("continue"))
         {
             var isBreak = Previous.Text == "break";

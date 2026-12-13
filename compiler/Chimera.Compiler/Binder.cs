@@ -27,7 +27,7 @@ public sealed partial class Binder
     public bool Concurrent { get; private set; }
     private readonly HashSet<VariableSymbol> variables = [];
     internal static readonly HashSet<string> CoreBuiltins = ["print", "printError", "panic", "assert", "assertEqual", "assertThrows", "sizeOf", "alignOf", "capture"];
-    internal static readonly HashSet<string> Reserved = ("as await break catch class constructor continue destructor do else enum export extension false finally for from function if impl import in interface is lock mut null or private return shared spawn static struct switch this throw true try unsafe var void weak when while with").Split(' ').ToHashSet();
+    internal static readonly HashSet<string> Reserved = ("as await break catch class constructor continue defer destructor do else enum export extension false finally for from function if impl import in interface is lock mut null or private return shared spawn static struct switch this throw true try unsafe var void weak when while with").Split(' ').ToHashSet();
 
     public Binder(IReadOnlyList<ModuleSyntax> modules)
     {
@@ -478,11 +478,30 @@ public sealed partial class Binder
         var parent = scope;
         scope = new(parent);
         if (initial is not null) { foreach (var variable in initial) { AddLocal(variable); } }
-        var statements = new List<BoundStatement>();
-        foreach (var statement in syntax.Statements) { Recover(() => statements.Add(BindStatement(statement)), () => PoisonNames(statement)); }
+        var statements = BindStatements(syntax.Statements, syntax.Span);
         var result = new BoundBlock(statements, scope.Locals.ToArray(), syntax.Span);
         scope = parent;
         return result;
+    }
+
+    // A block's statements, in the current scope. At a `defer`, the rest of the block runs in a
+    // `try` whose `finally` is the deferred statement, so it runs however the block ends, and
+    // later defers run first (16.6).
+    private List<BoundStatement> BindStatements(IReadOnlyList<Statement> list, SourceSpan span)
+    {
+        var statements = new List<BoundStatement>();
+        for (var index = 0; index < list.Count; index++)
+        {
+            var statement = list[index];
+            if (statement is DeferStatement deferred)
+            {
+                var rest = new BlockStatement(list.Skip(index + 1).ToArray(), span);
+                Recover(() => statements.Add(BindDefer(deferred, rest)), () => { });
+                break;
+            }
+            Recover(() => statements.Add(BindStatement(statement)), () => PoisonNames(statement));
+        }
+        return statements;
     }
 
     private BoundStatement BindStatement(Statement statement)
@@ -635,7 +654,7 @@ public sealed partial class Binder
                 scope = new(parent);
                 if (names is not null) { scope.Locals.Add(variable); }
                 foreach (var item in initial) { AddLocal(item); }
-                var statements = loop.Body.Statements.Select(BindStatement).ToArray();
+                var statements = BindStatements(loop.Body.Statements, loop.Body.Span);
                 var body = new BoundBlock(statements, scope.Locals.ToArray(), loop.Body.Span);
                 scope = parent;
                 loops.RemoveAt(loops.Count - 1);
@@ -668,6 +687,9 @@ public sealed partial class Binder
                 return new BoundJump(jump.IsBreak, jump.Label, jump.Span);
             case TryStatement guarded:
                 return BindTry(guarded);
+            case DeferStatement deferred:
+                // Alone as a branch's body, it runs when the branch ends.
+                return BindBlock(new BlockStatement([deferred], deferred.Span));
             case SwitchStatement switched:
             {
                 var subject = BindExpression(switched.Subject);

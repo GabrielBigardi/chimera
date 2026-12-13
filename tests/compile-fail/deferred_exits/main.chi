@@ -1,0 +1,37 @@
+function close(name: string)
+{
+    print("closed {name}")
+}
+
+function early(done: bool)
+{
+    defer
+    {
+        if (done)
+        {
+            return
+        }
+        close("file")
+    }
+}
+
+function rounds()
+{
+    for (round in 0..<3)
+    {
+        defer
+        {
+            for (attempt in 0..<2)
+            {
+                break
+            }
+            continue
+        }
+    }
+}
+
+function main()
+{
+    early(true)
+    rounds()
+}

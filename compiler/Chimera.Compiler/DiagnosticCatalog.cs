@@ -48,6 +48,8 @@ public static class DiagnosticCatalog
         Define("CHI0038", "a C-exported function can't let errors escape", "catch the errors inside the exported function"),
         Define("CHI0039", "Chimera doesn't use `new`", "use `Todo(...)` or an object literal"),
         Define("CHI0040", "errors are inferred and `try` is only a block", "use `or ErrorType` for a contract and a `try` block to handle errors"),
+        Define("CHI0041", "deferred code can't leave its block early", "deferred code always runs to its end; move the decision before `defer`"),
+        Define("CHI0042", "deferred code can't throw", "catch the errors inside the deferred code"),
         Define("CHI0300", "this name breaks Chimera's naming convention", "use PascalCase for types and enum cases, and camelCase for other declarations"),
         Define("CHI0301", "this import isn't used", "remove the unused import"),
         Define("CHI0302", "this variable isn't used", "remove the variable, or name it `_`"),

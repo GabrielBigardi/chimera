@@ -13,7 +13,7 @@ public static class Formatter
     private sealed record Piece(Kind Kind, string Text, bool SpaceBefore, bool Multiline = false);
 
     private static readonly HashSet<string> ControlKeywords = ["if", "for", "while", "switch", "catch", "lock"];
-    private static readonly HashSet<string> BlockKeywords = ["else", "try", "finally", "do", "unsafe"];
+    private static readonly HashSet<string> BlockKeywords = ["else", "try", "finally", "do", "unsafe", "defer"];
     private static readonly HashSet<string> BinaryOperators =
     [
         "+", "-", "*", "/", "%", "&+", "&-", "&*", "&", "|", "^", "<<", ">>", "==", "!=", "===", "!==", "<=", ">=", "<", ">",

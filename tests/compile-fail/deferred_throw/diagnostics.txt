@@ -1,0 +1,4 @@
+main.chi:13:5: error CHI0042: deferred code can throw `SaveError`
+   13 |     defer save()
+      |     ^^^^^
+  help: catch it inside the deferred code, with `try` and `catch`; an error there would replace the one that may be ending the block

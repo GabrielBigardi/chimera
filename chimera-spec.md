@@ -381,18 +381,18 @@ Reserved words, which can't be used as identifiers:
 
 ```text
 as          await       break       catch       class       constructor
-continue    destructor  do          else        enum        export
-extension   false       finally     for         from        function
-if          impl        import      in          interface   is
-lock        mut         null        or          private     return
-shared      spawn       static      struct      switch      this
-throw       true        try         unsafe      var         void
-weak        when        while       with
+continue    defer       destructor  do          else        enum
+export      extension   false       finally     for         from
+function    if          impl        import      in          interface
+is          lock        mut         null        or          private
+return      shared      spawn       static      struct      switch
+this        throw       true        try         unsafe      var
+void        weak        when        while       with
 ```
 
 - `test` is a contextual keyword: it is special only at the top level of a file, followed by a string literal.
 - The built-in type names (`bool`, `int`, `float`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `isize`, `usize`, `f32`, `f64`, `char`, `string`) are predeclared names. They aren't keywords, but they can't be redeclared.
-- `class`, `constructor`, `destructor`, `extension`, `finally`, `private`, `shared`, `static`, `weak` and `with` belong to **[Proposed]** features.
+- `class`, `constructor`, `defer`, `destructor`, `extension`, `finally`, `private`, `shared`, `static`, `weak` and `with` belong to **[Proposed]** features.
 
 ### 3.6 Literals
 
@@ -1843,7 +1843,7 @@ function risky(): int or Error
 - With exactly one declared error type, `throw .Case` can use the leading dot.
 - Contracts are optional. They are recommended on functions other modules use (anything `export`ed), so that a change in what they can throw is a visible change.
 
-### 16.6 `try`, `catch` and `finally` [Decided]
+### 16.6 `try`, `catch`, `finally` and `defer` [Decided]
 
 ```chimera
 try
@@ -1873,6 +1873,29 @@ finally
 - Errors that no clause handles keep traveling up.
 - **[Proposed]** `finally` runs after the `try` block and any `catch` clause, however they end: normally, through `return`, `break` or `continue`, or with an error. A `try` needs at least one `catch` or a `finally` (CHI0034).
 - Variables declared in a `try` block aren't visible in `catch` or `finally`.
+
+**`defer` [Proposed]** runs a statement when the block it's in ends, so cleanup can sit right after what it cleans up:
+
+```chimera
+function play(level: string): int
+{
+    var scene := loadScene(level)
+    defer scene.unload()
+    defer
+    {
+        saveProgress(level)
+        print("saved")
+    }
+    return runLevel(scene)       // saves, then unloads, after runLevel returns
+}
+```
+
+- A deferred statement runs when its enclosing block ends, however it ends: at the end, through `return`, `break` or `continue`, or with an error, which keeps traveling afterwards. It's `finally` for the rest of the block: `defer s` followed by statements `rest` means `try { rest } finally { s }`.
+- Several defers in a block run in reverse order, the last one first. A `defer` inside a loop's body runs at the end of each iteration; one inside an `if` runs at the end of that branch.
+- Only a `defer` that is reached is registered. It reads variables when it runs, so it sees their latest values, and it can use the names declared before it.
+- A `return` value is computed before deferred statements run.
+- The deferred statement is a statement or a block, not a declaration. It runs to its end: a `return` in it, or a `break` or `continue` for a loop outside it, is CHI0041. It can't throw, since its error would replace one that may be ending the block; catch errors inside it (CHI0042).
+- Deferred statements don't run when a trap or `process.exit` ends the program.
 
 ### 16.7 Errors and `main` [Decided]
 
@@ -2567,6 +2590,8 @@ Codes CHI0001 to CHI0099 are errors, CHI0300 to CHI0399 are warnings, and CHI040
 | CHI0038 | an `@export` function that can throw | catch the errors inside it |
 | CHI0039 | `new` | remove it: `Todo(...)` or an object literal |
 | CHI0040 | `throws` in a signature, or `try` in front of a call | errors are inferred; use `or ErrorType` to spell them out, and `try` only as a block |
+| CHI0041 | a `return`, or a `break` or `continue` out of deferred code | decide before `defer`; deferred code runs to its end |
+| CHI0042 | deferred code that can throw | catch the error inside the deferred code |
 | CHI0300 | (warning) a name that breaks the naming conventions | the conventional name |
 | CHI0301 | (warning) an unused import | remove it |
 | CHI0302 | (warning) an unused variable | remove it, or name it `_` |
@@ -2698,7 +2723,7 @@ statement       = varDecl
                 | assignment
                 | expr                                         (* call, await, spawn or throw: 7.15 *)
                 | if | while | doWhile | for | switch
-                | try | lock | unsafe
+                | try | lock | unsafe | defer
                 | "return" [ expr ]
                 | "break" [ IDENT ]
                 | "continue" [ IDENT ]
@@ -2723,6 +2748,7 @@ try             = "try" block { catch } [ "finally" block ] ;
 catch           = "catch" [ "(" IDENT ":" type ")" ] block ;
 lock            = "lock" "(" IDENT { "," IDENT } ")" block ;
 unsafe          = "unsafe" block ;
+defer           = "defer" ( block | statement ) ;            (* not a declaration: 16.6 *)
 ```
 
 ### A.4 Expressions

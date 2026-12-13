@@ -1,0 +1,72 @@
+// `defer` (16.6): deferred statements run when their block ends, last first, however it ends:
+// at its end, through `return`, `break` or `continue`, or with an error that keeps traveling.
+enum LoadError impl Error
+{
+    Missing(name: string)
+}
+
+class Scene
+{
+    name: string
+
+    unload()
+    {
+        print("unloaded {name}")
+    }
+}
+
+function load(name: string): Scene
+{
+    print("loaded {name}")
+    return Scene(name: name)
+}
+
+function play(name: string, fail: bool): int or LoadError
+{
+    var scene := load(name)
+    defer scene.unload()
+    defer
+    {
+        print("saving {name}")
+    }
+    if (fail)
+    {
+        throw .Missing("{name} assets")
+    }
+    mut var score := 10
+    defer print("final score {score}")
+    score = 42
+    return score
+}
+
+function main()
+{
+    print("returned {play("level 1", false)}")
+    try
+    {
+        play("level 2", true)
+    }
+    catch (error: LoadError)
+    {
+        print("caught {error}")
+    }
+    for (round in 1..=4)
+    {
+        defer print("end of round {round}")
+        if (round == 2)
+        {
+            continue
+        }
+        if (round == 4)
+        {
+            break
+        }
+        print("round {round}")
+    }
+    if (true)
+    {
+        defer print("inner block ends")
+        print("inside the block")
+    }
+    print("after the block")
+}
