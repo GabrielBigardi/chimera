@@ -1,0 +1,24 @@
+Sample docs: built 2 pages and 1 other file
+navigation: ["Sample docs", "Installing"]
+broken link in README.md: guide/missing.md leads to a file that isn't in the site
+broken link in README.md: guide/install.md#settings-that-dont-exist leads to a section guide/install.md doesn't have
+<h1 id="installing">Installing</h1>
+<p>Run this, then <em>restart</em> your terminal:</p>
+<pre><code class="language-chimera"><span class="k">function</span> main()
+{
+    print(<span class="s">&quot;Hello, {name}!&quot;</span>) <span class="c">// greets</span>
+}
+</code></pre>
+<table>
+<thead>
+<tr><th>Option</th><th>Means</th></tr>
+</thead>
+<tbody>
+<tr><td><code>--fast</code></td><td>skips checks</td></tr>
+</tbody>
+</table>
+<h2 id="next-steps">Next steps</h2>
+<ul>
+<li>Read the <a href="../index.html">home page</a>.</li>
+<li>Look at the <img src="../logo.svg" alt="logo">.</li>
+</ul>

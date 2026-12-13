@@ -12,6 +12,7 @@ Failures of file-system operations.
 - `PermissionDenied(path: string)`
 - `AlreadyExists(path: string)`
 - `Failed(path: string, reason: string)`
+- `message: string`: What went wrong, for people.
 
 ## `export enum FileMode`
 

@@ -2,6 +2,10 @@ namespace Chimera.Compiler;
 
 internal sealed partial class NativeEmitter
 {
+    // Whether a character's code is from `low` to `high`.
+    private string CodeBetween(string character, int low, int high) =>
+        F.Value($"and i1 {F.Value($"icmp uge i32 {character}, {low}")}, {F.Value($"icmp ule i32 {character}, {high}")}");
+
     private Value EmitBuiltin(BoundBuiltin builtin)
     {
         if (builtin.Name.StartsWith("list.", StringComparison.Ordinal) && builtin.Name != "list.pointer") { return EmitListBuiltin(builtin); }
@@ -174,6 +178,26 @@ internal sealed partial class NativeEmitter
             case "string.chars": case "string.bytes":
                 result = Own(RawCall("ptr", "chi_string_chars", "ptr " + receiver!.Ir, "i32 " + (builtin.Name == "string.bytes" ? "1" : "0")), builtin.Type); break;
             case "char.code": result = new(F.Value($"zext {T(Types.Char)} {receiver!.Ir} to i64"), Types.Int); break;
+            case "char.isDigit": result = new(CodeBetween(receiver!.Ir, 48, 57), Types.Bool); break;
+            case "char.isAsciiLetter": result = new(CodeBetween(F.Value($"or i32 {receiver!.Ir}, 32"), 97, 122), Types.Bool); break;
+            case "char.isAsciiAlphanumeric":
+                result = new(F.Value($"or i1 {CodeBetween(receiver!.Ir, 48, 57)}, {CodeBetween(F.Value($"or i32 {receiver.Ir}, 32"), 97, 122)}"), Types.Bool); break;
+            case "char.isWhitespace": case "char.isUpper": case "char.isLower":
+            {
+                var function = builtin.Name switch { "char.isWhitespace" => "chi_char_is_whitespace", "char.isUpper" => "chi_char_is_upper", _ => "chi_char_is_lower" };
+                result = new(F.Value($"icmp ne i32 {RawCall("i32", function, "i32 " + receiver!.Ir)}, 0"), Types.Bool);
+                break;
+            }
+            case "char.toUpper": case "char.toLower":
+                result = new(RawCall("i32", builtin.Name == "char.toUpper" ? "chi_char_upper" : "chi_char_lower", "i32 " + receiver!.Ir), Types.Char); break;
+            case "range.toList":
+            {
+                var first = F.Value($"extractvalue {T(Types.Range)} {receiver!.Ir}, 0");
+                var last = F.Value($"extractvalue {T(Types.Range)} {receiver.Ir}, 1");
+                var inclusive = F.Value($"zext i1 {F.Value($"extractvalue {T(Types.Range)} {receiver.Ir}, 2")} to i32");
+                result = Own(RawCall("ptr", "chi_range_list", "i64 " + first, "i64 " + last, "i32 " + inclusive), builtin.Type);
+                break;
+            }
             case "char.fromCode":
             {
                 // A Unicode scalar value: 0 to 0x10FFFF, without the surrogates 0xD800 to 0xDFFF.

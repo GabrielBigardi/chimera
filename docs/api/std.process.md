@@ -9,6 +9,7 @@ Failures of `run` and `start`, and of reading and writing a started program.
 
 - `NotFound(program: string)`
 - `Failed(program: string, reason: string)`
+- `message: string`: What went wrong, for people.
 
 ## `export struct Output`
 

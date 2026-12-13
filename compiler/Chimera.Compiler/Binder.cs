@@ -27,7 +27,7 @@ public sealed partial class Binder
     public bool Concurrent { get; private set; }
     private readonly HashSet<VariableSymbol> variables = [];
     internal static readonly HashSet<string> CoreBuiltins = ["print", "printError", "panic", "assert", "assertEqual", "assertThrows", "sizeOf", "alignOf", "capture"];
-    internal static readonly HashSet<string> Reserved = ("as await break catch class constructor continue defer destructor do else enum export extension false finally for from function if impl import in interface is lock mut null or private return shared spawn static struct switch this throw true try unsafe var void weak when while with").Split(' ').ToHashSet();
+    internal static readonly HashSet<string> Reserved = ("as await break catch class constructor continue defer destructor do else enum export extension false finally for function if impl import in interface is lock mut null or private return shared spawn static struct switch this throw true try unsafe var void weak when while with").Split(' ').ToHashSet();
 
     public Binder(IReadOnlyList<ModuleSyntax> modules)
     {
@@ -358,7 +358,7 @@ public sealed partial class Binder
             }
             foreach (var parameter in syntax.Parameters)
             {
-                if (callable.Parameters.Any(existing => existing.Name == parameter.Name))
+                if (parameter.Name != "_" && callable.Parameters.Any(existing => existing.Name == parameter.Name))
                 { throw Error(parameter.Span, $"parameter \u0060{parameter.Name}\u0060 is declared twice", "choose a different name", "CHI0030"); }
                 ValidateName(parameter.Name, parameter.Span);
                 var type = ResolveType(parameter.Type!);
@@ -412,11 +412,12 @@ public sealed partial class Binder
         {
             var parameter = callable.Parameters[index];
             if (!parameter.IsThis) { variables.Add(parameter); }
-            if (!parameter.IsThis && scope.Find(parameter.Name) is VariableSymbol { IsThis: false })
+            // `_` discards a parameter, so several can be named that.
+            if (!parameter.IsThis && parameter.Name != "_" && scope.Find(parameter.Name) is VariableSymbol { IsThis: false })
             { throw Error(parameter.Span, $"a local or parameter named \u0060{parameter.Name}\u0060 is already in scope", "choose a different name", "CHI0030"); }
             var defaultValue = index >= offset && parameters[index - offset].Default is { } value ? Convert(BindExpression(value, parameter.Type), parameter.Type, value.Span) : null;
             callable.Defaults.Add(defaultValue);
-            scope.Names[parameter.Name] = parameter;
+            if (parameter.Name != "_") { scope.Names[parameter.Name] = parameter; }
         }
         var body = callable.Declaration?.Body ?? callable.Lambda?.Body ?? callable.Test?.Body;
         var expression = callable.Declaration?.ExpressionBody ?? callable.Lambda?.ExpressionBody;

@@ -13,6 +13,7 @@ Failures of a request. A response with an error status, such as 404, isn't a fai
 - `CouldNotConnect(url: string, reason: string)`
 - `TimedOut(url: string)`
 - `Failed(url: string, reason: string)`
+- `message: string`: What went wrong, for people.
 
 ## `export struct Response`
 

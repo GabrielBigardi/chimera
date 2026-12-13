@@ -9,6 +9,15 @@ export enum IoError impl Error
     PermissionDenied(path: string)
     AlreadyExists(path: string)
     Failed(path: string, reason: string)
+
+    /// What went wrong, for people.
+    message: string => switch (this)
+    {
+        .NotFound(path) => "{path} doesn't exist"
+        .PermissionDenied(path) => "{path}: permission denied"
+        .AlreadyExists(path) => "{path} already exists"
+        .Failed(path, reason) => "{path}: {reason}"
+    }
 }
 
 /// How `open` opens a file.

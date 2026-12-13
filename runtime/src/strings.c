@@ -41,6 +41,30 @@ static const case_map *case_mapping(uint32_t value, const case_map *table, size_
     return NULL;
 }
 
+/* Characters (21.2): Unicode case, from the same tables as strings. A character whose case
+   changes into several, such as `ß` to `SS`, keeps its own. */
+int32_t chi_char_upper(int32_t code)
+{
+    const case_map *mapping = case_mapping((uint32_t)code, upper_map, sizeof(upper_map) / sizeof(case_map));
+    return mapping && mapping->length == 1 ? (int32_t)upper_values[mapping->offset] : code;
+}
+
+int32_t chi_char_lower(int32_t code)
+{
+    const case_map *mapping = case_mapping((uint32_t)code, lower_map, sizeof(lower_map) / sizeof(case_map));
+    return mapping && mapping->length == 1 ? (int32_t)lower_values[mapping->offset] : code;
+}
+
+int32_t chi_char_is_upper(int32_t code) { return case_mapping((uint32_t)code, lower_map, sizeof(lower_map) / sizeof(case_map)) != NULL; }
+int32_t chi_char_is_lower(int32_t code) { return case_mapping((uint32_t)code, upper_map, sizeof(upper_map) / sizeof(case_map)) != NULL; }
+
+/* Unicode's White_Space characters. */
+int32_t chi_char_is_whitespace(int32_t code)
+{
+    return (code >= 0x9 && code <= 0xd) || code == 0x20 || code == 0x85 || code == 0xa0 || code == 0x1680 ||
+        (code >= 0x2000 && code <= 0x200a) || code == 0x2028 || code == 0x2029 || code == 0x202f || code == 0x205f || code == 0x3000;
+}
+
 static uint32_t decode(const unsigned char *bytes, int64_t length, int64_t *offset)
 {
     if (*offset >= length) { chi_trap("invalid UTF-8", 13); }

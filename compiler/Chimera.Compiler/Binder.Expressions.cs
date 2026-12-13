@@ -431,6 +431,9 @@ public sealed partial class Binder
         if (type.IsError && name == "message") { return new BoundBuiltin("error.message", receiver, [], Types.String, span); }
         // A character's Unicode code point (6.6).
         if (type == Types.Char && name == "code") { return new BoundBuiltin("char.code", receiver, [], Types.Int, span); }
+        // Classes of characters (21.2): ASCII digits and letters, and Unicode's spaces and case.
+        if (type == Types.Char && name is "isDigit" or "isAsciiLetter" or "isAsciiAlphanumeric" or "isWhitespace" or "isUpper" or "isLower")
+        { return new BoundBuiltin("char." + name, receiver, [], Types.Bool, span); }
         if (type == Types.String && name is "length" or "byteLength" or "isEmpty")
         { return new BoundBuiltin("string." + name, receiver, [], name == "isEmpty" ? Types.Bool : Types.Int, span); }
         if (type == Types.String && name == "cString")
@@ -515,11 +518,20 @@ public sealed partial class Binder
                     return new BoundOptionalAccess(receiver, value, value.Type == Types.Void || value.Type.Kind == TypeKind.Optional ? value.Type : Types.Optional(value.Type), call.Span);
                 }
                 CheckNotOptional(receiver, member1.Span, member1.Name + "()");
+                // A field that holds a function is called like one, as in `renderer.link(target)`.
+                if (FindMethod(receiver.Type, member1.Name) is null && receiver.Type.Kind is TypeKind.Struct or TypeKind.Class &&
+                    receiver.Type.Fields.SingleOrDefault(field => field.Name == member1.Name) is { Type.Kind: TypeKind.Function })
+                { return BindValueCall(BindValueMember(receiver, member1.Name, member1.Span), call); }
                 return BindReceiverCall(receiver, member1.Receiver, member1.Name, call.Arguments, call.Span, expected);
             }
         }
         var callee = BindExpression(call.Callee);
         if (callee is BoundFunction { Function: var target }) { return BindDirectCall(target, null, call.Arguments, call.Span, expected, null, false); }
+        return BindValueCall(callee, call);
+    }
+    // A call of a function value: a variable, a parameter, or a field that holds a function.
+    private BoundExpression BindValueCall(BoundExpression callee, CallExpression call)
+    {
         if (callee.Type.Kind != TypeKind.Function) { throw Error(call.Span, "this value isn't callable", "call a function or constructor"); }
         var names = callee.Type.Elements.Select((_, index) => $"argument{index + 1}").ToArray();
         var indexes = MapArguments(names, call.Arguments, call.Span);

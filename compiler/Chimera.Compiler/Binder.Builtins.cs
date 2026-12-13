@@ -168,6 +168,15 @@ public sealed partial class Binder
             return new BoundBuiltin("string." + name, receiver, BuiltinArguments(names, types, arguments, span, defaults), result, span)
             { EvaluationOrder = BuiltinOrder(names, arguments) };
         }
+        if (receiver.Type == Types.Char && name is "toUpper" or "toLower")
+        { return new BoundBuiltin("char." + name, receiver, BuiltinArguments([], [], arguments, span), Types.Char, span); }
+        // A range's list methods work on the list of its integers (21.2).
+        if (receiver.Type == Types.Range)
+        {
+            var integers = new BoundBuiltin("range.toList", receiver, [], Types.List(Types.Int), span);
+            if (name == "toList") { BuiltinArguments([], [], arguments, span); return integers; }
+            if (RangeMembers.Contains(name)) { return BindMethod(integers, name, arguments, span, expected); }
+        }
         if (receiver.Type.Numeric)
         {
             if (name == "abs") { return new BoundBuiltin("number.abs", receiver, BuiltinArguments([], [], arguments, span), receiver.Type, span); }
@@ -203,9 +212,13 @@ public sealed partial class Binder
                 }
                 case "contains": RequireEquality(element, span); names = ["value"]; types = [element]; result = Types.Bool; break;
                 case "indexOf": RequireEquality(element, span); names = ["value"]; types = [element]; result = Types.Optional(Types.Int); break;
-                case "filter": case "find": case "any": case "all": case "count":
+                case "filter": case "find": case "findIndex": case "any": case "all": case "count":
                     names = ["test"]; types = [Types.Function([element], Types.Bool)];
-                    result = name == "filter" ? receiver.Type : name == "find" ? Maybe(element) : name == "count" ? Types.Int : Types.Bool; break;
+                    result = name == "filter" ? receiver.Type : name == "find" ? Maybe(element) : name == "findIndex" ? Types.Optional(Types.Int) :
+                        name == "count" ? Types.Int : Types.Bool; break;
+                case "flatten":
+                    if (element.Kind != TypeKind.List) { throw Error(span, "\u0060flatten\u0060 needs a list of lists", "use it on a value such as \u0060string[][]\u0060"); }
+                    names = []; types = []; result = element; break;
                 case "map":
                     names = ["transform"]; types = [Types.Function([element], Types.Never)]; result = Types.Never; break;
                 case "reduce":

@@ -6,6 +6,12 @@
 export enum RegexError impl Error
 {
     Invalid(pattern: string, reason: string)
+
+    /// What went wrong, for people.
+    message: string => switch (this)
+    {
+        .Invalid(pattern, reason) => "{pattern} isn't a valid pattern: {reason}"
+    }
 }
 
 @intrinsic("chi_std_status")

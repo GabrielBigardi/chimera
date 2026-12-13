@@ -15,6 +15,7 @@ Failures of connections and sockets.
 - `Closed`: The connection or listener was closed, by this program or, while writing, by the other side.
 - `Tls(reason: string)`: The TLS session couldn't start or broke: the server's certificate isn't trusted or is for another host, the two sides share no TLS version, or what came isn't TLS.
 - `Failed(reason: string)`
+- `message: string`: What went wrong, for people.
 
 ## `export struct Connection`
 

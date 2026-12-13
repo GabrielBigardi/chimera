@@ -61,8 +61,8 @@ internal sealed partial class NativeEmitter
                 result = Own(RawCall("ptr", "chi_list_slice", "ptr " + receiver.Ir, "i64 " + first, "i64 " + end.Ir), receiver.Type);
                 break;
             }
-            case "map": case "filter": case "reduce": case "find": case "any": case "all": case "count":
-            case "contains": case "indexOf": case "sum": case "min": case "max": case "reversed":
+            case "map": case "filter": case "reduce": case "find": case "findIndex": case "any": case "all": case "count":
+            case "contains": case "indexOf": case "sum": case "min": case "max": case "reversed": case "flatten":
                 result = EmitListOperation(operation, receiver, args, builtin.Type, builtin.Span); break;
             case "join": result = JoinList(receiver, args[0]); break;
             case "sorted": case "sortBy": result = SortList(receiver, operation == "sortBy" ? args[0] : null,
@@ -98,7 +98,7 @@ internal sealed partial class NativeEmitter
     {
         var resultSlot = F.Slot(T(resultType));
         if (NeedsRelease(resultType)) { current.Temps.Add(new(resultSlot, resultType)); }
-        if (operation is "map" or "filter" or "reversed")
+        if (operation is "map" or "filter" or "reversed" or "flatten")
         { F.Emit($"store ptr {Take(NewList(resultType))}, ptr {resultSlot}"); }
         else if (operation == "reduce") { RetainRaw(args[0].Ir, args[0].Type); F.Emit($"store {T(resultType)} {args[0].Ir}, ptr {resultSlot}"); }
         else if (operation == "all") { F.Emit($"store i1 true, ptr {resultSlot}"); }
@@ -129,6 +129,7 @@ internal sealed partial class NativeEmitter
         else if (operation == "sum")
         { F.Emit($"store {T(resultType)} {Arithmetic(F.Value($"load {T(resultType)}, ptr {resultSlot}"), element.Ir, resultType, "+")}, ptr {resultSlot}"); }
         else if (operation == "reversed") { RawCall("void", "chi_list_push", "ptr " + resultSlot, "ptr " + address); }
+        else if (operation == "flatten") { RawCall("void", "chi_list_append", "ptr " + resultSlot, "ptr " + element.Ir); }
         else if (operation is "min" or "max")
         {
             var previous = F.Value($"load {T(resultType)}, ptr {resultSlot}");
@@ -150,7 +151,7 @@ internal sealed partial class NativeEmitter
             F.Mark(matches);
             if (operation == "filter") { RawCall("void", "chi_list_push", "ptr " + resultSlot, "ptr " + address); }
             else if (operation == "count") { F.Emit($"store i64 {Arithmetic(F.Value($"load i64, ptr {resultSlot}"), "1", Types.Int, "+")}, ptr {resultSlot}"); }
-            else if (operation is "find" or "indexOf")
+            else if (operation is "find" or "indexOf" or "findIndex")
             {
                 var found = operation == "find" ? Read(new(address, element.Type)) : new Value(at, Types.Int);
                 Store(new(resultSlot, resultType), Optional("true", found, resultType));

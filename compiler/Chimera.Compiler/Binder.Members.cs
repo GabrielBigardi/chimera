@@ -472,11 +472,12 @@ public sealed partial class Binder
         {
             var parameter = callable.Parameters[index];
             variables.Add(parameter);
-            if (scope!.Find(parameter.Name) is not null)
+            // `_` discards a parameter, so several can be named that.
+            if (parameter.Name != "_" && scope!.Find(parameter.Name) is not null)
             { throw Error(parameter.Span, $"a local or parameter named `{parameter.Name}` is already in scope", "choose a different name", "CHI0030"); }
             var syntax = callable.Declaration!.Parameters[index];
             callable.Defaults.Add(syntax.Default is { } value ? Convert(BindExpression(value, parameter.Type), parameter.Type, value.Span) : null);
-            scope.Names[parameter.Name] = parameter;
+            if (parameter.Name != "_") { scope!.Names[parameter.Name] = parameter; }
         }
         scope!.Names["this"] = self;
         var initial = new List<BoundExpression>();

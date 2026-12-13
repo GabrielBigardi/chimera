@@ -11,6 +11,7 @@ A failure to read CSV text.
 - `UnclosedQuote(line: int)`: A quoted field that starts on this line never ends.
 - `TextAfterQuote(line: int)`: Something other than a separator or line break follows a closing quote.
 - `WrongFieldCount(line: int, expected: int, found: int)`: A row with a different number of fields from the header, in `records`.
+- `message: string`: What went wrong, for people.
 
 ## `export function parse(text: string, separator: string = ","): string[][] or CsvError`
 

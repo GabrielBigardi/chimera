@@ -88,7 +88,7 @@ function main()
 ```
 
 ```output
-can't read the settings: IoError.NotFound(path: "settings-that-dont-exist.txt")
+can't read the settings: settings-that-dont-exist.txt doesn't exist
 done looking
 ```
 

@@ -382,15 +382,15 @@ Reserved words, which can't be used as identifiers:
 ```text
 as          await       break       catch       class       constructor
 continue    defer       destructor  do          else        enum
-export      extension   false       finally     for         from
-function    if          impl        import      in          interface
-is          lock        mut         null        or          private
-return      shared      spawn       static      struct      switch
-this        throw       true        try         unsafe      var
-void        weak        when        while       with
+export      extension   false       finally     for         function
+if          impl        import      in          interface   is
+lock        mut         null        or          private     return
+shared      spawn       static      struct      switch      this
+throw       true        try         unsafe      var         void
+weak        when        while       with
 ```
 
-- `test` is a contextual keyword: it is special only at the top level of a file, followed by a string literal.
+- `test` is a contextual keyword: it is special only at the top level of a file, followed by a string literal. `from` is one too: it is special only in `import { ... } from module`, and is an ordinary name everywhere else, as in `span(from: 1, to: 5)`.
 - The built-in type names (`bool`, `int`, `float`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `isize`, `usize`, `f32`, `f64`, `char`, `string`) are predeclared names. They aren't keywords, but they can't be redeclared.
 - `class`, `constructor`, `defer`, `destructor`, `extension`, `finally`, `private`, `shared`, `static`, `weak` and `with` belong to **[Proposed]** features.
 
@@ -794,6 +794,7 @@ var onDone: () => void = () => print("done")
 
 - Function types are written `(ParameterTypes) => ReturnType`, optionally followed by `or ErrorType` (16.5).
 - A function value stored in a variable, field or collection must declare its errors in its type, because inference can't see through stored function values (16.4).
+- A field that holds a function is called like a method: `renderer.link(target)` calls the function in the field `link`, when the type has no method of that name.
 
 ### 6.12 Other types
 
@@ -1198,6 +1199,7 @@ function cube(x: int): int => x * x * x       // expression body
 ### 10.2 Parameters
 
 - **[Decided]** Parameters are immutable, and may have default values: `numbered: bool = true`.
+- **[Proposed]** A parameter named `_` is discarded, and several parameters may be named `_`, as in a lambda `(_, _) => 0` that ignores both of its arguments.
 - **[Proposed]** A default is evaluated at every call that doesn't pass that argument.
 - **[Proposed]** A `mut` parameter lets the function change the caller's variable. The caller writes `mut` as well, so every place where a value can change stays visible:
 
@@ -2260,11 +2262,13 @@ The standard library should stay small and consistent, and be written in Chimera
 
 **Strings:** `length`, `byteLength`, `isEmpty`, `chars()`, `bytes()`, `contains(text)`, `startsWith(text)`, `endsWith(text)`, `indexOf(text): int?`, `slice(from: int, to: int? = null)`, `split(separator: string): string[]`, `replace(old: string, new: string)`, `trim()`, `trimStart()`, `trimEnd()`, `toLower()`, `toUpper()`, `repeat(count: int)`, `padStart(width: int, fill: string = " ")` and `padEnd(width: int, fill: string = " ")` (which repeat `fill` until the string is `width` characters long), and `cString` in `unsafe` code. `string.fromUtf8(bytes: u8[]): string?` reads UTF-8 bytes as text, or gives `null` when they aren't valid UTF-8; `string.fromUtf8Lossy(bytes: u8[]): string` replaces each invalid byte with U+FFFD instead.
 
-**Characters:** `code: int`, and `char.fromCode(code: int): char?` as a static member.
+**Characters:** `code: int`; `isDigit` (`0` to `9`), `isAsciiLetter`, `isAsciiAlphanumeric`, `isWhitespace` (Unicode's White_Space), `isUpper` and `isLower` (Unicode case); `toUpper()` and `toLower()`, which keep a character whose other case is several characters, such as `ß`; and `char.fromCode(code: int): char?` as a static member.
 
 **Numbers:** `int.parse(text): int?`, `float.parse(text): float?`, `abs()`, `min(other)`, `max(other)`, for floats `format(decimals: int)`, and for integers `format(radix: int)`, which writes the number in base 2 to 36 (`255.format(radix: 16)` is `"ff"`).
 
-**Lists (`T[]`):** `length`, `isEmpty`, `first: T?`, `last: T?`, `get(index): T?`, `slice(from: int, to: int? = null)` (like `list[from..<to]`), `contains(value)`, `indexOf(value): int?`, `find(test): T?`, `any(test)`, `all(test)`, `count(test)`, `filter(test)`, `map(transform)`, `reduce(initial, combine)`, `sortBy(key, descending: bool = false)` (stable), `sorted()` for comparable elements, `reversed()`, `join(separator)` for lists of strings, `sum()` for lists of numbers, `min(): T?`, `max(): T?`, and `pointer` in `unsafe` code. Mutating: `push(value)`, `append(items)`, `pop(): T?`, `insert(at: int, value)`, `removeAt(index): T`, `clear()`. Lists join with `+` and `+=` (6.8).
+**Lists (`T[]`):** `length`, `isEmpty`, `first: T?`, `last: T?`, `get(index): T?`, `slice(from: int, to: int? = null)` (like `list[from..<to]`), `contains(value)`, `indexOf(value): int?`, `find(test): T?`, `findIndex(test): int?`, `any(test)`, `all(test)`, `count(test)`, `filter(test)`, `map(transform)`, `reduce(initial, combine)`, `sortBy(key, descending: bool = false)` (stable), `sorted()` for comparable elements, `reversed()`, `join(separator)` for lists of strings, `sum()` for lists of numbers, `flatten()` for lists of lists, `min(): T?`, `max(): T?`, and `pointer` in `unsafe` code. Mutating: `push(value)`, `append(items)`, `pop(): T?`, `insert(at: int, value)`, `removeAt(index): T`, `clear()`. Lists join with `+` and `+=` (6.8).
+
+**Ranges:** `toList(): int[]` gives a range's integers, and the list methods that don't change the list (`map`, `filter`, `reduce`, `contains`, `any`, `all`, `count`, `find`, `sum`, `min`, `max`, `reversed`, `join`) work on a range through that list: `(1..=6).map(n => n * n)`.
 
 **Maps (`Map<K, V>`):** `length`, `isEmpty`, `map[key]: V?`, `get(key): V?`, `containsKey(key)`, `keys: K[]`, `values: V[]`. Mutating: `map[key] = value`, `remove(key): V?`, `clear()`.
 

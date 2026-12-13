@@ -1,0 +1,86 @@
+/// The page around the content: a header with the site's title, the navigation, the page itself,
+/// and a list of its sections, in one HTML file with its style inside, light or dark as the
+/// reader's system prefers.
+import markdown
+
+/// A page in the navigation.
+export struct Entry
+{
+    title: string
+    link: string
+    current: bool
+}
+
+/// A complete page. `home` is the link to the site's home page from this one.
+export function page(
+    site: string,
+    title: string,
+    navigation: Entry[],
+    sections: markdown.Heading[],
+    body: string,
+    home: string,
+): string
+{
+    var plain := markdown.Renderer(link: target => target, highlight: (_, _) => null)
+    mut var menu := ""
+    for (entry in navigation)
+    {
+        var marked := entry.current ? " aria-current=\"page\"" : ""
+        menu += "<li><a href=\"{markdown.escape(entry.link)}\"{marked}>{markdown.escape(entry.title)}</a></li>\n"
+    }
+    mut var contents := ""
+    for (section in sections)
+    {
+        var depth := section.level == 3 ? " class=\"sub\"" : ""
+        contents += "<li{depth}><a href=\"#{section.id}\">{markdown.inline(section.text, plain)}</a></li>\n"
+    }
+    var aside := contents.isEmpty ? "" : "<aside class=\"contents\">\n<h2>On this page</h2>\n<ul>\n{contents}</ul>\n</aside>\n"
+    var heading := title == site ? markdown.escape(site) : "{markdown.escape(title)} · {markdown.escape(site)}"
+    return """
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        """ + "\n<title>{heading}</title>\n<style>\n{style}</style>\n</head>\n<body>\n" +
+        "<header><a class=\"site\" href=\"{markdown.escape(home)}\">{markdown.escape(site)}</a></header>\n" +
+        "<div class=\"layout\">\n<nav>\n<ul>\n{menu}</ul>\n</nav>\n<main>\n{body}</main>\n{aside}</div>\n</body>\n</html>\n"
+}
+
+var style := """
+    :root { --text: #1f2328; --muted: #59636e; --line: #d1d9e0; --back: #ffffff; --soft: #f6f8fa; --link: #0969da;
+        --keyword: #cf222e; --type: #8250df; --string: #0a3069; --comment: #6e7781; --number: #0550ae; }
+    @media (prefers-color-scheme: dark) {
+        :root { --text: #e6edf3; --muted: #9198a1; --line: #3d444d; --back: #0d1117; --soft: #151b23; --link: #4493f8;
+            --keyword: #ff7b72; --type: #d2a8ff; --string: #a5d6ff; --comment: #8b949e; --number: #79c0ff; }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--text); background: var(--back); font: 16px/1.6 system-ui, sans-serif; }
+    a { color: var(--link); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    header { padding: 0.75rem 1.5rem; border-bottom: 1px solid var(--line); }
+    header .site { color: var(--text); font-weight: 600; font-size: 1.1rem; }
+    .layout { display: flex; gap: 2.5rem; max-width: 84rem; margin: 0 auto; padding: 0 1.5rem; }
+    nav { flex: 0 0 14rem; padding: 1.5rem 0; }
+    nav ul, .contents ul { list-style: none; margin: 0; padding: 0; }
+    nav li a { display: block; padding: 0.2rem 0.5rem; border-radius: 6px; color: var(--muted); }
+    nav li a[aria-current] { color: var(--text); background: var(--soft); font-weight: 600; }
+    main { flex: 1 1 auto; min-width: 0; max-width: 48rem; padding: 1rem 0 4rem; }
+    .contents { flex: 0 0 13rem; padding: 1.5rem 0; font-size: 0.9rem; }
+    .contents h2 { font-size: 0.8rem; text-transform: uppercase; color: var(--muted); margin: 0 0 0.5rem; }
+    .contents .sub { padding-left: 0.9rem; }
+    h1, h2, h3 { line-height: 1.25; margin: 2rem 0 1rem; }
+    h1 { font-size: 2rem; } h2 { font-size: 1.5rem; padding-bottom: 0.3rem; border-bottom: 1px solid var(--line); }
+    code { font: 0.875em ui-monospace, monospace; background: var(--soft); padding: 0.15em 0.35em; border-radius: 6px; }
+    pre { background: var(--soft); padding: 1rem; border-radius: 8px; overflow-x: auto; line-height: 1.45; }
+    pre code { background: none; padding: 0; font-size: 0.85rem; }
+    table { border-collapse: collapse; display: block; overflow-x: auto; margin: 1rem 0; }
+    th, td { border: 1px solid var(--line); padding: 0.4rem 0.8rem; text-align: left; vertical-align: top; }
+    th { background: var(--soft); }
+    blockquote { margin: 1rem 0; padding: 0 1rem; color: var(--muted); border-left: 4px solid var(--line); }
+    hr { border: none; border-top: 1px solid var(--line); margin: 2rem 0; }
+    .k { color: var(--keyword); } .t { color: var(--type); } .s { color: var(--string); }
+    .c { color: var(--comment); font-style: italic; } .n { color: var(--number); } .a { color: var(--type); }
+    @media (max-width: 70rem) { .contents { display: none; } }
+    @media (max-width: 48rem) { .layout { flex-direction: column; gap: 0; } nav { padding-bottom: 0; } }
+    """

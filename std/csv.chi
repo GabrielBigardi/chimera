@@ -11,6 +11,14 @@ export enum CsvError impl Error
     TextAfterQuote(line: int)
     /// A row with a different number of fields from the header, in `records`.
     WrongFieldCount(line: int, expected: int, found: int)
+
+    /// What went wrong, for people.
+    message: string => switch (this)
+    {
+        .UnclosedQuote(line) => "line {line}: a quoted field never ends"
+        .TextAfterQuote(line) => "line {line}: text follows a closing quote"
+        .WrongFieldCount(line, expected, found) => "line {line}: {found} fields instead of {expected}"
+    }
 }
 
 /// The rows of `text`, each a list of fields.

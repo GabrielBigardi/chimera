@@ -1,0 +1,278 @@
+/// A site: every Markdown file under a folder becomes an HTML page, with the site's navigation and
+/// the page's contents, and every other file is copied as it is. The home page, `README.md` or
+/// `index.md` at the top, becomes `index.html`, and the order it links to pages is the order of
+/// the navigation.
+import std.fs
+import std.path
+import highlight
+import layout
+import markdown
+
+/// A page of the site.
+export struct Page
+{
+    /// The Markdown file, relative to the site's folder, with `/` between parts.
+    source: string
+    /// The HTML file it becomes, relative to the output folder.
+    output: string
+    document: markdown.Document
+    title: string
+}
+
+/// A link that leads nowhere: to a file that isn't in the site, or to a section a page doesn't
+/// have.
+export struct Problem
+{
+    page: string
+    link: string
+    reason: string
+
+    message: string => "{page}: {link} {reason}"
+}
+
+/// A site read from its folder.
+export struct Site
+{
+    root: string
+    title: string
+    pages: Page[]
+    /// The other files, relative to the folder.
+    files: string[]
+    /// The pages the navigation lists, in order, as indexes into `pages`.
+    navigation: int[]
+}
+
+/// Reads every file under `root`.
+export function read(root: string): Site or fs.IoError
+{
+    mut var pages: Page[] = []
+    mut var files: string[] = []
+    for (file in walk(root, ""))
+    {
+        if (path.fileExtension(file).toLower() == "md")
+        {
+            var document := markdown.parse(fs.read(path.join(root, file)))
+            pages.push(Page(
+                source: file,
+                output: outputOf(file),
+                document: document,
+                title: document.title ?? path.stem(file),
+            ))
+        }
+        else
+        {
+            files.push(file)
+        }
+    }
+    var home := pages.findIndex(page => page.output == "index.html")
+    var title := home == null ? path.fileName(path.absolute(root)) : pages[home].title
+    return Site(
+        root: root,
+        title: title,
+        pages: pages,
+        files: files,
+        navigation: navigationOf(pages, home),
+    )
+}
+
+/// Writes the site's pages and files into `output`, and gives how many of each it wrote.
+export function build(site: Site, output: string): (int, int) or fs.IoError
+{
+    for (page in site.pages)
+    {
+        var target := path.join(output, page.output)
+        fs.createDirectory(path.parent(target) ?? output)
+        fs.write(target, html(site, page))
+    }
+    for (file in site.files)
+    {
+        var target := path.join(output, file)
+        fs.createDirectory(path.parent(target) ?? output)
+        fs.copy(path.join(site.root, file), target)
+    }
+    return (site.pages.length, site.files.length)
+}
+
+/// A page as a complete HTML document.
+export function html(site: Site, page: Page): string
+{
+    var renderer := markdown.Renderer(
+        link: target => rewrite(target),
+        highlight: highlight.highlight,
+    )
+    var body := markdown.render(page.document.blocks, renderer)
+    mut var entries: layout.Entry[] = []
+    for (index in site.navigation)
+    {
+        var other := site.pages[index]
+        entries.push(layout.Entry(
+            title: other.title,
+            link: relativeLink(page.output, other.output),
+            current: other.source == page.source,
+        ))
+    }
+    var contents := page.document.headings.filter(heading => heading.level == 2 || heading.level == 3)
+    return layout.page(
+        site.title,
+        page.title,
+        entries,
+        contents,
+        body,
+        relativeLink(page.output, "index.html"),
+    )
+}
+
+/// The links that lead nowhere. Links to other sites, and to files outside the site's folder,
+/// aren't checked.
+export function check(site: Site): Problem[]
+{
+    mut var problems: Problem[] = []
+    for (page in site.pages)
+    {
+        for (link in markdown.links(page.document.blocks))
+        {
+            if (isExternal(link))
+            {
+                continue
+            }
+            var (file, anchor) := split(link)
+            var resolved := file.isEmpty ? page.source : path.normalize(path.join(
+                path.parent(page.source) ?? "",
+                file,
+            ))
+            if (resolved.startsWith(".."))
+            {
+                continue
+            }
+            var target := site.pages.find(other => other.source == resolved)
+            if (target == null)
+            {
+                if (!site.files.contains(resolved) && !isFolder(site, resolved))
+                {
+                    problems.push(Problem(
+                        page: page.source,
+                        link: link,
+                        reason: "leads to a file that isn't in the site",
+                    ))
+                }
+                continue
+            }
+            if (!anchor.isEmpty && !target.document.headings.any(heading => heading.id == anchor))
+            {
+                problems.push(Problem(
+                    page: page.source,
+                    link: link,
+                    reason: "leads to a section {target.source} doesn't have",
+                ))
+            }
+        }
+    }
+    return problems
+}
+
+// Every file under `folder`, as paths relative to `root` with `/`, in a stable order.
+function walk(root: string, folder: string): string[] or fs.IoError
+{
+    mut var found: string[] = []
+    var directory := folder.isEmpty ? root : path.join(root, folder)
+    for (name in fs.listDirectory(directory))
+    {
+        var relative := folder.isEmpty ? name : "{folder}/{name}"
+        if (name.startsWith("."))
+        {
+            continue
+        }
+        if (fs.isDirectory(path.join(root, relative)))
+        {
+            found += walk(root, relative)
+        }
+        else
+        {
+            found.push(relative)
+        }
+    }
+    return found
+}
+
+// `guide.md` becomes `guide.html`, and a folder's `README.md` or `index.md` its `index.html`.
+function outputOf(source: string): string
+{
+    var name := path.fileName(source).toLower()
+    var folder := path.parent(source)
+    var page := name == "readme.md" ||
+        name == "index.md" ? "index.html" : path.withExtension(path.fileName(source), "html")
+    return folder == null ? page : "{folder}/{page}"
+}
+
+// The navigation: the pages the home page links to, in that order, then the home page first;
+// without such links, every page in order of its path.
+function navigationOf(pages: Page[], home: int?): int[]
+{
+    var everything := (0..<pages.length).toList().sortBy(index => pages[index].output)
+    if (home == null)
+    {
+        return everything
+    }
+    mut var order: int[] = [home]
+    for (link in markdown.links(pages[home].document.blocks))
+    {
+        var (file, _) := split(link)
+        if (isExternal(link) || file.isEmpty)
+        {
+            continue
+        }
+        var resolved := path.normalize(path.join(path.parent(pages[home].source) ?? "", file))
+        var index := pages.findIndex(page => page.source == resolved)
+        if (index != null && !order.contains(index))
+        {
+            order.push(index)
+        }
+    }
+    return order.length > 1 ? order : everything
+}
+
+// A link's target as the built site has it: Markdown pages become HTML pages.
+function rewrite(target: string): string
+{
+    if (isExternal(target))
+    {
+        return target
+    }
+    var (file, anchor) := split(target)
+    if (path.fileExtension(file).toLower() != "md")
+    {
+        return target
+    }
+    var rewritten := outputOf(file)
+    return anchor.isEmpty ? rewritten : "{rewritten}#{anchor}"
+}
+
+function isExternal(link: string): bool => link.contains("://") || link.startsWith("mailto:")
+
+function isFolder(site: Site, folder: string): bool =>
+    site.pages.any(page => page.source.startsWith(folder + "/")) ||
+    site.files.any(file => file.startsWith(folder + "/"))
+
+// A link's file and its `#anchor`, either of which can be empty.
+function split(link: string): (string, string)
+{
+    var hash := link.indexOf("#")
+    return hash == null ? (link, "") : (link.slice(0, hash), link.slice(hash + 1))
+}
+
+// The link from one page to another, both relative to the site's top.
+function relativeLink(from: string, to: string): string
+{
+    var folder := path.parent(from) ?? ""
+    return folder.isEmpty ? to : path.relative(to, folder) ?? to
+}
+
+test "pages are named after their files"
+{
+    assertEqual(outputOf("README.md"), "index.html")
+    assertEqual(outputOf("tour/1-basics.md"), "tour/1-basics.html")
+    assertEqual(outputOf("api/index.md"), "api/index.html")
+    assertEqual(rewrite("../api/builtins.md#strings"), "../api/builtins.html#strings")
+    assertEqual(rewrite("https://example.com/a.md"), "https://example.com/a.md")
+    assertEqual(relativeLink("tour/1-basics.html", "index.html"), "../index.html")
+}

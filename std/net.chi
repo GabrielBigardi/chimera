@@ -17,6 +17,18 @@ export enum NetError impl Error
     /// another host, the two sides share no TLS version, or what came isn't TLS.
     Tls(reason: string)
     Failed(reason: string)
+
+    /// What went wrong, for people.
+    message: string => switch (this)
+    {
+        .BadAddress(host, reason) => "{host} isn't a usable address: {reason}"
+        .CouldNotConnect(host, port, reason) => "can't connect to {host}:{port}: {reason}"
+        .AddressInUse(port) => "port {port} is already in use"
+        .TimedOut => "it took too long"
+        .Closed => "the connection is closed"
+        .Tls(reason) => "TLS failed: {reason}"
+        .Failed(reason) => reason
+    }
 }
 
 @intrinsic("chi_std_status")

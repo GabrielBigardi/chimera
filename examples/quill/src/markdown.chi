@@ -1,0 +1,902 @@
+/// Markdown, the parts documentation uses: headings, paragraphs, emphasis, code spans and fenced
+/// code, links and images, block quotes, nested lists, GitHub tables and rules. `parse` reads
+/// text into blocks, and `render` writes them as HTML.
+
+/// A block of a Markdown document.
+export enum Block
+{
+    Heading(level: int, text: string, id: string)
+    Paragraph(text: string)
+    Code(language: string, code: string)
+    Quote(blocks: Block[])
+    List(ordered: bool, start: int, loose: bool, items: Block[][])
+    Table(header: string[], alignments: string[], rows: string[][])
+    Rule
+}
+
+/// A heading, for tables of contents and link checks.
+export struct Heading
+{
+    level: int
+    text: string
+    id: string
+}
+
+/// A parsed document: its blocks, its headings in order, and its title, the first level-one
+/// heading's text.
+export struct Document
+{
+    blocks: Block[]
+    headings: Heading[]
+
+    title: string?
+    {
+        for (heading in headings)
+        {
+            if (heading.level == 1)
+            {
+                return plainText(heading.text)
+            }
+        }
+        return null
+    }
+}
+
+/// How links are written out: `link` rewrites each link's target, such as `guide.md` to
+/// `guide.html`, and `highlight` colors code in languages it knows.
+export struct Renderer
+{
+    link: (string) => string
+    highlight: (string, string) => string?
+}
+
+/// Reads Markdown text.
+export function parse(text: string): Document
+{
+    var lines := text.replace("\r\n", "\n").replace("\t", "    ").split("\n")
+    mut var ids: Map<string, int> = [:]
+    mut var headings: Heading[] = []
+    var blocks := parseBlocks(lines, mut ids, mut headings)
+    return Document(blocks: blocks, headings: headings)
+}
+
+/// Writes blocks as HTML.
+export function render(blocks: Block[], renderer: Renderer, tight: bool = false): string
+{
+    mut var html := ""
+    for (block in blocks)
+    {
+        html += renderBlock(block, renderer, tight)
+    }
+    return html
+}
+
+function renderBlock(block: Block, renderer: Renderer, tight: bool): string => switch (block)
+{
+    .Heading(level, text, id) => "<h{level} id=\"{id}\">{inline(text, renderer)}</h{level}>\n"
+    .Paragraph(text) => tight ? inline(text, renderer) + "\n" : "<p>{inline(text, renderer)}</p>\n"
+    .Code(language, code) => renderCode(language, code, renderer)
+    .Quote(blocks) => "<blockquote>\n{render(blocks, renderer)}</blockquote>\n"
+    .List(ordered, start, loose, items) => renderList(ordered, start, loose, items, renderer)
+    .Table(header, alignments, rows) => renderTable(header, alignments, rows, renderer)
+    .Rule => "<hr>\n"
+}
+
+function renderCode(language: string, code: string, renderer: Renderer): string
+{
+    var colored := renderer.highlight(language, code) ?? escape(code)
+    var kind := language.isEmpty ? "" : " class=\"language-{escape(language)}\""
+    return "<pre><code{kind}>{colored}</code></pre>\n"
+}
+
+function renderList(
+    ordered: bool,
+    start: int,
+    loose: bool,
+    items: Block[][],
+    renderer: Renderer,
+): string
+{
+    var tag := ordered ? "ol" : "ul"
+    var first := ordered && start != 1 ? " start=\"{start}\"" : ""
+    mut var html := "<{tag}{first}>\n"
+    for (item in items)
+    {
+        html += "<li>{render(item, renderer, tight: !loose).trimEnd()}</li>\n"
+    }
+    return html + "</{tag}>\n"
+}
+
+function renderTable(
+    header: string[],
+    alignments: string[],
+    rows: string[][],
+    renderer: Renderer,
+): string
+{
+    function cell(tag: string, text: string, column: int): string
+    {
+        var align := alignments.get(column) ?? ""
+        var style := align.isEmpty ? "" : " style=\"text-align: {align}\""
+        return "<{tag}{style}>{inline(text, renderer)}</{tag}>"
+    }
+    mut var html := "<table>\n<thead>\n<tr>"
+    for (text, column in header)
+    {
+        html += cell("th", text, column)
+    }
+    html += "</tr>\n</thead>\n<tbody>\n"
+    for (row in rows)
+    {
+        html += "<tr>"
+        for (column in 0..<header.length)
+        {
+            html += cell("td", row.get(column) ?? "", column)
+        }
+        html += "</tr>\n"
+    }
+    return html + "</tbody>\n</table>\n"
+}
+
+// Blocks.
+
+function parseBlocks(lines: string[], mut ids: Map<string, int>, mut headings: Heading[]): Block[]
+{
+    mut var blocks: Block[] = []
+    mut var index := 0
+    while (index < lines.length)
+    {
+        var line := lines[index]
+        if (isBlank(line))
+        {
+            index += 1
+            continue
+        }
+        var fence := fenceOf(line)
+        if (fence != null)
+        {
+            var language := line.trim().slice(fence.length).trim().split(" ")[0]
+            mut var code: string[] = []
+            index += 1
+            while (index < lines.length && !closesFence(lines[index], fence))
+            {
+                code.push(dedent(lines[index], indentation(line)))
+                index += 1
+            }
+            index += 1
+            blocks.push(.Code(language, code.join("\n") + (code.isEmpty ? "" : "\n")))
+            continue
+        }
+        var level := headingLevel(line)
+        if (level > 0)
+        {
+            var text := line.trim().slice(level).trim().trimEnd()
+            var id := uniqueId(slug(plainText(text)), mut ids)
+            headings.push(Heading(level: level, text: text, id: id))
+            blocks.push(.Heading(level, text, id))
+            index += 1
+            continue
+        }
+        if (isRule(line))
+        {
+            blocks.push(.Rule)
+            index += 1
+            continue
+        }
+        if (line.trimStart().startsWith(">"))
+        {
+            mut var quoted: string[] = []
+            while (index < lines.length && lines[index].trimStart().startsWith(">"))
+            {
+                var rest := lines[index].trimStart().slice(1)
+                quoted.push(rest.startsWith(" ") ? rest.slice(1) : rest)
+                index += 1
+            }
+            blocks.push(.Quote(parseBlocks(quoted, mut ids, mut headings)))
+            continue
+        }
+        if (listMarker(line) != null)
+        {
+            var (block, next) := parseList(lines, index, mut ids, mut headings)
+            blocks.push(block)
+            index = next
+            continue
+        }
+        if (index + 1 < lines.length && line.contains("|") && isDelimiterRow(lines[index + 1]))
+        {
+            var header := cells(line)
+            var alignments := cells(lines[index + 1]).map(alignmentOf)
+            mut var rows: string[][] = []
+            index += 2
+            while (index < lines.length && !isBlank(lines[index]) && lines[index].contains("|"))
+            {
+                rows.push(cells(lines[index]))
+                index += 1
+            }
+            blocks.push(.Table(header, alignments, rows))
+            continue
+        }
+        mut var text: string[] = []
+        while (index < lines.length && !isBlank(lines[index]) &&
+            (text.isEmpty || !interrupts(lines[index])))
+        {
+            text.push(lines[index].trim())
+            index += 1
+        }
+        blocks.push(.Paragraph(text.join("\n")))
+    }
+    return blocks
+}
+
+// A list starting at `start`, and the index of the line after it. An item holds its marker's
+// line and the lines indented past the marker after it, blank ones included while more of the
+// item follows; the item's blocks are parsed from those lines without that indentation.
+function parseList(
+    lines: string[],
+    start: int,
+    mut ids: Map<string, int>,
+    mut headings: Heading[],
+): (Block, int)
+{
+    var first := listMarker(lines[start])
+    if (first == null)
+    {
+        return (.Paragraph(lines[start]), start + 1)
+    }
+    mut var items: Block[][] = []
+    mut var loose := false
+    mut var index := start
+    while (index < lines.length)
+    {
+        var marker := listMarker(lines[index])
+        if (marker == null || marker.ordered != first.ordered || marker.indent != first.indent)
+        {
+            break
+        }
+        mut var item: string[] = [lines[index].slice(marker.content)]
+        index += 1
+        while (index < lines.length)
+        {
+            var line := lines[index]
+            if (isBlank(line))
+            {
+                // A blank line belongs to the item only if the item goes on after it.
+                mut var next := index + 1
+                while (next < lines.length && isBlank(lines[next]))
+                {
+                    next += 1
+                }
+                if (next < lines.length && indentation(lines[next]) >= marker.content)
+                {
+                    loose = true
+                    for (_ in index..<next)
+                    {
+                        item.push("")
+                    }
+                    index = next
+                    continue
+                }
+                break
+            }
+            if (indentation(line) < marker.content)
+            {
+                break
+            }
+            item.push(dedent(line, marker.content))
+            index += 1
+        }
+        items.push(parseBlocks(item, mut ids, mut headings))
+        // A blank line between items makes the list loose.
+        if (index + 1 < lines.length && isBlank(lines[index]))
+        {
+            var after := listMarker(lines[index + 1])
+            if (after != null && after.indent == first.indent && after.ordered == first.ordered)
+            {
+                loose = true
+                index += 1
+            }
+        }
+    }
+    return (.List(first.ordered, first.number, loose, items), index)
+}
+
+struct Marker
+{
+    ordered: bool
+    number: int
+    indent: int
+    content: int
+}
+
+// A list item's marker, such as `- `, `* `, `+ `, `1. ` or `2) `.
+function listMarker(line: string): Marker?
+{
+    if (isRule(line))
+    {
+        return null
+    }
+    var characters := line.chars()
+    mut var index := 0
+    while (index < characters.length && characters[index] == ' ')
+    {
+        index += 1
+    }
+    var indent := index
+    if (index >= characters.length)
+    {
+        return null
+    }
+    var first := characters[index]
+    mut var ordered := false
+    mut var number := 0
+    if (first == '-' || first == '*' || first == '+')
+    {
+        index += 1
+    }
+    else
+    {
+        var digits := index
+        while (index < characters.length && characters[index].isDigit && index - digits < 9)
+        {
+            index += 1
+        }
+        if (index == digits || index >= characters.length || characters[index] != '.' &&
+            characters[index] != ')')
+        {
+            return null
+        }
+        ordered = true
+        number = int.parse(line.slice(digits, index)) ?? 1
+        index += 1
+    }
+    if (index < characters.length && characters[index] != ' ')
+    {
+        return null
+    }
+    mut var spaces := 0
+    while (index + spaces < characters.length && characters[index + spaces] == ' ' && spaces < 4)
+    {
+        spaces += 1
+    }
+    if (index + spaces >= characters.length)
+    {
+        spaces = 1
+    }
+    return Marker(ordered: ordered, number: number, indent: indent, content: index + spaces)
+}
+
+// Whether `line` starts a block that ends a paragraph above it.
+function interrupts(line: string): bool =>
+    fenceOf(line) != null || headingLevel(line) > 0 || isRule(line) ||
+    line.trimStart().startsWith(">") || listMarker(line) != null
+
+function isBlank(line: string): bool => line.trim().isEmpty
+
+function indentation(line: string): int
+{
+    mut var count := 0
+    for (character in line.chars())
+    {
+        if (character != ' ')
+        {
+            break
+        }
+        count += 1
+    }
+    return count
+}
+
+// `line` without up to `count` leading spaces.
+function dedent(line: string, count: int): string
+{
+    var spaces := indentation(line)
+    return line.slice(spaces < count ? spaces : count)
+}
+
+// The fence that opens a code block, such as "```" or "~~~~".
+function fenceOf(line: string): string?
+{
+    var text := line.trim()
+    for (mark in ["`", "~"])
+    {
+        mut var length := 0
+        while (length < text.length && text.slice(length, length + 1) == mark)
+        {
+            length += 1
+        }
+        if (length >= 3 && (mark == "~" || !text.slice(length).contains("`")))
+        {
+            return mark.repeat(length)
+        }
+    }
+    return null
+}
+
+function closesFence(line: string, fence: string): bool
+{
+    var text := line.trim()
+    return text.startsWith(fence) && text.replace(fence.slice(0, 1), "").isEmpty
+}
+
+function headingLevel(line: string): int
+{
+    var text := line.trimStart()
+    if (indentation(line) > 3)
+    {
+        return 0
+    }
+    mut var level := 0
+    while (level < text.length && text.slice(level, level + 1) == "#")
+    {
+        level += 1
+    }
+    return level >= 1 && level <= 6 &&
+        (level == text.length || text.slice(level, level + 1) == " ") ? level : 0
+}
+
+// `---`, `***` or `___`, three or more, with spaces allowed between.
+function isRule(line: string): bool
+{
+    var text := line.replace(" ", "")
+    if (text.length < 3 || indentation(line) > 3)
+    {
+        return false
+    }
+    for (mark in ["-", "*", "_"])
+    {
+        if (text.replace(mark, "").isEmpty)
+        {
+            return true
+        }
+    }
+    return false
+}
+
+function isDelimiterRow(line: string): bool
+{
+    if (!line.contains("-"))
+    {
+        return false
+    }
+    for (cell in cells(line))
+    {
+        var text := cell.replace(":", "")
+        if (text.isEmpty || !text.replace("-", "").isEmpty)
+        {
+            return false
+        }
+    }
+    return true
+}
+
+function alignmentOf(cell: string): string
+{
+    var left := cell.startsWith(":")
+    var right := cell.endsWith(":")
+    return left && right ? "center" : right ? "right" : left ? "left" : ""
+}
+
+// A table row's cells: split at `|`, except inside code spans and after a backslash.
+function cells(line: string): string[]
+{
+    mut var text := line.trim()
+    if (text.startsWith("|"))
+    {
+        text = text.slice(1)
+    }
+    if (text.endsWith("|") && !text.endsWith("\\|"))
+    {
+        text = text.slice(0, text.length - 1)
+    }
+    mut var result: string[] = []
+    mut var current := ""
+    mut var code := false
+    mut var escaped := false
+    for (character in text.chars())
+    {
+        if (escaped)
+        {
+            current += character == '|' ? "|" : "\\{character}"
+            escaped = false
+        }
+        else if (character == '\\')
+        {
+            escaped = true
+        }
+        else if (character == '`')
+        {
+            code = !code
+            current += "`"
+        }
+        else if (character == '|' && !code)
+        {
+            result.push(current.trim())
+            current = ""
+        }
+        else
+        {
+            current += "{character}"
+        }
+    }
+    result.push(current.trim())
+    return result
+}
+
+/// An id for a heading, as GitHub makes them: lower case, spaces as `-`, and punctuation other
+/// than `-` and `_` left out.
+export function slug(text: string): string
+{
+    mut var result := ""
+    for (character in text.toLower().chars())
+    {
+        var code := character.code
+        if (character == ' ')
+        {
+            result += "-"
+        }
+        else if (character.isAsciiAlphanumeric || character == '-' || character == '_' ||
+            code > 127)
+        {
+            result += "{character}"
+        }
+    }
+    return result
+}
+
+function uniqueId(base: string, mut ids: Map<string, int>): string
+{
+    var seen := ids[base] ?? 0
+    ids[base] = seen + 1
+    return seen == 0 ? base : "{base}-{seen}"
+}
+
+// Inlines.
+
+/// Inline Markdown as HTML: code spans, emphasis, links, images, autolinks and escapes.
+export function inline(text: string, renderer: Renderer): string
+{
+    var characters := text.chars()
+    mut var html := ""
+    mut var index := 0
+    while (index < characters.length)
+    {
+        var character := characters[index]
+        if (character == '\\' && index + 1 < characters.length &&
+            isPunctuation(characters[index + 1]))
+        {
+            html += escape("{characters[index + 1]}")
+            index += 2
+            continue
+        }
+        if (character == '`')
+        {
+            var run := runLength(characters, index, '`')
+            var close := findRun(characters, index + run, '`', run)
+            if (close >= 0)
+            {
+                var code := text.slice(index + run, close)
+                var trimmed := code.length > 1 && code.startsWith(" ") &&
+                    code.endsWith(" ") ? code.slice(1, code.length - 1) : code
+                html += "<code>{escape(trimmed.replace("\n", " "))}</code>"
+                index = close + run
+                continue
+            }
+            html += "`".repeat(run)
+            index += run
+            continue
+        }
+        if (character == '!' && index + 1 < characters.length && characters[index + 1] == '[')
+        {
+            var found := link(text, characters, index + 1)
+            if (found != null)
+            {
+                html += "<img src=\"{escape(renderer.link(found.target))}\" alt=\"{escape(plainText(found.label))}\">"
+                index = found.end
+                continue
+            }
+        }
+        if (character == '[')
+        {
+            var found := link(text, characters, index)
+            if (found != null)
+            {
+                html += "<a href=\"{escape(renderer.link(found.target))}\">{inline(found.label, renderer)}</a>"
+                index = found.end
+                continue
+            }
+        }
+        if (character == '<')
+        {
+            var close := text.slice(index).indexOf(">") ?? -1
+            var address := close > 0 ? text.slice(index + 1, index + close) : ""
+            if ((address.startsWith("https://") || address.startsWith("http://")) &&
+                !address.contains(" "))
+            {
+                html += "<a href=\"{escape(address)}\">{escape(address)}</a>"
+                index += close + 1
+                continue
+            }
+        }
+        if (character == '*' || character == '_')
+        {
+            var run := runLength(characters, index, character)
+            var strong := run >= 2
+            var width := strong ? 2 : 1
+            var opens := index + width < characters.length && characters[index + width] != ' ' &&
+                (character == '*' || index == 0 || !isWordCharacter(characters[index - 1]))
+            var close := opens ? findClosing(characters, index + width, character, width) : -1
+            if (close >= 0)
+            {
+                var tag := strong ? "strong" : "em"
+                html += "<{tag}>{inline(text.slice(index + width, close), renderer)}</{tag}>"
+                index = close + width
+                continue
+            }
+            html += escape(text.slice(index, index + run))
+            index += run
+            continue
+        }
+        html += escape("{character}")
+        index += 1
+    }
+    return html
+}
+
+struct Link
+{
+    label: string
+    target: string
+    end: int
+}
+
+// `[label](target)` starting at `start`, which is the `[`.
+function link(text: string, characters: char[], start: int): Link?
+{
+    mut var depth := 0
+    mut var index := start
+    while (index < characters.length)
+    {
+        var character := characters[index]
+        if (character == '\\')
+        {
+            index += 2
+            continue
+        }
+        if (character == '`')
+        {
+            var run := runLength(characters, index, '`')
+            var close := findRun(characters, index + run, '`', run)
+            index = close >= 0 ? close + run : index + run
+            continue
+        }
+        if (character == '[')
+        {
+            depth += 1
+        }
+        else if (character == ']')
+        {
+            depth -= 1
+            if (depth == 0)
+            {
+                break
+            }
+        }
+        index += 1
+    }
+    if (index + 1 >= characters.length || characters[index + 1] != '(')
+    {
+        return null
+    }
+    var close := text.slice(index + 2).indexOf(")") ?? -1
+    if (close < 0)
+    {
+        return null
+    }
+    var target := text.slice(index + 2, index + 2 + close).trim()
+    if (target.contains(" ") && !target.startsWith("<"))
+    {
+        return null
+    }
+    return Link(label: text.slice(start + 1, index), target: target, end: index + 3 + close)
+}
+
+function runLength(characters: char[], start: int, character: char): int
+{
+    mut var index := start
+    while (index < characters.length && characters[index] == character)
+    {
+        index += 1
+    }
+    return index - start
+}
+
+// The next run of exactly `length` copies of `character`, at or after `start`.
+function findRun(characters: char[], start: int, character: char, length: int): int
+{
+    mut var index := start
+    while (index < characters.length)
+    {
+        if (characters[index] == character)
+        {
+            var run := runLength(characters, index, character)
+            if (run == length)
+            {
+                return index
+            }
+            index += run
+            continue
+        }
+        index += 1
+    }
+    return -1
+}
+
+// The delimiter that closes emphasis opened with `width` copies of `character`: not after a
+// space, and for `_`, not before a letter or digit.
+function findClosing(characters: char[], start: int, character: char, width: int): int
+{
+    mut var index := start
+    while (index < characters.length)
+    {
+        var current := characters[index]
+        if (current == '`')
+        {
+            var run := runLength(characters, index, '`')
+            var close := findRun(characters, index + run, '`', run)
+            index = close >= 0 ? close + run : index + run
+            continue
+        }
+        if (current == '\\')
+        {
+            index += 2
+            continue
+        }
+        if (current == character)
+        {
+            var run := runLength(characters, index, character)
+            var after := index + width
+            var spaced := characters[index - 1] == ' '
+            var joined := character == '_' && after < characters.length &&
+                isWordCharacter(characters[after])
+            // `*` closes on a single mark (or three), and `**` on two or more.
+            var fits := width == 1 ? run == 1 || run >= 3 : run >= 2
+            if (fits && !spaced && !joined && index > start)
+            {
+                return index
+            }
+            index += run
+            continue
+        }
+        index += 1
+    }
+    return -1
+}
+
+function isWordCharacter(character: char): bool =>
+    character.isAsciiAlphanumeric || character.code > 127
+
+function isPunctuation(character: char): bool =>
+    "!\"#$%&'()*+,-./:;<=>?@[\\]^_`\{|\}~".contains("{character}")
+
+/// The targets of every link and image in `blocks`, in the order they appear.
+export function links(blocks: Block[]): string[]
+{
+    mut var found: string[] = []
+    for (block in blocks)
+    {
+        var texts: string[] = switch (block)
+        {
+            .Heading(_, text, _) => [text]
+            .Paragraph(text) => [text]
+            .Table(header, _, rows) => header + rows.flatten()
+            _ => []
+        }
+        for (text in texts)
+        {
+            found += inlineLinks(text)
+        }
+        switch (block)
+        {
+            .Quote(inner) => found += links(inner)
+            .List(_, _, _, items) =>
+            {
+                for (item in items)
+                {
+                    found += links(item)
+                }
+            }
+            _ => { }
+        }
+    }
+    return found
+}
+
+function inlineLinks(text: string): string[]
+{
+    var characters := text.chars()
+    mut var found: string[] = []
+    mut var index := 0
+    while (index < characters.length)
+    {
+        if (characters[index] == '`')
+        {
+            var run := runLength(characters, index, '`')
+            var close := findRun(characters, index + run, '`', run)
+            index = close >= 0 ? close + run : index + run
+            continue
+        }
+        if (characters[index] == '[')
+        {
+            var linked := link(text, characters, index)
+            if (linked != null)
+            {
+                found.push(linked.target)
+                found += inlineLinks(linked.label)
+                index = linked.end
+                continue
+            }
+        }
+        index += 1
+    }
+    return found
+}
+
+/// Text without Markdown's marks, for titles and image descriptions.
+export function plainText(text: string): string
+{
+    mut var result := ""
+    mut var escaped := false
+    for (character in text.chars())
+    {
+        if (escaped)
+        {
+            result += "{character}"
+            escaped = false
+        }
+        else if (character == '\\')
+        {
+            escaped = true
+        }
+        else if (character != '*' && character != '`')
+        {
+            result += "{character}"
+        }
+    }
+    return result
+}
+
+/// `text` with `&`, `<`, `>` and `"` written as HTML entities.
+export function escape(text: string): string =>
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+
+test "headings get ids and a title"
+{
+    var document := parse("# Getting *started*\n\n## Install\n\n## Install\n")
+    assertEqual(document.title, "Getting started")
+    assertEqual(
+        document.headings.map(heading => heading.id),
+        ["getting-started", "install", "install-1"],
+    )
+}
+
+test "inline marks become HTML"
+{
+    var plain := Renderer(link: target => target, highlight: (_, _) => null)
+    assertEqual(
+        inline("a *b* **c** `d<e>` \\*f\\*", plain),
+        "a <em>b</em> <strong>c</strong> <code>d&lt;e&gt;</code> *f*",
+    )
+    assertEqual(inline("snake_case_name and _this_", plain), "snake_case_name and <em>this</em>")
+    assertEqual(inline("[the `guide`](guide.md) <https://example.com>", plain),
+        "<a href=\"guide.md\">the <code>guide</code></a> <a href=\"https://example.com\">https://example.com</a>")
+}
+
+test "lists nest and tables split around code"
+{
+    var document := parse("- one\n  continued\n- two\n  1. inner\n  2. more\n\n| a | b |\n|---|:-:|\n| `x | y` | 2 |\n")
+    var plain := Renderer(link: target => target, highlight: (_, _) => null)
+    var html := render(document.blocks, plain)
+    assertEqual(html, "<ul>\n<li>one\ncontinued</li>\n<li>two\n<ol>\n<li>inner</li>\n<li>more</li>\n</ol></li>\n</ul>\n" +
+        "<table>\n<thead>\n<tr><th>a</th><th style=\"text-align: center\">b</th></tr>\n</thead>\n<tbody>\n" +
+        "<tr><td><code>x | y</code></td><td style=\"text-align: center\">2</td></tr>\n</tbody>\n</table>\n")
+}

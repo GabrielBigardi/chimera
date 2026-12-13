@@ -9,6 +9,7 @@ strings such as `"""\d{4}-\d{2}"""` hold patterns without escapes.
 A pattern that can't be compiled.
 
 - `Invalid(pattern: string, reason: string)`
+- `message: string`: What went wrong, for people.
 
 ## `export struct Match`
 

@@ -4,7 +4,9 @@ public sealed partial class Binder
 {
     private sealed class ThisMemberSymbol(string name, VariableSymbol self) : Symbol(name) { public VariableSymbol Self { get; } = self; }
     internal static readonly HashSet<string> StringMembers = ["length", "byteLength", "isEmpty", "chars", "bytes", "contains", "startsWith", "endsWith", "indexOf", "slice", "split", "replace", "trim", "trimStart", "trimEnd", "toLower", "toUpper", "repeat", "padStart", "padEnd", "toString", "cString"];
-    internal static readonly HashSet<string> ListMembers = ["length", "isEmpty", "first", "last", "get", "slice", "contains", "indexOf", "find", "any", "all", "count", "filter", "map", "reduce", "sortBy", "sorted", "reversed", "join", "sum", "min", "max", "push", "append", "pop", "insert", "removeAt", "clear", "toString"];
+    internal static readonly HashSet<string> ListMembers = ["length", "isEmpty", "first", "last", "get", "slice", "contains", "indexOf", "find", "any", "all", "count", "filter", "map", "reduce", "sortBy", "sorted", "reversed", "join", "sum", "min", "max", "push", "append", "pop", "insert", "removeAt", "clear", "toString", "findIndex", "flatten"];
+    internal static readonly HashSet<string> CharMembers = ["code", "isDigit", "isAsciiLetter", "isAsciiAlphanumeric", "isWhitespace", "isUpper", "isLower", "toUpper", "toLower", "toString"];
+    internal static readonly HashSet<string> RangeMembers = ["toList", "map", "filter", "reduce", "contains", "any", "all", "count", "find", "sum", "min", "max", "reversed", "join"];
     internal static readonly HashSet<string> NumberMembers = ["abs", "min", "max", "format", "toString"];
     private Symbol ResolveSymbol(string name, SourceSpan span) => Unpoisoned(FindSymbol(name, span));
     private Symbol FindSymbol(string name, SourceSpan span)

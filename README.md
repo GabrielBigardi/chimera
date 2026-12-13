@@ -230,6 +230,7 @@ Each directory under [`examples/`](examples) is a package with doc comments and 
 | [`checksums`](examples/checksums) | wrapping arithmetic and bit operations (FNV-1a, Adler-32, CRC-32), a fixed-size table, `@packed`, pointers and C functions in `unsafe` |
 | [`bank`](examples/bank) | errors with explicit contracts, `try`/`catch`/`finally`, `?? throw`, `mut` parameters and transfers that roll back by changing a copy |
 | [`notes_server`](examples/notes_server) | a JSON notes service: the `std.http` server with a task per connection, a `shared class` store, `toJson`/`fromJson`, `std.args` and one-line raw strings; without `--serve` it starts, sends itself requests and stops |
+| [`quill`](examples/quill) | a static site generator, the largest example: a Markdown parser (nested lists, GitHub tables, code spans), syntax highlighting, navigation and link checking, and a preview server; `chi run -- serve docs` serves this repository's documentation |
 | [`orb_catcher`](examples/orb_catcher) | a small game on raylib: a C library linked through `[native]`, `@layout("C")` structs passed by value, a safe binding module, `std.random`; its rules are tested without a window. It needs raylib in its `vendor` folder, so the test suite only checks and format-checks it |
 | [`local-packages`](examples/local-packages) | a package that depends on a local library package |
 

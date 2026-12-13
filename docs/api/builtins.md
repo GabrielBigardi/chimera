@@ -79,6 +79,30 @@ C:\no\escapes\{here}
 A `char` is one Unicode character, written `'a'`. `code` is its number, and
 `char.fromCode(code)` gives the character for a number, or `null` if there's none.
 
+| Member | Gives |
+|---|---|
+| `isDigit` | whether it's `0` to `9` |
+| `isAsciiLetter`, `isAsciiAlphanumeric` | whether it's an ASCII letter, or a letter or digit |
+| `isWhitespace` | whether it's a space, tab, line break or other Unicode space |
+| `isUpper`, `isLower` | whether it's an upper- or lower-case letter, in any script |
+| `toUpper()`, `toLower()` | the other case, or the character itself when it has none of its own (`'ß'.toUpper()` is `'ß'`) |
+
+```chimera
+function main()
+{
+    var word := "Ünïcode42"
+    print(word.chars().count(character => character.isDigit))
+    var swapped := word.chars()
+        .map(character => "{character.isUpper ? character.toLower() : character.toUpper()}")
+    print(swapped.join(""))
+}
+```
+
+```output
+2
+üNÏCODE42
+```
+
 ## Numbers
 
 `int` is a 64-bit integer, `float` a 64-bit floating-point number, and `i8` to `i64`, `u8`
@@ -127,11 +151,12 @@ passing one gives a copy (made only when one of them changes).
 | `length`, `isEmpty`, `first`, `last`, `get(index)` | the size, and elements as `T?` |
 | `list[index]` | an element; an index out of range is a trap |
 | `slice(from, to)`, `list[from..<to]` | a new list of some of the elements |
-| `contains(value)`, `indexOf(value)`, `find(test)` | whether, where, and which element matches |
+| `contains(value)`, `indexOf(value)`, `find(test)`, `findIndex(test)` | whether, where, and which element matches |
 | `any(test)`, `all(test)`, `count(test)` | tests over the elements |
 | `filter(test)`, `map(transform)`, `reduce(initial, combine)` | new lists, or one value |
 | `sortBy(key, descending)`, `sorted()`, `reversed()` | new lists in another order (`sortBy` keeps equal elements in order) |
 | `join(separator)`, `sum()`, `min()`, `max()` | for lists of strings or numbers |
+| `flatten()` | for a list of lists, one list of all their elements |
 | `a + b` | a new list with the elements of both |
 
 Changing a list needs a mutable one (`mut var`): `push(value)`, `append(items)`,
@@ -189,7 +214,8 @@ function main()
 
 A tuple groups values without naming a type: `(name, age)` has the type `(string, int)`, and
 `var (name, age) := person` takes it apart. `0..<5` and `1..=5` are ranges of integers, for
-`for` loops and slices. `T[N]` is an array of exactly `N` elements stored in place, mostly for
+`for` loops and slices; `toList()` gives their integers, and list methods such as `map`,
+`filter` and `sum` work on them directly: `(1..=4).map(n => n * n)` is `[1, 4, 9, 16]`. `T[N]` is an array of exactly `N` elements stored in place, mostly for
 C interop; `T[N].filled(value)` makes one.
 
 ## Members every struct and enum gets

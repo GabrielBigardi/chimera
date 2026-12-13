@@ -507,6 +507,8 @@ internal sealed class SemanticModel
             TypeKind.String => Binder.StringMembers,
             TypeKind.List => Binder.ListMembers,
             TypeKind.Integer or TypeKind.Float => Binder.NumberMembers,
+            TypeKind.Character => Binder.CharMembers,
+            TypeKind.Range => Binder.RangeMembers,
             TypeKind.Map => ["length", "isEmpty", "keys", "values", "get", "containsKey", "remove", "clear"],
             TypeKind.Set => ["length", "isEmpty", "contains", "union", "intersection", "difference", "add", "remove", "clear"],
             _ => []

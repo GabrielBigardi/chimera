@@ -68,7 +68,9 @@ function main()
 hello
 ```
 
-Functions can also be declared inside other functions, with the same capture rule.
+Functions can also be declared inside other functions, with the same capture rule. A struct
+field can hold a function, and is called like a method: `renderer.link(target)`. A parameter you
+don't need can be named `_`, as many times as needed: `(_, _) => 0`.
 
 ## Interfaces
 

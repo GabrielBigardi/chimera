@@ -111,6 +111,22 @@ void chi_list_append(chi_list **place, chi_list *items)
     list->length += count;
 }
 
+/* The integers of a range, `first..<last` or `first..=last`, as a list. */
+chi_list *chi_range_list(int64_t first, int64_t last, int32_t inclusive)
+{
+    chi_list *list = chi_list_new((int64_t)sizeof(int64_t), NULL, NULL);
+    if (inclusive ? last < first : last <= first) { return list; }
+    int64_t end = inclusive ? last : last - 1;
+    if ((uint64_t)end - (uint64_t)first >= (uint64_t)INT64_MAX) { chi_trap("list size overflow", 18); }
+    reserve(list, end - first + 1);
+    for (int64_t value = first;; value++)
+    {
+        ((int64_t *)list->elements)[list->length++] = value;
+        if (value == end) { break; }
+    }
+    return list;
+}
+
 /* A new list holding the elements of `left` and then those of `right`. */
 chi_list *chi_list_concat(chi_list *left, chi_list *right)
 {

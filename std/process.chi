@@ -6,6 +6,13 @@ export enum ProcessError impl Error
 {
     NotFound(program: string)
     Failed(program: string, reason: string)
+
+    /// What went wrong, for people.
+    message: string => switch (this)
+    {
+        .NotFound(program) => "{program} wasn't found"
+        .Failed(program, reason) => "{program}: {reason}"
+    }
 }
 
 /// What a program wrote, and the code it ended with.

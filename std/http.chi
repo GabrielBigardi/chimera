@@ -12,6 +12,15 @@ export enum HttpError impl Error
     CouldNotConnect(url: string, reason: string)
     TimedOut(url: string)
     Failed(url: string, reason: string)
+
+    /// What went wrong, for people.
+    message: string => switch (this)
+    {
+        .InvalidUrl(url) => "{url} isn't a valid URL"
+        .CouldNotConnect(url, reason) => "can't connect to {url}: {reason}"
+        .TimedOut(url) => "{url} took too long to answer"
+        .Failed(url, reason) => "{url}: {reason}"
+    }
 }
 
 /// A server's answer: one that `request` received, or one a server's handler gives.

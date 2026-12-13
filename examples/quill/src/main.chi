@@ -1,0 +1,219 @@
+/// Quill turns a folder of Markdown files into a website.
+///
+/// `chi run -- build docs -o site` builds the site, `check docs` reports links that lead nowhere,
+/// and `serve docs` builds it and serves it at http://localhost:8000, building pages again as
+/// they're asked for, so edits show on reload. Without a command, it builds a small sample site
+/// to show what it does.
+import std.args
+import std.fs
+import std.http
+import std.net
+import std.path
+import site
+
+function main(arguments: string[]): int
+{
+    var options := args.Parser(
+        name: "quill",
+        description: "Turns a folder of Markdown files into a website.",
+    )
+        .argument("command", help: "build, check or serve", required: false)
+        .argument("folder", help: "The folder of Markdown files", required: false)
+        .option(
+            "output",
+            short: "o",
+            help: "Where to write the site",
+            fallback: "site",
+            valueName: "folder",
+        )
+        .option("port", short: "p", help: "The port serve listens on", fallback: "8000")
+        .parseOrExit(arguments)
+    var command := options.argument("command")
+    if (command == null)
+    {
+        return demo()
+    }
+    var folder := options.argument("folder") ?? "."
+    try
+    {
+        switch (command)
+        {
+            "build" => return build(folder, options.option("output") ?? "site")
+            "check" => return check(folder)
+            "serve" => return serve(
+                folder,
+                options.option("output") ?? "site",
+                options.integer("port") ?? 8000,
+            )
+            _ =>
+            {
+                printError("quill: unknown command {command}; use build, check or serve")
+                return 2
+            }
+        }
+    }
+    catch (problem: fs.IoError)
+    {
+        printError("quill: {problem}")
+    }
+    catch (problem: args.ArgsError)
+    {
+        printError("quill: {problem.message}")
+    }
+    catch (problem: net.NetError)
+    {
+        printError("quill: can't serve: {problem}")
+    }
+    return 1
+}
+
+function build(folder: string, output: string): int or fs.IoError
+{
+    var source := site.read(folder)
+    var (pages, files) := site.build(source, output)
+    print("built {pages} pages and {files} other files into {output}")
+    var problems := site.check(source)
+    for (problem in problems)
+    {
+        printError(problem.message)
+    }
+    return problems.isEmpty ? 0 : 1
+}
+
+function check(folder: string): int or fs.IoError
+{
+    var source := site.read(folder)
+    var problems := site.check(source)
+    for (problem in problems)
+    {
+        print(problem.message)
+    }
+    print("{source.pages.length} pages, {problems.length} broken links")
+    return problems.isEmpty ? 0 : 1
+}
+
+function serve(folder: string, output: string, port: int): int or fs.IoError or net.NetError
+{
+    site.build(site.read(folder), output)
+    var server := http.listen("", port)
+    print("serving {folder} at http://localhost:{server.port}; press Ctrl+C to stop")
+    server.serve(request => answer(folder, output, request))
+    return 0
+}
+
+// A file of the built site. Pages are built again first, so changes to the Markdown show.
+function answer(folder: string, output: string, request: http.Request): http.Response
+{
+    mut var wanted := request.path.trimStart()
+    if (wanted.endsWith("/"))
+    {
+        wanted += "index.html"
+    }
+    var relative := path.normalize(wanted.slice(1))
+    if (relative.startsWith(".."))
+    {
+        return http.text("not found", status: 404)
+    }
+    try
+    {
+        if (relative.endsWith(".html"))
+        {
+            site.build(site.read(folder), output)
+        }
+        var file := path.join(output, relative)
+        if (fs.isDirectory(file))
+        {
+            return http.Response(status: 301, headers: ["location": request.path + "/"])
+        }
+        if (!fs.exists(file))
+        {
+            return http.text("not found", status: 404)
+        }
+        return http.Response(
+            status: 200,
+            bytes: fs.readBytes(file),
+            headers: ["content-type": contentType(relative)],
+        )
+    }
+    catch (problem: fs.IoError)
+    {
+        return http.text("can't build the site: {problem}", status: 500)
+    }
+}
+
+function contentType(file: string): string => switch (path.fileExtension(file).toLower())
+{
+    "html" => "text/html; charset=utf-8"
+    "css" => "text/css"
+    "js" => "text/javascript"
+    "svg" => "image/svg+xml"
+    "png" => "image/png"
+    "jpg" or "jpeg" => "image/jpeg"
+    "gif" => "image/gif"
+    "json" => "application/json"
+    "txt" or "md" => "text/plain; charset=utf-8"
+    _ => "application/octet-stream"
+}
+
+// Builds a small site in a folder of its own, shows what came out, and removes it again.
+function demo(): int
+{
+    var folder := "quill-demo"
+    try
+    {
+        fs.createDirectory("{folder}/source/guide")
+        fs.write("{folder}/source/README.md", homePage)
+        fs.write("{folder}/source/guide/install.md", installPage)
+        fs.write("{folder}/source/logo.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
+        var source := site.read("{folder}/source")
+        var (pages, files) := site.build(source, "{folder}/site")
+        print("{source.title}: built {pages} pages and {files} other file")
+        print("navigation: {source.navigation.map(index => source.pages[index].title)}")
+        for (problem in site.check(source))
+        {
+            print("broken link in {problem.message}")
+        }
+        var page := fs.read("{folder}/site/guide/install.html")
+        var main := page.slice(
+            (page.indexOf("<main>") ?? 0) + 7,
+            page.indexOf("</main>") ?? page.length,
+        )
+        print(main.trimEnd())
+        fs.deleteDirectory(folder, recursive: true)
+        return 0
+    }
+    catch (problem: fs.IoError)
+    {
+        printError("quill: {problem}")
+        return 1
+    }
+}
+
+var homePage := """
+    # Sample docs
+
+    Start with [installing](guide/install.md), then see the [missing page](guide/missing.md)
+    and the [settings](guide/install.md#settings-that-dont-exist).
+    """
+
+var installPage := """
+    # Installing
+
+    Run this, then *restart* your terminal:
+
+    ```chimera
+    function main()
+    {
+        print("Hello, {name}!") // greets
+    }
+    ```
+
+    | Option | Means |
+    |---|---|
+    | `--fast` | skips checks |
+
+    ## Next steps
+
+    - Read the [home page](../README.md).
+    - Look at the ![logo](../logo.svg).
+    """

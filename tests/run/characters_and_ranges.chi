@@ -1,0 +1,38 @@
+// Classes and case of characters, ranges as lists, `findIndex` and `flatten` (21.2), functions
+// stored in fields called like methods (6.11), `_` parameters (10.2), `from` as a name (3.5), and
+// the messages of the standard library's errors (21.3).
+import std.fs
+
+struct Renderer
+{
+    link: (string) => string
+    combine: (int, int) => int
+}
+
+function span(from: int, to: int): int => to - from
+
+function main()
+{
+    print("{'7'.isDigit} {'x'.isDigit} {'a'.isAsciiLetter} {'é'.isAsciiLetter} {'_'.isAsciiAlphanumeric} {'9'.isAsciiAlphanumeric}")
+    print("{' '.isWhitespace} {'\t'.isWhitespace} {'x'.isWhitespace}")
+    print("{'É'.isUpper} {'é'.isLower} {'é'.isUpper} {'1'.isLower}")
+    print("{'é'.toUpper()} {'Ω'.toLower()} {'ß'.toUpper()} {'1'.toUpper()}")
+    print((0..<5).toList())
+    print((1..=4).map(n => n * n))
+    print((0..<10).filter(n => n % 3 == 0))
+    print("{(1..=100).sum()} {(0..<3).contains(2)} {(5..<5).toList()} {(5..=4).toList()}")
+    print("{[3, 8, 1, 9].findIndex(n => n > 5) ?? -1} {[3, 1].findIndex(n => n > 5) ?? -1}")
+    print([[1, 2], [], [3]].flatten())
+
+    var renderer := Renderer(link: target => target.replace(".md", ".html"), combine: (_, _) => 42)
+    print("{renderer.link("guide.md")} {renderer.combine(1, 2)} {span(from: 3, to: 10)}")
+
+    try
+    {
+        fs.read("no-such-file.txt")
+    }
+    catch (error: fs.IoError)
+    {
+        print(error.message)
+    }
+}
