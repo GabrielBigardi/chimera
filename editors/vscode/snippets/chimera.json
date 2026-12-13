@@ -1,0 +1,12 @@
+{
+  "defer block": {
+    "prefix": "defer",
+    "description": "Run cleanup when this block ends, however it ends (spec 16.6)",
+    "body": ["defer", "{", "\t$0", "}"]
+  },
+  "defer call": {
+    "prefix": "defer",
+    "description": "Run one call when this block ends, such as closing what was just opened (spec 16.6)",
+    "body": ["defer ${1:resource}.${2:close}()$0"]
+  }
+}

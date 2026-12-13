@@ -15,6 +15,8 @@ It shows how Chimera uses a C library:
   value. Its exported functions wrap them, so the rest of the game has no `unsafe` code.
 - [`src/game.chi`](src/game.chi) holds the rules and never touches raylib, so `chi test` can
   play the game without a window.
+- [`src/main.chi`](src/main.chi) closes the window with `defer raylib.closeWindow()` right
+  after opening it, so the cleanup sits next to the setup and runs however `main` ends.
 
 ## Getting raylib
 

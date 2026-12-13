@@ -272,8 +272,8 @@ across the package (refusing a rename that would break it), shows parameter hint
 you type a call, completes members, module members, names in scope and keywords, formats
 documents and provides an outline.
 
-[`editors/vscode`](editors/vscode) is a VS Code extension with highlighting and a client
-for the server and no dependencies. `editors/vscode/package.ps1` packages it as
+[`editors/vscode`](editors/vscode) is a VS Code extension with highlighting, snippets (such
+as `defer`) and a client for the server, and no dependencies. `editors/vscode/package.ps1` packages it as
 `artifacts/chimera-<version>.vsix`; install that with
 `code --install-extension artifacts/chimera-<version>.vsix`. The extension runs the `chi`
 that `scripts/install.ps1` installed, or `chi` on `PATH`; the `chimera.server.command`

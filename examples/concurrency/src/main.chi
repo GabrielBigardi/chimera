@@ -1,5 +1,6 @@
-/// Tasks with `spawn` and `await`, protected top-level variables, a channel pipeline and a
-/// shared class. Output is printed in a fixed order, whatever order the tasks finish in.
+/// Tasks with `spawn` and `await`, protected top-level variables, a channel pipeline whose stages
+/// close their output with `defer`, and a shared class. Output is printed in a fixed order,
+/// whatever order the tasks finish in.
 
 import std.sync
 import std.time
@@ -47,15 +48,17 @@ shared class Tally
 
 function produce(output: sync.Channel<int>, count: int)
 {
+    // However this stage ends, its output closes, so the next stage stops waiting for more.
+    defer output.close()
     for (value in 1..=count)
     {
         output.send(value)
     }
-    output.close()
 }
 
 function square(input: sync.Channel<int>, output: sync.Channel<int>)
 {
+    defer output.close()
     while (true)
     {
         var value := input.receive()
@@ -65,7 +68,6 @@ function square(input: sync.Channel<int>, output: sync.Channel<int>)
         }
         output.send(value * value)
     }
-    output.close()
 }
 
 /// Starts tasks without awaiting them. A function always waits for its tasks before it

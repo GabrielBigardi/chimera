@@ -2,7 +2,7 @@
   "name": "chimera",
   "displayName": "Chimera",
   "description": "Chimera language support: highlighting, plus diagnostics, hover, go to definition, find references, rename, parameter hints, completion, formatting and an outline from `chi lsp`, and debugging with breakpoints and variables.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "publisher": "chimera",
   "license": "MIT",
   "private": true,
@@ -31,6 +31,12 @@
           ".chi"
         ],
         "configuration": "./language-configuration.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "chimera",
+        "path": "./snippets/chimera.json"
       }
     ],
     "grammars": [

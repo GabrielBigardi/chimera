@@ -70,6 +70,8 @@ function main(args: string[]): int
     var bestPath := bestScorePath()
     var previousBest := loadBest(bestPath)
     var (width, height) := raylib.openWindow(900, 640, "Orb Catcher, written in Chimera")
+    // The window closes when `main` ends, however it ends: cleanup sits next to the setup.
+    defer raylib.closeWindow()
     var seed := settings.demo ? 2026 : random.between(1, 1_000_000)
     mut var state := game.Game(
         width: width as float,
@@ -119,7 +121,6 @@ function main(args: string[]): int
             break
         }
     }
-    raylib.closeWindow()
     var best := state.best.max(state.score)
     // A demo's score isn't the player's.
     if (best > previousBest && !settings.demo)
