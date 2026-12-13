@@ -1,3 +1,6 @@
+/// Time: the current wall-clock `Instant`, `Duration`s, calendar dates and times (`DateTime`) in
+/// UTC, local time or any offset, `sleep`, and `stopwatch`, a clock for timing work.
+
 /// A point in wall-clock time, counted in milliseconds since 1970-01-01 UTC.
 export struct Instant
 {

@@ -26,6 +26,10 @@ public sealed class Parser
     };
     private static readonly HashSet<string> LineContinuations =
         ["&&", "||", "??", "*", "/", "%", "==", "!=", "===", "!==", "<", ">", "<=", ">=", "|", "^", "?", ":", "as", "is"];
+    // Inside `unsafe`, a line starting with `*` reads or writes through a pointer, as in
+    // `*result = value`, so it starts a statement instead of continuing a multiplication (3.2).
+    private static readonly string[] UnsafeLineContinuations = LineContinuations.Where(token => token != "*").ToArray();
+    private int unsafeDepth;
 
     // Syntax errors are recorded and parsing goes on, so one run reports all of them (23.5).
     private readonly List<Diagnostic> errors = [];
@@ -737,7 +741,12 @@ public sealed class Parser
             Expect(")");
             return new LockStatement(names, ParseBlock(), start.Span);
         }
-        if (Match("unsafe")) { return new UnsafeStatement(ParseBlock(), start.Span); }
+        if (Match("unsafe"))
+        {
+            unsafeDepth++;
+            try { return new UnsafeStatement(ParseBlock(), start.Span); }
+            finally { unsafeDepth--; }
+        }
         if (Match("defer"))
         {
             var body = NextAfterLines("{") ? ParseBlock() : ParseStatement();
@@ -1215,7 +1224,7 @@ public sealed class Parser
     private void ContinueExpressionLine()
     {
         if (expressionNesting > 0) { SkipLines(); }
-        else if (Current.Kind == TokenKind.Newline && NextAfterLines(LineContinuations.ToArray())) { SkipLines(); }
+        else if (Current.Kind == TokenKind.Newline && NextAfterLines(unsafeDepth > 0 ? UnsafeLineContinuations : LineContinuations.ToArray())) { SkipLines(); }
     }
 
     private bool LooksLikeSwitchArm()

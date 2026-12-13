@@ -1,3 +1,6 @@
+/// Mathematical constants, and functions of floats: square roots and powers, rounding,
+/// trigonometry, exponentials and logarithms.
+
 export var pi := 3.141592653589793
 export var e := 2.718281828459045
 export var tau := 6.283185307179586

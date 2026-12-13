@@ -1,3 +1,7 @@
+/// Files and directories: reading and writing whole files as text or bytes, `File` for reading
+/// and writing a part at a time, listing, creating and removing directories, and copying,
+/// renaming and measuring files. Paths are text; `std.path` builds and takes them apart.
+
 /// Failures of file-system operations.
 export enum IoError impl Error
 {

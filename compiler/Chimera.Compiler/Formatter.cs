@@ -525,10 +525,11 @@ public static class Formatter
     private static string Render(List<List<Piece>> lines)
     {
         var output = new List<string>();
-        var stack = new Stack<(bool Block, bool Switch, int Indent)>();
+        var stack = new Stack<(bool Block, bool Switch, int Indent, bool Unsafe)>();
         var statementIndent = 0;
         var previousEndsOperator = false;
         var previousHasSwitch = false;
+        var previousIsUnsafe = false;
         var topLevelEnded = false;
         foreach (var items in lines)
         {
@@ -557,8 +558,10 @@ public static class Formatter
                 var baseIndent = stack.Count == 0 ? 0 : stack.Peek().Indent + 1;
                 var inSwitch = stack.Count > 0 && stack.Peek().Switch;
                 var armStart = inSwitch && first.Text == "." && HasArmArrow(pieces);
+                // Inside `unsafe`, a line starting with `*` writes through a pointer (3.2).
+                var dereferences = first.Text == "*" && stack.Count > 0 && stack.Peek().Unsafe;
                 var continuation = !armStart && (previousEndsOperator || first.Text is "." or "?." ||
-                    first.Kind == Kind.Symbol && BinaryOperators.Contains(first.Text) && first.Text is not ("=" or ":=" or "=>"));
+                    first.Kind == Kind.Symbol && BinaryOperators.Contains(first.Text) && first.Text is not ("=" or ":=" or "=>") && !dereferences);
                 indent = baseIndent + (continuation && (stack.Count == 0 || stack.Peek().Block) ? 1 : 0);
                 if (!continuation) { statementIndent = indent; }
             }
@@ -584,15 +587,19 @@ public static class Formatter
                 if (piece.Kind != Kind.Symbol) { continue; }
                 switch (piece.Text)
                 {
-                    case "{": stack.Push((blockBrace, blockBrace && previousHasSwitch, indent)); break;
-                    case "(": case "[": stack.Push((false, false, indent)); break;
+                    case "{": stack.Push((blockBrace, blockBrace && previousHasSwitch, indent, blockBrace && (previousIsUnsafe || stack.Count > 0 && stack.Peek().Unsafe))); break;
+                    case "(": case "[": stack.Push((false, false, indent, stack.Count > 0 && stack.Peek().Unsafe)); break;
                     case "}" or ")" or "]": if (stack.Count > 0) { stack.Pop(); } break;
                 }
             }
             var last = pieces[^1];
             previousEndsOperator = last.Kind == Kind.Symbol && !angles.Contains(pieces.Count - 1) && (BinaryOperators.Contains(last.Text) || last.Text is "." or "?." or ":" || last.Text == "?" && last.SpaceBefore) ||
                 last.Kind == Kind.Word && last.Text is "as" or "is" or "in";
-            if (!blockBrace) { previousHasSwitch = pieces.Any(piece => piece.Kind == Kind.Word && piece.Text == "switch"); }
+            if (!blockBrace)
+            {
+                previousHasSwitch = pieces.Any(piece => piece.Kind == Kind.Word && piece.Text == "switch");
+                previousIsUnsafe = pieces.Count == 1 && first.Kind == Kind.Word && first.Text == "unsafe";
+            }
             topLevelEnded = stack.Count == 0 && closing && first.Text == "}";
         }
         while (output.Count > 0 && output[^1].Length == 0) { output.RemoveAt(output.Count - 1); }
@@ -670,6 +677,7 @@ public static class Formatter
         if (left.Text == "?" && !left.SpaceBefore) { return right.SpaceBefore; }
         if (right.Text == "(")
         {
+            if (IsUnary(pieces, index - 1)) { return false; }
             if (left.Kind == Kind.Word && ControlKeywords.Contains(left.Text)) { return true; }
             if (left.Kind == Kind.Word && left.Text is "return" or "throw" or "await" or "spawn" or "in" or "as" or "is" or "and" or "or" or "when" or "else" or "var" or "from" or "import") { return true; }
             if (left.Kind == Kind.Symbol && BinaryOperators.Contains(left.Text)) { return true; }

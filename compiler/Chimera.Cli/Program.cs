@@ -24,6 +24,7 @@ public static class Program
                     "       chi test [source] [--filter text] [--timeout seconds]\n" +
                     "       chi fmt [file.chi|package] [--check]\n" +
                     "       chi doc [package] [-o directory]\n" +
+                    "       chi doc --std [-o directory]   (the standard library's reference)\n" +
                     "       chi lsp   (a language server on standard input and output)\n" +
                     "       chi doctor   (shows where chi finds clang, LLVM and the runtime)\n" +
                     "       chi new <name>\n" +
@@ -221,15 +222,18 @@ public static class Program
     {
         string? output = null;
         string? source = null;
+        var standard = false;
         for (var index = 0; index < args.Length; index++)
         {
             if (args[index] == "-o" && index + 1 < args.Length) { output = args[++index]; }
+            else if (args[index] == "--std") { standard = true; }
             else if (!args[index].StartsWith('-') && source is null) { source = args[index]; }
-            else { throw new ArgumentException("usage: chi doc [package] [-o directory]"); }
+            else { throw new ArgumentException("usage: chi doc [package] [-o directory], or chi doc --std [-o directory]"); }
         }
-        var input = Packages.Load(source);
-        var directory = Path.GetFullPath(output ?? Path.Combine(input.Directory, "build", "doc"));
-        foreach (var (name, text) in Documentation.Generate(input))
+        if (standard && source is not null) { throw new ArgumentException("chi doc --std documents the standard library, not a package"); }
+        var input = standard ? null : Packages.Load(source);
+        var directory = Path.GetFullPath(output ?? (input is null ? Path.Combine("build", "std-doc") : Path.Combine(input.Directory, "build", "doc")));
+        foreach (var (name, text) in input is null ? Documentation.GenerateStandardLibrary() : Documentation.Generate(input))
         {
             Directory.CreateDirectory(directory);
             var path = Path.Combine(directory, name);

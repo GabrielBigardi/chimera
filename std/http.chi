@@ -1,6 +1,7 @@
 /// HTTP and HTTPS requests, and HTTP servers. A request waits for the whole response while other
 /// tasks keep running; redirects are followed, and compressed responses are decompressed. A
 /// server answers each connection in a task of its own.
+
 import std.net
 
 /// Failures of a request. A response with an error status, such as 404, isn't a failure: check

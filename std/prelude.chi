@@ -1,3 +1,6 @@
+/// Always available, with no import: `Outcome`, which `capture` returns, and `Iterator<T>`, which
+/// lets `for` loop over any type that implements it.
+
 import std.json
 
 /// The result of `capture`: either the action's value or the error it threw (16.10).

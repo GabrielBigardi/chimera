@@ -1,6 +1,8 @@
 /// Compressed data in the formats the web and most tools use: gzip (`.gz` files, HTTP's `gzip`
 /// encoding), zlib (PNG, HTTP's `deflate` encoding) and raw DEFLATE. Compressing and
 /// decompressing let other tasks run meanwhile.
+
+/// A failure to decompress.
 export enum CompressError impl Error
 {
     /// The data isn't in the format, is damaged, or expands past the limit.

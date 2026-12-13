@@ -338,7 +338,7 @@ A line break does **not** end a statement in these cases. The parser applies the
 1. The line break is inside `( )`, inside `[ ]`, or inside an object literal `{ }`. Inside a block `{ }`, line breaks are significant again, even when that block sits inside parentheses (as in a lambda body).
 2. The line ends with a token that can't end an expression: a binary operator, `=`, `:=`, a compound assignment operator, `=>`, `.`, `?.`, `,`, the `?` or `:` of a conditional expression, `as`, `is` or `in`.
 3. The next non-blank line starts with `.` or `?.` (method chaining), except when that line starts a new `switch` arm (9.4).
-4. The next non-blank line starts with an operator that can't begin an expression: `&&`, `||`, `??`, `*`, `/`, `%`, `==`, `!=`, `===`, `!==`, `<`, `>`, `<=`, `>=`, `|`, `^`, `?`, `:`, `=>`, `as` or `is`.
+4. The next non-blank line starts with an operator that can't begin an expression: `&&`, `||`, `??`, `*`, `/`, `%`, `==`, `!=`, `===`, `!==`, `<`, `>`, `<=`, `>=`, `|`, `^`, `?`, `:`, `=>`, `as` or `is`. Inside an `unsafe` block, `*` can begin one, reading or writing through a pointer, so there a line starting with `*` starts a new statement, as in `*result = value`; a multiplication continues across lines with `*` at the end of the line instead.
 5. The next non-blank line starts with `{` and the construct being parsed requires a body or block there: a type declaration, a function or method with a body, `if`, `else`, a loop, `switch`, `try`, `catch`, `finally`, `lock`, `unsafe`, `test`, or a lambda after `=>`. This is what makes braces on their own lines (8.1) work.
 6. The previous line ends with `}` and the next non-blank line starts with `else`, `catch`, `finally`, or the `while` that closes a `do` loop.
 
@@ -1141,6 +1141,7 @@ switch (command)
 - Guarded arms don't count toward coverage. A case covered only by guarded arms still needs an unguarded arm or a `_`.
 - A `switch` on a type with unlimited values (numbers, strings) needs a `_` arm.
 - An arm that can never match, such as one after `_` or a duplicate, is compile error CHI0010.
+- On an optional, `null` and a name pattern together cover every value: the name matches whatever isn't `null`.
 - To ignore the remaining cases in a statement `switch`, write `_ => { }`.
 
 ### 9.4 Line breaks inside `switch` [Proposed]
@@ -2333,7 +2334,7 @@ Positions count characters, as strings do. Patterns are easiest to write as one-
 | `chi test [--filter text]` | builds and runs the tests |
 | `chi check` | type-checks without generating code |
 | `chi fmt` | formats every file in the canonical style |
-| `chi doc` | generates documentation from `///` comments |
+| `chi doc` | generates Markdown documentation from `///` comments; `chi doc --std` documents the standard library |
 | `chi add <package>` | adds a dependency: `--path` for a local package, `--git <url>` with `--tag`, `--branch` or `--rev` for one in a git repository |
 | `chi update` | moves git dependencies to the newest commits of their branches and tags, in `chimera.lock` |
 | `chi lsp` | runs a language server for editors (22.5) |

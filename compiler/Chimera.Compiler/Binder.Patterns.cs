@@ -25,8 +25,10 @@ public sealed partial class Binder
                 var key = CoverageKey(bound);
                 if (arm.Guard is null && key is not null)
                 {
-                    if (!covered.Add(key)) { throw Error(pattern.Span, "this switch arm can never match", "remove the duplicate arm", "CHI0010"); }
-                    if (key == "*") { allCovered = true; }
+                    // After a name has matched every value that isn't `null`, only `null` is left.
+                    if (!covered.Add(key) || covered.Contains("nonnull") && key is not ("nonnull" or "null"))
+                    { throw Error(pattern.Span, "this switch arm can never match", "remove the duplicate arm", "CHI0010"); }
+                    if (key == "*" || covered.Contains("null") && covered.Contains("nonnull")) { allCovered = true; }
                 }
             }
             foreach (var variable in bindings.Values) { AddLocal(variable); }
@@ -38,7 +40,7 @@ public sealed partial class Binder
         }
         if (arms.Count == 0) { throw Error(syntax.FirstOrDefault()?.Span ?? new(0, 0), "a switch needs an arm", "add an exhaustive set of arms", "CHI0009"); }
         var core = subject.Kind == TypeKind.Optional ? subject.Element! : subject;
-        var complete = allCovered || core.Kind == TypeKind.Enum && core.Cases.All(item => covered.Contains("case:" + item.Name)) ||
+        var complete = allCovered || covered.Contains("nonnull") || core.Kind == TypeKind.Enum && core.Cases.All(item => covered.Contains("case:" + item.Name)) ||
             core == Types.Bool && covered.Contains("literal:True") && covered.Contains("literal:False");
         if (subject.Kind == TypeKind.Optional) { complete = allCovered || complete && covered.Contains("null"); }
         if (!complete)

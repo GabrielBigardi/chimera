@@ -24,6 +24,10 @@ public static class StandardLibrary
     public static bool Exists(string module) => Sources.ContainsKey(module);
     public static IEnumerable<string> ModuleNames => Sources.Keys.Order(StringComparer.Ordinal);
 
+    // One module of std, parsed, such as "std.fs".
+    public static ModuleSyntax Parse(string name) =>
+        new Parser(new SourceText("<" + name + ">", Sources[name])).ParseModule(name) with { Key = name, EntryPackage = false, Standard = true };
+
     public static IReadOnlyList<ModuleSyntax> With(IReadOnlyList<ModuleSyntax> modules)
     {
         if (modules.Any(module => module.Syntax().Standard)) { return modules; }
@@ -37,8 +41,8 @@ public static class StandardLibrary
         while (pending.Count > 0)
         {
             var name = pending.Dequeue();
-            if (!loaded.Add(name) || !Sources.TryGetValue(name, out var text)) { continue; }
-            var syntax = new Parser(new SourceText("<" + name + ">", text)).ParseModule(name) with { Key = name, EntryPackage = false, Standard = true };
+            if (!loaded.Add(name) || !Sources.ContainsKey(name)) { continue; }
+            var syntax = Parse(name);
             result.Add(syntax);
             foreach (var import in syntax.Imports.Where(import => import.Module.StartsWith("std.", StringComparison.Ordinal))) { pending.Enqueue(import.Module); }
         }

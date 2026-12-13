@@ -1,5 +1,7 @@
 /// Message digests and checksums of bytes. Hash text through its UTF-8 bytes, as in
 /// `hash.sha256(text.bytes())`, and show a digest with `encoding.hex`.
+
+/// The digests that `digest` and `hmac` compute.
 export enum Algorithm
 {
     Md5

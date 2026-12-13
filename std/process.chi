@@ -1,3 +1,6 @@
+/// Running other programs: `run` waits for one and gives back its output, and `start` runs one
+/// alongside this program, with pipes to talk to it. `exit` ends this program at once.
+
 /// Failures of `run` and `start`, and of reading and writing a started program.
 export enum ProcessError impl Error
 {

@@ -1,3 +1,5 @@
+/// `Channel<T>`, a queue that tasks use to pass values to each other in order.
+
 @intrinsic("chi_task_yield")
 function yieldTask()
 

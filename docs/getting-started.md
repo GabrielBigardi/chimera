@@ -1,0 +1,181 @@
+# Getting started
+
+## Install
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://github.com/GabrielBigardi/chimera/releases/latest/download/install.ps1 | iex
+```
+
+On Linux or macOS:
+
+```sh
+curl -fsSL https://github.com/GabrielBigardi/chimera/releases/latest/download/install.sh | sh
+```
+
+The installer puts `chi` in `~/.chimera/bin`, adds it to your `PATH`, and builds a program to
+check that everything works. `chi` brings its own LLVM; linking needs the system's C toolchain:
+Visual Studio or its Build Tools with the C++ workload on Windows, `clang` on Linux, and the
+Xcode command-line tools on macOS. If something is missing, `chi doctor` says what and how to
+get it. (To build `chi` from source instead, see the [README](../README.md#installing-chi).)
+
+Open a new terminal and check:
+
+```powershell
+chi --version
+```
+
+## A first program
+
+Save this as `hello.chi`:
+
+```chimera
+function main()
+{
+    var name := "world"
+    print("Hello, {name}!")
+}
+```
+
+and run it:
+
+```powershell
+chi run hello.chi
+```
+
+```output
+Hello, world!
+```
+
+`chi run` compiles the program to a native executable and runs it. `{name}` inside a string puts
+a value there. `var` declares a variable that can't change; `:=` lets the compiler work out its
+type, here `string`.
+
+## A package
+
+Real programs are packages: a folder with a `chimera.toml` manifest and the code in `src/`.
+
+```powershell
+chi new greeter
+cd greeter
+```
+
+That makes:
+
+```text
+greeter/
+  chimera.toml
+  src/
+    main.chi
+```
+
+`chimera.toml` names the package and lists its dependencies:
+
+```toml
+[package]
+name = "greeter"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+```
+
+and `src/main.chi` holds a program and a test:
+
+```chimera
+function main()
+{
+    print("Hello, Chimera!")
+}
+
+test "arithmetic"
+{
+    assertEqual(1 + 1, 2)
+}
+```
+
+```output
+Hello, Chimera!
+```
+
+Inside the package, the commands need no file names:
+
+```powershell
+chi run
+chi test
+```
+
+```text
+Hello, Chimera!
+PASS  arithmetic
+
+1 passed, 0 failed
+```
+
+Let's make it greet whoever is named on the command line. `main` can take the arguments as a
+`string[]`, and return an `int` to set the program's exit code:
+
+```chimera
+function main(arguments: string[]): int
+{
+    if (arguments.isEmpty)
+    {
+        printError("usage: greeter <name>...")
+        return 1
+    }
+    for (name in arguments)
+    {
+        print("Hello, {name}!")
+    }
+    return 0
+}
+```
+
+```powershell
+chi run -- Ada Grace
+```
+
+```text
+Hello, Ada!
+Hello, Grace!
+```
+
+Everything after `--` goes to the program.
+
+## The `chi` command
+
+| Command | What it does |
+|---|---|
+| `chi run [-- arguments]` | builds the program and runs it |
+| `chi build` | builds it into `build/`; `--release` makes an optimized build |
+| `chi test [--filter text]` | runs the `test` blocks |
+| `chi check` | finds errors without building anything |
+| `chi fmt` | formats the code in Chimera's one style; `--check` only reports |
+| `chi doc` | writes Markdown documentation from `///` comments |
+| `chi add`, `chi update` | add and update dependencies ([Packages and tools](tour/8-packages.md)) |
+| `chi doctor` | shows where `chi` finds clang, LLVM and its runtime |
+
+Debug builds, the default, include what debuggers need, and report objects that were never
+freed when the program ends ([Classes and memory](tour/6-classes.md)). Release builds are
+optimized and leave both out.
+
+## Your editor
+
+The VS Code extension highlights Chimera, shows errors as you type, explains things on hover,
+goes to definitions, finds references, renames, completes, formats, and debugs with
+breakpoints. Download `chimera-<version>.vsix` from the
+[latest release](https://github.com/GabrielBigardi/chimera/releases/latest) and install it:
+
+```powershell
+code --install-extension chimera-0.4.1.vsix
+```
+
+It runs the `chi` that the installer put on your `PATH`. To debug, install the C/C++ extension
+on Windows (or CodeLLDB anywhere), open a Chimera file, and press F5.
+
+Other editors can run `chi lsp`, a language server, for files ending in `.chi`.
+
+## Next
+
+The [tour](tour/1-basics.md) goes through the language a chapter at a time.

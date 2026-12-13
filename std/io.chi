@@ -1,3 +1,6 @@
+/// Standard input, a line at a time. Writing needs no import: `print` and `printError`, which are
+/// always available, write standard output and standard error.
+
 @intrinsic("chi_io_read_line")
 function readStandardLine(): string
 

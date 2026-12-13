@@ -1,5 +1,5 @@
-// `..` in case patterns (9.1), fields that share a name with an imported module (5.5), and
-// `time.stopwatch` (21.3).
+// `..` in case patterns (9.1), `null` and a name covering an optional (9.1), fields that share a
+// name with an imported module (5.5), and `time.stopwatch` (21.3).
 import std.net
 import std.time
 
@@ -16,6 +16,13 @@ function kind(shape: Shape): string => switch (shape)
     .Box(width, ..) when width > 10 => "wide box"
     .Box(label: label, ..) => "box {label}"
     .Dot => "dot"
+}
+
+// `null` and a name cover every optional value, so no `_` is needed.
+function greet(name: string?): string => switch (name)
+{
+    null => "Hello, stranger."
+    other => "Hello, {other}."
 }
 
 // Inside its methods, `net` and `time` are these fields, not the modules.
@@ -40,6 +47,7 @@ function main()
     {
         print(kind(shape))
     }
+    print("{greet(null)} {greet("Ada")}")
     print(Link.make().describe())
     print(net.NetError.TimedOut)
 

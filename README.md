@@ -3,6 +3,11 @@
 Chimera compiles `.chi` source to native machine code through LLVM. Read the complete
 [language specification](chimera-spec.md) before changing the language.
 
+**Learning Chimera?** Start with the [documentation](docs/README.md): [getting
+started](docs/getting-started.md), a [tour of the language](docs/tour/1-basics.md) in nine
+chapters, [recipes](docs/recipes.md) for common jobs, and the [API reference](docs/api/index.md)
+of the standard library. Every example in them is compiled and run by the test suite.
+
 The compiler implements the language described in the specification, from variables
 and functions through structs, enums, interfaces, generics, classes, errors and
 concurrency, plus modules, local packages, the `std` library and the `chi` tools.

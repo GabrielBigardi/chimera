@@ -1,3 +1,6 @@
+/// JSON of any shape: `parse` reads JSON text into a `JsonValue`, and `format` writes one. Structs,
+/// enums, lists and maps convert directly too, with `value.toJson()` and `Type.fromJson(text)`.
+
 /// A failure to read JSON text.
 export enum JsonError impl Error
 {

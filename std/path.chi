@@ -1,6 +1,7 @@
 /// Paths of files and directories, as text. `/` separates the parts of a path everywhere; on
 /// Windows `\` does too, and a path may start with a drive such as `C:` or a share such as
 /// `\\server\share`. Functions that build paths use `/`, which every `std.fs` function accepts.
+
 import std.env
 
 function windows(): bool => env.os == "windows"
