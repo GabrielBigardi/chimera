@@ -21,7 +21,11 @@
    out whenever the program waits (chi_flush_output), so bulk output stays fast (21.1). */
 static int flush_lines = 1;
 
+#ifdef __wasm32__
+_Static_assert(sizeof(void *) == 4, "32-bit WebAssembly has 4-byte pointers");
+#else
 _Static_assert(sizeof(void *) == 8, "Chimera requires a 64-bit target");
+#endif
 _Static_assert(sizeof(int64_t) == 8, "Chimera int must be 64 bits");
 
 void chi_runtime_init(void)

@@ -99,6 +99,7 @@ public sealed class SemanticTests
     [InlineData("linux-x64", "i64", "i32")]
     [InlineData("linux-arm64", "i64", "u32")]
     [InlineData("osx-arm64", "i64", "i32")]
+    [InlineData("wasi-wasm", "i32", "i32")]
     public void CTypesHaveTheTargetsSizes(string runtimeIdentifier, string longType, string wideType)
     {
         var target = TargetPlatform.Get(runtimeIdentifier);

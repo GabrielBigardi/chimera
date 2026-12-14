@@ -163,8 +163,9 @@ optimized and leave both out.
 `--target` builds for Linux or Windows, on x64 or ARM64 processors, from any machine:
 `chi build --target win-x64` on Linux writes `build/win-x64/<name>.exe`, and
 `chi build --target linux-arm64` on Windows writes `build/linux-arm64/<name>`. The targets are
-`linux-x64`, `linux-arm64`, `win-x64` and `win-arm64`; `chi doctor` lists those your `chi` can
-build for.
+`linux-x64`, `linux-arm64`, `win-x64`, `win-arm64` and `wasi-wasm`, which makes a WebAssembly
+module, `build/wasi-wasm/<name>.wasm`, to run with Wasmtime, Node or a browser
+([WebAssembly](../README.md#webassembly)); `chi doctor` lists those your `chi` can build for.
 
 ## Your editor
 

@@ -47,6 +47,12 @@ public sealed class NativeTests
                 Assert.Equal(0xFEEDFACFU, BinaryPrimitives.ReadUInt32LittleEndian(bytes));
                 Assert.Equal(target.Machine, BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(4)));
                 break;
+            case "Wasm":
+                Assert.Equal("\0asm\u0001\0\0\0"u8.ToArray(), bytes[..8]);
+                break;
+            default:
+                Assert.Fail($"no check for {target.ObjectFormat} objects");
+                break;
         }
     }
 

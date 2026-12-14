@@ -12,6 +12,30 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __wasi__
+/* WASI 0.1 has no sockets: every call fails, saying so. */
+static void no_network(void) { chi_set_status(4, "networking isn't available in WebAssembly"); }
+int64_t chi_net_connect(chi_string *host, int64_t port, int64_t timeout_ms) { (void)host; (void)port; (void)timeout_ms; no_network(); return 0; }
+int64_t chi_net_connect_tls(chi_string *host, int64_t port, int64_t timeout_ms, int32_t verify) { (void)host; (void)port; (void)timeout_ms; (void)verify; no_network(); return 0; }
+int64_t chi_net_listen(chi_string *host, int64_t port) { (void)host; (void)port; no_network(); return 0; }
+int64_t chi_net_listen_tls(chi_string *host, int64_t port, chi_string *certificate, chi_string *key) { (void)host; (void)port; (void)certificate; (void)key; no_network(); return 0; }
+int64_t chi_net_local_port(int64_t handle) { (void)handle; return 0; }
+int64_t chi_net_accept(int64_t handle) { (void)handle; no_network(); return 0; }
+chi_string *chi_net_peer(int64_t handle) { (void)handle; return chi_string_new("", 0); }
+void chi_net_set_timeout(int64_t handle, int64_t timeout_ms) { (void)handle; (void)timeout_ms; }
+chi_list *chi_net_read(int64_t handle, int64_t limit) { (void)handle; (void)limit; no_network(); return chi_bytes_new("", 0); }
+chi_string *chi_net_read_line(int64_t handle) { (void)handle; no_network(); return chi_string_new("", 0); }
+int64_t chi_net_write(int64_t handle, chi_list *bytes) { (void)handle; (void)bytes; no_network(); return 0; }
+void chi_net_finish(int64_t handle) { (void)handle; }
+void chi_net_close(int64_t handle) { (void)handle; }
+void chi_net_free(int64_t handle) { (void)handle; }
+int64_t chi_net_udp(chi_string *host, int64_t port) { (void)host; (void)port; no_network(); return 0; }
+int64_t chi_net_send_to(int64_t handle, chi_list *bytes, chi_string *host, int64_t port) { (void)handle; (void)bytes; (void)host; (void)port; no_network(); return 0; }
+chi_list *chi_net_receive_from(int64_t handle, int64_t limit) { (void)handle; (void)limit; no_network(); return chi_bytes_new("", 0); }
+chi_string *chi_net_peer_host(int64_t handle) { (void)handle; return chi_string_new("", 0); }
+int64_t chi_net_peer_port(int64_t handle) { (void)handle; return 0; }
+#else
+
 /* std.net (21.3): TCP connections and listeners. Connecting, accepting, reading and writing block
    only their own task's thread, so other tasks keep running. Bytes are kept in malloc'd buffers
    while a call waits, because only the task holding the baton creates objects. */
@@ -1863,3 +1887,4 @@ chi_string *chi_net_peer_host(int64_t handle)
 }
 
 int64_t chi_net_peer_port(int64_t handle) { return ((net_socket *)(intptr_t)handle)->peer_port; }
+#endif

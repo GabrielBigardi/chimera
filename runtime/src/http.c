@@ -216,6 +216,10 @@ static struct
 /* Called with the baton held, so it runs once. */
 static int load_curl(void)
 {
+#ifdef __wasi__
+    /* WASI 0.1 has no sockets. */
+    return 0;
+#endif
     if (curl.loaded) { return curl.loaded > 0; }
 #ifdef __APPLE__
     const char *names[] = { "libcurl.4.dylib", "/usr/lib/libcurl.4.dylib", "libcurl.dylib" };
@@ -261,7 +265,11 @@ int64_t chi_http_request(chi_string *method, chi_string *url, chi_list *body, ch
 {
     chi_set_status(status_ok, "");
     for (int i = 0; i < 2; i++) { free(received[i].bytes); received[i] = (http_buffer){ 0 }; }
+#ifdef __wasi__
+    if (!load_curl()) { chi_set_status(status_other, "HTTP requests aren't available in WebAssembly"); return -1; }
+#else
     if (!load_curl()) { chi_set_status(status_other, "HTTP requests need libcurl, which wasn't found on this system"); return -1; }
+#endif
     char *method_text = copy_text(method), *url_text = copy_text(url), *header_text = copy_text(headers);
     if (!method_text || !url_text || !header_text)
     {

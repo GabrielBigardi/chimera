@@ -6,6 +6,192 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __wasi__
+#include <errno.h>
+#include <time.h>
+
+/* Tasks (17.7) in WebAssembly, where WASI 0.1 gives a program one thread. A spawned task waits in a
+   queue until a task has to wait for something (`await`, a channel, the end of its scope); then
+   queued tasks run, in the order they were spawned, on the waiting task's stack, until what it
+   waits for is done. Programs whose tasks wait for tasks spawned before them, or for values other
+   tasks put in channels, run as they do elsewhere. A wait that no queued task can end, such as one
+   for a task suspended further down the stack, is a deadlock, which traps. */
+typedef struct chi_task chi_task;
+struct chi_task
+{
+    chi_header header;
+    chi_task *next;
+    void (*entry)(chi_task *);
+    void *arguments;
+    void *error;
+    unsigned char *result;
+    chi_value_fn release_result;
+    int32_t started;
+    int32_t done;
+    int32_t observed;
+    chi_task **children;
+    int64_t child_count, child_capacity;
+};
+
+typedef struct chi_task_lock
+{
+    chi_task *owner;
+    int64_t depth;
+} chi_task_lock;
+
+static chi_task main_task;
+static chi_task *current = &main_task;
+static chi_task *queue_head, *queue_tail;
+static chi_task_lock global_lock;
+
+static void destroy_task(void *object)
+{
+    chi_task *task = object;
+    if (task->result && !task->error && task->release_result) { task->release_result(task->result); }
+    chi_release(task->error);
+    chi_release(task->arguments);
+    if (chi_leak_tracing_active) { return; }
+    free(task->result);
+    free(task->children);
+}
+
+static void deadlock(void)
+{
+    static const char message[] = "deadlock: every task is waiting for another one (in WebAssembly, tasks wait on one stack)";
+    chi_trap(message, (int64_t)sizeof message - 1);
+}
+
+/* Runs the next queued task to its end on this stack; 0 when none is queued. */
+static int run_next(void)
+{
+    chi_task *task = queue_head;
+    if (!task) { return 0; }
+    queue_head = task->next;
+    if (!queue_head) { queue_tail = NULL; }
+    task->next = NULL;
+    task->started = 1;
+    chi_task *outer = current;
+    current = task;
+    task->entry(task);
+    current = outer;
+    task->done = 1;
+    return 1;
+}
+
+void *chi_task_spawn(void (*entry)(void *), void *arguments, int64_t result_size, chi_value_fn release_result)
+{
+    chi_task *task = chi_alloc((int64_t)(sizeof(chi_task) - sizeof(chi_header)), destroy_task);
+    task->entry = (void (*)(chi_task *))entry;
+    task->arguments = arguments;
+    task->release_result = release_result;
+    if (result_size > 0)
+    {
+        task->result = calloc(1, (size_t)result_size);
+        if (!task->result) { chi_trap("out of memory", 13); }
+    }
+    chi_task *parent = current;
+    if (parent->child_count == parent->child_capacity)
+    {
+        int64_t capacity = parent->child_capacity < 8 ? 8 : parent->child_capacity * 2;
+        chi_task **children = realloc(parent->children, (size_t)capacity * sizeof(chi_task *));
+        if (!children) { chi_trap("out of memory", 13); }
+        parent->children = children;
+        parent->child_capacity = capacity;
+    }
+    chi_retain(task);
+    parent->children[parent->child_count++] = task;
+    if (queue_tail) { queue_tail->next = task; } else { queue_head = task; }
+    queue_tail = task;
+    return task;
+}
+
+void *chi_task_arguments(void *task) { return ((chi_task *)task)->arguments; }
+void *chi_task_result(void *task) { return ((chi_task *)task)->result; }
+void chi_task_fail(void *task, void *error) { ((chi_task *)task)->error = error; }
+
+void chi_task_await(void *object)
+{
+    chi_task *task = object;
+    while (!task->done)
+    {
+        /* A started task that isn't done is further down this stack, waiting for this one. */
+        if (task->started || !run_next()) { deadlock(); }
+    }
+}
+
+void *chi_task_error(void *object)
+{
+    chi_task *task = object;
+    task->observed = 1;
+    if (task->error) { chi_retain(task->error); }
+    return task->error;
+}
+
+int64_t chi_scope_enter(void) { return current->child_count; }
+
+void *chi_scope_exit(int64_t marker)
+{
+    chi_task *me = current;
+    void *failure = NULL;
+    for (int64_t i = marker; i < me->child_count; i++)
+    {
+        chi_task *child = me->children[i];
+        chi_task_await(child);
+        if (child->error && !child->observed && !failure) { failure = child->error; chi_retain(failure); }
+    }
+    for (int64_t i = marker; i < me->child_count; i++) { chi_release(me->children[i]); }
+    me->child_count = marker;
+    return failure;
+}
+
+/* A lock another task holds stays held: that task is further down this stack. */
+static void lock_acquire(chi_task_lock *lock)
+{
+    if (lock->owner == current) { lock->depth++; return; }
+    if (lock->owner) { deadlock(); }
+    lock->owner = current;
+    lock->depth = 1;
+}
+static void lock_release(chi_task_lock *lock)
+{
+    if (--lock->depth == 0) { lock->owner = NULL; }
+}
+
+void chi_global_lock(void) { lock_acquire(&global_lock); }
+void chi_global_unlock(void) { lock_release(&global_lock); }
+
+void chi_object_lock(void *object)
+{
+    void **data = chi_data(object);
+    if (!data[1])
+    {
+        data[1] = calloc(1, sizeof(chi_task_lock));
+        if (!data[1]) { chi_trap("out of memory", 13); }
+    }
+    lock_acquire(data[1]);
+}
+void chi_object_unlock(void *object) { lock_release(((void **)chi_data(object))[1]); }
+
+/* No other thread can run meanwhile, so waiting only flushes output first. */
+void chi_blocking_begin(void) { chi_flush_output(); }
+void chi_blocking_end(void) { }
+
+void chi_time_sleep(int64_t milliseconds)
+{
+    chi_flush_output();
+    if (milliseconds <= 0) { return; }
+    struct timespec delay = { (time_t)(milliseconds / 1000), (long)(milliseconds % 1000) * 1000000L };
+    while (nanosleep(&delay, &delay) != 0 && errno == EINTR) { }
+}
+
+/* A task waiting in a loop, such as for a channel: another queued task runs, and when none is
+   queued, nothing could end the wait. */
+void chi_task_yield(void)
+{
+    if (!run_next()) { deadlock(); }
+}
+#else
+
 /* Tasks (17.7). Each task runs on its own operating-system thread with a large reserved stack,
    but only the task holding the scheduler's baton executes Chimera code. A task gives the baton
    away only when it waits (await, a lock, sleep or blocking I/O), so programs behave exactly as on
@@ -369,3 +555,4 @@ void chi_task_yield(void)
     /* Nothing else can run yet: let sleeping or blocked tasks make progress. */
     chi_time_sleep(1);
 }
+#endif

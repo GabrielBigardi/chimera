@@ -119,13 +119,14 @@ public static class Toolchain
         return OnPath($"{name}-{LlvmBackend.RequiredMajorVersion}", name) is { } path ? (path, "PATH") : (name, "not found");
     }
 
-    // LLVM's linker, for linking with a target kit: `flavor` is "gnu" for ELF or "link" for COFF.
-    // ld.lld, lld-link and lld are one program, which `-flavor` points at a kind of executable
-    // whatever its name, so any of them will do; chi's Windows packages carry only lld-link.
+    // LLVM's linker, for linking with a target kit: `flavor` is "gnu" for ELF, "link" for COFF or
+    // "wasm" for WebAssembly. ld.lld, lld-link, wasm-ld and lld are one program, which `-flavor`
+    // points at a kind of executable whatever its name, so any of them will do; chi's Windows
+    // packages carry only lld-link.
     public static (string Path, string[] Arguments, string Source) FindLld(string flavor)
     {
-        var preferred = flavor == "gnu" ? "ld.lld" : "lld-link";
-        foreach (var name in new[] { preferred, "lld", flavor == "gnu" ? "lld-link" : "ld.lld" })
+        var preferred = flavor switch { "gnu" => "ld.lld", "wasm" => "wasm-ld", _ => "lld-link" };
+        foreach (var name in new[] { preferred, "lld", "lld-link", "ld.lld" }.Distinct())
         {
             var (path, source) = FindLlvmTool(name);
             if (source != "not found") { return (path, name == preferred ? [] : ["-flavor", flavor], source); }

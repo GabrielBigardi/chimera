@@ -2,7 +2,8 @@
 
 HTTP and HTTPS requests, and HTTP and HTTPS servers. A request waits for the whole response
 while other tasks keep running; redirects are followed, and compressed responses are
-decompressed. A server answers each connection in a task of its own.
+decompressed. A server answers each connection in a task of its own. WebAssembly programs have
+no network: there requests and servers throw errors saying so.
 
 ## `export enum HttpError impl Error`
 

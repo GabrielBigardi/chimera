@@ -20,8 +20,8 @@ public static class Program
             {
                 Console.WriteLine("usage: chi <check|build|run|test> [file.chi|package] [--release]\n" +
                     "       chi build [source] [-o path] [--target RID] [--emit-object]\n" +
-                    "         (--target linux-x64|linux-arm64|win-x64|win-arm64 builds for another system;\n" +
-                    "          osx-x64|osx-arm64 with --emit-object only)\n" +
+                    "         (--target linux-x64|linux-arm64|win-x64|win-arm64 builds for another system,\n" +
+                    "          wasi-wasm for WebAssembly; osx-x64|osx-arm64 with --emit-object only)\n" +
                     "       chi run [source] [-o path] [-- arguments...]\n" +
                     "       chi test [source] [--filter text] [--timeout seconds]\n" +
                     "       chi fmt [file.chi|package] [--check]\n" +
@@ -125,7 +125,8 @@ public static class Program
             if (outputPath.Length == 0)
             {
                 var windows = platform.ObjectFormat == "COFF";
-                var extension = emitObject ? windows ? ".obj" : ".o" : library ? windows ? ".lib" : ".a" : windows ? ".exe" : "";
+                var program = windows ? ".exe" : platform.ObjectFormat == "Wasm" ? ".wasm" : "";
+                var extension = emitObject ? windows ? ".obj" : ".o" : library ? windows ? ".lib" : ".a" : program;
                 // Builds for a target go in a folder of their own, so they don't replace the native build.
                 var folder = target is null || emitObject ? "build" : Path.Combine("build", target.RuntimeIdentifier);
                 outputPath = Path.Combine(folder, (library && !emitObject && !windows ? "lib" : "") + input.Name + extension);
@@ -344,7 +345,20 @@ public static class Program
         string[] Builtins(string name) => File.Exists(Kit(name)) ? [Kit(name)] : [];
         string flavor;
         var arguments = new List<string>();
-        if (target.ObjectFormat == "ELF")
+        if (target.ObjectFormat == "Wasm")
+        {
+            flavor = "wasm";
+            // A WASI command: its _start (crt1-command.o) runs main and exits. Tasks run on one
+            // stack, so it's as large as a native thread's.
+            // The runtime's main is `__main_argc_argv` in WebAssembly, which _start refers to only
+            // weakly, so it's named to bring it in from the runtime's archive.
+            arguments.AddRange(["-o", outputPath, "-z", "stack-size=8388608", "-u", "__main_argc_argv", Kit("crt1-command.o"), objectPath, Kit("libchimera_runtime.a")]);
+            arguments.AddRange(native.LibraryPaths.Select(directory => "-L" + directory));
+            arguments.AddRange(native.Libraries.Select(name => "-l" + name));
+            arguments.AddRange([Kit("libc.a"), .. Builtins("libclang_rt.builtins.a")]);
+            if (release) { arguments.Add("--strip-debug"); }
+        }
+        else if (target.ObjectFormat == "ELF")
         {
             flavor = "gnu";
             var arm = target.Machine == 183;

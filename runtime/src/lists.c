@@ -317,6 +317,7 @@ void chi_string_value_release(void *value) { chi_release(*(chi_string **)value);
 static int64_t program_argc;
 static char **program_argv;
 void chi_runtime_set_args(int64_t argc, char **argv) { program_argc = argc; program_argv = argv; }
+const char *chi_runtime_program_name(void) { return program_argc > 0 && program_argv ? program_argv[0] : NULL; }
 chi_list *chi_args(void)
 {
     chi_list *args = chi_list_new((int64_t)sizeof(chi_string *), chi_string_value_retain, chi_string_value_release);

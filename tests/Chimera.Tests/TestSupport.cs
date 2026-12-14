@@ -113,5 +113,13 @@ internal static class TestSupport
         { File.Copy(file, file.Replace(source, destination, StringComparison.Ordinal), overwrite: true); }
     }
 
+    /// The full path of a program found on PATH, or null.
+    public static string? FindOnPath(string name)
+    {
+        var file = OperatingSystem.IsWindows() ? name + ".exe" : name;
+        return (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(directory => Path.Combine(directory.Trim('"'), file)).FirstOrDefault(File.Exists);
+    }
+
     public static string ReadOptional(string path) => File.Exists(path) ? File.ReadAllText(path).Replace("\r\n", "\n", StringComparison.Ordinal) : "";
 }

@@ -14,14 +14,36 @@ internal sealed record CValue(CPassing Kind, IReadOnlyList<string> Parts, bool B
 
 // LLVM passes an aggregate as separate values, which isn't what C compilers do, so structs that
 // cross a C call (19.3, 19.6) are lowered here the way Clang lowers them for each target: the
-// Windows x64 convention, the System V x86-64 convention (Linux and macOS), and AAPCS64 (Linux,
-// macOS and Windows on ARM64, which agree for functions that aren't variadic).
+// Windows x64 convention, the System V x86-64 convention (Linux and macOS), AAPCS64 (Linux,
+// macOS and Windows on ARM64, which agree for functions that aren't variadic), and WebAssembly's
+// C convention, where pointers are 4 bytes.
 internal sealed class CAbi(string triple)
 {
-    private enum Convention { Windows64, SystemV, Arm64 }
+    private enum Convention { Windows64, SystemV, Arm64, Wasm }
 
-    private readonly Convention convention = !triple.StartsWith("x86_64", StringComparison.Ordinal) ? Convention.Arm64 :
+    private readonly Convention convention = triple.StartsWith("wasm32", StringComparison.Ordinal) ? Convention.Wasm :
+        !triple.StartsWith("x86_64", StringComparison.Ordinal) ? Convention.Arm64 :
         triple.Contains("windows", StringComparison.Ordinal) ? Convention.Windows64 : Convention.SystemV;
+    private long PointerBytes => convention == Convention.Wasm ? 4 : 8;
+
+    public (long Size, long Alignment) LayoutOf(TypeSymbol type) => Layout(type, PointerBytes);
+    public long CoercedBytesOf(TypeSymbol type, IReadOnlyList<string> parts) => CoercedBytes(type, parts, PointerBytes);
+
+    // WebAssembly passes and returns a struct of one scalar as that scalar, and any other struct
+    // through a pointer: to a copy for an argument, to the caller's memory for a result.
+    private CValue? WasmScalar(TypeSymbol type)
+    {
+        var leaves = Leaves(type, PointerBytes);
+        if (leaves.Count != 1 || Layout(type, PointerBytes).Size != Layout(leaves[0].Type, PointerBytes).Size) { return null; }
+        var leaf = leaves[0].Type;
+        return CValue.Coerced(leaf.Kind switch
+        {
+            TypeKind.Pointer => "ptr",
+            TypeKind.Float => leaf.Bits == 32 ? "float" : "double",
+            TypeKind.Boolean => "i8",
+            _ => $"i{leaf.Bits}"
+        });
+    }
 
     public (CValue Result, CValue[] Parameters) Classify(TypeSymbol result, IReadOnlyList<TypeSymbol> parameters)
     {
@@ -50,6 +72,8 @@ internal sealed class CAbi(string triple)
         var size = Layout(type).Size;
         switch (convention)
         {
+            case Convention.Wasm:
+                return WasmScalar(type) ?? CValue.Indirect(byValue: true);
             case Convention.Windows64:
                 return size is 1 or 2 or 4 or 8 ? CValue.Coerced($"i{size * 8}") : CValue.Indirect(byValue: false);
             case Convention.Arm64:
@@ -73,6 +97,8 @@ internal sealed class CAbi(string triple)
         var size = Layout(type).Size;
         switch (convention)
         {
+            case Convention.Wasm:
+                return WasmScalar(type) ?? CValue.Indirect(byValue: false);
             case Convention.Windows64:
                 return size is 1 or 2 or 4 or 8 ? CValue.Coerced($"i{size * 8}") : CValue.Indirect(byValue: false);
             case Convention.Arm64:
@@ -125,22 +151,22 @@ internal sealed class CAbi(string triple)
         return (leaves.Count, bits == 32 ? "float" : "double");
     }
 
-    public static (long Size, long Alignment) Layout(TypeSymbol type)
+    public static (long Size, long Alignment) Layout(TypeSymbol type, long pointer = 8)
     {
         switch (type.Kind)
         {
             case TypeKind.Boolean: return (1, 1);
             case TypeKind.Integer or TypeKind.Float or TypeKind.Character: return (type.Bits / 8, type.Bits / 8);
-            case TypeKind.Pointer: return (8, 8);
+            case TypeKind.Pointer: return (pointer, pointer);
             case TypeKind.Array:
-                var (elementSize, elementAlignment) = Layout(type.Element!);
+                var (elementSize, elementAlignment) = Layout(type.Element!, pointer);
                 return (elementSize * type.Length, elementAlignment);
             case TypeKind.Struct:
                 var packed = type.Root.Packed;
                 long offset = 0, alignment = 1;
                 foreach (var field in type.Fields)
                 {
-                    var (fieldSize, fieldAlignment) = Layout(field.Type);
+                    var (fieldSize, fieldAlignment) = Layout(field.Type, pointer);
                     if (!packed) { offset = AlignUp(offset, fieldAlignment); alignment = Math.Max(alignment, fieldAlignment); }
                     offset += fieldSize;
                 }
@@ -149,7 +175,7 @@ internal sealed class CAbi(string triple)
         }
     }
 
-    private static List<(long Offset, TypeSymbol Type)> Leaves(TypeSymbol type)
+    private static List<(long Offset, TypeSymbol Type)> Leaves(TypeSymbol type, long pointer = 8)
     {
         var leaves = new List<(long, TypeSymbol)>();
         void Visit(TypeSymbol current, long offset)
@@ -160,14 +186,14 @@ internal sealed class CAbi(string triple)
                     long position = 0;
                     foreach (var field in current.Fields)
                     {
-                        var (size, alignment) = Layout(field.Type);
+                        var (size, alignment) = Layout(field.Type, pointer);
                         if (!current.Root.Packed) { position = AlignUp(position, alignment); }
                         Visit(field.Type, offset + position);
                         position += size;
                     }
                     break;
                 case TypeKind.Array:
-                    var elementSize = Layout(current.Element!).Size;
+                    var elementSize = Layout(current.Element!, pointer).Size;
                     for (var index = 0; index < current.Length; index++) { Visit(current.Element!, offset + index * elementSize); }
                     break;
                 default: leaves.Add((offset, current)); break;
@@ -183,15 +209,15 @@ internal sealed class CAbi(string triple)
     public static string Joined(IReadOnlyList<string> parts) => parts.Count == 1 ? parts[0] : "{ " + string.Join(", ", parts) + " }";
 
     // Bytes of memory that hold both the struct and its coerced parts.
-    public static long CoercedBytes(TypeSymbol type, IReadOnlyList<string> parts)
+    public static long CoercedBytes(TypeSymbol type, IReadOnlyList<string> parts, long pointer = 8)
     {
         long PartBytes(string part) => part switch
         {
-            "float" => 4, "double" or "<2 x float>" or "i64" => 8, "[2 x i64]" => 16,
+            "ptr" => pointer, "float" => 4, "double" or "<2 x float>" or "i64" => 8, "[2 x i64]" => 16,
             _ when part.StartsWith('[') => long.Parse(part[1..part.IndexOf(' ')], System.Globalization.CultureInfo.InvariantCulture) * (part.EndsWith("double]", StringComparison.Ordinal) ? 8 : 4),
             _ => (long.Parse(part[1..], System.Globalization.CultureInfo.InvariantCulture) + 7) / 8
         };
         var coerced = parts.Count == 1 ? PartBytes(parts[0]) : 8 + PartBytes(parts[1]);
-        return Math.Max(Layout(type).Size, coerced);
+        return Math.Max(Layout(type, pointer).Size, coerced);
     }
 }

@@ -2,7 +2,7 @@
 
 TCP connections and listeners, optionally encrypted with TLS, and UDP sockets. Waiting to
 connect, accept, read or write blocks only the task that waits, so a server can `spawn` a task
-for each connection.
+for each connection. WebAssembly programs have no sockets: there every call throws `Failed`.
 
 ## `export enum NetError impl Error`
 

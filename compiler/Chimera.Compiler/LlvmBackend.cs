@@ -19,6 +19,12 @@ public static unsafe class LlvmBackend
         { throw new InvalidOperationException($"LLVM {RequiredMajorVersion} is required; loaded {major}.{minor}.{patch}"); }
         LLVM.InitializeX86TargetInfo(); LLVM.InitializeX86Target(); LLVM.InitializeX86TargetMC(); LLVM.InitializeX86AsmPrinter();
         LLVM.InitializeAArch64TargetInfo(); LLVM.InitializeAArch64Target(); LLVM.InitializeAArch64TargetMC(); LLVM.InitializeAArch64AsmPrinter();
+        // WebAssembly (wasi-wasm), when this LLVM library was built with it, as LLVM's releases are.
+        try
+        {
+            LLVM.InitializeWebAssemblyTargetInfo(); LLVM.InitializeWebAssemblyTarget(); LLVM.InitializeWebAssemblyTargetMC(); LLVM.InitializeWebAssemblyAsmPrinter();
+        }
+        catch (EntryPointNotFoundException) { }
         return $"{major}.{minor}.{patch}";
     }
     // The library that was loaded, for `chi doctor`.

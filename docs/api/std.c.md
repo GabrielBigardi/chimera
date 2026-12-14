@@ -11,9 +11,10 @@ macOS), `c.longlong`, `c.ulonglong`, `c.size`, `c.ssize`, `c.intptr`, `c.uintptr
 elsewhere). Each is the Chimera type of that size, so a `c.long` is an `i32` in a Windows
 build and an `i64` in a Linux build.
 
-C's `void*` is `u8*` here, and a pointer that may be null is `u8*?`.
+In 32-bit WebAssembly (`wasi-wasm`), `c.long`, `c.ulong`, `c.size`, `c.ssize`, `c.intptr` and
+`c.uintptr` are 32 bits. C's `void*` is `u8*` here, and a pointer that may be null is `u8*?`.
 
-## `export function bytesAt(pointer: u8*, count: usize): u8[]`
+## `export function bytesAt(pointer: u8*, count: size): u8[]`
 
 A copy of the `count` bytes at `pointer`.
 
@@ -27,7 +28,7 @@ bytes aren't valid UTF-8.
 The text of the NUL-terminated C string at `pointer`, with U+FFFD in place of each byte that
 isn't valid UTF-8; `""` when `pointer` is null.
 
-## `export function strlen(text: u8*): usize`
+## `export function strlen(text: u8*): size`
 
 The number of bytes before the string's NUL.
 
@@ -35,7 +36,7 @@ The number of bytes before the string's NUL.
 
 Compares two strings byte by byte: negative, zero or positive.
 
-## `export function strncmp(left: u8*, right: u8*, count: usize): i32`
+## `export function strncmp(left: u8*, right: u8*, count: size): i32`
 
 Compares at most `count` bytes of two strings.
 
@@ -51,37 +52,37 @@ The last `character` in the string, or `null`.
 
 Where `needle` first appears in `text`, or `null`.
 
-## `export function memcpy(target: u8*, source: u8*, count: usize): u8*`
+## `export function memcpy(target: u8*, source: u8*, count: size): u8*`
 
 Copies `count` bytes to `target`, which mustn't overlap `source`; gives `target`.
 
-## `export function memmove(target: u8*, source: u8*, count: usize): u8*`
+## `export function memmove(target: u8*, source: u8*, count: size): u8*`
 
 Copies `count` bytes to `target`, which may overlap `source`; gives `target`.
 
-## `export function memset(target: u8*, value: i32, count: usize): u8*`
+## `export function memset(target: u8*, value: i32, count: size): u8*`
 
 Sets `count` bytes at `target` to `value`; gives `target`.
 
-## `export function memcmp(left: u8*, right: u8*, count: usize): i32`
+## `export function memcmp(left: u8*, right: u8*, count: size): i32`
 
 Compares `count` bytes: negative, zero or positive.
 
-## `export function memchr(bytes: u8*, value: i32, count: usize): u8*?`
+## `export function memchr(bytes: u8*, value: i32, count: size): u8*?`
 
 The first byte equal to `value` among `count` bytes, or `null`.
 
-## `export function malloc(size: usize): u8*?`
+## `export function malloc(bytes: size): u8*?`
 
-`size` bytes of uninitialized memory, or `null` when there isn't enough. Give it back with `free`.
+`bytes` bytes of uninitialized memory, or `null` when there isn't enough. Give it back with `free`.
 
-## `export function calloc(count: usize, size: usize): u8*?`
+## `export function calloc(count: size, bytes: size): u8*?`
 
-Memory for `count` items of `size` bytes, set to zero, or `null`.
+Memory for `count` items of `bytes` bytes each, set to zero, or `null`.
 
-## `export function realloc(memory: u8*?, size: usize): u8*?`
+## `export function realloc(memory: u8*?, bytes: size): u8*?`
 
-Memory moved or grown to `size` bytes, keeping its contents, or `null`.
+Memory moved or grown to `bytes` bytes, keeping its contents, or `null`.
 
 ## `export function free(memory: u8*?)`
 

@@ -40,19 +40,22 @@ public sealed partial class Binder
     }
 
     // C's types on a target, by the names std.c gives them. `long` and `wchar_t` differ between
-    // Windows and the others; `wchar_t` is unsigned on ARM64 Linux.
+    // Windows and the others; `wchar_t` is unsigned on ARM64 Linux; and 32-bit WebAssembly has
+    // 32-bit `long`, `size_t` and pointers.
     internal static IReadOnlyList<(string Name, TypeSymbol Type)> CTypes(TargetPlatform target)
     {
         var windows = target.ObjectFormat == "COFF";
         var armLinux = target.ObjectFormat == "ELF" && target.Machine == 183;
+        var narrow = target.PointerBytes == 4;
         TypeSymbol Named(string name) => Types.Names[name];
         return
         [
             ("char", Named("u8")), ("schar", Named("i8")), ("uchar", Named("u8")),
             ("short", Named("i16")), ("ushort", Named("u16")), ("int", Named("i32")), ("uint", Named("u32")),
-            ("long", Named(windows ? "i32" : "i64")), ("ulong", Named(windows ? "u32" : "u64")),
+            ("long", Named(windows || narrow ? "i32" : "i64")), ("ulong", Named(windows || narrow ? "u32" : "u64")),
             ("longlong", Named("i64")), ("ulonglong", Named("u64")),
-            ("size", Named("usize")), ("ssize", Named("isize")), ("intptr", Named("isize")), ("uintptr", Named("usize")),
+            ("size", Named(narrow ? "u32" : "usize")), ("ssize", Named(narrow ? "i32" : "isize")),
+            ("intptr", Named(narrow ? "i32" : "isize")), ("uintptr", Named(narrow ? "u32" : "usize")),
             ("float", Named("f32")), ("double", Named("f64")), ("bool", Named("bool")),
             ("wchar", Named(windows ? "u16" : armLinux ? "u32" : "i32")),
         ];

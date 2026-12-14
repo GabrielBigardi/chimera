@@ -13,7 +13,7 @@ public sealed class TargetKitTests
         throw new InvalidOperationException("CHIMERA_TARGETS isn't set; scripts/build.ps1 builds this machine's target kit and sets it");
     private static bool HostHasKits => TargetPlatform.Host.ObjectFormat != "Mach-O";
     private static string Executable(TargetPlatform target, string directory, string name) =>
-        Path.Combine(directory, name + (target.ObjectFormat == "COFF" ? ".exe" : ""));
+        Path.Combine(directory, name + target.ObjectFormat switch { "COFF" => ".exe", "Wasm" => ".wasm", _ => "" });
 
     // Programs that touch threads, processes, sockets, TLS, number formatting and the C library,
     // each run and compared with its golden output.
@@ -60,7 +60,11 @@ public sealed class TargetKitTests
                 environment: new Dictionary<string, string> { ["CHIMERA_TARGETS"] = Kits });
             Assert.True(build.ExitCode == 0, $"{target.RuntimeIdentifier}: {build.Error}");
             var bytes = File.ReadAllBytes(executable);
-            if (target.ObjectFormat == "ELF")
+            if (target.ObjectFormat == "Wasm")
+            {
+                Assert.Equal("\0asm\u0001\0\0\0"u8.ToArray(), bytes[..8]);
+            }
+            else if (target.ObjectFormat == "ELF")
             {
                 Assert.Equal(new byte[] { 0x7F, (byte)'E', (byte)'L', (byte)'F', 2, 1 }, bytes[..6]);
                 Assert.Equal(3, BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(16))); // a position-independent executable
@@ -75,6 +79,44 @@ public sealed class TargetKitTests
                 Assert.Equal(target.Machine, BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(header + 4)));
             }
         }
+    }
+
+    // WebAssembly programs, run with Node's WASI where Node and the wasi-wasm kit are present: files,
+    // JSON and SQLite work, tasks take turns on one thread, and traps end the program as elsewhere.
+    [Theory]
+    [InlineData("hello")]
+    [InlineData("tour")]
+    [InlineData("concurrency")]
+    [InlineData("standard_library")]
+    [InlineData("value_collections")]
+    [InlineData("index_trap")]
+    [InlineData("json_round_trip")]
+    [InlineData("sqlite_database")]
+    public async Task WebAssemblyProgramsRunWithNode(string name)
+    {
+        var node = TestSupport.FindOnPath("node");
+        if (!HostHasKits || node == null || !File.Exists(Path.Combine(Kits, "wasi-wasm", "kit.txt"))) { return; }
+        using var temporary = new TemporaryDirectory();
+        var module = Path.Combine(temporary.Path, name + ".wasm");
+        var source = Path.Combine(AppContext.BaseDirectory, "run", name + ".chi");
+        var build = await TestSupport.Cli(["build", source, "--target", "wasi-wasm", "-o", module, .. TestSupport.BuildOptions],
+            environment: new Dictionary<string, string> { ["CHIMERA_TARGETS"] = Kits });
+        Assert.True(build.ExitCode == 0, build.Error);
+        var runner = Path.Combine(temporary.Path, "run-wasi.mjs");
+        File.WriteAllText(runner, """
+            import { readFile } from 'node:fs/promises';
+            import { WASI } from 'node:wasi';
+            const [file, ...args] = process.argv.slice(2);
+            const wasi = new WASI({ version: 'preview1', args: [file, ...args], env: process.env, preopens: { '.': process.cwd() }, returnOnExit: true });
+            const instance = await WebAssembly.instantiate(await WebAssembly.compile(await readFile(file)), wasi.getImportObject());
+            process.exitCode = wasi.start(instance);
+            """);
+        var result = await TestSupport.Run(node, ["--no-warnings", runner, module], temporary.Path);
+        var prefix = Path.ChangeExtension(source, null);
+        var exitCodeText = TestSupport.ReadOptional(prefix + ".exitcode");
+        Assert.Equal(exitCodeText.Length == 0 ? 0 : int.Parse(exitCodeText, System.Globalization.CultureInfo.InvariantCulture), result.ExitCode);
+        Assert.Equal(TestSupport.ReadOptional(prefix + ".stdout"), result.Output);
+        Assert.Equal(TestSupport.ReadOptional(prefix + ".stderr"), result.Error);
     }
 
     [Fact]

@@ -9,7 +9,7 @@ The value of an environment variable, or `null` when it isn't set.
 
 ## `programPath: string`
 
-The full path of the running program.
+The full path of the running program; in WebAssembly, the name the host started it with.
 
 ## `currentDirectory: string`
 

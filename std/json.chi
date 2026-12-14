@@ -23,58 +23,59 @@ export enum JsonValue
     Object(fields: Map<string, JsonValue>)
 }
 
+// The C reader is a pointer, as generated fromJson code passes it.
 @intrinsic("chi_json_reader_new")
-function newReader(text: string): int
+function newReader(text: string): u8*
 
 @intrinsic("chi_json_reader_free")
-function freeReader(reader: int)
+function freeReader(reader: u8*)
 
 @intrinsic("chi_json_peek")
-function peek(reader: int): int
+function peek(reader: u8*): int
 
 @intrinsic("chi_json_read_null")
-function readNull(reader: int): bool
+function readNull(reader: u8*): bool
 
 @intrinsic("chi_json_read_bool")
-function readBool(reader: int): bool
+function readBool(reader: u8*): bool
 
 @intrinsic("chi_json_read_float")
-function readNumber(reader: int): float
+function readNumber(reader: u8*): float
 
 @intrinsic("chi_json_read_string")
-function readText(reader: int): string
+function readText(reader: u8*): string
 
 @intrinsic("chi_json_begin_array")
-function beginArray(reader: int): bool
+function beginArray(reader: u8*): bool
 
 @intrinsic("chi_json_begin_object")
-function beginObject(reader: int): bool
+function beginObject(reader: u8*): bool
 
 @intrinsic("chi_json_next_item")
-function nextItem(reader: int, index: int): bool
+function nextItem(reader: u8*, index: int): bool
 
 @intrinsic("chi_json_next_member")
-function nextMember(reader: int, index: int): bool
+function nextMember(reader: u8*, index: int): bool
 
 @intrinsic("chi_json_member_key")
-function memberKey(reader: int): string
+function memberKey(reader: u8*): string
 
 @intrinsic("chi_json_finish")
-function finish(reader: int): bool
+function finish(reader: u8*): bool
 
 @intrinsic("chi_json_failed")
-function failed(reader: int): bool
+function failed(reader: u8*): bool
 
 @intrinsic("chi_json_fail")
-function fail(reader: int, message: string)
+function fail(reader: u8*, message: string)
 
 @intrinsic("chi_json_message")
-function problem(reader: int): string
+function problem(reader: u8*): string
 
 @intrinsic("chi_json_quote")
 function quote(text: string): string
 
-function readValue(reader: int): JsonValue
+function readValue(reader: u8*): JsonValue
 {
     var kind := peek(reader)
     if (kind == 0)

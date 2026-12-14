@@ -301,9 +301,9 @@ internal sealed partial class NativeEmitter
         _ => TypeName(type)
     };
     private string ByValue(TypeSymbol type, CValue lowered) => lowered.ByValue ? $"ptr byval({T(type)}) align 8" : "ptr";
-    private string ResultPointer(TypeSymbol type) => $"ptr sret({T(type)}) align {CAbi.Layout(type).Alignment}";
+    private string ResultPointer(TypeSymbol type) => $"ptr sret({T(type)}) align {Abi.LayoutOf(type).Alignment}";
     // Memory large enough for a struct and its coerced parts, so neither read goes out of bounds.
-    private string CoercionSlot(TypeSymbol type, IReadOnlyList<string> parts) => F.Slot($"[{(CAbi.CoercedBytes(type, parts) + 7) / 8} x i64]");
+    private string CoercionSlot(TypeSymbol type, IReadOnlyList<string> parts) => F.Slot($"[{(Abi.CoercedBytesOf(type, parts) + 7) / 8} x i64]");
     private string PartAddress(string slot, int part) => part == 0 ? slot : F.Value($"getelementptr i8, ptr {slot}, i64 8");
 
     // Functions passed to C, each with a C-ABI wrapper emitted after the program's own functions.

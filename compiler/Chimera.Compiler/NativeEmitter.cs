@@ -180,13 +180,18 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         {
             // The common case runs inline; anything unusual still calls the runtime.
             var fast = "chi.fast." + name;
-            declarations.TryAdd(fast, $"define internal {result} {Global(fast)}{body}");
+            declarations.TryAdd(fast, $"define internal {result} {Global(fast)}{FitPointers(body)}");
             name = fast;
         }
         var call = $"call {result} {Global(name)}({string.Join(", ", arguments)})";
         if (result == "void") { F.Emit(call); return "zeroinitializer"; }
         return F.Value(call);
     }
+    // chi_list's `elements` follows a chi_header (16 bytes), three int64_t fields and two function
+    // pointers; a class's second hidden word follows the header and one pointer (chi_runtime.h).
+    private int ListElementsOffset => 40 + 2 * target.PointerBytes;
+    private string FitPointers(string body) => body.Replace("$ELEMENTS$", ListElementsOffset.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)
+        .Replace("$SECOND$", (16 + target.PointerBytes).ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal);
     // The address of a list element. Release builds check the index inline and use the element
     // size the compiler knows, which lists are created with (NewList), instead of the stored one.
     private string ListElement(string list, string index, TypeSymbol element)
@@ -200,7 +205,7 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
               %inside = icmp ult i64 %index, %length
               br i1 %inside, label %fast, label %slow
             fast:
-              %elementsField = getelementptr inbounds i8, ptr %list, i64 56
+              %elementsField = getelementptr inbounds i8, ptr %list, i64 {{ListElementsOffset}}
               %elements = load ptr, ptr %elementsField
               %offset = mul nuw nsw i64 %index, %size
               %address = getelementptr inbounds i8, ptr %elements, i64 %offset
@@ -227,7 +232,7 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             (ptr %object) alwaysinline {
               %cellField = getelementptr inbounds i8, ptr %object, i64 16
               %cell = load ptr, ptr %cellField
-              %extraField = getelementptr inbounds i8, ptr %object, i64 24
+              %extraField = getelementptr inbounds i8, ptr %object, i64 $SECOND$
               %extra = load ptr, ptr %extraField
               %noCell = icmp eq ptr %cell, null
               %noExtra = icmp eq ptr %extra, null
@@ -256,7 +261,7 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             fast:
               %sizeField = getelementptr inbounds i8, ptr %list, i64 32
               %size = load i64, ptr %sizeField
-              %elementsField = getelementptr inbounds i8, ptr %list, i64 56
+              %elementsField = getelementptr inbounds i8, ptr %list, i64 $ELEMENTS$
               %elements = load ptr, ptr %elementsField
               %offset = mul i64 %index, %size
               %address = getelementptr inbounds i8, ptr %elements, i64 %offset

@@ -23,15 +23,20 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <signal.h>
-#include <spawn.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <sys/time.h>
+#ifdef __wasi__
+/* WASI's random source; its headers declare this only with extension macros. */
+int getentropy(void *buffer, size_t length);
+#else
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
 extern char **environ;
 /* glibc 2.29 and macOS 10.15 have this, but hide it without their extension macros. */
 int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, const char *path);
+#endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -380,6 +385,10 @@ chi_string *chi_env_program_path(void)
     uint32_t size = sizeof buffer;
     if (_NSGetExecutablePath(buffer, &size) != 0) { return chi_string_new("", 0); }
     return chi_string_new_lossy(buffer, (int64_t)strlen(buffer));
+#elif defined(__wasi__)
+    /* WASI doesn't say where the module is; hosts pass its name or path as argv[0]. */
+    const char *name = chi_runtime_program_name();
+    return name ? chi_string_new_lossy(name, (int64_t)strlen(name)) : chi_string_new("", 0);
 #else
     char buffer[4096];
     ssize_t length = readlink("/proc/self/exe", buffer, sizeof buffer - 1);
@@ -804,6 +813,33 @@ int64_t chi_fs_size(chi_string *path)
     return size;
 }
 
+#ifdef __wasi__
+/* WASI 0.1 has no processes: std.process.run and start fail, saying so. */
+static void no_processes(void) { chi_set_status(4, "child processes aren't available in WebAssembly"); }
+int64_t chi_process_run(chi_string *program, chi_list *arguments, chi_string *input, chi_string *directory)
+{
+    (void)program; (void)arguments; (void)input; (void)directory;
+    no_processes();
+    return -1;
+}
+chi_string *chi_process_output(void) { return chi_string_new("", 0); }
+chi_string *chi_process_error_output(void) { return chi_string_new("", 0); }
+int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *directory, int64_t errors)
+{
+    (void)program; (void)arguments; (void)directory; (void)errors;
+    no_processes();
+    return 0;
+}
+int64_t chi_child_id(int64_t handle) { (void)handle; return 0; }
+int64_t chi_child_write(int64_t handle, chi_list *bytes) { (void)handle; (void)bytes; no_processes(); return 0; }
+void chi_child_close_input(int64_t handle) { (void)handle; }
+chi_list *chi_child_read(int64_t handle, int64_t stream, int64_t limit) { (void)handle; (void)stream; (void)limit; no_processes(); return chi_bytes_new("", 0); }
+chi_string *chi_child_read_line(int64_t handle, int64_t stream) { (void)handle; (void)stream; no_processes(); return chi_string_new("", 0); }
+int64_t chi_child_wait(int64_t handle) { (void)handle; return -1; }
+int32_t chi_child_running(int64_t handle) { (void)handle; return 0; }
+void chi_child_kill(int64_t handle) { (void)handle; }
+void chi_child_free(int64_t handle) { (void)handle; }
+#else
 /* std.process.run: starts a program with the null device as its input, collects everything it
    writes to its output and error streams, and waits for it to end. The child is started while
    this task holds the baton, so no other task's pipe can leak into it, and waited for without. */
@@ -1477,6 +1513,7 @@ void chi_child_free(int64_t handle)
     for (int i = 0; i < 2; i++) { free(child->pending[i].bytes); }
     free(child);
 }
+#endif
 
 /* std.random seeds its generators from the operating system's random source. */
 static uint64_t split_mix(uint64_t *value)
@@ -1492,6 +1529,8 @@ uint64_t chi_random_entropy(void)
 #ifdef _WIN32
     unsigned int low = 0, high = 0;
     if (rand_s(&low) == 0 && rand_s(&high) == 0) { return ((uint64_t)high << 32) | low; }
+#elif defined(__wasi__)
+    if (getentropy(&value, sizeof value) == 0) { return value; }
 #else
     FILE *source = fopen("/dev/urandom", "rb");
     if (source)

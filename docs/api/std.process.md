@@ -2,6 +2,7 @@
 
 Running other programs: `run` waits for one and gives back its output, and `start` runs one
 alongside this program, with pipes to talk to it. `exit` ends this program at once.
+WebAssembly programs can't run others: there `run` and `start` throw `Failed`.
 
 ## `export enum ProcessError impl Error`
 

@@ -159,8 +159,8 @@ chi build --target win-x64
 ```
 
 The first writes `build/linux-x64/<name>`, the second `build/win-x64/<name>.exe`. The targets
-are `linux-x64`, `linux-arm64`, `win-x64` and `win-arm64`; for macOS, `--emit-object` builds an
-object file to link on a Mac.
+are `linux-x64`, `linux-arm64`, `win-x64`, `win-arm64` and `wasi-wasm`, for WebAssembly
+([below](#webassembly)); for macOS, `--emit-object` builds an object file to link on a Mac.
 
 Nothing from the target system is needed: no Visual Studio for Windows programs, no C
 library for Linux ones. `chi` links with lld, LLVM's linker, and a *target kit*: the Chimera
@@ -178,6 +178,46 @@ and programs for Windows need Windows 10 or later. A Linux program built on Wind
 `[native.linux]` or `[native.windows]` section of the target) must be built for the target.
 `--target` for the machine's own system uses its kit as well, so it works without Visual
 Studio on Windows.
+
+### WebAssembly
+
+`chi build --target wasi-wasm` writes `build/wasi-wasm/<name>.wasm`, a WebAssembly module for
+WASI 0.1 that runs wherever WASI does: with [Wasmtime](https://wasmtime.dev), with Node, or in
+a browser with a WASI shim. With Wasmtime, `--dir .` lets the program use the current folder:
+
+```powershell
+wasmtime --dir . build/wasi-wasm/hello.wasm
+```
+
+Node runs it with a few lines of JavaScript, saved as `run.mjs` and run as
+`node run.mjs build/wasi-wasm/hello.wasm`:
+
+```js
+import { readFile } from 'node:fs/promises';
+import { WASI } from 'node:wasi';
+
+const [file, ...args] = process.argv.slice(2);
+const wasi = new WASI({ version: 'preview1', args: [file, ...args], env: process.env, preopens: { '.': '.' } });
+const module = await WebAssembly.compile(await readFile(file));
+wasi.start(await WebAssembly.instantiate(module, wasi.getImportObject()));
+```
+
+Files in the folders the host shares, the environment, time, JSON, regular expressions and
+SQLite work as on other systems. WASI 0.1 has no threads, sockets or processes, so:
+
+- Tasks take turns on one thread. A spawned task waits until another task waits for something
+  (`await`, a channel, the end of a scope), then runs to its end. Waits that only a task
+  suspended beneath the waiting one could end, such as two tasks answering each other over
+  channels, stop the program with a deadlock trap.
+- `std.net`, `std.http` and `std.process` throw errors saying they aren't available.
+- `env.programPath` is the name the host started the program with.
+- `int` is still 64-bit, but `std.c`'s `size`, `long` and pointers are 32-bit, as in C for
+  wasm32.
+
+Node's WASI can't list folders on Windows (`fs.listDirectory`); Wasmtime can. The kit holds
+[wasi-libc](https://github.com/WebAssembly/wasi-libc), WASI's C library, and LLVM's builtins for
+wasm32; programs link them statically, so the `.wasm` file is all they need. Release packages
+carry it, and `bash scripts/build-target-kit.sh wasi-wasm` builds it from wasi-libc's source.
 
 ## Build and test
 

@@ -12,6 +12,9 @@
 #else
 #include <time.h>
 #endif
+#ifdef __wasi__
+#include <sys/stat.h>
+#endif
 /* sqlite3.h names its 64-bit integers with MSVC's __int64 on Windows. */
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -74,6 +77,15 @@ int64_t chi_sqlite_open(chi_string *path)
 {
     chi_set_status(status_ok, "");
     if (memchr(path->bytes, 0, (size_t)path->byte_length)) { chi_set_status(status_cannot_open, "the path holds a NUL character"); return 0; }
+#ifdef __wasi__
+    /* WASI hosts may open a folder as a file, which SQLite would only find out as an I/O error. */
+    struct stat info;
+    if (stat(path->bytes, &info) == 0 && S_ISDIR(info.st_mode))
+    {
+        report(SQLITE_CANTOPEN, sqlite3_errstr(SQLITE_CANTOPEN));
+        return 0;
+    }
+#endif
     sqlite3 *database = NULL;
     chi_blocking_begin();
     int code = sqlite3_open_v2(path->bytes, &database, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_EXRESCODE, NULL);

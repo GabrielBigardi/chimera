@@ -121,6 +121,8 @@ chi_list *chi_list_slice(chi_list *list, int64_t from, int64_t to);
 void chi_string_value_retain(void *value);
 void chi_string_value_release(void *value);
 void chi_runtime_set_args(int64_t argc, char **argv);
+/* The name the program was started with (argv[0]), or NULL. */
+const char *chi_runtime_program_name(void);
 chi_list *chi_args(void);
 
 void *chi_error_new(int64_t type, void *payload, chi_string *message);

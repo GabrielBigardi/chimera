@@ -39,6 +39,8 @@ jobs:
           - { runner: windows-2022, name: windows }
           - { runner: ubuntu-22.04, name: linux-x64 }
           - { runner: ubuntu-22.04-arm, name: linux-arm64 }
+          # WebAssembly programs link wasi-libc statically, so any runner builds that kit.
+          - { runner: ubuntu-22.04, name: wasi-wasm }
     steps:
       - uses: actions/checkout@v5
         with:
@@ -58,7 +60,20 @@ jobs:
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg
           echo 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main' | sudo tee /etc/apt/sources.list.d/llvm20.list
           sudo apt-get update
-          sudo apt-get install -y clang-20 libclang-rt-20-dev cmake ninja-build
+          sudo apt-get install -y clang-20 llvm-20 libclang-rt-20-dev cmake ninja-build
+          if [ '${{ matrix.kit.name }}' = wasi-wasm ]; then
+            # wasi-libc's source and wasi-sdk's compiler-rt builtins for wasm32, pinned.
+            wasi="$RUNNER_TEMP/wasi"
+            mkdir -p "$wasi"
+            curl -fsSL -o "$wasi/wasi-libc.tar.gz" https://github.com/WebAssembly/wasi-libc/archive/refs/tags/wasi-sdk-34.tar.gz
+            curl -fsSL -o "$wasi/libclang_rt.tar.gz" https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/libclang_rt-34.0.tar.gz
+            echo "21bc47f96cf0eb535e532697dce4cdfdbc91f59223bdc00d8495d191888c5fe8  $wasi/wasi-libc.tar.gz" | sha256sum -c -
+            echo "eee3e634dcf71aa22b1333391623cf5c9965a637dc428a27b1a858c026c587f1  $wasi/libclang_rt.tar.gz" | sha256sum -c -
+            tar -xzf "$wasi/wasi-libc.tar.gz" -C "$wasi"
+            tar -xzf "$wasi/libclang_rt.tar.gz" -C "$wasi"
+            export WASI_LIBC_SOURCE="$wasi/wasi-libc-wasi-sdk-34"
+            export WASI_BUILTINS="$wasi/libclang_rt-34.0/wasm32-unknown-wasip1/libclang_rt.builtins.a"
+          fi
           CHIMERA_CLANG=$(command -v clang-20) bash scripts/build-target-kit.sh '${{ matrix.kit.name }}'
       - uses: actions/upload-artifact@v4
         with:
@@ -178,6 +193,18 @@ jobs:
                 if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -ne 'Hello, world!') { throw "the $target kit's build of tests/run/hello.chi failed to run" }
               }
             }
+            # And for WebAssembly, run with Node's WASI.
+            $module = Join-Path $env:RUNNER_TEMP 'hello.wasm'
+            & $chi build tests/run/hello.chi --target wasi-wasm -o $module
+            if ($LASTEXITCODE -ne 0) { throw 'the installed package failed to build tests/run/hello.chi for wasi-wasm' }
+            $runner = Join-Path $env:RUNNER_TEMP 'run-wasi.mjs'
+            Set-Content -LiteralPath $runner -Encoding utf8 -Value @(
+              "import { readFile } from 'node:fs/promises';",
+              "import { WASI } from 'node:wasi';",
+              "const wasi = new WASI({ version: 'preview1', args: [process.argv[2]] });",
+              "wasi.start(await WebAssembly.instantiate(await WebAssembly.compile(await readFile(process.argv[2])), wasi.getImportObject()));")
+            $output = & node --no-warnings $runner $module
+            if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -ne 'Hello, world!') { throw "the wasi-wasm kit's build of tests/run/hello.chi failed to run" }
           }
 
       - uses: actions/upload-artifact@v4
