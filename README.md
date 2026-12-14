@@ -146,6 +146,37 @@ elsewhere, `-NoPath` leaves `PATH` alone, and `-Uninstall` removes it. On Window
 usual LLVM 20 install locations (`Program Files/LLVM`, Homebrew's `llvm@20`,
 `/usr/lib/llvm-20`) and on `PATH`.
 
+## Building for other systems
+
+`chi build --target` builds a program for another operating system or processor, from any
+machine:
+
+```powershell
+chi build --target linux-x64
+chi build --target win-x64
+```
+
+The first writes `build/linux-x64/<name>`, the second `build/win-x64/<name>.exe`. The targets
+are `linux-x64`, `linux-arm64`, `win-x64` and `win-arm64`; for macOS, `--emit-object` builds an
+object file to link on a Mac.
+
+Nothing from the target system is needed: no Visual Studio for Windows programs, no C
+library for Linux ones. `chi` links with lld, LLVM's linker, and a *target kit*: the Chimera
+runtime built for the target, the code every program starts at, and stand-ins for the system
+libraries that hold only the names of their functions. Release packages carry every kit.
+`./scripts/install.ps1` builds the kits its machine can, the Windows kits on Windows and the
+Linux kit on Linux, and installs any other kit in `build/targets` too. On Windows with WSL,
+build the Linux kit there with `bash scripts/build-target-kit.sh linux-x64`, then run
+`install.ps1` again. `chi doctor` lists the kits it has. On Windows lld comes with `chi`; on
+Linux, install it with `sudo apt-get install lld`.
+
+Programs for Linux need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later),
+and programs for Windows need Windows 10 or later. A Linux program built on Windows needs
+`chmod +x` once it's copied over. A package's C libraries (`[native]`, plus the
+`[native.linux]` or `[native.windows]` section of the target) must be built for the target.
+`--target` for the machine's own system uses its kit as well, so it works without Visual
+Studio on Windows.
+
 ## Build and test
 
 Install a .NET 10 SDK, CMake 3.24 or newer, Ninja, LLVM 20 (including its shared C API
@@ -194,11 +225,13 @@ For example, after building on Windows:
 $env:CHIMERA_RUNTIME_LIBRARY = "$PWD/build/Debug/lib/chimera_runtime.lib"
 dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll check tests/run/hello.chi
 dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll run tests/run/hello.chi
-dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll build tests/run/hello.chi --emit-object --target linux-arm64 -o build/hello.o
+dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll build tests/run/hello.chi --target linux-arm64 -o build/hello
 ```
 
-`--target` currently supports object emission. Executable linking and execution use
-the host platform. `CHIMERA_AR` can override `llvm-ar` for library archive builds.
+`--target` links with the kits in `CHIMERA_TARGETS`, when it's set, or in `targets` next to
+`chi` ([Building for other systems](#building-for-other-systems)); `scripts/build-target-kit.ps1`
+and `scripts/build-target-kit.sh` build them into `build/targets`. `CHIMERA_AR` can override
+`llvm-ar` for library archive builds.
 `CHIMERA_DUMP_IR=1` writes the generated LLVM IR beside the output, for debugging
 the compiler.
 

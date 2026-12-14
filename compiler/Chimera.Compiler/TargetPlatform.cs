@@ -4,6 +4,9 @@ namespace Chimera.Compiler;
 
 public sealed record TargetPlatform(string RuntimeIdentifier, string Triple, string ObjectFormat, uint Machine)
 {
+    // The name chimera.toml uses for the target's operating system, as in [native.linux].
+    public string System => ObjectFormat switch { "COFF" => "windows", "Mach-O" => "macos", _ => "linux" };
+
     public static IReadOnlyList<TargetPlatform> Supported { get; } =
     [
         new("win-x64", "x86_64-pc-windows-msvc", "COFF", 0x8664),

@@ -2333,7 +2333,7 @@ Positions count characters, as strings do. Patterns are easiest to write as one-
 | Command | What it does |
 |---|---|
 | `chi new <name>` | creates a package |
-| `chi build` | compiles, in debug mode by default; `--release` for an optimized build |
+| `chi build` | compiles, in debug mode by default; `--release` for an optimized build; `--target <RID>` builds for another system (`linux-x64`, `linux-arm64`, `win-x64`, `win-arm64`) with LLVM's linker and that target's kit, from any machine |
 | `chi run [-- args]` | builds and runs the program |
 | `chi test [--filter text]` | builds and runs the tests |
 | `chi check` | type-checks without generating code |
@@ -2342,7 +2342,9 @@ Positions count characters, as strings do. Patterns are easiest to write as one-
 | `chi add <package>` | adds a dependency: `--path` for a local package, `--git <url>` with `--tag`, `--branch` or `--rev` for one in a git repository |
 | `chi update` | moves git dependencies to the newest commits of their branches and tags, in `chimera.lock` |
 | `chi lsp` | runs a language server for editors (22.5) |
-| `chi doctor` | shows where `chi` finds clang, LLVM and its runtime, and on Windows whether clang finds Visual Studio's C libraries |
+| `chi doctor` | shows where `chi` finds clang, LLVM and its runtime, on Windows whether clang finds Visual Studio's C libraries, and which target kits it has |
+
+**[Proposed]** A target kit is what linking for one target needs, so `--target` works without the target's C library, SDK or Visual Studio: the runtime compiled for the target, the program's entry point (glibc's `__libc_start_main` on Linux; on Windows, an entry point with the thread-local storage directory and stack probe that Microsoft's static C runtime would provide), and stand-ins for the system libraries holding only their symbols' names, versions and sizes (glibc's `libc.so.6`, `libm.so.6` and dynamic loader; import libraries for `ucrtbase.dll` and the system DLLs). Linux programs then use the glibc of the machine they run on, and Windows programs the Universal C Runtime of Windows 10 and later. A kit records a hash of the runtime's interface, and `chi` refuses a kit whose runtime differs from its own.
 
 ### 22.2 Package layout [Proposed]
 

@@ -148,7 +148,7 @@ Everything after `--` goes to the program.
 | Command | What it does |
 |---|---|
 | `chi run [-- arguments]` | builds the program and runs it |
-| `chi build` | builds it into `build/`; `--release` makes an optimized build |
+| `chi build` | builds it into `build/`; `--release` makes an optimized build, `--target linux-x64` one for another system |
 | `chi test [--filter text]` | runs the `test` blocks |
 | `chi check` | finds errors without building anything |
 | `chi fmt` | formats the code in Chimera's one style; `--check` only reports |
@@ -159,6 +159,12 @@ Everything after `--` goes to the program.
 Debug builds, the default, include what debuggers need, and report objects that were never
 freed when the program ends ([Classes and memory](tour/6-classes.md)). Release builds are
 optimized and leave both out.
+
+`--target` builds for Linux or Windows, on x64 or ARM64 processors, from any machine:
+`chi build --target win-x64` on Linux writes `build/win-x64/<name>.exe`, and
+`chi build --target linux-arm64` on Windows writes `build/linux-arm64/<name>`. The targets are
+`linux-x64`, `linux-arm64`, `win-x64` and `win-arm64`; `chi doctor` lists those your `chi` can
+build for.
 
 ## Your editor
 

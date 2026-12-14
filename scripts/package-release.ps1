@@ -10,6 +10,10 @@ holds what goes in <prefix>/bin: chi, its runtime library, and the LLVM it gener
 llvm-ar from LLVM 20, found beside CHIMERA_CLANG or in .tools, so linking needs nothing else but
 Visual Studio's C++ libraries. On Linux and macOS, the system's clang links. The archive's names
 carry no version, so a release's assets can be linked as releases/latest/download/<name>.
+
+Every archive also holds the target kits in artifacts/targets (or build/targets), in
+<prefix>/bin/targets, so chi build --target can link for those targets from any machine. Each kit
+is built on its own operating system with scripts/build-target-kit.ps1 or .sh.
 #>
 [CmdletBinding()]
 param(
@@ -50,6 +54,16 @@ if ($windows) {
     if (($version -join "`n") -notmatch 'clang version 20\.') { throw "$llvmBin has $($version[0]), not LLVM 20" }
     foreach ($tool in 'clang.exe', 'lld-link.exe', 'llvm-ar.exe') {
         Copy-Item -LiteralPath (Join-Path $llvmBin $tool) -Destination $stagePath
+    }
+}
+
+# Target kits, for chi build --target.
+$kitsPath = @((Join-Path $repoPath 'artifacts/targets'), (Join-Path $repoPath 'build/targets')) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if ($kitsPath) {
+    foreach ($kit in Get-ChildItem -LiteralPath $kitsPath -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'kit.txt') }) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $stagePath 'targets') | Out-Null
+        Copy-Item -LiteralPath $kit.FullName -Destination (Join-Path $stagePath "targets/$($kit.Name)") -Recurse
+        Write-Host "Added the $($kit.Name) kit"
     }
 }
 

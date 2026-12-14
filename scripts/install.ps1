@@ -9,6 +9,10 @@ installed chi with no CHIMERA_* variables set, and adds <Prefix>/bin to your PAT
 again after pulling changes to update chi. It needs the .NET 10 SDK, CMake, Ninja and LLVM 20
 (on Windows, scripts/setup-llvm-windows.ps1 downloads LLVM into .tools).
 
+It also builds the target kits this machine can build, for chi build --target (the Windows kits on
+Windows, this machine's Linux kit on Linux), and installs them in <Prefix>/bin/targets with any
+other kits in build/targets, such as a Linux kit built in WSL with scripts/build-target-kit.sh.
+
 .PARAMETER Prefix
 Where to install; chi goes in <Prefix>/bin. The default is ~/.chimera.
 
@@ -120,6 +124,22 @@ try {
     Copy-Item -LiteralPath (Join-Path $buildPath "lib/$runtimeName") -Destination (Join-Path $binPath $runtimeName) -Force
     [ordered]@{ clang = $clang; llvm = $llvm } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $binPath 'toolchain.json') -Encoding utf8
 
+    # Target kits, for chi build --target: those this machine builds, and any others already in build/targets.
+    $kitsPath = Join-Path $repoPath 'build/targets'
+    if ($onWindows) {
+        foreach ($target in 'win-x64', 'win-arm64') { & (Join-Path $PSScriptRoot 'build-target-kit.ps1') -Target $target -Clang $clang }
+    }
+    elseif (!$IsMacOS) {
+        Invoke-Checked env @("CHIMERA_CLANG=$clang", 'bash', (Join-Path $PSScriptRoot 'build-target-kit.sh'), $rid)
+    }
+    $installedKits = Join-Path $binPath 'targets'
+    if (Test-Path -LiteralPath $installedKits) { Remove-Item -LiteralPath $installedKits -Recurse -Force }
+    foreach ($kit in Get-ChildItem -LiteralPath $kitsPath -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'kit.txt') }) {
+        New-Item -ItemType Directory -Force -Path $installedKits | Out-Null
+        Copy-Item -LiteralPath $kit.FullName -Destination (Join-Path $installedKits $kit.Name) -Recurse
+        Write-Host "  kit:   $($kit.Name)"
+    }
+
     # The installed chi must work without the development variables.
     $chi = Join-Path $binPath "chi$exe"
     $saved = @{}
@@ -132,6 +152,13 @@ try {
         $program = Join-Path $buildPath "hello$exe"
         $output = & $chi run (Join-Path $repoPath 'tests/run/hello.chi') -o $program
         if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -ne 'Hello, world!') { throw 'the installed chi failed to build and run tests/run/hello.chi' }
+        # A build with this machine's kit runs here too.
+        if (Test-Path (Join-Path $installedKits "$rid/kit.txt")) {
+            $kitProgram = Join-Path $buildPath "hello-kit$exe"
+            Invoke-Checked $chi @('build', (Join-Path $repoPath 'tests/run/hello.chi'), '--target', $rid, '-o', $kitProgram)
+            $output = & $kitProgram
+            if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -ne 'Hello, world!') { throw "the installed chi's $rid kit failed to build tests/run/hello.chi" }
+        }
     }
     finally {
         foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }

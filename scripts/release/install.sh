@@ -92,6 +92,15 @@ fi
 echo
 if [ "$healthy" = 1 ]; then
     echo "chi works: it built and ran a program."
+    # Building for other systems (chi build --target) links with lld, LLVM's linker.
+    if ! "$bin/chi" doctor 2>/dev/null | grep -q '^ok      lld'; then
+        echo "To build programs for other systems too (chi build --target), install LLVM's linker:"
+        if [ "$os" = osx ]; then echo "    brew install lld"
+        elif command -v apt-get >/dev/null 2>&1; then echo "    sudo apt-get install lld"
+        elif command -v dnf >/dev/null 2>&1; then echo "    sudo dnf install lld"
+        elif command -v pacman >/dev/null 2>&1; then echo "    sudo pacman -S lld"
+        else echo "    install lld with your package manager"; fi
+    fi
 else
     echo "chi is installed, but it can't build programs yet. It links with the system's clang and C library:"
     if [ "$os" = osx ]; then echo "    xcode-select --install"

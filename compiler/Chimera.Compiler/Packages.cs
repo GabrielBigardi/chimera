@@ -50,8 +50,12 @@ public static partial class Packages
     // `overlay` holds unsaved editor text by full path; other sources are read from disk. Git
     // dependencies are fetched when `fetch` is set (the language server only uses what's there),
     // and `update` resolves them again instead of using chimera.lock.
-    public static PackageInput Load(string? path = null, IReadOnlyDictionary<string, string>? overlay = null, bool fetch = true, bool update = false)
+    // `system` chooses the `[native.<system>]` sections that apply: "windows", "linux" or "macos",
+    // the host's by default.
+    public static PackageInput Load(string? path = null, IReadOnlyDictionary<string, string>? overlay = null, bool fetch = true, bool update = false,
+        string? system = null)
     {
+        system ??= OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() ? "macos" : "linux";
         SourceText Read(string file) => overlay is not null && overlay.TryGetValue(Path.GetFullPath(file), out var text) ? new SourceText(file, text) : ReadSource(file);
         var fullPath = Path.GetFullPath(path ?? Environment.CurrentDirectory);
         var file = File.Exists(fullPath) && Path.GetExtension(fullPath) == ".chi";
@@ -90,7 +94,7 @@ public static partial class Packages
                 var name = string.Join('.', parts);
                 node.Modules.Add(new Parser(Read(sourcePath)).ParseModule(name) with { Key = node.Key(name), EntryPackage = node.Id == 0 });
             }
-            ReadNative(model, node);
+            ReadNative(model, node, system);
             if (model.TryGetValue("dependencies", out var dependencies))
             {
                 if (dependencies is not TomlTable table) { throw new ArgumentException($"{directory}/chimera.toml: dependencies must be a table"); }
@@ -149,13 +153,12 @@ public static partial class Packages
 
     // `[native]` lists C libraries for every operating system; `[native.windows]`, `[native.linux]`
     // and `[native.macos]` add to it for one of them.
-    private static void ReadNative(TomlTable model, Node node)
+    private static void ReadNative(TomlTable model, Node node, string host)
     {
         if (!model.TryGetValue("native", out var value)) { return; }
         var manifest = Path.Combine(node.Directory, "chimera.toml");
         if (value is not TomlTable table) { throw new ArgumentException($"{manifest}: native must be a table"); }
         string[] systems = ["windows", "linux", "macos"];
-        var host = OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() ? "macos" : "linux";
         string[] Strings(TomlTable section, string key, string name)
         {
             if (!section.TryGetValue(key, out var item)) { return []; }

@@ -1,8 +1,9 @@
 name: Release
 
-# Pushing a tag such as v0.4.0 builds, tests and packages chi on every platform, installs each
-# package and builds a program with it, then publishes a GitHub release with the packages, the
-# VS Code extension, the installers and SHA256SUMS. The tag must match Toolchain.Version.
+# Pushing a tag such as v0.4.0 builds the target kits (for chi build --target), then builds, tests
+# and packages chi on every platform with every kit, installs each package and builds a program
+# with it for its own platform and for others, then publishes a GitHub release with the packages,
+# the VS Code extension, the installers and SHA256SUMS. The tag must match Toolchain.Version.
 on:
   push:
     tags: ['v*']
@@ -25,8 +26,49 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
 
 jobs:
+  kits:
+    name: kit ${{ matrix.kit.name }}
+    runs-on: ${{ matrix.kit.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        kit:
+          # Windows kits build on Windows, for both processors. Linux kits build on the oldest
+          # Ubuntu the runners have, since programs need a glibc at least as new as the kit's.
+          - { runner: windows-2022, name: windows }
+          - { runner: ubuntu-22.04, name: linux-x64 }
+          - { runner: ubuntu-22.04-arm, name: linux-arm64 }
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+      - name: Build the Windows kits
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/setup-llvm-windows.ps1 -Architecture x64
+          ./scripts/build-target-kit.ps1 -Target win-x64
+          ./scripts/build-target-kit.ps1 -Target win-arm64
+      - name: Build the Linux kit
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main' | sudo tee /etc/apt/sources.list.d/llvm20.list
+          sudo apt-get update
+          sudo apt-get install -y clang-20 libclang-rt-20-dev cmake ninja-build
+          CHIMERA_CLANG=$(command -v clang-20) bash scripts/build-target-kit.sh '${{ matrix.kit.name }}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kit-${{ matrix.kit.name }}
+          path: build/targets/
+          if-no-files-found: error
+
   build:
     name: ${{ matrix.platform.rid }}
+    needs: kits
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 60
     strategy:
@@ -74,7 +116,7 @@ jobs:
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg
           echo 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' | sudo tee /etc/apt/sources.list.d/llvm20.list
           sudo apt-get update
-          sudo apt-get install -y clang-20 llvm-20 libllvm20 ninja-build
+          sudo apt-get install -y clang-20 llvm-20 libllvm20 lld-20 libclang-rt-20-dev ninja-build
           echo "CHIMERA_CLANG=$(command -v clang-20)" >> "$GITHUB_ENV"
           llvm_library=$(dpkg -L libllvm20 | awk '/\/libLLVM[^/]*\.so/ && !found { print; found = 1 }')
           test -f "$llvm_library"
@@ -95,6 +137,13 @@ jobs:
 
       - name: Build, test and publish
         run: ./scripts/build.ps1 -Configuration Release -RuntimeIdentifier '${{ matrix.platform.rid }}' -Publish
+
+      - name: Download the target kits
+        uses: actions/download-artifact@v4
+        with:
+          pattern: kit-*
+          path: artifacts/targets
+          merge-multiple: true
 
       - name: Package
         run: ./scripts/package-release.ps1 -RuntimeIdentifier '${{ matrix.platform.rid }}'
@@ -118,6 +167,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'chi doctor reports a problem with the installed package' }
           $output = & $chi run tests/run/hello.chi -o (Join-Path $env:RUNNER_TEMP 'hello')
           if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -ne 'Hello, world!') { throw 'the installed package failed to build and run tests/run/hello.chi' }
+          # Every package links for Linux and Windows, and runs what it built for its own platform.
+          if (!$IsMacOS) {
+            foreach ($target in 'linux-x64', 'linux-arm64', 'win-x64', 'win-arm64') {
+              $program = Join-Path $env:RUNNER_TEMP "hello-$target$(if ($target.StartsWith('win-')) { '.exe' })"
+              & $chi build tests/run/hello.chi --target $target -o $program
+              if ($LASTEXITCODE -ne 0) { throw "the installed package failed to build tests/run/hello.chi for $target" }
+              if ($target -eq '${{ matrix.platform.rid }}') {
+                $output = & $program
+                if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -ne 'Hello, world!') { throw "the $target kit's build of tests/run/hello.chi failed to run" }
+              }
+            }
+          }
 
       - uses: actions/upload-artifact@v4
         with:

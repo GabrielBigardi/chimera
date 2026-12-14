@@ -9,5 +9,6 @@
   <ItemGroup>
     <!-- The standard library is Chimera source compiled with every program that imports it. -->
     <EmbeddedResource Include="../../std/*.chi" LogicalName="std.%(Filename).chi" />
+    <EmbeddedResource Include="../../runtime/include/chi_runtime.h" LogicalName="chi_runtime.h" />
   </ItemGroup>
 </Project>

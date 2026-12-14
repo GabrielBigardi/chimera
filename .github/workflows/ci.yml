@@ -69,7 +69,7 @@ jobs:
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg
           echo 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' | sudo tee /etc/apt/sources.list.d/llvm20.list
           sudo apt-get update
-          sudo apt-get install -y clang-20 llvm-20 libllvm20 ninja-build
+          sudo apt-get install -y clang-20 llvm-20 libllvm20 lld-20 libclang-rt-20-dev ninja-build
           echo "CHIMERA_CLANG=$(command -v clang-20)" >> "$GITHUB_ENV"
           llvm_library=$(dpkg -L libllvm20 | awk '/\/libLLVM[^/]*\.so/ && !found { print; found = 1 }')
           test -f "$llvm_library"

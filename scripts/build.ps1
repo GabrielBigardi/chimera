@@ -28,6 +28,15 @@ try {
     Invoke-Checked ctest @('--test-dir', $buildPath, '--output-on-failure', '--no-tests=error')
     $env:CHIMERA_RUNTIME_LIBRARY = Join-Path $buildPath "lib/$runtimeName"
     if (!(Test-Path -LiteralPath $env:CHIMERA_RUNTIME_LIBRARY)) { throw 'CMake did not produce the runtime library' }
+    # This machine's target kit, which chi build --target and its tests link with (macOS has none yet).
+    $architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+    if ($runtimeName.EndsWith('.lib')) {
+        & (Join-Path $PSScriptRoot 'build-target-kit.ps1') -Target "win-$architecture" -Clang $clangPath
+    }
+    elseif (!$IsMacOS) {
+        Invoke-Checked env @("CHIMERA_CLANG=$clangPath", 'bash', (Join-Path $PSScriptRoot 'build-target-kit.sh'), "linux-$architecture")
+    }
+    $env:CHIMERA_TARGETS = Join-Path $repoPath 'build/targets'
     if ($RuntimeIdentifier) { $env:CHIMERA_EXPECTED_RID = $RuntimeIdentifier }
     $env:CHIMERA_TEST_CONFIGURATION = $Configuration
 

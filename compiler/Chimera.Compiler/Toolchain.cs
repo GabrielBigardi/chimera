@@ -107,6 +107,49 @@ public static class Toolchain
     public static string[] LlvmLibraryNames => OperatingSystem.IsWindows() ? ["LLVM-C.dll", "libLLVM.dll"] :
         OperatingSystem.IsMacOS() ? ["libLLVM.dylib"] : ["libLLVM.so.20.1", "libLLVM.so.20", "libLLVM-20.so", "libLLVM.so"];
 
+    // An LLVM tool next to clang, with clang's version suffix when it has one, or on PATH.
+    private static (string Path, string Source) FindLlvmTool(string name)
+    {
+        var clang = Clang;
+        var directory = Path.GetDirectoryName(clang) ?? "";
+        var clangName = Path.GetFileNameWithoutExtension(clang);
+        if (clangName.StartsWith("clang-", StringComparison.Ordinal) && Existing(Path.Combine(directory, Executable(name + "-" + clangName[6..]))) is { } versioned) { return (versioned, "next to clang"); }
+        if (Existing(Path.Combine(directory, Executable(name))) is { } sibling) { return (sibling, "next to clang"); }
+        if (!OperatingSystem.IsWindows() && Existing($"/usr/lib/llvm-{LlvmBackend.RequiredMajorVersion}/bin/{name}") is { } packaged) { return (packaged, "a standard LLVM location"); }
+        return OnPath($"{name}-{LlvmBackend.RequiredMajorVersion}", name) is { } path ? (path, "PATH") : (name, "not found");
+    }
+
+    // LLVM's linker, for linking with a target kit: `flavor` is "gnu" for ELF or "link" for COFF.
+    // ld.lld, lld-link and lld are one program, which `-flavor` points at a kind of executable
+    // whatever its name, so any of them will do; chi's Windows packages carry only lld-link.
+    public static (string Path, string[] Arguments, string Source) FindLld(string flavor)
+    {
+        var preferred = flavor == "gnu" ? "ld.lld" : "lld-link";
+        foreach (var name in new[] { preferred, "lld", flavor == "gnu" ? "lld-link" : "ld.lld" })
+        {
+            var (path, source) = FindLlvmTool(name);
+            if (source != "not found") { return (path, name == preferred ? [] : ["-flavor", flavor], source); }
+        }
+        return (preferred, [], "not found");
+    }
+
+    // A short hash of the runtime's interface (chi_runtime.h) this chi generates code for. Target
+    // kits record the hash of the runtime they hold, so a kit from other sources isn't linked.
+    public static string RuntimeFingerprint { get; } = ComputeRuntimeFingerprint();
+    private static string ComputeRuntimeFingerprint()
+    {
+        using var stream = typeof(Toolchain).Assembly.GetManifestResourceStream("chi_runtime.h")!;
+        using var reader = new StreamReader(stream);
+        var text = reader.ReadToEnd().Replace("\r\n", "\n", StringComparison.Ordinal);
+        return Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)))[..16];
+    }
+
+    // A target kit holds what linking for one target needs (scripts/build-target-kit.*): a folder
+    // named after the target in CHIMERA_TARGETS, or in `targets` next to chi.
+    public static (string Path, string Source) FindTargetKit(TargetPlatform target) =>
+        Variable("CHIMERA_TARGETS") is { } configured ? (Path.GetFullPath(Path.Combine(configured, target.RuntimeIdentifier)), "CHIMERA_TARGETS") :
+        (Path.Combine(AppContext.BaseDirectory, "targets", target.RuntimeIdentifier), "next to chi");
+
     public static (string Path, string Source) FindRuntimeLibrary() =>
         Variable("CHIMERA_RUNTIME_LIBRARY") is { } configured ? (Path.GetFullPath(configured), "CHIMERA_RUNTIME_LIBRARY") :
         (Path.Combine(AppContext.BaseDirectory, RuntimeLibraryName), "next to chi");
