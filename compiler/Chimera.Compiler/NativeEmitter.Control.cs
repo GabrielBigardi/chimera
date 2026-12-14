@@ -15,12 +15,19 @@ internal sealed partial class NativeEmitter
         if (!F.Dead) { CleanupScopes(current.Scopes.Count - 1); }
         current.Scopes.RemoveAt(current.Scopes.Count - 1);
     }
+    // A statement releases the temporaries it makes before it ends, so once it has ended, exits
+    // (CleanupAll, CleanupTemps) needn't release them: only the temporaries of the statements
+    // still running, and the locals in scope, can hold anything.
     private void EmitStatement(BoundStatement statement)
     {
         var before = F.Location;
+        var temps = current.Temps.Count;
         SetDebugLocation(statement.Span);
         try { EmitStatementCore(statement); }
         finally { F.Location = before; }
+        var kept = current.Temps.Skip(temps).Where(temp => current.Kept.Contains(temp.Ir)).ToArray();
+        current.Temps.RemoveRange(temps, current.Temps.Count - temps);
+        current.Temps.AddRange(kept);
     }
     private void EmitStatementCore(BoundStatement statement)
     {

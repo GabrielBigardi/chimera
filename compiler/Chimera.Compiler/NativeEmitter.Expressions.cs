@@ -18,7 +18,15 @@ internal sealed partial class NativeEmitter
         { RetainRaw(overridden.Ir, overridden.Type); return Own(overridden.Ir, overridden.Type); }
         switch (expression)
         {
-            case BoundConstant constant: return Own(Constant(constant.Constant), constant.Type);
+            // Constants live in the program's data and are never freed (their counts are
+            // negative), so they need no reference and no cleanup. Nor do the values of
+            // module-level constants, which are constants too.
+            case BoundConstant constant: return new(Constant(constant.Constant), constant.Type);
+            case BoundVariable { Variable: { Global: true, Mutable: false } } variable:
+            {
+                var place = VariablePlace(variable.Variable);
+                return new(F.Value($"load {T(place.Type)}, ptr {place.Ir}"), place.Type);
+            }
             case BoundVariable variable: return Read(VariablePlace(variable.Variable));
             case BoundFunction callable: return EmitClosure(callable.Function);
             case BoundConversion conversion: return EmitConversion(conversion);

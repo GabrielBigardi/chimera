@@ -27,7 +27,17 @@ internal sealed partial class NativeEmitter
     private void MemoryRaw(string value, TypeSymbol type, bool retain)
     {
         if (!NeedsRelease(type) || F.Dead) { return; }
-        var address = F.Slot(T(type));
+        var operation = retain ? "chi_retain" : "chi_release";
+        // Values that are one reference are counted directly.
+        if (type.Heap) { RawCall("void", operation, "ptr " + value); return; }
+        if (type.Kind is TypeKind.Enum or TypeKind.Function or TypeKind.Interface)
+        {
+            RawCall("void", operation, "ptr " + F.Value($"extractvalue {T(type)} {value}, {(type.Kind == TypeKind.Interface ? 0 : 1)}"));
+            return;
+        }
+        // Others go through their type's helper, which takes the value's address: a slot each
+        // function keeps for that type, since the helper is done with it when it returns.
+        var address = F.Scratch(T(type));
         F.Emit($"store {T(type)} {value}, ptr {address}");
         F.Emit($"call void {(retain ? RetainHelper(type) : ReleaseHelper(type))}(ptr {address})");
     }

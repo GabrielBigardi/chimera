@@ -56,11 +56,13 @@ internal sealed partial class NativeEmitter
             {
                 var value = EmitExpression(builtin.Receiver!);
                 // The bytes stay valid until the function's temporaries are released (19.3).
+                if (value.Owner is not null) { current.Kept.Add(value.Owner); }
                 return new(RawCall("ptr", "chi_string_bytes", "ptr " + value.Ir), builtin.Type);
             }
             case "list.pointer":
             {
                 var value = EmitExpression(builtin.Receiver!);
+                if (value.Owner is not null) { current.Kept.Add(value.Owner); }
                 return new(RawCall("ptr", "chi_list_data", "ptr " + value.Ir), builtin.Type);
             }
             case "array.filled": return FilledArray(EmitExpression(builtin.Arguments[0]), builtin.Type);

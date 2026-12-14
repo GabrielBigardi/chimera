@@ -39,6 +39,17 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             allocations.Add($"  store {type} zeroinitializer, ptr {slot}");
             return slot;
         }
+        // A slot for a value that's only needed until the next call returns, shared by every use
+        // of that type in the function.
+        private readonly Dictionary<string, string> scratch = new(StringComparer.Ordinal);
+        public string Scratch(string type)
+        {
+            if (scratch.TryGetValue(type, out var slot)) { return slot; }
+            slot = "%" + Fresh("scratch");
+            allocations.Add($"  {slot} = alloca {type}");
+            scratch.Add(type, slot);
+            return slot;
+        }
         public void Mark(string label) { instructions.Add(label + ":"); Label = label; Dead = false; }
         // A debug declaration, at the function's entry or at the current point.
         public void Declare(string instruction, bool entry)
@@ -64,6 +75,8 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         public Dictionary<VariableSymbol, Place> Variables { get; } = [];
         public List<List<Local>> Scopes { get; } = [[]];
         public List<Place> Temps { get; } = [];
+        // Temporaries a pointer points into (`cString`, `pointer`), which stay until the function returns.
+        public HashSet<string> Kept { get; } = new(StringComparer.Ordinal);
         public List<Value> Anchors { get; } = [];
         public List<LoopContext> Loops { get; } = [];
         public List<ErrorHandler> Handlers { get; } = [];
