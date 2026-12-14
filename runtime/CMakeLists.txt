@@ -1,5 +1,18 @@
 add_library(chimera_runtime STATIC src/runtime.c src/startup.c src/memory.c src/strings.c src/lists.c src/errors.c
-    src/maps.c src/objects.c src/tasks.c src/stdlib.c src/json.c src/http.c src/net.c src/regex.c src/hash.c src/compress.c src/leaks.c)
+    src/maps.c src/objects.c src/tasks.c src/stdlib.c src/json.c src/http.c src/net.c src/regex.c src/hash.c src/compress.c src/leaks.c
+    src/sqlite.c third_party/sqlite/sqlite3.c)
+# SQLite as its authors ship it (third_party/sqlite/README.md), with its own warnings off, and the
+# options SQLite recommends for a library: no extension loading, deprecated interfaces or shared
+# cache; full-text search (FTS5) and math functions on. scripts/build-target-kit.ps1 uses the same.
+set(CHIMERA_SQLITE_OPTIONS SQLITE_DQS=0 SQLITE_DEFAULT_MEMSTATUS=0 SQLITE_OMIT_DEPRECATED SQLITE_OMIT_LOAD_EXTENSION
+    SQLITE_OMIT_SHARED_CACHE SQLITE_LIKE_DOESNT_MATCH_BLOBS SQLITE_ENABLE_FTS5 SQLITE_ENABLE_MATH_FUNCTIONS SQLITE_THREADSAFE=1)
+set_source_files_properties(third_party/sqlite/sqlite3.c PROPERTIES COMPILE_DEFINITIONS "${CHIMERA_SQLITE_OPTIONS}")
+if(CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    set_source_files_properties(third_party/sqlite/sqlite3.c PROPERTIES COMPILE_OPTIONS "/w")
+else()
+    set_source_files_properties(third_party/sqlite/sqlite3.c PROPERTIES COMPILE_OPTIONS "-w")
+endif()
+target_include_directories(chimera_runtime PRIVATE third_party/sqlite)
 if(UNIX)
     find_package(Threads REQUIRED)
     target_link_libraries(chimera_runtime PUBLIC Threads::Threads m)

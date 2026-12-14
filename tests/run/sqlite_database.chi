@@ -1,0 +1,171 @@
+// std.sqlite: a file database across connections, every kind of value, rows as structs, errors,
+// transactions, tasks sharing a connection, and the full-text search and math SQLite has here.
+import std.fs
+import std.json
+import std.sqlite
+
+struct Book
+{
+    id: int
+    title: string
+    year: int
+    available: bool
+}
+
+function show(label: string, attempt: () => void or sqlite.SqliteError)
+{
+    try
+    {
+        attempt()
+        print("{label}: done")
+    }
+    catch (error: sqlite.SqliteError)
+    {
+        print("{label}: {error.message}")
+    }
+}
+
+function addPages(db: sqlite.Database, writer: int): void or sqlite.SqliteError
+{
+    for (page in 1..=25)
+    {
+        db.execute("INSERT INTO pages (writer, page) VALUES (?, ?)", [writer, page])
+    }
+}
+
+function main(): void or sqlite.SqliteError or json.JsonError or fs.IoError
+{
+    print(sqlite.version.startsWith("3."))
+
+    // A file: what one connection writes, the next reads.
+    var library := sqlite.open("library.db")
+    library.execute("""
+        CREATE TABLE books (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL UNIQUE,
+            year INTEGER NOT NULL,
+            available BOOLEAN NOT NULL DEFAULT 1
+        );
+        CREATE INDEX books_by_year ON books (year);
+        """)
+    print(library.execute(
+        "INSERT INTO books (title, year) VALUES (?, ?)",
+        ["The Art of Computer Programming", 1968],
+    ))
+    print(library.lastInsertId)
+    library.execute(
+        "INSERT INTO books (title, year, available) VALUES (?, ?, ?)",
+        ["Structure and Interpretation", 1985, false],
+    )
+    library.execute("INSERT INTO books (title, year) VALUES ('Crafting Interpreters', 2021)")
+    library.close()
+    show("after close", () =>
+    {
+        library.execute("SELECT 1")
+    })
+    var reopened := sqlite.open("library.db")
+    for (row in reopened.query(
+        "SELECT id, title, year, available FROM books WHERE year > ? ORDER BY year",
+        [1970],
+    ))
+    {
+        print(Book.fromJson(row.json))
+    }
+    print(reopened.execute("UPDATE books SET available = 0 WHERE year < ?", [2000]))
+    var counted := reopened.first("SELECT count(*) AS total, sum(available) AS out FROM books")
+    print("{counted?.integer("total")} books, {counted?.integer("out")} available")
+
+    // Every kind of value, each way.
+    var values := sqlite.open(":memory:")
+    values.execute("CREATE TABLE things (n INTEGER, r REAL, t TEXT, b BLOB, flag BOOLEAN)")
+    values.execute(
+        "INSERT INTO things VALUES (?, ?, ?, ?, ?)",
+        [9223372036854775807, -0.5, "héllo, wörld ✓", sqlite.Value.Blob([0, 255, 7]), true],
+    )
+    values.execute(
+        "INSERT INTO things VALUES (?, ?, ?, ?, ?)",
+        [
+            sqlite.Value.Null,
+            sqlite.Value.Null,
+            sqlite.Value.Null,
+            sqlite.Value.Null,
+            sqlite.Value.Null,
+        ],
+    )
+    for (row in values.query("SELECT n, r, t, b, flag, n + 0 AS computed FROM things"))
+    {
+        print(row.values)
+        print("{row.integer("n")} {row.real("r")} {row.text("t")} {row.blob("b")} {row.boolean("flag")} {row.value("missing")}")
+        print("{row.declaredTypes} {row.json}")
+    }
+
+    // Failures.
+    show("duplicate", () =>
+    {
+        reopened.execute(
+            "INSERT INTO books (title, year) VALUES (?, ?)",
+            ["Crafting Interpreters", 2021],
+        )
+    })
+    show("not null", () =>
+    {
+        reopened.execute("INSERT INTO books (title) VALUES (?)", ["No Year"])
+    })
+    show("syntax", () =>
+    {
+        reopened.execute("SELEC title FROM books")
+    })
+    show("unknown table", () =>
+    {
+        reopened.query("SELECT * FROM shelves")
+    })
+    show("too few", () =>
+    {
+        reopened.execute("INSERT INTO books (title, year) VALUES (?, ?)", ["Only a title"])
+    })
+    show("two statements", () =>
+    {
+        reopened.execute("SELECT 1; SELECT ?", [1])
+    })
+    fs.createDirectory("folder")
+    show("a folder", () =>
+    {
+        sqlite.open("folder").execute("SELECT 1")
+    })
+
+    // Transactions: all of the work, or none of it.
+    var bank := sqlite.open(":memory:")
+    bank.execute("CREATE TABLE accounts (name TEXT PRIMARY KEY, balance INTEGER NOT NULL CHECK (balance >= 0))")
+    bank.execute("INSERT INTO accounts VALUES ('ada', 100), ('grace', 50)")
+    show("transfer", () => bank.transaction(() =>
+    {
+        bank.execute("UPDATE accounts SET balance = balance - 30 WHERE name = 'ada'")
+        bank.execute("UPDATE accounts SET balance = balance + 30 WHERE name = 'grace'")
+    }))
+    show("overdraw", () => bank.transaction(() =>
+    {
+        bank.execute("UPDATE accounts SET balance = balance + 500 WHERE name = 'ada'")
+        bank.execute("UPDATE accounts SET balance = balance - 500 WHERE name = 'grace'")
+    }))
+    print(bank.query("SELECT name, balance FROM accounts ORDER BY name").map(row => "{row.text("name")} {row.integer("balance")}"))
+
+    // Tasks sharing one connection.
+    var common := sqlite.open(":memory:")
+    common.execute("CREATE TABLE pages (writer INTEGER, page INTEGER)")
+    var writers := (1..=4).map(writer => spawn addPages(common, writer))
+    for (writer in writers)
+    {
+        await writer
+    }
+    print(common.first("SELECT count(*) AS pages, count(DISTINCT writer) AS writers FROM pages")?.json)
+
+    // Full-text search and math functions.
+    var search := sqlite.open(":memory:")
+    search.execute("CREATE VIRTUAL TABLE notes USING fts5(body)")
+    search.execute("INSERT INTO notes (body) VALUES ('tasks share a connection'), ('a database in memory'), ('memory and tasks')")
+    print(search.query(
+        "SELECT body FROM notes WHERE notes MATCH ? ORDER BY rank",
+        ["memory"],
+    ).map(row => row.text("body") ?? ""))
+    print(search.first("SELECT round(sqrt(2), 4) AS root, pi() > 3 AS bigger")?.json)
+}

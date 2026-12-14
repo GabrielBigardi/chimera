@@ -1,0 +1,440 @@
+/// SQLite databases: a file, or a database in memory, that SQL reads and changes. SQLite 3.55 is
+/// part of every program that uses this module, on every system, so nothing needs installing.
+/// Values go in SQL as `?` and come as a list, which keeps them out of the SQL text:
+/// `db.query("SELECT name FROM users WHERE id = ?", [42])`.
+///
+/// Tasks can share a `Database`: each call runs whole, one at a time, and other tasks keep running
+/// while a query waits. A transaction should have a connection of its own, since another task's
+/// statements on a shared one would join it.
+
+import std.json
+
+/// A failure of a database or a statement.
+export enum SqliteError impl Error
+{
+    /// The database couldn't be opened or created.
+    CannotOpen(path: string, reason: string)
+    /// A statement broke a constraint: `UNIQUE`, `NOT NULL`, `CHECK` or a foreign key.
+    Constraint(reason: string)
+    /// Another connection kept the database locked for five seconds.
+    Busy
+    /// The database was closed.
+    Closed
+    /// Anything else, such as SQL that doesn't compile or the wrong number of parameters.
+    Failed(reason: string)
+
+    /// What went wrong, for people.
+    message: string => switch (this)
+    {
+        .CannotOpen(path, reason) => "can't open the database {path}: {reason}"
+        .Constraint(reason) => "a constraint failed: {reason}"
+        .Busy => "the database stayed locked"
+        .Closed => "the database is closed"
+        .Failed(reason) => reason
+    }
+}
+
+/// A value that SQLite stores: what a row holds, and what a parameter gives.
+export enum Value
+{
+    Null
+    Integer(value: int)
+    Real(value: float)
+    Text(value: string)
+    Blob(bytes: u8[])
+}
+
+/// What a `?` in SQL can take: `int`, `float`, `string`, `bool` (stored as 1 or 0), and a
+/// `Value`, such as `.Null` or `.Blob(bytes)`.
+export interface Parameter
+{
+    sqliteValue: Value
+}
+
+export extension int impl Parameter
+{
+    sqliteValue: Value => .Integer(this)
+}
+
+export extension float impl Parameter
+{
+    sqliteValue: Value => .Real(this)
+}
+
+export extension string impl Parameter
+{
+    sqliteValue: Value => .Text(this)
+}
+
+export extension bool impl Parameter
+{
+    sqliteValue: Value => .Integer(this ? 1 : 0)
+}
+
+export extension Value impl Parameter
+{
+    sqliteValue: Value => this
+}
+
+/// One row of a query's result.
+export struct Row
+{
+    /// The columns' names, as the query gives them; `AS` renames one.
+    columns: string[]
+    /// The values, in the columns' order.
+    values: Value[]
+    /// The types the columns were declared with in their tables, such as `INTEGER` or `BOOLEAN`,
+    /// in the columns' order; empty for a column the query computes.
+    declaredTypes: string[]
+
+    /// The value in `column`, or `null` when the row has no such column.
+    value(column: string): Value?
+    {
+        var index := columns.indexOf(column)
+        if (index != null)
+        {
+            return values[index]
+        }
+        return null
+    }
+
+    /// The integer in `column`, or `null` when it's `NULL`, another type or not a column.
+    integer(column: string): int? => switch (value(column))
+    {
+        .Integer(number) => number
+        _ => null
+    }
+
+    /// The number in `column`, an integer or a real, or `null` when it's neither.
+    real(column: string): float? => switch (value(column))
+    {
+        .Real(number) => number
+        .Integer(number) => number as float
+        _ => null
+    }
+
+    /// The text in `column`, or `null` when it isn't text.
+    text(column: string): string? => switch (value(column))
+    {
+        .Text(text) => text
+        _ => null
+    }
+
+    /// The bytes in `column`, or `null` when it isn't a blob.
+    blob(column: string): u8[]? => switch (value(column))
+    {
+        .Blob(bytes) => bytes
+        _ => null
+    }
+
+    /// Whether the integer in `column` isn't 0, or `null` when it isn't an integer.
+    boolean(column: string): bool? => switch (value(column))
+    {
+        .Integer(number) => number != 0
+        _ => null
+    }
+
+    /// The row as a JSON object, each column a member, so `Type.fromJson(row.json)` makes a
+    /// struct of it: integers and reals are numbers, but `true` or `false` in a column declared
+    /// `BOOLEAN`; text is a string, a blob is an array of bytes and `NULL` is `null`.
+    json: string
+    {
+        mut var members: string[] = []
+        for (column, index in columns)
+        {
+            var boolean := declaredTypes[index].toUpper().contains("BOOL")
+            var given := switch (values[index])
+            {
+                .Null => "null"
+                .Integer(number) => boolean ? "{number != 0}" : "{number}"
+                .Real(number) => finite(number) ? "{number}" : "null"
+                .Text(text) => quoted(text)
+                .Blob(bytes) => "[{bytes.map(byte => "{byte}").join(",")}]"
+            }
+            members.push("{quoted(column)}:{given}")
+        }
+        return "\{{members.join(",")}\}"
+    }
+}
+
+function finite(number: float): bool => number == number && number - number == 0.0
+
+// Text as a JSON string. (Inside `Row`, its `json` property hides the module.)
+function quoted(text: string): string => json.format(.Text(text))
+
+/// A connection to a SQLite database. Copies, such as one given to a task, are the same
+/// connection, which closes on `close()` or when the last copy goes away.
+export struct Database
+{
+    /// The path it was opened with.
+    path: string
+    private connection: Connection
+
+    /// Runs `sql` and gives the number of rows it changed. Without parameters, `sql` can hold
+    /// several statements, such as a schema, and the count is the last one's.
+    execute(sql: string, parameters: Parameter[] = []): int or SqliteError
+    {
+        var handle := connection.handle
+        if (!enter(handle))
+        {
+            throw SqliteError.Closed
+        }
+        defer leave(handle)
+        if (parameters.isEmpty)
+        {
+            var changed := executeScript(handle, sql)
+            if (changed < 0)
+            {
+                throw failure(path)
+            }
+            return changed
+        }
+        run(handle, path, sql, parameters, false)
+        return changes(handle)
+    }
+
+    /// Runs a query and gives every row it returns.
+    query(sql: string, parameters: Parameter[] = []): Row[] or SqliteError
+    {
+        var handle := connection.handle
+        if (!enter(handle))
+        {
+            throw SqliteError.Closed
+        }
+        defer leave(handle)
+        return run(handle, path, sql, parameters, true)
+    }
+
+    /// The first row a query returns, or `null` when it returns none.
+    first(sql: string, parameters: Parameter[] = []): Row? or SqliteError =>
+        query(sql, parameters).first
+
+    /// The id SQLite gave the row that this connection's last `INSERT` added: its
+    /// `INTEGER PRIMARY KEY`.
+    lastInsertId: int => lastInsert(connection.handle)
+
+    /// Runs `work` in a transaction: when it finishes, its changes stay, and when it throws,
+    /// none of them do and the error goes on.
+    transaction(work: () => void or SqliteError): void or SqliteError
+    {
+        execute("BEGIN")
+        try
+        {
+            work()
+        }
+        catch (error: SqliteError)
+        {
+            try
+            {
+                execute("ROLLBACK")
+            }
+            catch (_: SqliteError)
+            {
+                // SQLite rolls back by itself after some failures.
+            }
+            throw error
+        }
+        execute("COMMIT")
+    }
+
+    /// Closes the connection, once a call another task is making finishes. Calls after this
+    /// throw `SqliteError.Closed`.
+    close()
+    {
+        closeHandle(connection.handle)
+    }
+}
+
+/// Opens the database at `path`, creating the file when it isn't there; `":memory:"` gives a new
+/// database that lives in memory until it's closed. While another connection has it locked,
+/// a statement waits up to five seconds before `SqliteError.Busy`.
+export function open(path: string): Database or SqliteError
+{
+    var handle := openHandle(path)
+    if (handle == 0)
+    {
+        throw failure(path)
+    }
+    return Database(path: path, connection: Connection(handle: handle))
+}
+
+/// The version of SQLite in this program, such as `3.55.0`.
+@intrinsic("chi_sqlite_version")
+@property
+export function version(): string
+
+// Prepares, binds and runs one statement with the connection held, collecting its rows.
+function run(
+    handle: int,
+    path: string,
+    sql: string,
+    parameters: Parameter[],
+    collect: bool,
+): Row[] or SqliteError
+{
+    var statement := prepare(handle, sql)
+    if (statement == 0)
+    {
+        throw failure(path)
+    }
+    defer finalize(statement)
+    var expected := parameterCount(statement)
+    if (expected != parameters.length)
+    {
+        throw SqliteError.Failed("the SQL takes {expected} parameters, and the call gave {parameters.length}")
+    }
+    for (parameter, index in parameters)
+    {
+        var position := index + 1
+        var bound := switch (parameter.sqliteValue)
+        {
+            .Null => bindNull(statement, position)
+            .Integer(number) => bindInteger(statement, position, number)
+            .Real(number) => bindReal(statement, position, number)
+            .Text(text) => bindText(statement, position, text)
+            .Blob(bytes) => bindBlob(statement, position, bytes)
+        }
+        if (!bound)
+        {
+            throw failure(path)
+        }
+    }
+    mut var columns: string[] = []
+    mut var declaredTypes: string[] = []
+    if (collect)
+    {
+        for (index in 0..<columnCount(statement))
+        {
+            columns.push(columnName(statement, index))
+            declaredTypes.push(columnDeclaredType(statement, index))
+        }
+    }
+    mut var rows: Row[] = []
+    mut var stepped := step(statement)
+    while (stepped > 0)
+    {
+        if (collect)
+        {
+            mut var values: Value[] = []
+            for (index in 0..<columns.length)
+            {
+                values.push(switch (columnType(statement, index))
+                {
+                    1 => Value.Integer(columnInteger(statement, index))
+                    2 => Value.Real(columnReal(statement, index))
+                    3 => Value.Text(columnText(statement, index))
+                    4 => Value.Blob(columnBlob(statement, index))
+                    _ => Value.Null
+                })
+            }
+            rows.push(Row(columns: columns, values: values, declaredTypes: declaredTypes))
+        }
+        stepped = step(statement)
+    }
+    if (stepped < 0)
+    {
+        throw failure(path)
+    }
+    return rows
+}
+
+function failure(path: string): SqliteError => switch (status())
+{
+    9 => SqliteError.Closed
+    11 => SqliteError.CannotOpen(path, reason())
+    12 => SqliteError.Constraint(reason())
+    13 => SqliteError.Busy
+    _ => SqliteError.Failed(reason())
+}
+
+// The native connection, closed when the last copy of its `Database` goes away.
+shared class Connection
+{
+    handle: int
+
+    destructor()
+    {
+        freeHandle(handle)
+    }
+}
+
+@intrinsic("chi_std_status")
+function status(): int
+
+@intrinsic("chi_std_message")
+function reason(): string
+
+@intrinsic("chi_sqlite_open")
+function openHandle(path: string): int
+
+@intrinsic("chi_sqlite_enter")
+function enter(handle: int): bool
+
+@intrinsic("chi_sqlite_leave")
+function leave(handle: int)
+
+@intrinsic("chi_sqlite_close")
+function closeHandle(handle: int)
+
+@intrinsic("chi_sqlite_free")
+function freeHandle(handle: int)
+
+@intrinsic("chi_sqlite_execute_script")
+function executeScript(handle: int, sql: string): int
+
+@intrinsic("chi_sqlite_prepare")
+function prepare(handle: int, sql: string): int
+
+@intrinsic("chi_sqlite_parameter_count")
+function parameterCount(statement: int): int
+
+@intrinsic("chi_sqlite_bind_null")
+function bindNull(statement: int, index: int): bool
+
+@intrinsic("chi_sqlite_bind_int")
+function bindInteger(statement: int, index: int, value: int): bool
+
+@intrinsic("chi_sqlite_bind_float")
+function bindReal(statement: int, index: int, value: float): bool
+
+@intrinsic("chi_sqlite_bind_text")
+function bindText(statement: int, index: int, value: string): bool
+
+@intrinsic("chi_sqlite_bind_blob")
+function bindBlob(statement: int, index: int, value: u8[]): bool
+
+@intrinsic("chi_sqlite_step")
+function step(statement: int): int
+
+@intrinsic("chi_sqlite_column_count")
+function columnCount(statement: int): int
+
+@intrinsic("chi_sqlite_column_name")
+function columnName(statement: int, index: int): string
+
+@intrinsic("chi_sqlite_column_declared_type")
+function columnDeclaredType(statement: int, index: int): string
+
+@intrinsic("chi_sqlite_column_type")
+function columnType(statement: int, index: int): int
+
+@intrinsic("chi_sqlite_column_int")
+function columnInteger(statement: int, index: int): int
+
+@intrinsic("chi_sqlite_column_float")
+function columnReal(statement: int, index: int): float
+
+@intrinsic("chi_sqlite_column_text")
+function columnText(statement: int, index: int): string
+
+@intrinsic("chi_sqlite_column_blob")
+function columnBlob(statement: int, index: int): u8[]
+
+@intrinsic("chi_sqlite_finalize")
+function finalize(statement: int)
+
+@intrinsic("chi_sqlite_changes")
+function changes(handle: int): int
+
+@intrinsic("chi_sqlite_last_insert_id")
+function lastInsert(handle: int): int

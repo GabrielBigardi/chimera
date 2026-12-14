@@ -1,0 +1,27 @@
+true
+1
+1
+after close: the database is closed
+Book(id: 2, title: "Structure and Interpretation", year: 1985, available: false)
+Book(id: 3, title: "Crafting Interpreters", year: 2021, available: true)
+2
+3 books, 1 available
+[Integer(value: 9223372036854775807), Real(value: -0.5), Text(value: "héllo, wörld ✓"), Blob(bytes: [0, 255, 7]), Integer(value: 1), Integer(value: 9223372036854775807)]
+9223372036854775807 -0.5 héllo, wörld ✓ [0, 255, 7] true null
+["INTEGER", "REAL", "TEXT", "BLOB", "BOOLEAN", ""] {"n":9223372036854775807,"r":-0.5,"t":"héllo, wörld ✓","b":[0,255,7],"flag":true,"computed":9223372036854775807}
+[Null, Null, Null, Null, Null, Null]
+null null null null null null
+["INTEGER", "REAL", "TEXT", "BLOB", "BOOLEAN", ""] {"n":null,"r":null,"t":null,"b":null,"flag":null,"computed":null}
+duplicate: a constraint failed: UNIQUE constraint failed: books.title
+not null: a constraint failed: NOT NULL constraint failed: books.year
+syntax: near "SELEC": syntax error
+unknown table: no such table: shelves
+too few: the SQL takes 2 parameters, and the call gave 1
+two statements: SQL with parameters must be one statement; run the others separately
+a folder: can't open the database folder: unable to open database file
+transfer: done
+overdraw: a constraint failed: CHECK constraint failed: balance >= 0
+["ada 70", "grace 80"]
+{"pages":100,"writers":4}
+["memory and tasks", "a database in memory"]
+{"root":1.4142,"bigger":1}

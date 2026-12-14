@@ -354,6 +354,56 @@ For a test on your own computer, `openssl req -x509 -newkey ec -pkeyopt ec_param
 that clients accept once they're told to trust it, or with `net.connect(..., tls: true, verify:
 false)`.
 
+## A SQLite database
+
+`std.sqlite` keeps data in a SQLite database: a file, or `":memory:"` for one that lives in
+memory. SQLite is part of every program that imports it, on every system, so there's nothing to
+install:
+
+```chimera
+import std.json
+import std.sqlite
+
+struct Task
+{
+    id: int
+    title: string
+    done: bool
+}
+
+function main(): void or sqlite.SqliteError or json.JsonError
+{
+    var db := sqlite.open(":memory:")
+    db.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, done BOOLEAN NOT NULL DEFAULT 0)")
+    db.execute("INSERT INTO tasks (title) VALUES (?)", ["Write the parser"])
+    db.execute("INSERT INTO tasks (title, done) VALUES (?, ?)", ["Pick a logo", true])
+    for (row in db.query("SELECT id, title, done FROM tasks WHERE done = ?", [false]))
+    {
+        print(Task.fromJson(row.json))
+    }
+    print(db.first("SELECT count(*) AS total FROM tasks")?.integer("total"))
+}
+```
+
+```output
+Task(id: 1, title: "Write the parser", done: false)
+2
+```
+
+Values go in SQL as `?` and come as a list of ints, floats, strings, bools, or `sqlite.Value`
+cases such as `.Null` and `.Blob(bytes)`, never pasted into the SQL text. `execute` gives the
+number of rows it changed (and without parameters, runs a whole script, such as a schema),
+`query` every row, and `first` the first row or `null`. A row reads its columns by name with
+`integer`, `real`, `text`, `blob` and `boolean`, and `row.json` turns it into JSON, so
+`Type.fromJson(row.json)` makes a struct of it; declare a column `BOOLEAN` for a `bool` field.
+`db.lastInsertId` is the id of the row the last `INSERT` added.
+
+`db.transaction(() => { ... })` keeps all of the work or, when it throws, none of it. A broken
+constraint throws `SqliteError.Constraint`, SQL that doesn't compile `SqliteError.Failed`, and a
+database another connection keeps locked for five seconds `SqliteError.Busy`. Tasks can share a
+`Database`, and a query runs while the others keep going; give a transaction a connection of its
+own. SQLite here has full-text search (FTS5) and math functions such as `sqrt`.
+
 ## TCP connections
 
 A listener accepts connections; each is read and written as bytes or lines. A server usually

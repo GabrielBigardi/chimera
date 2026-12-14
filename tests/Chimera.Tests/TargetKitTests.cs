@@ -27,6 +27,7 @@ public sealed class TargetKitTests
     [InlineData("index_trap")]
     [InlineData("c_library")]
     [InlineData("https_server")]
+    [InlineData("sqlite_database")]
     public async Task ProgramsLinkedWithThisMachinesKitRun(string name)
     {
         if (!HostHasKits) { return; }

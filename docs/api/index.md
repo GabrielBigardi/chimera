@@ -20,5 +20,6 @@ Modules are imported by name, as in `import std.fs`, and used through it: `fs.re
 - [`std.process`](std.process.md) — Running other programs: `run` waits for one and gives back its output, and `start` runs one alongside this program, with pipes to talk to it.
 - [`std.random`](std.random.md) — Random numbers.
 - [`std.regex`](std.regex.md) — Regular expressions.
+- [`std.sqlite`](std.sqlite.md) — SQLite databases: a file, or a database in memory, that SQL reads and changes.
 - [`std.sync`](std.sync.md) — `Channel<T>`, a queue that tasks use to pass values to each other in order.
 - [`std.time`](std.time.md) — Time: the current wall-clock `Instant`, `Duration`s, calendar dates and times (`DateTime`) in UTC, local time or any offset, `sleep`, and `stopwatch`, a clock for timing work.

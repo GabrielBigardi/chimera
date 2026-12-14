@@ -72,6 +72,7 @@ on top of C runtime functions:
 | `std.process` | `run` (a program's output, with input and a working directory), `start` (a running program with pipes to talk to it while it runs) and `exit` |
 | `std.http` | `get`, `post` and `request` over HTTP and HTTPS, with text or binary bodies, through WinHTTP on Windows and the system's libcurl on Linux and macOS; and an HTTP/1.1 server, `listen` and `serve`, with a task per connection, which serves HTTPS given a certificate and key |
 | `std.net` | TCP: `connect` (optionally over TLS, with certificate checks), `listen` (optionally as a TLS server, with a certificate and key), `accept`, and connections that read and write bytes or lines while other tasks run; UDP sockets with `udp` |
+| `std.sqlite` | SQLite databases, with SQLite 3.55 built in: `open`, `execute`, `query` and `first` with `?` parameters, rows that become structs through `row.json`, transactions, and connections shared by tasks |
 | `std.json` | `JsonValue`, `parse`, `format`, `JsonError` |
 | `std.compress` | gzip, zlib and raw deflate, both ways |
 | `std.csv` | RFC 4180 `parse`, `records` keyed by the header row, `format` and `formatRecords` |
