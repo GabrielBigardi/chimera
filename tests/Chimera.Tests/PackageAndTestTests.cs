@@ -72,6 +72,45 @@ public sealed class PackageAndTestTests
         Assert.Empty(Directory.GetDirectories(Path.Combine(temp.Path, "build"), ".chi-tests-*"));
     }
 
+    // Debug builds compile each module to an object of its own, kept in .chi-cache beside the
+    // program: a rebuild compiles only the modules whose code changed, even when the change adds
+    // strings and lambdas, and links only when an object did. Release builds optimize the whole
+    // program as one object.
+    [Fact]
+    public async Task RebuildsCompileOnlyTheModulesThatChanged()
+    {
+        using var temp = new TemporaryDirectory();
+        Package(temp.Path, "app");
+        Source(temp.Path, "shapes", "export function describe(): string => \"a circle\"\n" +
+            "export function sizes(): int[] => [1, 2, 3].map(value => value * 2)\n");
+        Source(temp.Path, "main", "import shapes\nfunction main()\n{\nprint(shapes.describe())\n" +
+            "print(shapes.sizes().map(value => value + 1))\nprint(\"main\")\n}\n");
+        var program = Path.Combine(temp.Path, "build", "app" + (OperatingSystem.IsWindows() ? ".exe" : ""));
+        var cache = Path.Combine(temp.Path, "build", ".chi-cache", Path.GetFileName(program) + (TestSupport.Release ? ".release" : ".debug"));
+        string[] Objects() => Directory.GetFiles(cache).Where(file => file.EndsWith(".o", StringComparison.Ordinal) || file.EndsWith(".obj", StringComparison.Ordinal)).Order().ToArray();
+
+        var first = await TestSupport.Cli(["run", .. TestSupport.BuildOptions], temp.Path);
+        Assert.True(first.ExitCode == 0, first.Error);
+        Assert.Equal("a circle\n[3, 5, 7]\nmain\n", first.Output);
+        var before = Objects();
+        Assert.True(TestSupport.Release ? before.Length == 1 : before.Length > 2, string.Join(", ", before));
+        var linked = File.GetLastWriteTimeUtc(program);
+
+        var unchanged = await TestSupport.Cli(["build", .. TestSupport.BuildOptions], temp.Path);
+        Assert.True(unchanged.ExitCode == 0, unchanged.Error);
+        Assert.Equal(before, Objects());
+        Assert.Equal(linked, File.GetLastWriteTimeUtc(program));
+
+        Source(temp.Path, "shapes", "export function describe(): string => [\"a\", \"square\"].map(word => word + \"!\").join(\" \")\n" +
+            "export function sizes(): int[] => [1, 2, 3].map(value => value * 2)\n");
+        var edited = await TestSupport.Cli(["run", .. TestSupport.BuildOptions], temp.Path);
+        Assert.True(edited.ExitCode == 0, edited.Error);
+        Assert.Equal("a! square!\n[3, 5, 7]\nmain\n", edited.Output);
+        var after = Objects();
+        Assert.Equal(before.Length, after.Length);
+        Assert.Single(before.Except(after));
+    }
+
     [Fact]
     public async Task OrdinaryBuildDoesNotTypeCheckOrLinkTestBodies()
     {

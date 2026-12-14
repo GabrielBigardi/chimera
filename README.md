@@ -274,8 +274,9 @@ dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll build tests/run/hello.chi 
 `chi` ([Building for other systems](#building-for-other-systems)); `scripts/build-target-kit.ps1`
 and `scripts/build-target-kit.sh` build them into `build/targets`. `CHIMERA_AR` can override
 `llvm-ar` for library archive builds.
-`CHIMERA_DUMP_IR=1` writes the generated LLVM IR beside the output, for debugging
-the compiler.
+`CHIMERA_DUMP_IR=1` writes the generated LLVM IR, for debugging the compiler: beside the
+output for `--emit-object`, and one file for each module in the output's `.chi-cache` folder
+for other builds.
 
 Format and document a package with:
 
@@ -438,6 +439,12 @@ Paths are relative to the manifest. `import greeter.messages` imports the depend
 `src/messages.chi`; only its exported declarations are accessible. Dependencies are
 compiled from source.
 
+Debug builds compile each module, the standard library's included, to an object of its own,
+in parallel, and keep the objects in `.chi-cache` beside the output (`build/.chi-cache`), named
+by a hash of their code. A rebuild compiles only the modules whose code changed, and links only
+if an object, the runtime or a library changed. Release builds optimize the whole program as
+one object, which is reused when nothing changed. Deleting `.chi-cache` is always safe.
+
 A package in a git repository works the same way:
 `chi add json5 --git https://github.com/someone/json5-chi --tag v1.2.0` adds
 `json5 = { git = "...", tag = "v1.2.0" }` (or use `branch`, `rev`, or nothing for the
@@ -458,7 +465,8 @@ dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll test examples/local-packag
 arguments on Windows. Ordinary builds exclude test bodies from type checking and
 code generation. Tests can use private declarations in their module, start with fresh
 globals, and run in declaration order within each module; module files are ordered by
-path. Dependency tests do not run as part of the application's tests. The runner prints
+path. Dependency tests do not run as part of the application's tests. `chi test` builds one
+program with every test, and runs each test in a process of its own. The runner prints
 `PASS`/`FAIL` and totals, and exits with 1 if any test fails. Each test has a 60-second
 timeout, configurable with `--timeout seconds`; captured output is shown for failures.
 

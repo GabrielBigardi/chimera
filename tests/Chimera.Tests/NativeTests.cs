@@ -75,6 +75,28 @@ public sealed class NativeTests
         Assert.Equal(TestSupport.ReadOptional(prefix + ".stderr"), result.Error);
     }
 
+    // Debug builds split programs into a module for each Chimera module (IrPartitioner), which LLVM
+    // verifies and compiles on its own; a second build reuses every object.
+    [Theory]
+    [MemberData(nameof(Targets))]
+    public void ProgramsSplitIntoModulesOnEveryTarget(string runtimeIdentifier)
+    {
+        using var temporary = new TemporaryDirectory();
+        var target = TargetPlatform.Get(runtimeIdentifier);
+        foreach (var name in new[] { "tour", "standard_library", "c_interop", "concurrency" })
+        {
+            var unit = new Parser(Packages.ReadSource(Path.Combine(AppContext.BaseDirectory, "run", name + ".chi"))).Parse();
+            var cache = Path.Combine(temporary.Path, name);
+            var objects = LlvmBackend.EmitObjects(unit, target, cache);
+            Assert.True(objects.Count > 1, $"{name} has {objects.Count} objects");
+            Assert.All(objects, path => Assert.True(new FileInfo(path).Length > 0, path));
+            var written = objects.ToDictionary(path => path, File.GetLastWriteTimeUtc);
+            var again = LlvmBackend.EmitObjects(new Parser(Packages.ReadSource(Path.Combine(AppContext.BaseDirectory, "run", name + ".chi"))).Parse(), target, cache);
+            Assert.Equal(objects, again);
+            Assert.All(again, path => Assert.Equal(written[path], File.GetLastWriteTimeUtc(path)));
+        }
+    }
+
     [Theory]
     [MemberData(nameof(Targets))]
     public void ComplexNativeProgramsVerifyOnEveryTarget(string runtimeIdentifier)

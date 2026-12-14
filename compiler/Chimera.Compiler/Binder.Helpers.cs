@@ -300,8 +300,9 @@ public sealed partial class Binder
         if (expected is not null && expected.Kind != TypeKind.Function) { expected = null; }
         if (expected is not null && syntax.Parameters.Count != expected.Elements.Count)
         { throw Error(syntax.Span, "lambda parameter count doesn't match its expected type", "use the expected number of parameters"); }
-        var callable = new FunctionSymbol($"lambda.{Functions.Count}", module)
-        { Parent = function, Lambda = syntax, LinkName = $"chi.{module.Name}.lambda.{Functions.Count}" };
+        var number = module.LocalFunctions++;
+        var callable = new FunctionSymbol($"lambda.{number}", module)
+        { Parent = function, Lambda = syntax, LinkName = $"chi.{module.Name}.lambda.{number}" };
         foreach (var (parameter, index) in syntax.Parameters.Select((parameter, index) => (parameter, index)))
         {
             if (parameter.Mutable) { throw Error(parameter.Span, "lambda parameters are immutable", "use a named function for mutable parameters"); }

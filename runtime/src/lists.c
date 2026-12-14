@@ -316,12 +316,23 @@ void chi_string_value_release(void *value) { chi_release(*(chi_string **)value);
 
 static int64_t program_argc;
 static char **program_argv;
+/* Arguments the program's own arguments start after: 1 for a test program's test number. */
+static int64_t program_skipped;
 void chi_runtime_set_args(int64_t argc, char **argv) { program_argc = argc; program_argv = argv; }
 const char *chi_runtime_program_name(void) { return program_argc > 0 && program_argv ? program_argv[0] : NULL; }
+int64_t chi_test_index(void)
+{
+    if (program_argc < 2 || !program_argv || program_skipped) { return -1; }
+    char *end = NULL;
+    long long index = strtoll(program_argv[1], &end, 10);
+    if (end == program_argv[1] || *end != 0 || index < 0) { return -1; }
+    program_skipped = 1;
+    return (int64_t)index;
+}
 chi_list *chi_args(void)
 {
     chi_list *args = chi_list_new((int64_t)sizeof(chi_string *), chi_string_value_retain, chi_string_value_release);
-    for (int64_t i = 1; i < program_argc; i++)
+    for (int64_t i = 1 + program_skipped; i < program_argc; i++)
     {
         chi_string *text = chi_string_new_lossy(program_argv[i], (int64_t)strlen(program_argv[i]));
         chi_list_push(&args, &text);

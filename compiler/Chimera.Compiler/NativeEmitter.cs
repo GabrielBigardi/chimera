@@ -7,7 +7,8 @@ namespace Chimera.Compiler;
 
 // The typed bound program lowers to LLVM control flow with explicit ownership
 // operations. LLVM verifies and optimizes this IR before emitting machine code.
-internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform target, bool release, FunctionSymbol? testEntry)
+// `tests`, for `chi test`, makes a program that runs one of them, chosen by its first argument.
+internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform target, bool release, IReadOnlyList<FunctionSymbol>? tests = null)
 {
     private sealed class IrFunction(string name, string result, string parameters)
     {
@@ -76,8 +77,8 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
     private FunctionContext current = null!;
     private IrFunction F => current.Ir;
     private int literalId;
-    private readonly List<string> globals = [];
-    private readonly List<string> functions = [];
+    private readonly PieceList globals = new();
+    private readonly PieceList functions = new();
     private readonly Dictionary<string, string> declarations = [];
     // Set while finding the place an assignment of an inert value stores into (EmitAssignment).
     private bool inertAssignment;
@@ -86,13 +87,42 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
     private readonly Dictionary<TypeSymbol, string> classTypes = [];
     private readonly Dictionary<string, string> literals = new(StringComparer.Ordinal);
 
+    // Function and global definitions, each with the module it belongs to (Owner): a module's key,
+    // ProgramOwner for the entry point and exports, or null for what any module may need its own
+    // copy of (helpers and private constants).
+    private sealed class PieceList : IEnumerable<string>
+    {
+        private readonly List<IrPiece> items = [];
+        public string? Owner { get; set; }
+        public int Count => items.Count;
+        public void Add(string text) => items.Add(new(text, Owner, null));
+        public void Add(string text, string owner, string declaration) => items.Add(new(text, owner, declaration));
+        public IReadOnlyList<IrPiece> Pieces => items;
+        public IEnumerator<string> GetEnumerator() => items.Select(item => item.Text).GetEnumerator();
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+    public const string ProgramOwner = "";
+
     public string Generate()
+    {
+        var program = GenerateProgram();
+        IEnumerable<string> bodies = release ? LimitInlineReferenceCounting() : functions;
+        return $"source_filename = \"{Escape(program.SourcePath)}\"\ntarget triple = \"{program.Triple}\"\n" +
+            string.Join('\n', program.TypeDefinitions) + "\n" + string.Join('\n', program.Globals.Select(global => global.Text)) + "\n" +
+            string.Join('\n', program.Declarations) + "\n" + string.Join('\n', bodies) + "\n" +
+            (program.NamedMetadata.Length == 0 ? "" : program.NamedMetadata + string.Join('\n', program.Metadata) + "\n");
+    }
+
+    public ProgramIr GenerateProgram()
     {
         InitializeDebug();
         foreach (var type in unit.DeclaredTypes.Where(type => type.Kind == TypeKind.Struct && !type.Generic)) { _ = T(type); }
         foreach (var variable in unit.Globals)
         {
-            globals.Add($"{Global(GlobalName(variable))} = {(variable.Mutable ? "global" : "constant")} {T(variable.Type)} {Constant(variable.Constant!)}");
+            var kind = variable.Mutable ? "global" : "constant";
+            var name = Global(GlobalName(variable));
+            var value = Constant(variable.Constant!);
+            globals.Add($"{name} = {kind} {T(variable.Type)} {value}", variable.Module!.Syntax.Key, $"{name} = external {kind} {T(variable.Type)}");
         }
         var emitted = 0;
         var entry = false;
@@ -105,19 +135,29 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
                 var function = unit.Functions[emitted];
                 progress = true;
                 if (function.Body is null || function.Generic || function.Abstract) { continue; }
-                if (testEntry is null && InTest(function)) { continue; }
+                if (tests is null && InTest(function)) { continue; }
+                functions.Owner = function.Module.Syntax.Key;
                 EmitFunction(function);
+                functions.Owner = null;
             }
-            if (!entry && (testEntry is not null || unit.Main is not null)) { EmitEntry(testEntry ?? unit.Main!); entry = true; progress = true; }
+            if (!entry && (tests is not null || unit.Main is not null))
+            {
+                functions.Owner = ProgramOwner;
+                if (tests is not null) { EmitTestEntry(tests); } else { EmitEntry(unit.Main!, "chi_main"); }
+                functions.Owner = null;
+                entry = true;
+                progress = true;
+            }
             progress |= EmitPendingHelpers();
         } while (progress);
+        functions.Owner = ProgramOwner;
         foreach (var function in unit.Functions.Where(function => function.ExportName is not null && function.Body is not null)) { EmitExport(function); }
+        functions.Owner = null;
         EmitCallbacks();
         var definitions = structTypes.Select(pair => pair.Value + " = type " + ((pair.Key.Definition ?? pair.Key).Packed ? "<{ " : "{ ") + string.Join(", ", pair.Key.Fields.Select(field => T(field.Type))) + ((pair.Key.Definition ?? pair.Key).Packed ? " }>" : " }"))
             .Concat(classTypes.Select(pair => pair.Value + " = type { ptr, ptr, i64" + string.Concat(pair.Key.Fields.Select(field => ", " + T(field.Type))) + " }")).ToArray();
-        return $"source_filename = \"{Escape(unit.Modules[0].Syntax.Source.Path)}\"\ntarget triple = \"{target.Triple}\"\n" +
-            string.Join('\n', definitions) + "\n" + string.Join('\n', globals) + "\n" +
-            string.Join('\n', declarations.Values) + "\n" + string.Join('\n', release ? LimitInlineReferenceCounting() : functions) + "\n" + DebugMetadata();
+        return new(unit.Modules[0].Syntax.Source.Path, target.Triple, definitions, globals.Pieces, declarations.Values.ToArray(), functions.Pieces,
+            release ? [] : metadata.ToArray(), release ? "" : $"!llvm.dbg.cu = !{{!{compileUnit}}}\n!llvm.module.flags = !{{{string.Join(", ", debugFlags.Select(id => "!" + id))}}}\n");
     }
 
     // Release builds count references inline (FastPaths), mostly inside the retain and release
@@ -476,9 +516,30 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         F.Emit(value is null ? "ret void" : $"ret {T(symbol.ReturnType)} {value}");
     }
 
-    private void EmitEntry(FunctionSymbol entry)
+    // A test program's entry point runs the test its first argument numbers, each through an entry
+    // of its own.
+    private void EmitTestEntry(IReadOnlyList<FunctionSymbol> tests)
     {
-        var ir = new IrFunction("chi_main", "i64", "");
+        for (var index = 0; index < tests.Count; index++) { EmitEntry(tests[index], "chi.test." + index); }
+        current = new(null, new IrFunction("chi_main", "i64", ""), "null");
+        var selected = RawCall("i64", "chi_test_index");
+        var labels = tests.Select(_ => F.Fresh("test")).ToArray();
+        var missing = F.Fresh("missing");
+        F.Emit($"switch i64 {selected}, label %{missing} [{string.Concat(labels.Select((label, index) => $" i64 {index}, label %{label}"))} ]");
+        for (var index = 0; index < tests.Count; index++)
+        {
+            F.Mark(labels[index]);
+            F.Emit("ret i64 " + F.Value($"call i64 {Global("chi.test." + index)}()"));
+        }
+        F.Mark(missing);
+        RawCall("void", "chi_trap_string", "ptr " + String("a test program runs the test whose number is its first argument"));
+        F.Emit("unreachable");
+        functions.Add(F.ToString());
+    }
+
+    private void EmitEntry(FunctionSymbol entry, string name)
+    {
+        var ir = new IrFunction(name, "i64", "");
         var error = ir.Slot("ptr");
         current = new(entry, ir, error);
         // Debug builds report objects still alive when the program ends (18.5).

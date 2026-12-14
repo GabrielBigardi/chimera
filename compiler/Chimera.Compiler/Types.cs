@@ -75,6 +75,9 @@ public sealed class ModuleSymbol(ModuleSyntax syntax) : Symbol(syntax.Name)
     public Dictionary<string, Symbol> Imports { get; } = new(StringComparer.Ordinal);
     public HashSet<string> UsedImports { get; } = new(StringComparer.Ordinal);
     public List<ExtensionSymbol> Extensions { get; } = [];
+    // Numbers the module's lambdas and local functions in their link names. Counting per module
+    // keeps a module's generated code the same when other modules change, so its object is reused.
+    public int LocalFunctions { get; set; }
 }
 public sealed class ModuleAliasSymbol(string name, ModuleSymbol module) : Symbol(name) { public ModuleSymbol Module { get; } = module; }
 public sealed class BuiltinSymbol(string name, string key) : Symbol(name) { public string Key { get; } = key; }

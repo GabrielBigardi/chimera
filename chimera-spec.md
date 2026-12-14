@@ -2337,7 +2337,7 @@ Positions count characters, as strings do. Patterns are easiest to write as one-
 | Command | What it does |
 |---|---|
 | `chi new <name>` | creates a package |
-| `chi build` | compiles, in debug mode by default; `--release` for an optimized build; `--target <RID>` builds for another system (`linux-x64`, `linux-arm64`, `win-x64`, `win-arm64`, or `wasi-wasm` for a WebAssembly module) with LLVM's linker and that target's kit, from any machine |
+| `chi build` | compiles, in debug mode by default, where a rebuild compiles only the modules that changed; `--release` for an optimized build; `--target <RID>` builds for another system (`linux-x64`, `linux-arm64`, `win-x64`, `win-arm64`, or `wasi-wasm` for a WebAssembly module) with LLVM's linker and that target's kit, from any machine |
 | `chi run [-- args]` | builds and runs the program |
 | `chi test [--filter text]` | builds and runs the tests |
 | `chi check` | type-checks without generating code |

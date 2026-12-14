@@ -575,7 +575,7 @@ public sealed partial class Binder
             {
                 var declaration = localFunction.Declaration;
                 var callable = new FunctionSymbol(declaration.Name, module)
-                { Parent = function, Declaration = declaration, LinkName = $"chi.{module.Name}.{function!.Name}.local.{Functions.Count}.{declaration.Name}" };
+                { Parent = function, Declaration = declaration, LinkName = $"chi.{module.Name}.{function!.Name}.local.{module.LocalFunctions++}.{declaration.Name}" };
                 BindSignature(callable);
                 var variable = new VariableSymbol(declaration.Name, callable.Type, false, declaration.Span) { Owner = function, Module = module };
                 AddLocal(variable);

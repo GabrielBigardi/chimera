@@ -123,6 +123,9 @@ void chi_string_value_release(void *value);
 void chi_runtime_set_args(int64_t argc, char **argv);
 /* The name the program was started with (argv[0]), or NULL. */
 const char *chi_runtime_program_name(void);
+/* A `chi test` program runs the test whose number is its first argument, which this removes from
+   the program's arguments; -1 when there's none. */
+int64_t chi_test_index(void);
 chi_list *chi_args(void);
 
 void *chi_error_new(int64_t type, void *payload, chi_string *message);

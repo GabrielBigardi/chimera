@@ -233,6 +233,4 @@ internal sealed partial class NativeEmitter
     private void Alias(int id, string name, int target) =>
         metadata[id] = $"!{id} = !DIDerivedType(tag: DW_TAG_typedef, name: \"{Escape(name)}\", baseType: !{target})";
 
-    private string DebugMetadata() => release ? "" :
-        $"!llvm.dbg.cu = !{{!{compileUnit}}}\n!llvm.module.flags = !{{{string.Join(", ", debugFlags.Select(id => "!" + id))}}}\n" + string.Join('\n', metadata) + "\n";
 }

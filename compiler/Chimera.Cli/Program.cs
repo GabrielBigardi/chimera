@@ -255,69 +255,74 @@ public static class Program
     }
 
     // Builds an executable or a static library, with the native toolchain or, for `--target`, with
-    // the target's kit (`kit`).
+    // the target's kit (`kit`). The objects it links are kept in `cache` (by default .chi-cache
+    // beside the output), so the next build compiles only the modules that changed.
     private static async Task BuildNative(CompilationUnit unit, NativeOptions native, string outputPath, bool release, bool library = false,
-        FunctionSymbol? test = null, TargetPlatform? kit = null)
+        IReadOnlyList<FunctionSymbol>? tests = null, TargetPlatform? kit = null, string? cache = null)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         var platform = kit ?? TargetPlatform.Host;
-        var objectPath = Path.Combine(Path.GetDirectoryName(outputPath)!, $".chi-{Guid.NewGuid():N}" + (platform.ObjectFormat == "COFF" ? ".obj" : ".o"));
-        try
+        cache ??= Path.Combine(Path.GetDirectoryName(outputPath)!, ".chi-cache", Path.GetFileName(outputPath) + (release ? ".release" : ".debug"));
+        var objects = LlvmBackend.EmitObjects(unit, platform, cache, release, tests);
+        var stamp = Path.Combine(cache, "link.txt");
+        var clang = Toolchain.Clang;
+        if (library)
         {
-            LlvmBackend.EmitObject(unit, platform, objectPath, release, test);
-            var clang = Toolchain.Clang;
-            if (library)
+            var ar = Toolchain.Archiver;
+            var archiving = new LinkStamp(stamp, outputPath, ar, objects);
+            if (archiving.Current) { return; }
+            // A new archive avoids retaining members from a previous build.
+            var archive = outputPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
             {
-                var ar = Toolchain.Archiver;
-                // A new archive avoids retaining members from a previous build.
-                var archive = outputPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                try
-                {
-                    var result = await RunProcess(ar, ["rcs", archive, objectPath], capture: true);
-                    if (result.ExitCode != 0) { throw new InvalidOperationException($"llvm-ar failed:\n{result.Error}{result.Output}"); }
-                    File.Move(archive, outputPath, overwrite: true);
-                }
-                finally { if (File.Exists(archive)) { File.Delete(archive); } }
-                return;
+                var result = await RunProcess(ar, ["rcs", archive, .. objects], capture: true);
+                if (result.ExitCode != 0) { throw new InvalidOperationException($"llvm-ar failed:\n{result.Error}{result.Output}"); }
+                File.Move(archive, outputPath, overwrite: true);
             }
-            if (kit is not null) { await LinkWithKit(kit, objectPath, outputPath, native, release); return; }
-            var runtime = Toolchain.FindRuntimeLibrary().Path;
-            if (!File.Exists(runtime)) { throw new FileNotFoundException("the C runtime library was not found; install chi with scripts/install.ps1, or build the runtime with CMake and set CHIMERA_RUNTIME_LIBRARY", runtime); }
-            // A Windows program with no console still starts at `main`.
-            string[] subsystem = native.Subsystem == "windows" ? ["-Xlinker", "/subsystem:windows", "-Xlinker", "/entry:mainCRTStartup"] : ["-Xlinker", "/subsystem:console"];
-            // The runtime uses the static C runtime; with the DLL one, its default library is replaced.
-            string[] cRuntime = native.DynamicCRuntime ? ["-fms-runtime-lib=dll", "-Xlinker", "/nodefaultlib:libcmt"] : [];
-            // std.http loads libcurl with dlopen on Linux and macOS.
-            string[] platformOptions = OperatingSystem.IsWindows() ? ["-fuse-ld=lld", .. subsystem, .. cRuntime, "-Xlinker", "shell32.lib"] :
-                OperatingSystem.IsLinux() ? ["-lm", "-pthread", "-ldl"] : ["-lm", "-pthread"];
-            if (!release && OperatingSystem.IsWindows()) { platformOptions = [.. platformOptions, "-Xlinker", "/debug"]; }
-            var nativeOptions = new List<string>();
-            foreach (var directory in native.LibraryPaths)
-            {
-                if (!Directory.Exists(directory)) { throw new DirectoryNotFoundException($"the library path {directory} from chimera.toml doesn't exist"); }
-                nativeOptions.Add("-L" + directory);
-            }
-            nativeOptions.AddRange(native.Libraries.Select(name => "-l" + name));
-            foreach (var framework in native.Frameworks) { nativeOptions.AddRange(["-framework", framework]); }
-            var link = await RunProcess(clang, [$"--target={TargetPlatform.Host.Triple}", objectPath, Path.GetFullPath(runtime), .. nativeOptions, .. platformOptions, "-o", outputPath], capture: true);
-            if (link.ExitCode != 0)
-            {
-                var hint = OperatingSystem.IsWindows() && !native.DynamicCRuntime && link.Error.Contains("__declspec(dllimport)", StringComparison.Ordinal)
-                    ? "\nhelp: a library was built for the DLL C runtime (MSVC's /MD); add c-runtime = \"dynamic\" under [native.windows] in chimera.toml" :
-                    OperatingSystem.IsWindows() && MissingWindowsLibraries(link.Error)
-                    ? "\nhelp: linking needs Microsoft's C runtime and the Windows SDK, from Visual Studio or its Build Tools with the C++ workload:\n" +
-                      "  winget install Microsoft.VisualStudio.2022.BuildTools --override \"--quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended\"" : "";
-                throw new InvalidOperationException($"clang failed to link the program:\n{link.Error}{link.Output}{hint}");
-            }
+            finally { if (File.Exists(archive)) { File.Delete(archive); } }
+            archiving.Save();
+            return;
         }
-        finally { if (File.Exists(objectPath)) { File.Delete(objectPath); } }
+        if (kit is not null) { await LinkWithKit(kit, objects, outputPath, native, release, stamp); return; }
+        var runtime = Toolchain.FindRuntimeLibrary().Path;
+        if (!File.Exists(runtime)) { throw new FileNotFoundException("the C runtime library was not found; install chi with scripts/install.ps1, or build the runtime with CMake and set CHIMERA_RUNTIME_LIBRARY", runtime); }
+        // A Windows program with no console still starts at `main`.
+        string[] subsystem = native.Subsystem == "windows" ? ["-Xlinker", "/subsystem:windows", "-Xlinker", "/entry:mainCRTStartup"] : ["-Xlinker", "/subsystem:console"];
+        // The runtime uses the static C runtime; with the DLL one, its default library is replaced.
+        string[] cRuntime = native.DynamicCRuntime ? ["-fms-runtime-lib=dll", "-Xlinker", "/nodefaultlib:libcmt"] : [];
+        // std.http loads libcurl with dlopen on Linux and macOS.
+        string[] platformOptions = OperatingSystem.IsWindows() ? ["-fuse-ld=lld", .. subsystem, .. cRuntime, "-Xlinker", "shell32.lib"] :
+            OperatingSystem.IsLinux() ? ["-lm", "-pthread", "-ldl"] : ["-lm", "-pthread"];
+        if (!release && OperatingSystem.IsWindows()) { platformOptions = [.. platformOptions, "-Xlinker", "/debug"]; }
+        var nativeOptions = new List<string>();
+        foreach (var directory in native.LibraryPaths)
+        {
+            if (!Directory.Exists(directory)) { throw new DirectoryNotFoundException($"the library path {directory} from chimera.toml doesn't exist"); }
+            nativeOptions.Add("-L" + directory);
+        }
+        nativeOptions.AddRange(native.Libraries.Select(name => "-l" + name));
+        foreach (var framework in native.Frameworks) { nativeOptions.AddRange(["-framework", framework]); }
+        string[] command = [$"--target={TargetPlatform.Host.Triple}", .. objects, Path.GetFullPath(runtime), .. nativeOptions, .. platformOptions, "-o", outputPath];
+        var linking = new LinkStamp(stamp, outputPath, clang, command);
+        if (linking.Current) { return; }
+        var link = await RunProcess(clang, command, capture: true);
+        linking.Save(link.ExitCode == 0);
+        if (link.ExitCode != 0)
+        {
+            var hint = OperatingSystem.IsWindows() && !native.DynamicCRuntime && link.Error.Contains("__declspec(dllimport)", StringComparison.Ordinal)
+                ? "\nhelp: a library was built for the DLL C runtime (MSVC's /MD); add c-runtime = \"dynamic\" under [native.windows] in chimera.toml" :
+                OperatingSystem.IsWindows() && MissingWindowsLibraries(link.Error)
+                ? "\nhelp: linking needs Microsoft's C runtime and the Windows SDK, from Visual Studio or its Build Tools with the C++ workload:\n" +
+                  "  winget install Microsoft.VisualStudio.2022.BuildTools --override \"--quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended\"" : "";
+            throw new InvalidOperationException($"clang failed to link the program:\n{link.Error}{link.Output}{hint}");
+        }
     }
 
     // Links a program for `--target` with LLVM's linker and the target's kit: the Chimera runtime
     // built for the target, its entry point, and stand-ins for the system libraries programs call
     // (scripts/build-target-kit.*). Nothing of the target's own C library or SDK is needed, so it
     // works the same on every machine.
-    private static async Task LinkWithKit(TargetPlatform target, string objectPath, string outputPath, NativeOptions native, bool release)
+    private static async Task LinkWithKit(TargetPlatform target, IReadOnlyList<string> objects, string outputPath, NativeOptions native, bool release, string stamp)
     {
         var rid = target.RuntimeIdentifier;
         if (target.ObjectFormat == "Mach-O")
@@ -352,7 +357,7 @@ public static class Program
             // stack, so it's as large as a native thread's.
             // The runtime's main is `__main_argc_argv` in WebAssembly, which _start refers to only
             // weakly, so it's named to bring it in from the runtime's archive.
-            arguments.AddRange(["-o", outputPath, "-z", "stack-size=8388608", "-u", "__main_argc_argv", Kit("crt1-command.o"), objectPath, Kit("libchimera_runtime.a")]);
+            arguments.AddRange(["-o", outputPath, "-z", "stack-size=8388608", "-u", "__main_argc_argv", Kit("crt1-command.o"), .. objects, Kit("libchimera_runtime.a")]);
             arguments.AddRange(native.LibraryPaths.Select(directory => "-L" + directory));
             arguments.AddRange(native.Libraries.Select(name => "-l" + name));
             arguments.AddRange([Kit("libc.a"), .. Builtins("libclang_rt.builtins.a")]);
@@ -364,7 +369,7 @@ public static class Program
             var arm = target.Machine == 183;
             var loader = arm ? "ld-linux-aarch64.so.1" : "ld-linux-x86-64.so.2";
             arguments.AddRange(["--hash-style=gnu", "--build-id", "--eh-frame-hdr", "-z", "relro", "-z", "now", "-pie",
-                "-dynamic-linker", arm ? "/lib/" + loader : "/lib64/" + loader, "-o", outputPath, Kit("start.o"), objectPath, Kit("libchimera_runtime.a")]);
+                "-dynamic-linker", arm ? "/lib/" + loader : "/lib64/" + loader, "-o", outputPath, Kit("start.o"), .. objects, Kit("libchimera_runtime.a")]);
             arguments.AddRange(native.LibraryPaths.Select(directory => "-L" + directory));
             arguments.AddRange(native.Libraries.Select(name => "-l" + name));
             arguments.AddRange([.. Builtins("libclang_rt.builtins.a"), "--as-needed", Kit("libm.so.6"), Kit("libc.so.6"), Kit(loader)]);
@@ -377,7 +382,7 @@ public static class Program
             // functions and those of the system DLLs.
             string[] subsystem = native.Subsystem == "windows" ? ["/subsystem:windows"] : ["/subsystem:console"];
             arguments.AddRange(["/nologo", "/out:" + outputPath, "/machine:" + (target.Machine == 0xAA64 ? "arm64" : "x64"), .. subsystem,
-                "/entry:mainCRTStartup", "/nodefaultlib", "/libpath:" + Kit("lib"), Kit("start.obj"), objectPath, Kit("chimera_runtime.lib")]);
+                "/entry:mainCRTStartup", "/nodefaultlib", "/libpath:" + Kit("lib"), Kit("start.obj"), .. objects, Kit("chimera_runtime.lib")]);
             arguments.AddRange(native.LibraryPaths.Select(directory => "/libpath:" + directory));
             arguments.AddRange(native.Libraries.Select(name => name.EndsWith(".lib", StringComparison.OrdinalIgnoreCase) ? name : name + ".lib"));
             arguments.AddRange([.. Builtins("clang_rt.builtins.lib"), "ucrtbase.lib", "kernel32.lib", "shell32.lib", "advapi32.lib", "ws2_32.lib", "secur32.lib", "winhttp.lib", "bcrypt.lib",
@@ -392,8 +397,48 @@ public static class Program
             throw new FileNotFoundException($"lld, LLVM's linker, wasn't found next to clang or on PATH; it comes with chi on Windows, " +
                 $"and in the lld-{LlvmBackend.RequiredMajorVersion} package on Linux (sudo apt install lld-{LlvmBackend.RequiredMajorVersion}) or the lld formula on macOS");
         }
-        var link = await RunProcess(path, [.. flavorArguments, .. arguments], capture: true);
+        string[] command = [.. flavorArguments, .. arguments];
+        var linking = new LinkStamp(stamp, outputPath, path, command);
+        if (linking.Current) { return; }
+        var link = await RunProcess(path, command, capture: true);
+        linking.Save(link.ExitCode == 0);
         if (link.ExitCode != 0) { throw new InvalidOperationException($"lld failed to link the program for {rid}:\n{link.Error}{link.Output}"); }
+    }
+
+    // What a link read and wrote: its command, the size and time of each file it names, and of each
+    // file in the library folders it names (-L, /libpath:), and those of its output. A link with
+    // the same description as the last one would make the same file, so it's skipped, and a
+    // rebuild with no changes doesn't link. `stamp` keeps the last link's description.
+    private sealed class LinkStamp(string stamp, string output, string command, IReadOnlyList<string> arguments)
+    {
+        private readonly string inputs = Describe(command, arguments, output);
+        public bool Current => File.Exists(stamp) && File.Exists(output) && File.ReadAllText(stamp) == inputs + FileState(output);
+        public void Save(bool linked = true)
+        {
+            if (linked) { File.WriteAllText(stamp, inputs + FileState(output)); }
+            else if (File.Exists(stamp)) { File.Delete(stamp); }
+        }
+        private static string FileState(string path)
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? $"{info.FullName} {info.Length} {info.LastWriteTimeUtc.Ticks}\n" : "";
+        }
+        private static string Describe(string command, IReadOnlyList<string> arguments, string output)
+        {
+            var text = new StringBuilder(FileState(command).Length == 0 ? command + "\n" : FileState(command));
+            foreach (var argument in arguments)
+            {
+                text.Append(argument).Append('\n');
+                if (argument != output) { text.Append(FileState(argument)); }
+                var folder = argument.StartsWith("-L", StringComparison.Ordinal) ? argument[2..] :
+                    argument.StartsWith("/libpath:", StringComparison.OrdinalIgnoreCase) ? argument["/libpath:".Length..] : null;
+                if (folder is not null && Directory.Exists(folder))
+                {
+                    foreach (var file in Directory.EnumerateFiles(folder).Order(StringComparer.Ordinal)) { text.Append(FileState(file)); }
+                }
+            }
+            return text.ToString();
+        }
     }
 
     // The library directories clang would give the linker, from a dry run (`-###`) of a link.
@@ -428,12 +473,17 @@ public static class Program
         Directory.CreateDirectory(directory);
         try
         {
-            foreach (var test in unit.Tests.Where(test => test.Test!.Name.Contains(filter, StringComparison.Ordinal)))
+            // One program holds every test and runs the one its argument numbers, each in a process of its own.
+            var tests = unit.Tests.Where(test => test.Test!.Name.Contains(filter, StringComparison.Ordinal)).ToArray();
+            var executable = Path.Combine(directory, "tests" + (OperatingSystem.IsWindows() ? ".exe" : ""));
+            if (tests.Length > 0)
             {
-                // Each test gets its own file: Windows can keep a program locked briefly after it exits.
-                var executable = Path.Combine(directory, $"test-{++count}" + (OperatingSystem.IsWindows() ? ".exe" : ""));
-                await BuildNative(unit, input.Native, executable, release, test: test);
-                var result = await RunProcess(executable, [], capture: true, timeout);
+                await BuildNative(unit, input.Native, executable, release, tests: tests,
+                    cache: Path.Combine(input.Directory, "build", ".chi-cache", release ? "tests.release" : "tests.debug"));
+            }
+            foreach (var test in tests)
+            {
+                var result = await RunProcess(executable, [(count++).ToString(CultureInfo.InvariantCulture)], capture: true, timeout);
                 var success = result.ExitCode == 0;
                 if (success) { passed++; } else { failed++; }
                 Console.WriteLine($"{(success ? "PASS" : "FAIL")}  {test.Test!.Name}");
