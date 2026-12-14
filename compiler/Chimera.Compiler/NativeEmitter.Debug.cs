@@ -86,6 +86,7 @@ internal sealed partial class NativeEmitter
         TypeKind.Interface or TypeKind.Function or TypeKind.Enum => (16, 8),
         TypeKind.Range => (24, 8),
         TypeKind.Array => (ValueLayout(type.Element!).Size * type.Length, ValueLayout(type.Element!).Align),
+        TypeKind.Optional when Nullable(type) => (8, 8),
         TypeKind.Optional => Aggregate([Types.Bool, type.Element!], false) is var optional ? (optional.Size, optional.Align) : default,
         TypeKind.Tuple => Aggregate(type.Elements, false) is var tuple ? (tuple.Size, tuple.Align) : default,
         TypeKind.Struct => Aggregate(type.Fields.Select(field => field.Type), (type.Definition ?? type).Packed) is var structure ? (structure.Size, structure.Align) : default,
@@ -173,6 +174,8 @@ internal sealed partial class NativeEmitter
                 Alias(id, name, Pointer(map));
                 break;
             }
+            // An optional reference is the reference's pointer, null for none.
+            case TypeKind.Optional when Nullable(type): Alias(id, name, DebugType(type.Element!)); break;
             case TypeKind.Optional:
             {
                 var (size, _, offsets) = Aggregate([Types.Bool, type.Element!], false);
@@ -193,11 +196,11 @@ internal sealed partial class NativeEmitter
             }
             case TypeKind.Class:
             {
-                // The object: a header, then a weak-reference cell, two runtime words and the fields.
-                var (_, _, offsets) = Aggregate(new[] { Types.Int, Types.Int, Types.Int }.Concat(type.Fields.Select(field => field.Type)), false);
-                var size = 16 + Aggregate(new[] { Types.Int, Types.Int, Types.Int }.Concat(type.Fields.Select(field => field.Type)), false).Size;
+                // The object, in a debug build: a header, then two hidden words (ClassType) and the fields.
+                var (_, _, offsets) = Aggregate(new[] { Types.Int, Types.Int }.Concat(type.Fields.Select(field => field.Type)), false);
+                var size = 16 + Aggregate(new[] { Types.Int, Types.Int }.Concat(type.Fields.Select(field => field.Type)), false).Size;
                 var instance = ReserveMetadata();
-                Structure(instance, name, size, type.Fields.Select((field, index) => Member(instance, field.Name, field.Type, 16 + offsets[index + 3])));
+                Structure(instance, name, size, type.Fields.Select((field, index) => Member(instance, field.Name, field.Type, 16 + offsets[index + 2])));
                 Alias(id, name, Pointer(instance));
                 break;
             }

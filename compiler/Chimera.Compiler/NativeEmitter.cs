@@ -170,7 +170,7 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         functions.Owner = null;
         EmitCallbacks();
         var definitions = structTypes.Select(pair => pair.Value + " = type " + ((pair.Key.Definition ?? pair.Key).Packed ? "<{ " : "{ ") + string.Join(", ", pair.Key.Fields.Select(field => T(field.Type))) + ((pair.Key.Definition ?? pair.Key).Packed ? " }>" : " }"))
-            .Concat(classTypes.Select(pair => pair.Value + " = type { ptr, ptr, i64" + string.Concat(pair.Key.Fields.Select(field => ", " + T(field.Type))) + " }")).ToArray();
+            .Concat(classTypes.Select(pair => pair.Value + " = type { ptr" + (release ? "" : ", i64") + string.Concat(pair.Key.Fields.Select(field => ", " + T(field.Type))) + " }")).ToArray();
         return new(unit.Modules[0].Syntax.Source.Path, target.Triple, definitions, globals.Pieces, declarations.Values.ToArray(), functions.Pieces,
             release ? [] : metadata.ToArray(), release ? "" : $"!llvm.dbg.cu = !{{!{compileUnit}}}\n!llvm.module.flags = !{{{string.Join(", ", debugFlags.Select(id => "!" + id))}}}\n");
     }
@@ -211,7 +211,7 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         TypeKind.String or TypeKind.List or TypeKind.Error or TypeKind.Null or TypeKind.Map or TypeKind.Set or TypeKind.Class or TypeKind.Task or TypeKind.Pointer => "ptr",
         TypeKind.Interface => "{ ptr, ptr }",
         TypeKind.Array => $"[{type.Length} x {T(type.Element!)}]",
-        TypeKind.Optional => "{ i1, " + T(type.Element!) + " }",
+        TypeKind.Optional => Nullable(type) ? "ptr" : "{ i1, " + T(type.Element!) + " }",
         TypeKind.Tuple => "{ " + string.Join(", ", type.Elements.Select(T)) + " }",
         TypeKind.Struct => StructType(type),
         TypeKind.Enum => "{ i32, ptr }",
@@ -256,10 +256,9 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         return F.Value(call);
     }
     // chi_list's `elements` follows a chi_header (16 bytes), three int64_t fields and two function
-    // pointers; a class's second hidden word follows the header and one pointer (chi_runtime.h).
+    // pointers (chi_runtime.h).
     private int ListElementsOffset => 40 + 2 * target.PointerBytes;
-    private string FitPointers(string body) => body.Replace("$ELEMENTS$", ListElementsOffset.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal)
-        .Replace("$SECOND$", (16 + target.PointerBytes).ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal);
+    private string FitPointers(string body) => body.Replace("$ELEMENTS$", ListElementsOffset.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal);
     // The address of a list element. Release builds check the index inline and use the element
     // size the compiler knows, which lists are created with (NewList), instead of the stored one.
     private string ListElement(string list, string index, TypeSymbol element)
@@ -300,13 +299,9 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             """,
         ["chi_weak_clear"] = """
             (ptr %object) alwaysinline {
-              %cellField = getelementptr inbounds i8, ptr %object, i64 16
-              %cell = load ptr, ptr %cellField
-              %extraField = getelementptr inbounds i8, ptr %object, i64 $SECOND$
+              %extraField = getelementptr inbounds i8, ptr %object, i64 16
               %extra = load ptr, ptr %extraField
-              %noCell = icmp eq ptr %cell, null
-              %noExtra = icmp eq ptr %extra, null
-              %nothing = and i1 %noCell, %noExtra
+              %nothing = icmp eq ptr %extra, null
               br i1 %nothing, label %done, label %slow
             slow:
               call void @"chi_weak_clear"(ptr %object)
@@ -411,7 +406,7 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         if (value.Value is bool boolean) { return boolean ? "true" : "false"; }
         if (value.Value is double floating) { return "0x" + unchecked((ulong)BitConverter.DoubleToInt64Bits(floating)).ToString("X16", CultureInfo.InvariantCulture); }
         if (value.Value is string text) { return String(text); }
-        if (value.Value is ConstantValue optional) { return "{ i1 true, " + T(optional.Type) + " " + Constant(optional) + " }"; }
+        if (value.Value is ConstantValue optional) { return Nullable(Types.Optional(optional.Type)) ? Constant(optional) : "{ i1 true, " + T(optional.Type) + " " + Constant(optional) + " }"; }
         if (value.Value is EnumConstant enumeration)
         {
             var payload = "null";

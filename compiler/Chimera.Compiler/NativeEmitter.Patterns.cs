@@ -6,11 +6,11 @@ internal sealed partial class NativeEmitter
     {
         if (value.Type.Kind == TypeKind.Optional)
         {
-            var flag = F.Value($"extractvalue {T(value.Type)} {value.Ir}, 0");
+            var flag = HasValue(value.Ir, value.Type);
             if (pattern is BoundLiteralPattern { Value.Value: null }) { return F.Value($"xor i1 {flag}, true"); }
             if (pattern is BoundBindingPattern { Variable: null }) { return "true"; }
             return BranchValue(flag, Types.Bool,
-                () => new(Pattern(pattern, new(F.Value($"extractvalue {T(value.Type)} {value.Ir}, 1"), value.Type.Element!)), Types.Bool),
+                () => new(Pattern(pattern, new(ValueOf(value.Ir, value.Type), value.Type.Element!)), Types.Bool),
                 () => new("false", Types.Bool)).Ir;
         }
         switch (pattern)

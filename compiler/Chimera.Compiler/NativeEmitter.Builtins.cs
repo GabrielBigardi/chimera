@@ -267,11 +267,7 @@ internal sealed partial class NativeEmitter
                 return new("zeroinitializer", type);
             });
         }
-        return BranchValue(flag, type, () =>
-        {
-            var present = F.Value($"insertvalue {T(type)} zeroinitializer, i1 true, 0");
-            return Own(F.Value($"insertvalue {T(type)} {present}, {T(element.Type)} {Take(element)}, 1"), type);
-        }, () =>
+        return BranchValue(flag, type, () => Own(Wrap(Take(element), type), type), () =>
         {
             Release(element);
             return new("zeroinitializer", type);

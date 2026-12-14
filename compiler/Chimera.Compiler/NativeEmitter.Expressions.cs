@@ -42,7 +42,7 @@ internal sealed partial class NativeEmitter
             case BoundUnwrap unwrap:
             {
                 var optional = EmitExpression(unwrap.Value);
-                var value = F.Value($"extractvalue {T(optional.Type)} {optional.Ir}, 1");
+                var value = ValueOf(optional.Ir, optional.Type);
                 RetainRaw(value, unwrap.Type);
                 Release(optional);
                 return Own(value, unwrap.Type);
@@ -53,7 +53,7 @@ internal sealed partial class NativeEmitter
                 var mutating = access.Access is BoundBuiltin { Name: "list.push" or "list.pop" or "list.insert" or "list.removeAt" or "list.clear" };
                 var place = mutating ? GetPlace(access.Receiver) : null;
                 var receiver = place is null ? EmitExpression(access.Receiver) : Read(place);
-                var flag = F.Value($"extractvalue {T(receiver.Type)} {receiver.Ir}, 0");
+                var flag = HasValue(receiver.Ir, receiver.Type);
                 var result = BranchValue(flag, access.Type, () =>
                 {
                     current.Overrides.Add(access.Receiver, receiver with { Owner = null });
@@ -62,9 +62,7 @@ internal sealed partial class NativeEmitter
                     current.Overrides.Remove(access.Receiver);
                     if (place is not null) { current.PlaceOverrides.Remove(access.Receiver); }
                     if (access.Type == Types.Void || access.Access.Type.Kind == TypeKind.Optional) { return value; }
-                    var filled = F.Value($"insertvalue {T(access.Type)} zeroinitializer, i1 true, 0");
-                    filled = F.Value($"insertvalue {T(access.Type)} {filled}, {T(value.Type)} {Take(value)}, 1");
-                    return Own(filled, access.Type);
+                    return Own(Wrap(Take(value), access.Type), access.Type);
                 }, () => new("zeroinitializer", access.Type));
                 Release(receiver);
                 ReleaseAnchors(anchorDepth);
@@ -171,7 +169,7 @@ internal sealed partial class NativeEmitter
             {
                 var place = VariablePlace(variable.Variable);
                 var optional = F.Value($"load {T(place.Type)}, ptr {place.Ir}");
-                return new(F.Value($"extractvalue {T(place.Type)} {optional}, 1"), unwrap.Type);
+                return new(ValueOf(optional, place.Type), unwrap.Type);
             }
             default: return null;
         }
@@ -197,7 +195,7 @@ internal sealed partial class NativeEmitter
             case BoundUnwrap unwrap:
             {
                 var optional = GetPlace(unwrap.Value);
-                return new(F.Value($"getelementptr {T(optional.Type)}, ptr {optional.Ir}, i32 0, i32 1"), unwrap.Type);
+                return new(ValueAddress(optional.Ir, optional.Type), unwrap.Type);
             }
             case BoundField field when field.Receiver.Type.Kind == TypeKind.Class:
             {
@@ -373,21 +371,19 @@ internal sealed partial class NativeEmitter
             if (from == Types.Null) { return new("zeroinitializer", to); }
             if (from.Kind == TypeKind.Optional)
             {
-                var flag = F.Value($"extractvalue {T(from)} {value.Ir}, 0");
+                var flag = HasValue(value.Ir, from);
                 var result = BranchValue(flag, to, () =>
                 {
-                    var inner = F.Value($"extractvalue {T(from)} {value.Ir}, 1");
+                    var inner = ValueOf(value.Ir, from);
                     RetainRaw(inner, from.Element!);
                     var converted = ConvertValue(Own(inner, from.Element!), to.Element!, conversion.Checked);
-                    var present = F.Value($"insertvalue {T(to)} zeroinitializer, i1 true, 0");
-                    return Own(F.Value($"insertvalue {T(to)} {present}, {T(to.Element!)} {Take(converted)}, 1"), to);
+                    return Own(Wrap(Take(converted), to), to);
                 }, () => new("zeroinitializer", to));
                 Release(value);
                 return result;
             }
             var item = ConvertValue(value, to.Element!, conversion.Checked);
-            var filled = F.Value($"insertvalue {T(to)} zeroinitializer, i1 true, 0");
-            return Own(F.Value($"insertvalue {T(to)} {filled}, {T(to.Element!)} {Take(item)}, 1"), to);
+            return Own(Wrap(Take(item), to), to);
         }
         return ConvertValue(value, to, conversion.Checked);
     }
@@ -484,15 +480,14 @@ internal sealed partial class NativeEmitter
         }
         if (binary.Operator == "??")
         {
-            var flag = F.Value($"extractvalue {T(left.Type)} {left.Ir}, 0");
+            var flag = HasValue(left.Ir, left.Type);
             var result = BranchValue(flag, binary.Type, () =>
             {
-                var value = F.Value($"extractvalue {T(left.Type)} {left.Ir}, 1");
+                var value = ValueOf(left.Ir, left.Type);
                 RetainRaw(value, left.Type.Element!);
                 var inner = Own(value, left.Type.Element!);
                 if (binary.Type.Kind != TypeKind.Optional) { return inner; }
-                var present = F.Value($"insertvalue {T(binary.Type)} zeroinitializer, i1 true, 0");
-                return Own(F.Value($"insertvalue {T(binary.Type)} {present}, {T(inner.Type)} {Take(inner)}, 1"), binary.Type);
+                return Own(Wrap(Take(inner), binary.Type), binary.Type);
             }, () => EmitExpression(binary.Right));
             Release(left);
             return result;
@@ -502,8 +497,8 @@ internal sealed partial class NativeEmitter
         string output;
         if (binary.Operator is "===" or "!==")
         {
-            var first = left.Type.Kind == TypeKind.Optional ? F.Value($"extractvalue {T(left.Type)} {left.Ir}, 1") : left.Ir;
-            var second = right.Type.Kind == TypeKind.Optional ? F.Value($"extractvalue {T(right.Type)} {right.Ir}, 1") : right.Ir;
+            var first = left.Type.Kind == TypeKind.Optional ? ValueOf(left.Ir, left.Type) : left.Ir;
+            var second = right.Type.Kind == TypeKind.Optional ? ValueOf(right.Ir, right.Type) : right.Ir;
             output = F.Value($"icmp {(binary.Operator == "===" ? "eq" : "ne")} ptr {first}, {second}");
             Release(left); Release(right);
             return new(output, Types.Bool);
@@ -515,7 +510,7 @@ internal sealed partial class NativeEmitter
         }
         if (binary.Operator is "==" or "!=" && left.Type.Kind == TypeKind.Optional && (IsNull(binary.Left) || IsNull(binary.Right)))
         {
-            var flag = F.Value($"extractvalue {T(left.Type)} {(IsNull(binary.Left) ? right.Ir : left.Ir)}, 0");
+            var flag = IsNull(binary.Left) ? HasValue(right.Ir, right.Type) : HasValue(left.Ir, left.Type);
             output = binary.Operator == "==" ? F.Value($"xor i1 {flag}, true") : flag;
         }
         else if (binary.Operator is "==" or "!=")

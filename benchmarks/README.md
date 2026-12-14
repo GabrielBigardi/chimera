@@ -31,25 +31,23 @@ times each program runs, `-Timeout 60` stops a run that takes longer than 60 sec
 
 Seconds, best of five runs, on Windows 11 with an AMD Ryzen 7 4800H: Chimera with
 `chi build --release`, C with clang 20 at `-O2`, Go 1.27 and C# on .NET 10. C# times include
-about 50 ms of .NET start-up. The second round of fixes below came between the two Chimera
-columns before the last.
+about 50 ms of .NET start-up. The second and third rounds of fixes below came between the two
+Chimera columns before the last.
 
 | Benchmark | Chimera | C | Go | C# | Chimera, before the second round | Chimera, first run |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| binarytrees | 1.83 | 2.73 | 1.26 | 1.26 | 1.93 | 8.06 |
-| fannkuch | 0.11 | 0.11 | 0.10 | 0.17 | 0.22 | 1.35 |
-| json | 0.18 | – | 0.19 | 0.51 | 0.44 | over 60 |
+| binarytrees | 1.25 | 2.72 | 1.27 | 1.27 | 1.93 | 8.06 |
+| fannkuch | 0.12 | 0.11 | 0.10 | 0.17 | 0.22 | 1.35 |
+| json | 0.18 | – | 0.19 | 0.54 | 0.44 | over 60 |
 | mandelbrot | 0.16 | 0.16 | 0.16 | 0.21 | 0.16 | 0.20 |
-| nbody | 0.31 | 0.30 | 0.39 | 0.57 | 0.60 | 4.27 |
+| nbody | 0.31 | 0.30 | 0.39 | 0.58 | 0.60 | 4.27 |
 | sort | 0.23 | 0.38 | 0.27 | 0.37 | 0.23 | over an hour |
-| words | 0.10 | 0.10 | 0.08 | 0.13 | 0.22 | 0.45 |
+| words | 0.09 | 0.10 | 0.08 | 0.13 | 0.22 | 0.45 |
 
 C programs allocate with the system's `malloc`, which is slower on Windows than the free lists
-Chimera uses for small objects, so C trails in `binarytrees`. Go and C# win there because their
-garbage collectors reclaim a dead tree without visiting its nodes, where reference counting frees
-each node, and because a Chimera object is larger: its header, room for weak references and
-locks, and optional references that take a flag as well as a pointer make a tree node 96 bytes,
-where Go's is 16.
+Chimera uses for small objects, so C trails in `binarytrees`. Go and C# reclaim a dead tree
+without visiting its nodes, where reference counting frees each node, but a Chimera node is small
+enough now (48 bytes, against Go's 16) that this costs no more than their garbage collection.
 
 ## What made Chimera faster
 
@@ -86,3 +84,14 @@ A second round brought `fannkuch` and `nbody` to C's speed and `json` and `words
   found with integer arithmetic; checked to give the same text for 24 million numbers.
 - Comparing a variable or passing it to a function no longer takes a reference to it, since the
   function called takes its own.
+
+A third round halved the size of objects, which brought `binarytrees` from 1.83 to 1.25:
+
+- A class object had three hidden words before its fields: its weak cell, a lock for objects
+  shared between tasks, and a word for the leak report. It now has one, pointing at a record
+  made the first time the object needs a weak reference or a lock; debug builds add a second,
+  for the leak report.
+- Each block of memory started with 16 bytes holding its size and size class; it now holds only
+  its size, in 8 bytes, which gives the size class too.
+- An optional string, list, map, set or object was a flag and a pointer, 16 bytes. Since those
+  are never null, it's now the pointer alone, null for none, as in Swift and Rust.

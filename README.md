@@ -323,8 +323,8 @@ dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll test examples/calculator
 [`benchmarks/`](benchmarks) holds seven programs written in Chimera, C, Go and C#, and a script
 that builds, times and compares them. Release builds of Chimera match C on floating-point and
 integer loops over lists and structs, sort faster than all three, write and read JSON faster
-than Go and build strings as fast as C, and allocate faster than C's `malloc` but slower than Go's
-and C#'s garbage collectors. See [the results](benchmarks/README.md#results).
+than Go, build strings as fast as C, and make and drop objects faster than C's `malloc` and as
+fast as Go's and C#'s garbage collectors. See [the results](benchmarks/README.md#results).
 
 ## C libraries
 

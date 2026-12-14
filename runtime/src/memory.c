@@ -11,24 +11,26 @@ int64_t chi_live_objects(void) { return live_objects; }
 /* Memory for objects. Small ones come from lists of free blocks, one list per size, carved from
    64 KiB slabs: freeing one puts it back on its list, so allocating again takes a few
    instructions, and programs that make and drop many objects don't wear down the system's heap.
-   Larger ones use malloc. Each block starts with 16 bytes holding its size and size class, before
-   the object's header. Objects are made and freed with the baton held, so the lists need no lock.
+   Larger ones use malloc. Each block starts with 8 bytes holding its size, which gives its size
+   class too, before the object's header. Objects are made and freed with the baton held, so the lists need no lock.
    Memory on the lists is kept for reuse, not given back to the system. */
-enum { block_prefix = 16, slab_size = 65536, size_classes = 12 };
+enum { block_prefix = 8, slab_size = 65536, size_classes = 12 };
 static const size_t class_sizes[size_classes] = { 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320 };
 static void *free_blocks[size_classes];
 static unsigned char *slab_next[size_classes];
 static size_t slab_left[size_classes];
 
-typedef struct { size_t size; size_t size_class; } block_head;
+typedef struct { size_t size; } block_head;
 enum { large_block = size_classes };
 
-/* The smallest size class that holds `total` bytes, by sixteenths: (total + 15) / 16. */
+/* The smallest size class that holds `total` bytes, by sixteenths: (total + 15) / 16. A block's
+   own size gives its class the same way, since class sizes are multiples of 16. */
 static const unsigned char class_by_sixteenths[21] = { 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 11, 11 };
+static size_t class_of(size_t total) { return total <= 320 ? class_by_sixteenths[(total + 15) / 16] : large_block; }
 
 static unsigned char *block_alloc(size_t total)
 {
-    size_t size_class = total <= 320 ? class_by_sixteenths[(total + 15) / 16] : large_block;
+    size_t size_class = class_of(total);
     unsigned char *block;
     if (size_class == large_block)
     {
@@ -56,13 +58,12 @@ static unsigned char *block_alloc(size_t total)
         slab_left[size_class] -= size;
         ((block_head *)block)->size = size;
     }
-    ((block_head *)block)->size_class = size_class;
     return block;
 }
 
 static void block_free(unsigned char *block)
 {
-    size_t size_class = ((block_head *)block)->size_class;
+    size_t size_class = class_of(((block_head *)block)->size);
     if (size_class == large_block) { free(block); return; }
     *(void **)block = free_blocks[size_class];
     free_blocks[size_class] = block;
@@ -96,7 +97,7 @@ void *chi_object_resize(void *object, size_t size)
     if (size <= chi_object_capacity(object)) { return object; }
     unsigned char *old = (unsigned char *)object - block_prefix;
     unsigned char *block;
-    if (((block_head *)old)->size_class == large_block)
+    if (class_of(((block_head *)old)->size) == large_block)
     {
         block = realloc(old, block_prefix + size);
         if (!block) { chi_trap("out of memory", 13); }

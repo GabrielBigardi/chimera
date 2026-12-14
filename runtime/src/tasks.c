@@ -162,15 +162,15 @@ void chi_global_unlock(void) { lock_release(&global_lock); }
 
 void chi_object_lock(void *object)
 {
-    void **data = chi_data(object);
-    if (!data[1])
+    chi_object_extra *extra = chi_object_extra_of(object);
+    if (!extra->lock)
     {
-        data[1] = calloc(1, sizeof(chi_task_lock));
-        if (!data[1]) { chi_trap("out of memory", 13); }
+        extra->lock = calloc(1, sizeof(chi_task_lock));
+        if (!extra->lock) { chi_trap("out of memory", 13); }
     }
-    lock_acquire(data[1]);
+    lock_acquire(extra->lock);
 }
-void chi_object_unlock(void *object) { lock_release(((void **)chi_data(object))[1]); }
+void chi_object_unlock(void *object) { lock_release(chi_object_extra_of(object)->lock); }
 
 /* No other thread can run meanwhile, so waiting only flushes output first. */
 void chi_blocking_begin(void) { chi_flush_output(); }
@@ -503,15 +503,15 @@ void chi_global_unlock(void) { lock_release(&global_lock); }
 /* A shared class object's lock lives beside its weak cell (14.6). */
 void chi_object_lock(void *object)
 {
-    void **data = chi_data(object);
-    if (!data[1])
+    chi_object_extra *extra = chi_object_extra_of(object);
+    if (!extra->lock)
     {
-        data[1] = calloc(1, sizeof(chi_task_lock));
-        if (!data[1]) { chi_trap("out of memory", 13); }
+        extra->lock = calloc(1, sizeof(chi_task_lock));
+        if (!extra->lock) { chi_trap("out of memory", 13); }
     }
-    lock_acquire(data[1]);
+    lock_acquire(extra->lock);
 }
-void chi_object_unlock(void *object) { lock_release(((void **)chi_data(object))[1]); }
+void chi_object_unlock(void *object) { lock_release(chi_object_extra_of(object)->lock); }
 
 /* Waiting outside the scheduler lets other tasks run (17.7). */
 void chi_blocking_begin(void)

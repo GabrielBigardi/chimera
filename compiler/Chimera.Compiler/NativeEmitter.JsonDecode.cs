@@ -110,8 +110,7 @@ internal sealed partial class NativeEmitter
                 F.Branch(end);
                 F.Mark(some);
                 var inner = DecodeNested(type.Element!, failure);
-                var present = F.Value($"insertvalue {T(type)} zeroinitializer, i1 true, 0");
-                F.Emit($"store {T(type)} {F.Value($"insertvalue {T(type)} {present}, {T(inner.Type)} {Take(inner)}, 1")}, ptr {slot}");
+                F.Emit($"store {T(type)} {Wrap(Take(inner), type)}, ptr {slot}");
                 F.Branch(end);
                 F.Mark(end);
                 return new(F.Value($"load {T(type)}, ptr {slot}"), type, slot);

@@ -2,6 +2,20 @@ namespace Chimera.Compiler;
 
 internal sealed partial class NativeEmitter
 {
+    // `T?` of a reference type (a string, list, map, set, object, error or task) is a pointer,
+    // null for none, since those are never null; other optionals are a flag and the value.
+    private static bool Nullable(TypeSymbol type) => type.Kind == TypeKind.Optional && type.Element!.Heap;
+    private string HasValue(string optional, TypeSymbol type) =>
+        Nullable(type) ? F.Value($"icmp ne ptr {optional}, null") : F.Value($"extractvalue {T(type)} {optional}, 0");
+    private string ValueOf(string optional, TypeSymbol type) =>
+        Nullable(type) ? optional : F.Value($"extractvalue {T(type)} {optional}, 1");
+    // `value`, which the optional takes, as a `T?` holding it.
+    private string Wrap(string value, TypeSymbol type) => Nullable(type) ? value :
+        F.Value($"insertvalue {T(type)} {F.Value($"insertvalue {T(type)} zeroinitializer, i1 true, 0")}, {T(type.Element!)} {value}, 1");
+    // The address of the value inside the optional stored at `address`.
+    private string ValueAddress(string address, TypeSymbol type) =>
+        Nullable(type) ? address : F.Value($"getelementptr {T(type)}, ptr {address}, i32 0, i32 1");
+
     private int Helper(TypeSymbol type)
     {
         var key = TypeKey(type);
@@ -28,8 +42,8 @@ internal sealed partial class NativeEmitter
     {
         if (!NeedsRelease(type) || F.Dead) { return; }
         var operation = retain ? "chi_retain" : "chi_release";
-        // Values that are one reference are counted directly.
-        if (type.Heap) { RawCall("void", operation, "ptr " + value); return; }
+        // Values that are one reference, or null, are counted directly.
+        if (type.Heap || Nullable(type)) { RawCall("void", operation, "ptr " + value); return; }
         if (type.Kind is TypeKind.Enum or TypeKind.Function or TypeKind.Interface)
         {
             RawCall("void", operation, "ptr " + F.Value($"extractvalue {T(type)} {value}, {(type.Kind == TypeKind.Interface ? 0 : 1)}"));
@@ -66,7 +80,7 @@ internal sealed partial class NativeEmitter
     {
         if (!NeedsRelease(type)) { return; }
         var operation = retain ? "chi_retain" : "chi_release";
-        if (type.Heap)
+        if (type.Heap || Nullable(type))
         {
             RawCall("void", operation, "ptr " + F.Value($"load ptr, ptr {address}"));
             return;
@@ -126,11 +140,11 @@ internal sealed partial class NativeEmitter
         if (type.Kind == TypeKind.Null) { return "true"; }
         if (type.Kind == TypeKind.Optional)
         {
-            var first = F.Value($"extractvalue {T(type)} {left}, 0");
-            var second = F.Value($"extractvalue {T(type)} {right}, 0");
+            var first = HasValue(left, type);
+            var second = HasValue(right, type);
             return BranchValue(F.Value($"icmp eq i1 {first}, {second}"), Types.Bool,
                 () => BranchValue(first, Types.Bool,
-                    () => new(Equal(F.Value($"extractvalue {T(type)} {left}, 1"), F.Value($"extractvalue {T(type)} {right}, 1"), type.Element!), Types.Bool),
+                    () => new(Equal(ValueOf(left, type), ValueOf(right, type), type.Element!), Types.Bool),
                     () => new("true", Types.Bool)),
                 () => new("false", Types.Bool)).Ir;
         }

@@ -136,8 +136,8 @@ internal sealed partial class NativeEmitter
         else if (operation is "min" or "max")
         {
             var previous = F.Value($"load {T(resultType)}, ptr {resultSlot}");
-            var present = F.Value($"extractvalue {T(resultType)} {previous}, 0");
-            var currentValue = F.Value($"extractvalue {T(resultType)} {previous}, 1");
+            var present = HasValue(previous, resultType);
+            var currentValue = ValueOf(previous, resultType);
             var better = BranchValue(present, Types.Bool, () => new(Compare(element.Ir, currentValue, element.Type, operation == "min" ? "<" : ">"), Types.Bool), () => new("true", Types.Bool));
             var update = F.Fresh("update");
             F.Branch(better.Ir, update, step);

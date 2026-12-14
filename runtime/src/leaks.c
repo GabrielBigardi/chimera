@@ -19,8 +19,8 @@
    destroy function as a dry run (chi_leak_tracing_active): chi_release records a reference
    instead of releasing, so the instance's fields, and the lists, maps and boxes they hold, show
    which other instances it holds. Destructors, weak clearing and frees are skipped meanwhile.
-   Instances are tracked in an array; each remembers its position in its reserved hidden word,
-   so forgetting one takes constant time. Everything runs with the baton held. */
+   Instances are tracked in an array; each remembers its position in its second hidden word,
+   which only debug builds give class objects, so forgetting one takes constant time. Everything runs with the baton held. */
 
 int32_t chi_leak_tracing_active;
 static int tracking;
@@ -45,8 +45,8 @@ static void *grow(void *items, int64_t *capacity, int64_t needed, size_t size)
     return grown;
 }
 
-/* A class object's third hidden word, after its weak cell and lock. */
-static intptr_t *position_of(void *object) { return (intptr_t *)((void **)chi_data(object) + 2); }
+/* A class object's second hidden word in a debug build, after the one for its weak cell and lock. */
+static intptr_t *position_of(void *object) { return (intptr_t *)((void **)chi_data(object) + 1); }
 
 void chi_leak_start(void)
 {

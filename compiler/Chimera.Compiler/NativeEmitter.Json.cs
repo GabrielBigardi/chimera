@@ -62,8 +62,8 @@ internal sealed partial class NativeEmitter
         {
             case TypeKind.Optional:
             {
-                var flag = F.Value($"extractvalue {T(type)} {value.Ir}, 0");
-                return BranchValue(flag, Types.String, () => JsonText(new(F.Value($"extractvalue {T(type)} {value.Ir}, 1"), type.Element!)), () => Text("null"));
+                var flag = HasValue(value.Ir, type);
+                return BranchValue(flag, Types.String, () => JsonText(new(ValueOf(value.Ir, type), type.Element!)), () => Text("null"));
             }
             case TypeKind.Struct:
             {

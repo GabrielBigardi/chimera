@@ -160,6 +160,14 @@ int64_t chi_hash_int(int64_t value);
 int64_t chi_string_hash(chi_string *text);
 
 void *chi_weak_of(void *object);
+/* A class object's hidden word points at this record, made the first time the object needs a
+   weak reference or a lock (14.5, 14.6), so objects that need neither carry one word for both. */
+typedef struct chi_object_extra
+{
+    void *cell;
+    void *lock;
+} chi_object_extra;
+chi_object_extra *chi_object_extra_of(void *object);
 void *chi_weak_load(void *cell);
 void chi_weak_clear(void *object);
 int32_t chi_format_enter(void *object);

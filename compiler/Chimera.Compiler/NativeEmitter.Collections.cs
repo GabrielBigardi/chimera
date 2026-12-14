@@ -45,8 +45,8 @@ internal sealed partial class NativeEmitter
             case TypeKind.Pointer: return RawCall("i64", "chi_hash_int", "i64 " + F.Value($"ptrtoint ptr {value} to i64"));
             case TypeKind.Optional:
             {
-                var flag = F.Value($"extractvalue {T(type)} {value}, 0");
-                return BranchValue(flag, Types.Int, () => new(Combine("1", HashNested(F.Value($"extractvalue {T(type)} {value}, 1"), type.Element!)), Types.Int), () => new("0", Types.Int)).Ir;
+                var flag = HasValue(value, type);
+                return BranchValue(flag, Types.Int, () => new(Combine("1", HashNested(ValueOf(value, type), type.Element!)), Types.Int), () => new("0", Types.Int)).Ir;
             }
             case TypeKind.Struct: case TypeKind.Tuple:
             {

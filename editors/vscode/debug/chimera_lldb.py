@@ -78,7 +78,14 @@ def list_summary(value, internal_dict):
 
 def optional_summary(value, internal_dict):
     plain = value.GetNonSyntheticValue()
-    if not plain.GetChildMemberWithName("present").GetValueAsUnsigned(0):
+    present = plain.GetChildMemberWithName("present")
+    if not present.IsValid():
+        # An optional string, list, map, set or object is its pointer, null for none.
+        if plain.GetValueAsUnsigned(0) == 0:
+            return "null"
+        inner = plain.Cast(plain.GetType().GetTypedefedType())
+        return inner.GetSummary() or inner.GetValue() or ""
+    if not present.GetValueAsUnsigned(0):
         return "null"
     inner = plain.GetChildMemberWithName("value")
     return inner.GetSummary() or inner.GetValue() or ""

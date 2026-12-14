@@ -117,13 +117,12 @@ internal sealed partial class NativeEmitter
                 if (assignment.Operator == "??=")
                 {
                     var original = F.Value($"load {T(place.Type)}, ptr {place.Ir}");
-                    var flag = F.Value($"extractvalue {T(place.Type)} {original}, 0");
+                    var flag = HasValue(original, place.Type);
                     var filled = F.Fresh("filled"); var missing = F.Fresh("empty");
                     F.Branch(flag, filled, missing);
                     F.Mark(missing);
                     var item = EmitExpression(assignment.Value);
-                    var present = F.Value($"insertvalue {T(place.Type)} zeroinitializer, i1 true, 0");
-                    var wrapped = Own(F.Value($"insertvalue {T(place.Type)} {present}, {T(item.Type)} {Take(item)}, 1"), place.Type);
+                    var wrapped = Own(Wrap(Take(item), place.Type), place.Type);
                     if (assignment.Place is BoundField { Field.Weak: true }) { wrapped = WeakValue(wrapped); }
                     Store(place, wrapped);
                     F.Branch(filled);

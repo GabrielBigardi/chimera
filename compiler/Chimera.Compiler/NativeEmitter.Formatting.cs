@@ -61,9 +61,9 @@ internal sealed partial class NativeEmitter
             case TypeKind.Error: return Own(RawCall("ptr", "chi_error_message", "ptr " + value.Ir), Types.String);
             case TypeKind.Optional:
             {
-                var flag = F.Value($"extractvalue {T(type)} {value.Ir}, 0");
+                var flag = HasValue(value.Ir, type);
                 return BranchValue(flag, Types.String,
-                    () => ToText(new(F.Value($"extractvalue {T(type)} {value.Ir}, 1"), type.Element!), nested, errorName),
+                    () => ToText(new(ValueOf(value.Ir, type), type.Element!), nested, errorName),
                     () => Own(String("null"), Types.String));
             }
             case TypeKind.Map: case TypeKind.Set: return MapText(value, nested);

@@ -26,6 +26,10 @@ internal sealed partial class NativeEmitter
         }
     }
 
+    // Class objects start with hidden words before their fields: one that points at their weak
+    // cell and lock once they need either (chi_object_extra), and in debug builds one for the
+    // leak report (leaks.c).
+    private int HiddenWords => release ? 1 : 2;
     private string ClassType(TypeSymbol type)
     {
         if (classTypes.FirstOrDefault(pair => Types.Same(pair.Key, type)).Value is { } existing) { return existing; }
@@ -37,7 +41,7 @@ internal sealed partial class NativeEmitter
     private string ClassFieldAddress(string instance, TypeSymbol type, int index)
     {
         var data = RawCall("ptr", "chi_data", "ptr " + instance);
-        return F.Value($"getelementptr {ClassType(type)}, ptr {data}, i32 0, i32 {index + 3}");
+        return F.Value($"getelementptr {ClassType(type)}, ptr {data}, i32 0, i32 {index + HiddenWords}");
     }
     private string ClassDestroy(TypeSymbol type)
     {
@@ -109,24 +113,15 @@ internal sealed partial class NativeEmitter
         return $"{source.Path}:{line}:{column} in {symbol.Test?.Name ?? symbol.DisplayName}";
     }
     // A weak field stores a reference to the object's weak cell, which the object clears when it is freed.
+    // An object reference `T?` is a pointer, null for none (Nullable): a weak one points at the
+    // cell instead, and both chi_weak_of and chi_weak_load give null for null.
     private Value WeakValue(Value strong)
     {
-        var present = F.Value($"extractvalue {T(strong.Type)} {strong.Ir}, 0");
-        var target = F.Value($"extractvalue {T(strong.Type)} {strong.Ir}, 1");
-        var selected = F.Value($"select i1 {present}, ptr {target}, ptr null");
-        var cell = RawCall("ptr", "chi_weak_of", "ptr " + selected);
+        var cell = RawCall("ptr", "chi_weak_of", "ptr " + ValueOf(strong.Ir, strong.Type));
         Release(strong);
-        var result = F.Value($"insertvalue {T(strong.Type)} zeroinitializer, i1 {present}, 0");
-        return Own(F.Value($"insertvalue {T(strong.Type)} {result}, ptr {cell}, 1"), strong.Type);
+        return Own(cell, strong.Type);
     }
-    private Value WeakRead(string stored, TypeSymbol type)
-    {
-        var cell = F.Value($"extractvalue {T(type)} {stored}, 1");
-        var target = RawCall("ptr", "chi_weak_load", "ptr " + cell);
-        var present = F.Value($"icmp ne ptr {target}, null");
-        var result = F.Value($"insertvalue {T(type)} zeroinitializer, i1 {present}, 0");
-        return Own(F.Value($"insertvalue {T(type)} {result}, ptr {target}, 1"), type);
-    }
+    private Value WeakRead(string stored, TypeSymbol type) => Own(RawCall("ptr", "chi_weak_load", "ptr " + ValueOf(stored, type)), type);
     private Value EmitClassField(BoundField field)
     {
         var receiver = EmitReceiver(field.Receiver);

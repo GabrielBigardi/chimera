@@ -6,24 +6,36 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Class objects start with three hidden words: their weak cell, a shared-object lock and a
-   reserved word. A weak reference points at the cell, which the object clears when freed (14.5). */
+/* Class objects start with a hidden word, which points at their chi_object_extra once they need
+   a weak cell or a lock; debug builds add a second, for the leak report (leaks.c). A weak
+   reference points at the cell, which the object clears when freed (14.5). */
 typedef struct chi_weak_cell
 {
     chi_header header;
     void *target;
 } chi_weak_cell;
 
+chi_object_extra *chi_object_extra_of(void *object)
+{
+    void **data = chi_data(object);
+    if (!data[0])
+    {
+        data[0] = calloc(1, sizeof(chi_object_extra));
+        if (!data[0]) { chi_trap("out of memory", 13); }
+    }
+    return data[0];
+}
+
 void *chi_weak_of(void *object)
 {
     if (!object) { return NULL; }
-    void **data = chi_data(object);
-    chi_weak_cell *cell = data[0];
+    chi_object_extra *extra = chi_object_extra_of(object);
+    chi_weak_cell *cell = extra->cell;
     if (!cell)
     {
         cell = chi_alloc((int64_t)sizeof(void *), NULL);
         cell->target = object;
-        data[0] = cell;
+        extra->cell = cell;
     }
     chi_retain(cell);
     return cell;
@@ -40,18 +52,17 @@ void *chi_weak_load(void *object)
 void chi_weak_clear(void *object)
 {
     void **data = chi_data(object);
-    chi_weak_cell *cell = data[0];
+    chi_object_extra *extra = data[0];
+    if (!extra) { return; }
+    data[0] = NULL;
+    chi_weak_cell *cell = extra->cell;
     if (cell)
     {
         cell->target = NULL;
-        data[0] = NULL;
         chi_release(cell);
     }
-    if (data[1])
-    {
-        free(data[1]);
-        data[1] = NULL;
-    }
+    free(extra->lock);
+    free(extra);
 }
 
 /* An object that is already being printed prints as `<cycle>` (14.7). */
