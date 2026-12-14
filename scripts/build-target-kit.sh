@@ -13,9 +13,11 @@
 # The kit holds the Chimera runtime compiled for the target, the entry point every program starts
 # at (runtime/targets/linux/start.S), and stand-ins for glibc's shared libraries. A stand-in has
 # the names, versions, types and sizes of the real library's symbols and nothing else, which is
-# all a linker needs; programs use the target's real glibc when they run. Programs need a glibc at
-# least as new as the default versions of the functions they use, so build release kits on an old
-# distribution. Needs clang 20, CMake, Ninja and readelf; linux-arm64 also needs the arm64 glibc
+# all a linker needs; programs use the target's real glibc when they run. A program needs a glibc
+# at least as new as the versions of the functions it calls, so each function gets the newest
+# version it had in glibc CHIMERA_GLIBC (2.35, Ubuntu 22.04, by default), and functions newer than
+# that are left out: programs run on that glibc and later, whatever glibc builds the kit. Needs
+# clang 20, CMake, Ninja and readelf; linux-arm64 also needs the arm64 glibc
 # (libc6-dev-arm64-cross) and lld.
 set -euo pipefail
 rid=${1:?usage: scripts/build-target-kit.sh linux-x64|linux-arm64|wasi-wasm [output directory]}
@@ -88,24 +90,38 @@ cp "$work/runtime/lib/libchimera_runtime.a" "$out/"
 builtins=$("$cc" "${target_flags[@]}" --rtlib=compiler-rt -print-libgcc-file-name)
 if [[ -f $builtins ]]; then cp "$builtins" "$out/libclang_rt.builtins.a"; fi
 
-# stand_in <real library> <soname>: a shared library with the real one's exported symbols.
+glibc_target=${CHIMERA_GLIBC:-2.35}
+# stand_in <real library> <soname>: a shared library with the real one's exported symbols, each
+# at the newest version it had in glibc $glibc_target, as that glibc's library would have it.
 stand_in() {
     local real=$1 name=$2 assembly=$work/$2.s map=$work/$2.map
-    readelf --dyn-syms --wide "$real" | awk -v assembly="$assembly" -v map="$map" '
-        $1 ~ /^[0-9]+:$/ && $7 != "UND" && $7 != "ABS" && ($5 == "GLOBAL" || $5 == "WEAK") && index($8, "@@") > 0 {
-            split($8, parts, "@@"); symbol = parts[1]; version = parts[2]
-            if (version ~ /PRIVATE/ || seen[symbol]++) { next }
-            binding = $5 == "WEAK" ? ".weak" : ".globl"
-            if ($4 == "FUNC" || $4 == "IFUNC") {
-                printf ".text\n%s %s\n.type %s, %%function\n%s:\n.byte 0\n", binding, symbol, symbol, symbol > assembly
-            } else if ($4 == "OBJECT") {
-                printf ".data\n.balign 16\n%s %s\n.type %s, %%object\n.size %s, %d\n%s:\n.zero %d\n", binding, symbol, symbol, symbol, $3, symbol, $3 > assembly
-            } else if ($4 == "TLS") {
-                printf ".section .tbss,\"awT\",%%nobits\n.balign 16\n%s %s\n.type %s, %%tls_object\n.size %s, %d\n%s:\n.zero %d\n", binding, symbol, symbol, symbol, $3, symbol, $3 > assembly
-            } else { next }
-            members[version] = members[version] "    " symbol ";\n"
+    readelf --dyn-syms --wide "$real" | awk -v assembly="$assembly" -v map="$map" -v target="$glibc_target" '
+        function order(version, parts) {
+            if (version !~ /^GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?$/) { return -1 }
+            split(substr(version, 7), parts, ".")
+            return parts[1] * 1000000 + parts[2] * 1000 + parts[3]
         }
-        END { for (version in members) { printf "%s {\n  global:\n%s};\n", version, members[version] > map } }'
+        BEGIN { limit = order("GLIBC_" target) }
+        $1 ~ /^[0-9]+:$/ && $7 != "UND" && $7 != "ABS" && ($5 == "GLOBAL" || $5 == "WEAK") && index($8, "@") > 0 {
+            at = index($8, "@"); symbol = substr($8, 1, at - 1); version = substr($8, at + 1); sub(/^@/, "", version)
+            rank = order(version)
+            if (rank < 0 || rank > limit || (symbol in best && best[symbol] >= rank)) { next }
+            best[symbol] = rank; chosen[symbol] = version; kind[symbol] = $4; bound[symbol] = $5; size[symbol] = $3
+        }
+        END {
+            for (symbol in best) {
+                binding = bound[symbol] == "WEAK" ? ".weak" : ".globl"
+                if (kind[symbol] == "FUNC" || kind[symbol] == "IFUNC") {
+                    printf ".text\n%s %s\n.type %s, %%function\n%s:\n.byte 0\n", binding, symbol, symbol, symbol > assembly
+                } else if (kind[symbol] == "OBJECT") {
+                    printf ".data\n.balign 16\n%s %s\n.type %s, %%object\n.size %s, %d\n%s:\n.zero %d\n", binding, symbol, symbol, symbol, size[symbol], symbol, size[symbol] > assembly
+                } else if (kind[symbol] == "TLS") {
+                    printf ".section .tbss,\"awT\",%%nobits\n.balign 16\n%s %s\n.type %s, %%tls_object\n.size %s, %d\n%s:\n.zero %d\n", binding, symbol, symbol, symbol, size[symbol], symbol, size[symbol] > assembly
+                } else { continue }
+                members[chosen[symbol]] = members[chosen[symbol]] "    " symbol ";\n"
+            }
+            for (version in members) { printf "%s {\n  global:\n%s};\n", version, members[version] > map }
+        }'
     "$cc" "${target_flags[@]}" "${link_flags[@]}" -shared -nostdlib -Wl,--version-script="$map" -Wl,-soname,"$name" \
         -o "$out/$name" -x assembler "$assembly"
 }
@@ -114,5 +130,5 @@ stand_in "$(library libc.so.6)" libc.so.6
 stand_in "$(library libm.so.6)" libm.so.6
 stand_in "$(library $loader)" $loader
 glibc=$(readelf --dyn-syms --wide "$(library libc.so.6)" | grep -o 'GLIBC_2\.[0-9]*' | sort -t. -k2 -n | tail -1)
-printf 'chi %s\nruntime %s\ntarget %s\nbuilt with %s\n' "$version" "$fingerprint" "$rid" "$glibc" > "$out/kit.txt"
+printf 'chi %s\nruntime %s\ntarget %s\nfor glibc %s and later (built with %s)\n' "$version" "$fingerprint" "$rid" "$glibc_target" "$glibc" > "$out/kit.txt"
 echo "built the $rid kit in $out"
