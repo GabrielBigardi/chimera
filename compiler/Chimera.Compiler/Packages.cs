@@ -8,7 +8,8 @@ namespace Chimera.Compiler;
 public sealed record PackageInput(string Name, string Directory, string? ManifestPath, IReadOnlyList<ModuleSyntax> Modules)
 {
     public NativeOptions Native { get; init; } = NativeOptions.None;
-    public CompilationUnit Bind(bool requireMain = false, bool includeTests = false) => new(Modules, requireMain, includeTests);
+    // `target` decides what std.c's C types are; the machine's own by default.
+    public CompilationUnit Bind(bool requireMain = false, bool includeTests = false, TargetPlatform? target = null) => new(Modules, requireMain, includeTests, target);
 }
 
 // What the `[native]` tables of a package and its dependencies ask the linker for, on this

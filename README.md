@@ -81,13 +81,14 @@ on top of C runtime functions:
 | `std.args` | command-line flags, options and arguments, with generated `--help` |
 | `std.random` | `between`, `below`, `fraction`, `chance`, `pick`, `shuffle`, and a seeded `Generator` |
 | `std.math`, `std.sync` | math functions; `Channel<T>` |
+| `std.c` | C's types sized for the target (`c.long`, `c.size`, `c.wchar`), the C standard library's common functions, `c.stringAt` to read C strings |
 
 Lists join with `+`, `+=` and `append`, and case patterns can end with `..` to skip the
 remaining fields. `defer` runs cleanup when the block ends, however it ends, last deferred
 first: `var scene := load(level)` then `defer scene.unload()`. Strings have `padStart` and `padEnd` and read bytes with `string.fromUtf8`, floats
 `format(decimals:)`, integers `format(radix:)`, and lists `slice(from:, to:)` as well as
 `list[a..<b]`. Calls can write type arguments: `make<string>()`, `sync.Channel<int>()`.
-`Outcome` is always available. `std.c` is future work; importing it reports CHI0098. Appendix D of the specification
+`Outcome` is always available. C declarations take `T*?` for a pointer that may be null. Appendix D of the specification
 records the decisions this implementation made where the specification left a choice.
 
 Tasks run one at a time on their own operating-system threads: a task hands the

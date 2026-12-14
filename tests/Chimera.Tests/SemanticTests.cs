@@ -91,6 +91,31 @@ public sealed class SemanticTests
         Assert.Equal(error.Errors[0].Diagnostic, error.Diagnostic);
     }
 
+    // std.c's C types are the target's: `long` is 32 bits on Windows, `wchar_t` is 16 bits there,
+    // unsigned 32 bits on ARM64 Linux and signed 32 bits elsewhere (19.6).
+    [Theory]
+    [InlineData("win-x64", "i32", "u16")]
+    [InlineData("win-arm64", "i32", "u16")]
+    [InlineData("linux-x64", "i64", "i32")]
+    [InlineData("linux-arm64", "i64", "u32")]
+    [InlineData("osx-arm64", "i64", "i32")]
+    public void CTypesHaveTheTargetsSizes(string runtimeIdentifier, string longType, string wideType)
+    {
+        var target = TargetPlatform.Get(runtimeIdentifier);
+        bool Binds(string source)
+        {
+            var module = new Parser(new SourceText("main.chi", "import std.c\n\n" + source)).ParseModule("main");
+            try { _ = new CompilationUnit([module], requireMain: false, target: target); return true; }
+            catch (CompilationException) { return false; }
+        }
+        // A type converts both ways without `as` only to itself.
+        foreach (var candidate in new[] { "i32", "i64" })
+        { Assert.Equal(candidate == longType, Binds($"function exact(value: c.long): {candidate} => value\nfunction back(value: {candidate}): c.long => value\n")); }
+        foreach (var candidate in new[] { "u16", "i32", "u32" })
+        { Assert.Equal(candidate == wideType, Binds($"function exact(value: c.wchar): {candidate} => value\nfunction back(value: {candidate}): c.wchar => value\n")); }
+        Assert.True(Binds("function sizes(a: c.int, b: c.size, c: c.double, d: c.char): (i32, usize, f64, u8) => (a, b, c, d)\n"));
+    }
+
     [Fact]
     public void EverySyntaxErrorIsReported()
     {

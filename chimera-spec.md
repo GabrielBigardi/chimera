@@ -2180,13 +2180,16 @@ qsort(numbers.pointer as u8*, numbers.length as usize, 4, compareInts)
 | `uint8_t` to `uint64_t` | `u8` to `u64` |
 | `char` | `u8` |
 | `int` | `i32` on all supported platforms |
-| `long` | `std.c.long`, which depends on the platform |
+| `long`, `unsigned long` | `c.long` and `c.ulong` from `std.c`: 32 bits on Windows, 64 bits on Linux and macOS |
+| `wchar_t` | `c.wchar` from `std.c`: `u16` on Windows, `u32` on ARM64 Linux, `i32` elsewhere |
 | `size_t`, `ssize_t` | `usize`, `isize` |
 | `float`, `double` | `f32`, `f64` |
 | `bool` | `bool` |
-| `T*` | `T*`, or `T*?` when it may be null |
+| `T*` | `T*`, or `T*?` when it may be null, which C receives and returns as a plain pointer, null for `null` |
 | `void` | `void` |
 | a struct | a struct marked `@layout("C")` |
+
+`std.c` names each C type: `c.char`, `c.schar`, `c.uchar`, `c.short`, `c.ushort`, `c.int`, `c.uint`, `c.long`, `c.ulong`, `c.longlong`, `c.ulonglong`, `c.size`, `c.ssize`, `c.intptr`, `c.uintptr`, `c.float`, `c.double`, `c.bool` and `c.wchar`. Each is the Chimera type of the size it has on the target a program is built for (`chi build --target`), not a type of its own, so a `c.long` is an `i32` in a Windows build and code that mixes it with fixed sizes may need `as` to build for every target.
 
 ### 19.7 Wrapping arithmetic
 
@@ -2298,7 +2301,7 @@ The standard library should stay small and consistent, and be written in Chimera
 | `std.math` | `pi`, `e`, `sqrt`, `pow`, `floor`, `ceil`, `round`, `sin`, `cos`, and similar |
 | `std.sync` | `Channel<T>` (17.8) |
 | `std.random` | `between(low, high): int` (both included), `below(limit): int`, `fraction(): float` (from 0 up to 1), `chance(probability): bool`, `pick(items): T?` and `shuffle(mut items)`, from a generator the operating system seeds; and `Generator(seed: int)`, whose `mut` methods of the same names give the same numbers for the same seed on every platform |
-| `std.c` | C type aliases such as `std.c.long`, and declarations for the C standard library |
+| `std.c` | C's types with the target's sizes (`c.int`, `c.long`, `c.size`, `c.wchar` and the others in 19.6), declarations for the C standard library's common functions (`strlen`, `memcpy`, `malloc`, `strtol`, `getenv` and more), and `stringAt`, `stringAtLossy` and `bytesAt` to copy C strings and bytes into Chimera values; calling any of it needs `unsafe` |
 
 `IoError` and `HttpError` are standard error types with cases for common failures (not found, permission denied, timed out, and so on).
 
@@ -3492,7 +3495,7 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 43 | Interface defaults and interface values | A default member is compiled once with `this` as an interface value; a type that doesn't replace it calls it through a boxed copy. Defaults of generic interfaces must be implemented by each type. Interface values support members and `toString()`, not `==` | 13.3, 13.4 |
 | 44 | Extension scope | Extensions can't target generic instances such as `Pair<int, int>`. An interface added by an extension is part of the type wherever the type is used | 13.7 |
 | 45 | Shared class locking | A `shared class` object's lock is held for each method call (re-entrant within a task). Reading or writing a `mut` field from outside a method doesn't take it, because under note 41 a single access is already one step | 14.6 |
-| 46 | Standard library scope | Implemented: `std.fs` (with `class File`, `FileMode`, `IoError` cases `NotFound`, `PermissionDenied`, `AlreadyExists`, `Failed(path, reason)`), `std.io`, `std.time` (`Instant` and `Duration` in milliseconds, `Instant.since`), `std.env`, `std.process` (with `run`, note 59, and `start`, note 77), `std.math`, `std.json` (`JsonValue`, `parse`, `format`), `std.sync` (`Channel<T>`; copies share one queue) and `std.random` (note 60) and `std.http` (note 64). `std.c` reports CHI0098 | 21.3 |
+| 46 | Standard library scope | Implemented: `std.fs` (with `class File`, `FileMode`, `IoError` cases `NotFound`, `PermissionDenied`, `AlreadyExists`, `Failed(path, reason)`), `std.io`, `std.time` (`Instant` and `Duration` in milliseconds, `Instant.since`), `std.env`, `std.process` (with `run`, note 59, and `start`, note 77), `std.math`, `std.json` (`JsonValue`, `parse`, `format`), `std.sync` (`Channel<T>`; copies share one queue) and `std.random` (note 60) and `std.http` (note 64), and `std.c`, whose C types the compiler sizes for the target being built | 21.3 |
 | 47 | Layout attributes | `@packed` removes padding; `@layout("C")` is accepted because fields always keep declaration order; `@align(n)` is validated (a power of two up to 4096) but doesn't change alignment yet. Unknown attributes are errors | 19.1, 19.5 |
 | 48 | `chi fmt` scope | Formats only source that compiles, keeps comments and raw strings as written, and refuses to write a file whose tokens would change. A code line longer than 100 characters breaks, in this order of preference: after the `=>` of a declaration whose head fits; after the `&&`, `||` or `??` of a chain at the top of the line or in an `if` or `while` condition, packing as much as fits on each line; before each call of a method chain; and otherwise by putting the items of its outermost bracketed list on lines of their own, with trailing commas. A list already laid out that way is kept, and a long line with none of these stays as it is | 22.4 |
 | 49 | Comparing optionals with `null` | `x == null` and `x != null` are allowed for every optional, including optionals of classes and of values without equality; they only test presence | 7.3, 7.4 |

@@ -588,6 +588,8 @@ public sealed partial class Binder
         if (Poisoned(target)) { throw Silent(); }
         if (target.OwnerType is not null && !target.HasThis) { CheckPrivate(target.Private, target.OwnerType, span, target.Name); }
         if (target.ExternName is not null) { RequireUnsafe(span, "calling a C function"); }
+        // Everything in std.c reads or writes memory the compiler can't check.
+        else if (target.Module.Syntax.Key == "std.c" && module.Syntax.Key != "std.c") { RequireUnsafe(span, $"calling \u0060c.{target.Name}\u0060"); }
         var offset = target.HasThis ? 1 : 0;
         var parameters = target.Parameters.Skip(offset).ToArray();
         var names = parameters.Select(parameter => parameter.Name).ToArray();

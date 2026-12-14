@@ -29,9 +29,33 @@ public sealed partial class Binder
     internal static readonly HashSet<string> CoreBuiltins = ["print", "printError", "panic", "assert", "assertEqual", "assertThrows", "sizeOf", "alignOf", "capture"];
     internal static readonly HashSet<string> Reserved = ("as await break catch class constructor continue defer destructor do else enum export extension false finally for function if impl import in interface is lock mut null or private return shared spawn static struct switch this throw true try unsafe var void weak when while with").Split(' ').ToHashSet();
 
-    public Binder(IReadOnlyList<ModuleSyntax> modules)
+    public Binder(IReadOnlyList<ModuleSyntax> modules, TargetPlatform? target = null)
     {
         Modules = modules.Select(syntax => new ModuleSymbol(syntax)).ToArray();
+        // std.c's types are C's types with the sizes the target gives them, such as `long` (19.6).
+        if (Modules.FirstOrDefault(item => item.Syntax.Key == "std.c") is { } c)
+        {
+            foreach (var (name, type) in CTypes(target ?? TargetPlatform.Host)) { c.Members[name] = new TypeNameSymbol(type, name); }
+        }
+    }
+
+    // C's types on a target, by the names std.c gives them. `long` and `wchar_t` differ between
+    // Windows and the others; `wchar_t` is unsigned on ARM64 Linux.
+    internal static IReadOnlyList<(string Name, TypeSymbol Type)> CTypes(TargetPlatform target)
+    {
+        var windows = target.ObjectFormat == "COFF";
+        var armLinux = target.ObjectFormat == "ELF" && target.Machine == 183;
+        TypeSymbol Named(string name) => Types.Names[name];
+        return
+        [
+            ("char", Named("u8")), ("schar", Named("i8")), ("uchar", Named("u8")),
+            ("short", Named("i16")), ("ushort", Named("u16")), ("int", Named("i32")), ("uint", Named("u32")),
+            ("long", Named(windows ? "i32" : "i64")), ("ulong", Named(windows ? "u32" : "u64")),
+            ("longlong", Named("i64")), ("ulonglong", Named("u64")),
+            ("size", Named("usize")), ("ssize", Named("isize")), ("intptr", Named("isize")), ("uintptr", Named("usize")),
+            ("float", Named("f32")), ("double", Named("f64")), ("bool", Named("bool")),
+            ("wchar", Named(windows ? "u16" : armLinux ? "u32" : "i32")),
+        ];
     }
 
     public void Bind(bool requireMain, bool includeTests)
@@ -187,10 +211,14 @@ public sealed partial class Binder
     // C types (19.6): sized integers, floats, bool, pointers, and structs marked `@layout("C")` or
     // `@packed` whose fields are C types or fixed-size arrays of them. Structs cross by value with the
     // platform's C calling convention.
-    internal static bool CCompatible(TypeSymbol type) => type.Kind is TypeKind.Boolean or TypeKind.Integer or TypeKind.Float or TypeKind.Pointer || CStruct(type);
+    // A C function's parameters and result: also `T*?`, a pointer that may be null, which C sees
+    // as a plain pointer (19.6). A C struct's fields can't be optional.
+    internal static bool CCompatible(TypeSymbol type) => CPlain(type) || NullablePointer(type);
+    internal static bool NullablePointer(TypeSymbol type) => type.Kind == TypeKind.Optional && type.Element!.Kind == TypeKind.Pointer;
+    private static bool CPlain(TypeSymbol type) => type.Kind is TypeKind.Boolean or TypeKind.Integer or TypeKind.Float or TypeKind.Pointer || CStruct(type);
     private static bool CStruct(TypeSymbol type) =>
         type.Kind == TypeKind.Struct && (type.Root.CLayout || type.Root.Packed) && type.Fields.Count > 0 && type.Fields.All(field => CField(field.Type));
-    private static bool CField(TypeSymbol type) => CCompatible(type) || type.Kind == TypeKind.Array && type.Length > 0 && CField(type.Element!);
+    private static bool CField(TypeSymbol type) => CPlain(type) || type.Kind == TypeKind.Array && type.Length > 0 && CField(type.Element!);
     // A C function may take a callback: a function type of C types, with no `mut` and no errors.
     internal static bool CCallback(TypeSymbol type) => type.Kind == TypeKind.Function && type.Elements.All(CCompatible) &&
         (type.Result == Types.Void || type.Result is { } result && CCompatible(result)) && !type.MutableParameters.Any(mutable => mutable) && type.Errors.Count == 0;
@@ -232,8 +260,6 @@ public sealed partial class Binder
         {
             {
                 var imported = Modules.SingleOrDefault(candidate => candidate.Syntax.Key == (import.ResolvedModule ?? import.Module));
-                if (imported is null && import.Module is "std.c")
-                { throw Error(import.Span, $"\u0060{import.Module}\u0060 isn't implemented yet", "see the standard library modules listed in README.md", "CHI0098"); }
                 if (imported is null) { throw Error(import.Span, $"module \u0060{import.Module}\u0060 was not found", "check the module path and package dependencies"); }
                 if (import.Names.Count == 0)
                 {
@@ -262,7 +288,7 @@ public sealed partial class Binder
     {
         if (owner == module) { return; }
         var exported = symbol switch
-        { VariableSymbol variable => variable.Exported, FunctionSymbol callable => callable.Exported, TypeNameSymbol type => type.Type.Declaration!.Exported, BuiltinSymbol => true, _ => false };
+        { VariableSymbol variable => variable.Exported, FunctionSymbol callable => callable.Exported, TypeNameSymbol type => type.Type.Declaration?.Exported ?? true, BuiltinSymbol => true, _ => false };
         if (!exported) { throw Error(span, $"\u0060{symbol.Name}\u0060 is private to module \u0060{owner.Name}\u0060", "mark its declaration with \u0060export\u0060"); }
     }
     private void BindTypeFields(TypeSymbol type)
@@ -377,7 +403,7 @@ public sealed partial class Binder
                         : CTypeHelp(parameter.Type));
                 }
                 if (callable.ReturnType != Types.Void && !CCompatible(callable.ReturnType))
-                { throw Error(syntax.Span, $"\u0060{Display(callable.ReturnType)}\u0060 isn't a C type", callable.ReturnType.Kind == TypeKind.Struct ? CTypeHelp(callable.ReturnType) : "return a sized integer, float, bool, pointer, \u0060@layout(\"C\")\u0060 struct or nothing"); }
+                { throw Error(syntax.Span, $"\u0060{Display(callable.ReturnType)}\u0060 isn't a C type", callable.ReturnType.Kind == TypeKind.Struct ? CTypeHelp(callable.ReturnType) : "return a sized integer, float, bool, pointer (\u0060T*?\u0060 when it may be null), \u0060@layout(\"C\")\u0060 struct or nothing"); }
                 if (callable.Parameters.Any(parameter => parameter.Mutable)) { throw Error(syntax.Span, "C functions take values", "use a pointer parameter instead of \u0060mut\u0060"); }
                 if (callable.Generic) { throw Error(syntax.Span, "a C function can't be generic", "remove the type parameters"); }
             }

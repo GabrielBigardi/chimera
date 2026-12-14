@@ -15,8 +15,8 @@ public sealed class TargetKitTests
     private static string Executable(TargetPlatform target, string directory, string name) =>
         Path.Combine(directory, name + (target.ObjectFormat == "COFF" ? ".exe" : ""));
 
-    // Programs that touch threads, processes, sockets and number formatting, each run and compared
-    // with its golden output.
+    // Programs that touch threads, processes, sockets, number formatting and the C library, each
+    // run and compared with its golden output.
     [Theory]
     [InlineData("hello")]
     [InlineData("tour")]
@@ -25,6 +25,7 @@ public sealed class TargetKitTests
     [InlineData("sockets")]
     [InlineData("value_collections")]
     [InlineData("index_trap")]
+    [InlineData("c_library")]
     public async Task ProgramsLinkedWithThisMachinesKitRun(string name)
     {
         if (!HostHasKits) { return; }

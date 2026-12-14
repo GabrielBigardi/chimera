@@ -1,0 +1,40 @@
+// std.c: C's types, sized for the system being built for, and its standard library.
+import std.c
+
+function main()
+{
+    // These sizes are the same everywhere; c.long and c.wchar are not.
+    print("int {sizeOf(c.int)}, long long {sizeOf(c.longlong)}, size {sizeOf(c.size)}, double {sizeOf(c.double)}")
+    print(sizeOf(c.long) == sizeOf(c.ulong))
+    var number: c.long = -42
+    unsafe
+    {
+        print(c.labs(number))
+        print(c.strlen("héllo".cString))
+        print(c.strcmp("apple".cString, "banana".cString) < 0)
+        print(c.stringAt(c.strstr("find the needle here".cString, "needle".cString)) ?? "missing")
+        print(c.stringAt(c.strchr("abc".cString, 0x7A)) ?? "no z")
+        print(c.stringAt(c.getenv("NO_SUCH_VARIABLE_FOR_CHIMERA".cString)) == null)
+        // A C string that outlives one statement, unlike `cString`, for strtol to point into.
+        var text: u8[] = "123abc".bytes() + [0]
+        mut var end: u8* = text.pointer
+        var parsed := c.strtol(text.pointer, &end, 10)
+        print("{parsed}, then {c.stringAt(end) ?? ""}")
+        print(c.strtod("2.5e3".cString, null))
+        print(c.strtoull("18446744073709551615".cString, null, 10))
+        var memory := c.malloc(8)
+        if (memory != null)
+        {
+            c.memset(memory, 0x2A, 7)
+            *(memory + 7) = 0
+            print(c.stringAt(memory) ?? "")
+            print(c.bytesAt(memory, 3))
+            c.free(memory)
+        }
+        var invalid: u8[] = [0x61, 0xFF, 0x62, 0]
+        print(c.stringAt(invalid.pointer) == null)
+        print(c.stringAtLossy(invalid.pointer))
+        print(c.stringAtLossy(null).isEmpty)
+        print(c.toupper(0x61) == 0x41 && c.isdigit(0x37) != 0 && c.isspace(0x41) == 0)
+    }
+}

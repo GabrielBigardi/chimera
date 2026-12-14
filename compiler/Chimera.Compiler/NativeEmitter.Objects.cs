@@ -314,6 +314,13 @@ internal sealed partial class NativeEmitter
         return Global(name);
     }
 
+    // `T*?` crosses into C as a plain pointer, null when it's absent, and back the same way.
+    private static TypeSymbol CSide(TypeSymbol type) => Binder.NullablePointer(type) ? type.Element! : type;
+    private string ToC(string value, TypeSymbol type) => !Binder.NullablePointer(type) ? value :
+        F.Value($"select i1 {F.Value($"extractvalue {T(type)} {value}, 0")}, ptr {F.Value($"extractvalue {T(type)} {value}, 1")}, ptr null");
+    private string FromC(string value, TypeSymbol type) => !Binder.NullablePointer(type) ? value :
+        F.Value($"insertvalue {T(type)} {F.Value($"insertvalue {T(type)} zeroinitializer, i1 {F.Value($"icmp ne ptr {value}, null")}, 0")}, ptr {value}, 1");
+
     private Value ExternCall(BoundCall call)
     {
         var target = call.Direct!;
@@ -324,7 +331,8 @@ internal sealed partial class NativeEmitter
             if (target.Parameters[index].Type.Kind == TypeKind.Function) { continue; }
             arguments[index] = EmitExpression(call.Arguments[index]!);
         }
-        var (result, lowered) = Abi.Classify(target.ReturnType, target.Parameters.Select(parameter => parameter.Type).ToArray());
+        var returnCType = CSide(target.ReturnType);
+        var (result, lowered) = Abi.Classify(returnCType, target.Parameters.Select(parameter => CSide(parameter.Type)).ToArray());
         var parameterTypes = new List<string>();
         var operands = new List<string>();
         string? resultSlot = null;
@@ -346,8 +354,8 @@ internal sealed partial class NativeEmitter
             switch (lowered[index].Kind)
             {
                 case CPassing.Direct:
-                    parameterTypes.Add(CType(type));
-                    operands.Add($"{CType(type)} {arguments[index]!.Ir}");
+                    parameterTypes.Add(CType(CSide(type)));
+                    operands.Add($"{CType(CSide(type))} {ToC(arguments[index]!.Ir, type)}");
                     break;
                 case CPassing.Coerced:
                     var slot = CoercionSlot(type, lowered[index].Parts);
@@ -369,7 +377,7 @@ internal sealed partial class NativeEmitter
         }
         var returnType = result.Kind switch
         {
-            CPassing.Direct => target.ReturnType == Types.Void ? "void" : CResult(target.ReturnType),
+            CPassing.Direct => target.ReturnType == Types.Void ? "void" : CResult(returnCType),
             CPassing.Coerced => CAbi.Joined(result.Parts),
             _ => "void"
         };
@@ -383,7 +391,7 @@ internal sealed partial class NativeEmitter
             F.Emit($"store {returnType} {F.Value(instruction)}, ptr {slot}");
             value = F.Value($"load {T(target.ReturnType)}, ptr {slot}");
         }
-        else { value = F.Value(instruction); }
+        else { value = FromC(F.Value(instruction), target.ReturnType); }
         foreach (var argument in arguments.OfType<Value>()) { Release(argument); }
         return new(value, call.Type);
     }
@@ -396,7 +404,7 @@ internal sealed partial class NativeEmitter
     // A function with the C calling convention, under `symbol`, that calls a Chimera function.
     private void EmitCFunction(FunctionSymbol function, string symbol)
     {
-        var (result, lowered) = Abi.Classify(function.ReturnType, function.Parameters.Select(parameter => parameter.Type).ToArray());
+        var (result, lowered) = Abi.Classify(CSide(function.ReturnType), function.Parameters.Select(parameter => CSide(parameter.Type)).ToArray());
         var parameters = new List<string>();
         if (result.Kind == CPassing.Indirect) { parameters.Add($"{ResultPointer(function.ReturnType)} %result"); }
         for (var index = 0; index < function.Parameters.Count; index++)
@@ -404,14 +412,14 @@ internal sealed partial class NativeEmitter
             var type = function.Parameters[index].Type;
             switch (lowered[index].Kind)
             {
-                case CPassing.Direct: parameters.Add($"{CType(type)} %c{index}"); break;
+                case CPassing.Direct: parameters.Add($"{CType(CSide(type))} %c{index}"); break;
                 case CPassing.Coerced: parameters.AddRange(lowered[index].Parts.Select((part, number) => $"{part} %c{index}.{number}")); break;
                 default: parameters.Add($"{ByValue(type, lowered[index])} %c{index}"); break;
             }
         }
         var returnType = result.Kind switch
         {
-            CPassing.Direct => function.ReturnType == Types.Void ? "void" : CResult(function.ReturnType),
+            CPassing.Direct => function.ReturnType == Types.Void ? "void" : CResult(CSide(function.ReturnType)),
             CPassing.Coerced => CAbi.Joined(result.Parts),
             _ => "void"
         };
@@ -422,7 +430,7 @@ internal sealed partial class NativeEmitter
             var type = function.Parameters[index].Type;
             switch (lowered[index].Kind)
             {
-                case CPassing.Direct: values[index] = $"%c{index}"; break;
+                case CPassing.Direct: values[index] = FromC($"%c{index}", type); break;
                 case CPassing.Coerced:
                     var slot = CoercionSlot(type, lowered[index].Parts);
                     for (var part = 0; part < lowered[index].Parts.Count; part++) { F.Emit($"store {lowered[index].Parts[part]} %c{index}.{part}, ptr {PartAddress(slot, part)}"); }
@@ -442,7 +450,7 @@ internal sealed partial class NativeEmitter
             F.Emit($"store {T(function.ReturnType)} {F.Value(call)}, ptr {slot}");
             F.Emit($"ret {returnType} {F.Value($"load {returnType}, ptr {slot}")}");
         }
-        else { F.Emit($"ret {T(function.ReturnType)} {F.Value(call)}"); }
+        else { F.Emit($"ret {T(CSide(function.ReturnType))} {ToC(F.Value(call), function.ReturnType)}"); }
         functions.Add(F.ToString());
     }
     private static string Hex(long value) => value.ToString(CultureInfo.InvariantCulture);

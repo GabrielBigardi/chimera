@@ -593,7 +593,9 @@ public static class Formatter
                 }
             }
             var last = pieces[^1];
-            previousEndsOperator = last.Kind == Kind.Symbol && !angles.Contains(pieces.Count - 1) && (BinaryOperators.Contains(last.Text) || last.Text is "." or "?." or ":" || last.Text == "?" && last.SpaceBefore) ||
+            // A `*` right after a type, as in `: u8*`, ends a pointer type, not a multiplication.
+            var pointerType = last.Text == "*" && !last.SpaceBefore;
+            previousEndsOperator = last.Kind == Kind.Symbol && !angles.Contains(pieces.Count - 1) && (BinaryOperators.Contains(last.Text) && !pointerType || last.Text is "." or "?." or ":" || last.Text == "?" && last.SpaceBefore) ||
                 last.Kind == Kind.Word && last.Text is "as" or "is" or "in";
             if (!blockBrace)
             {

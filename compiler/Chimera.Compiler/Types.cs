@@ -66,7 +66,8 @@ public sealed record EnumCaseSymbol(string Name, TypeSymbol Type, IReadOnlyList<
     public BigInteger RawValue { get; set; }
 }
 public abstract class Symbol(string name) { public string Name { get; } = name; }
-public sealed class TypeNameSymbol(TypeSymbol type) : Symbol(type.Name) { public TypeSymbol Type { get; } = type; }
+// A type's name; `name` differs from the type's own for std.c's C types, such as `long` for i64.
+public sealed class TypeNameSymbol(TypeSymbol type, string? name = null) : Symbol(name ?? type.Name) { public TypeSymbol Type { get; } = type; }
 public sealed class ModuleSymbol(ModuleSyntax syntax) : Symbol(syntax.Name)
 {
     public ModuleSyntax Syntax { get; } = syntax;

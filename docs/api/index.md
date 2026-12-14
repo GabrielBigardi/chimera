@@ -3,6 +3,7 @@
 Modules are imported by name, as in `import std.fs`, and used through it: `fs.read(path)`. `std.prelude` is always available. Strings, numbers, lists, maps and the other built-in types are described in [Built-in types and functions](builtins.md).
 
 - [`std.args`](std.args.md) — Command-line arguments: flags such as `-v` and `--verbose`, options with values such as `--name Ana`, `--name=Ana`, `-n Ana` or `-nAna`, and positional arguments.
+- [`std.c`](std.c.md) — C's types and standard library, for calling C code.
 - [`std.compress`](std.compress.md) — Compressed data in the formats the web and most tools use: gzip (`.gz` files, HTTP's `gzip` encoding), zlib (PNG, HTTP's `deflate` encoding) and raw DEFLATE.
 - [`std.csv`](std.csv.md) — Comma-separated values (RFC 4180): fields in double quotes can hold separators, line breaks and doubled `""` quotes.
 - [`std.encoding`](std.encoding.md) — Bytes written as text, in hexadecimal or base64, and read back.

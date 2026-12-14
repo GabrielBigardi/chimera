@@ -1,0 +1,10 @@
+import std.c
+
+// Everything in std.c needs unsafe, even the helpers written in Chimera.
+function main()
+{
+    var size: c.size = 4
+    print(c.strlen("text".cString))
+    print(c.stringAt(null) ?? "none")
+    print(size)
+}
