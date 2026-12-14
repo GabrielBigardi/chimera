@@ -21,7 +21,7 @@ internal sealed partial class NativeEmitter
             if (emittedHelpers < helperTypes.Count) { var helper = helperTypes.Values.ElementAt(emittedHelpers++); EmitTypeHelpers(helper.Type, helper.Id); progress = true; continue; }
             if (emittedClassDestroys < classDestroyQueue.Count) { EmitClassDestroy(classDestroyQueue[emittedClassDestroys++]); progress = true; continue; }
             if (emittedVtables < vtableQueue.Count) { EmitVTable(vtableQueue[emittedVtables++]); progress = true; continue; }
-            if (EmitPendingCollections() || EmitPendingJson() || EmitPendingDecoders() || EmitPendingTasks()) { progress = true; continue; }
+            if (EmitPendingCollections() || EmitPendingJson() || EmitPendingDecoders() || EmitPendingTasks() || EmitPendingComparators()) { progress = true; continue; }
             return progress;
         }
     }
@@ -129,7 +129,7 @@ internal sealed partial class NativeEmitter
     }
     private Value EmitClassField(BoundField field)
     {
-        var receiver = EmitExpression(field.Receiver);
+        var receiver = EmitReceiver(field.Receiver);
         var address = ClassFieldAddress(receiver.Ir, field.Receiver.Type, field.Field.Index);
         Value value;
         if (field.Field.Weak) { value = WeakRead(F.Value($"load {T(field.Type)}, ptr {address}"), field.Type); }

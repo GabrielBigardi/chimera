@@ -1,0 +1,33 @@
+// Counts the points of a grid inside the Mandelbrot set: a tight floating-point loop.
+function main()
+{
+    var size := 1600
+    mut var inside := 0
+    for (y in 0..<size)
+    {
+        var ci := 2.0 * y as float / size as float - 1.0
+        for (x in 0..<size)
+        {
+            var cr := 2.0 * x as float / size as float - 1.5
+            mut var zr := 0.0
+            mut var zi := 0.0
+            mut var escaped := false
+            for (_ in 0..<50)
+            {
+                var tr := zr * zr - zi * zi + cr
+                zi = 2.0 * zr * zi + ci
+                zr = tr
+                if (zr * zr + zi * zi > 4.0)
+                {
+                    escaped = true
+                    break
+                }
+            }
+            if (!escaped)
+            {
+                inside += 1
+            }
+        }
+    }
+    print(inside)
+}

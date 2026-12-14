@@ -219,7 +219,24 @@ chi_string *chi_json_read_string(void *object)
     chi_json_reader *reader = object;
     if (peek_char(reader) != '"') { fail(reader, "expected a string"); return chi_string_new("", 0); }
     reader->position++;
-    char *buffer = malloc((size_t)(reader->length - reader->position) + 4);
+    /* Find the closing quote first: a string without escapes is copied straight from the text,
+       and one with escapes needs at most its own length, since escapes only shrink. */
+    int64_t end = reader->position;
+    int escaped = 0;
+    while (end < reader->length && reader->text[end] != '"')
+    {
+        if ((unsigned char)reader->text[end] < 0x20) { break; }
+        if (reader->text[end] == '\\') { escaped = 1; end++; }
+        end++;
+    }
+    if (end < reader->length && reader->text[end] == '"' && !escaped)
+    {
+        chi_string *result = chi_string_new(reader->text + reader->position, end - reader->position);
+        reader->position = end + 1;
+        return result;
+    }
+    int64_t span = (end < reader->length ? end : reader->length) - reader->position;
+    char *buffer = malloc((size_t)span + 4);
     if (!buffer) { chi_trap("out of memory", 13); }
     int64_t length = 0;
     while (reader->position < reader->length)

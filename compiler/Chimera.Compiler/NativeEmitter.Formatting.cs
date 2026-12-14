@@ -177,11 +177,14 @@ internal sealed partial class NativeEmitter
             default: throw new InvalidOperationException("value can't be formatted");
         }
     }
+    // Appends in place when `left` is the only reference to its text, so text built a piece at a
+    // time, such as `toJson()` of a long list, takes time in proportion to its length.
     private Value Append(Value left, Value right)
     {
-        var result = Own(RawCall("ptr", "chi_string_concat", "ptr " + left.Ir, "ptr " + right.Ir), Types.String);
-        Release(left); Release(right);
-        return result;
+        if (left.Owner is null) { RetainRaw(left.Ir, Types.String); }
+        var joined = RawCall("ptr", "chi_string_append", "ptr " + Take(left), "ptr " + right.Ir);
+        Release(right);
+        return Own(joined, Types.String);
     }
     private string Location(SourceSpan span)
     {

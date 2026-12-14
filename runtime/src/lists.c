@@ -111,6 +111,120 @@ void chi_list_append(chi_list **place, chi_list *items)
     list->length += count;
 }
 
+/* Stable merge sorts: runs of 16 items sorted by insertion, then merged in rounds between `items`
+   and `spare`. `AFTER(a, b)` is true when b must come before a; ties keep their order. Returns
+   whichever buffer holds the result. */
+#define CHI_MERGE_SORT(NAME, ITEM, CONTEXT, AFTER) \
+static ITEM *NAME(ITEM *items, ITEM *spare, int64_t count, CONTEXT context) \
+{ \
+    for (int64_t start = 0; start < count; start += 16) \
+    { \
+        int64_t end = start + 16 < count ? start + 16 : count; \
+        for (int64_t i = start + 1; i < end; i++) \
+        { \
+            ITEM item = items[i]; \
+            int64_t j = i; \
+            while (j > start && AFTER(items[j - 1], item)) { items[j] = items[j - 1]; j--; } \
+            items[j] = item; \
+        } \
+    } \
+    for (int64_t width = 16; width < count; width *= 2) \
+    { \
+        for (int64_t start = 0; start < count; start += 2 * width) \
+        { \
+            int64_t middle = start + width < count ? start + width : count; \
+            int64_t end = start + 2 * width < count ? start + 2 * width : count; \
+            int64_t left = start, right = middle, out = start; \
+            while (left < middle && right < end) \
+            { spare[out++] = AFTER(items[left], items[right]) ? items[right++] : items[left++]; } \
+            while (left < middle) { spare[out++] = items[left++]; } \
+            while (right < end) { spare[out++] = items[right++]; } \
+        } \
+        ITEM *swap = items; items = spare; spare = swap; \
+    } \
+    return items; \
+}
+
+typedef struct { const unsigned char *keys; size_t size; int32_t (*compare)(const void *, const void *); int descending; } chi_sort_context;
+#define CHI_AFTER_GENERIC(a, b) (context->descending \
+    ? context->compare(context->keys + (size_t)(a) * context->size, context->keys + (size_t)(b) * context->size) < 0 \
+    : context->compare(context->keys + (size_t)(a) * context->size, context->keys + (size_t)(b) * context->size) > 0)
+#define CHI_AFTER_VALUE(a, b) (context ? (a) < (b) : (a) > (b))
+#define CHI_AFTER_KEY(a, b) (context ? (a).key < (b).key : (a).key > (b).key)
+typedef struct { int64_t key; int64_t position; } chi_sort_signed;
+typedef struct { uint64_t key; int64_t position; } chi_sort_unsigned;
+typedef struct { double key; int64_t position; } chi_sort_float;
+CHI_MERGE_SORT(sort_positions, int64_t, const chi_sort_context *, CHI_AFTER_GENERIC)
+CHI_MERGE_SORT(sort_signed_values, int64_t, int, CHI_AFTER_VALUE)
+CHI_MERGE_SORT(sort_unsigned_values, uint64_t, int, CHI_AFTER_VALUE)
+CHI_MERGE_SORT(sort_float_values, double, int, CHI_AFTER_VALUE)
+CHI_MERGE_SORT(sort_signed_keys, chi_sort_signed, int, CHI_AFTER_KEY)
+CHI_MERGE_SORT(sort_unsigned_keys, chi_sort_unsigned, int, CHI_AFTER_KEY)
+CHI_MERGE_SORT(sort_float_keys, chi_sort_float, int, CHI_AFTER_KEY)
+
+/* Sorts a list it owns alone (`sorted()`, `sortBy()`), stably, by `keys`: the list itself, or
+   one key per element. `kind` says when keys are 64-bit numbers, compared inline: 1 signed,
+   2 unsigned, 3 float; otherwise `compare` orders two keys. Elements are moved, never copied,
+   so no reference counts change (21.2). */
+void chi_list_sort(chi_list *list, chi_list *keys, int32_t (*compare)(const void *, const void *), int32_t descending, int32_t kind)
+{
+    int64_t count = list->length;
+    if (count < 2) { return; }
+    size_t size = (size_t)list->element_size;
+    if (kind != 0 && keys == list && size == 8)
+    {
+        /* Numbers sorted by their own value: sort them where they are. */
+        void *spare = malloc((size_t)count * 8);
+        if (!spare) { chi_trap("out of memory", 13); }
+        void *result = kind == 1 ? (void *)sort_signed_values((int64_t *)list->elements, spare, count, descending)
+            : kind == 2 ? (void *)sort_unsigned_values((uint64_t *)list->elements, spare, count, descending)
+            : (void *)sort_float_values((double *)list->elements, spare, count, descending);
+        if (result == spare) { free(list->elements); list->elements = spare; list->capacity = count; }
+        else { free(spare); }
+        return;
+    }
+    int64_t *order = malloc((size_t)count * sizeof(int64_t));
+    if (!order) { chi_trap("out of memory", 13); }
+    if (kind != 0)
+    {
+        /* Pairs of a key and where its element is, sorted together without calls. */
+        size_t pair = sizeof(chi_sort_signed);
+        unsigned char *pairs = malloc((size_t)count * pair), *spare = malloc((size_t)count * pair);
+        if (!pairs || !spare) { chi_trap("out of memory", 13); }
+        for (int64_t i = 0; i < count; i++)
+        {
+            memcpy(pairs + (size_t)i * pair, keys->elements + (size_t)i * 8, 8);
+            memcpy(pairs + (size_t)i * pair + 8, &i, 8);
+        }
+        unsigned char *result = kind == 1 ? (unsigned char *)sort_signed_keys((chi_sort_signed *)pairs, (chi_sort_signed *)spare, count, descending)
+            : kind == 2 ? (unsigned char *)sort_unsigned_keys((chi_sort_unsigned *)pairs, (chi_sort_unsigned *)spare, count, descending)
+            : (unsigned char *)sort_float_keys((chi_sort_float *)pairs, (chi_sort_float *)spare, count, descending);
+        for (int64_t i = 0; i < count; i++) { memcpy(&order[i], result + (size_t)i * pair + 8, 8); }
+        free(pairs);
+        free(spare);
+    }
+    else
+    {
+        int64_t *spare = malloc((size_t)count * sizeof(int64_t));
+        if (!spare) { chi_trap("out of memory", 13); }
+        for (int64_t i = 0; i < count; i++) { order[i] = i; }
+        chi_sort_context context = { keys->elements, (size_t)keys->element_size, compare, descending };
+        int64_t *result = sort_positions(order, spare, count, &context);
+        if (result == spare) { free(order); order = spare; }
+        else { free(spare); }
+    }
+    if (size != 0)
+    {
+        unsigned char *sorted = malloc((size_t)count * size);
+        if (!sorted) { chi_trap("out of memory", 13); }
+        for (int64_t i = 0; i < count; i++) { memcpy(sorted + (size_t)i * size, list->elements + (size_t)order[i] * size, size); }
+        free(list->elements);
+        list->elements = sorted;
+        list->capacity = count;
+    }
+    free(order);
+}
+
 /* The integers of a range, `first..<last` or `first..=last`, as a list. */
 chi_list *chi_range_list(int64_t first, int64_t last, int32_t inclusive)
 {

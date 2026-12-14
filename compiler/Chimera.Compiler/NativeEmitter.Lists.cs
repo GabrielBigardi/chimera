@@ -8,7 +8,8 @@ internal sealed partial class NativeEmitter
         var mutating = operation is "push" or "append" or "pop" or "insert" or "removeAt" or "clear";
         var anchorDepth = current.Anchors.Count;
         var place = mutating ? GetPlace(builtin.Receiver!) : null;
-        var receiver = mutating ? new Value(F.Value($"load ptr, ptr {place!.Ir}"), builtin.Receiver!.Type) : EmitExpression(builtin.Receiver!);
+        var receiver = mutating ? new Value(F.Value($"load ptr, ptr {place!.Ir}"), builtin.Receiver!.Type)
+            : operation is "length" or "isEmpty" ? EmitReceiver(builtin.Receiver!) : EmitExpression(builtin.Receiver!);
         var element = receiver.Type.Element!;
         var args = new Value[builtin.Arguments.Count];
         foreach (var index in builtin.EvaluationOrder ?? Enumerable.Range(0, args.Length).ToArray()) { args[index] = EmitExpression(builtin.Arguments[index]); }
@@ -173,14 +174,15 @@ internal sealed partial class NativeEmitter
     private Value JoinList(Value list, Value separator) =>
         Own(RawCall("ptr", "chi_list_join", "ptr " + list.Ir, "ptr " + separator.Ir), Types.String);
 
+    // A sorted copy: the keys (the elements themselves, or what `key` gives for each) are compared
+    // by a comparison function generated for their type, and the runtime merge-sorts, stably.
     private Value SortList(Value receiver, Value? key, string descending, SourceSpan span)
     {
         var length = RawCall("i64", "chi_list_length", "ptr " + receiver.Ir);
         var result = Own(RawCall("ptr", "chi_list_slice", "ptr " + receiver.Ir, "i64 0", "i64 " + length), receiver.Type);
         var keyType = key?.Type.Result ?? receiver.Type.Element!;
-        Value keys;
-        if (key is null) { keys = Own(RawCall("ptr", "chi_list_slice", "ptr " + receiver.Ir, "i64 0", "i64 " + length), receiver.Type); }
-        else
+        Value keys = result;
+        if (key is not null)
         {
             keys = NewList(Types.List(keyType));
             var index = F.Slot("i64");
@@ -201,45 +203,40 @@ internal sealed partial class NativeEmitter
             F.Mark(end);
             keys = keys with { Ir = F.Value($"load ptr, ptr {keys.Owner}") };
         }
-        var outer = F.Slot("i64"); var cursor = F.Slot("i64");
-        F.Emit($"store i64 1, ptr {outer}");
-        var outerCheck = F.Fresh("sort.outer"); var innerCheck = F.Fresh("sort.inner");
-        var compare = F.Fresh("sort.compare"); var swap = F.Fresh("sort.swap");
-        var next = F.Fresh("sort.next"); var finished = F.Fresh("sort.end");
-        F.Branch(outerCheck);
-        F.Mark(outerCheck);
-        var atOuter = F.Value($"load i64, ptr {outer}");
-        F.Emit($"store i64 {atOuter}, ptr {cursor}");
-        F.Branch(F.Value($"icmp slt i64 {atOuter}, {length}"), innerCheck, finished);
-        F.Mark(innerCheck);
-        var at = F.Value($"load i64, ptr {cursor}");
-        F.Branch(F.Value($"icmp sgt i64 {at}, 0"), compare, next);
-        F.Mark(compare);
-        var previous = F.Value($"sub i64 {at}, 1");
-        var leftAddress = RawCall("ptr", "chi_list_at", "ptr " + keys.Ir, "i64 " + previous);
-        var rightAddress = RawCall("ptr", "chi_list_at", "ptr " + keys.Ir, "i64 " + at);
-        var left = F.Value($"load {T(keyType)}, ptr {leftAddress}");
-        var right = F.Value($"load {T(keyType)}, ptr {rightAddress}");
-        var reorder = F.Value($"select i1 {descending}, i1 {Compare(left, right, keyType, "<")}, i1 {Compare(left, right, keyType, ">")}");
-        F.Branch(reorder, swap, next);
-        F.Mark(swap);
-        SwapElements(result, previous, at);
-        SwapElements(keys, previous, at);
-        F.Emit($"store i64 {previous}, ptr {cursor}");
-        F.Branch(innerCheck);
-        F.Mark(next);
-        F.Emit($"store i64 {F.Value($"add i64 {atOuter}, 1")}, ptr {outer}");
-        F.Branch(outerCheck);
-        F.Mark(finished);
-        Release(keys);
+        // 64-bit numbers are compared inside the runtime; other keys through a comparator.
+        var kind = keyType.Kind == TypeKind.Integer && keyType.Bits == 64 ? (keyType.Unsigned ? 2 : 1)
+            : keyType.Kind == TypeKind.Float && keyType.Bits == 64 ? 3 : 0;
+        RawCall("void", "chi_list_sort", "ptr " + result.Ir, "ptr " + keys.Ir, "ptr " + Comparator(keyType), "i32 " + F.Value($"zext i1 {descending} to i32"), "i32 " + kind);
+        if (key is not null) { Release(keys); }
         return result;
     }
-    private void SwapElements(Value list, string first, string second)
+
+    // `int compare(left, right)` for values of `type`, which the runtime's sort calls.
+    private readonly Dictionary<string, string> comparators = new(StringComparer.Ordinal);
+    private readonly List<(TypeSymbol Type, string Name)> comparatorQueue = [];
+    private int emittedComparators;
+    private string Comparator(TypeSymbol type)
     {
-        var a = Read(new(RawCall("ptr", "chi_list_at", "ptr " + list.Ir, "i64 " + first), list.Type.Element!));
-        var b = Read(new(RawCall("ptr", "chi_list_at", "ptr " + list.Ir, "i64 " + second), list.Type.Element!));
-        RawCall("void", "chi_list_set", "ptr " + list.Owner!, "i64 " + first, "ptr " + Address(b));
-        RawCall("void", "chi_list_set", "ptr " + list.Owner!, "i64 " + second, "ptr " + Address(a));
-        Release(a); Release(b);
+        var key = TypeKey(type);
+        if (!comparators.TryGetValue(key, out var name))
+        {
+            name = "chi.compare." + comparators.Count;
+            comparators.Add(key, name);
+            comparatorQueue.Add((type, name));
+        }
+        return Global(name);
+    }
+    private bool EmitPendingComparators()
+    {
+        if (emittedComparators >= comparatorQueue.Count) { return false; }
+        var (type, name) = comparatorQueue[emittedComparators++];
+        current = new(null, new(name, "i32", "ptr %left, ptr %right"), "null");
+        var left = F.Value($"load {T(type)}, ptr %left");
+        var right = F.Value($"load {T(type)}, ptr %right");
+        var less = Compare(left, right, type, "<");
+        var greater = Compare(left, right, type, ">");
+        F.Emit($"ret i32 {F.Value($"select i1 {less}, i32 -1, i32 {F.Value($"select i1 {greater}, i32 1, i32 0")}")}");
+        functions.Add(F.ToString());
+        return true;
     }
 }

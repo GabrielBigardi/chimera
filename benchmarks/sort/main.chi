@@ -1,0 +1,21 @@
+// Sorts three million pseudo-random integers.
+function main()
+{
+    mut var seed: u64 = 7
+    mut var numbers: int[] = []
+    for (_ in 0..<3_000_000)
+    {
+        seed = seed &* 6364136223846793005 &+ 1442695040888963407
+        numbers.push((seed >> 33) as int)
+    }
+    var sorted := numbers.sorted()
+    mut var checksum := 0
+    for (i in 0..<sorted.length)
+    {
+        if (i % 1000 == 0)
+        {
+            checksum = checksum &+ sorted[i]
+        }
+    }
+    print("{sorted.length} sorted, checksum {checksum}")
+}

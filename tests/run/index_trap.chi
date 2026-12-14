@@ -1,0 +1,12 @@
+// Reading past the end of a list stops the program, also in a loop of reads that release
+// builds check inline.
+function main()
+{
+    var values := [1, 2, 3]
+    mut var total := 0
+    for (i in 0..=values.length)
+    {
+        total += values[i]
+    }
+    print(total)
+}

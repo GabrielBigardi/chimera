@@ -47,8 +47,11 @@ void chi_weak_clear(void *object)
         data[0] = NULL;
         chi_release(cell);
     }
-    free(data[1]);
-    data[1] = NULL;
+    if (data[1])
+    {
+        free(data[1]);
+        data[1] = NULL;
+    }
 }
 
 /* An object that is already being printed prints as `<cycle>` (14.7). */

@@ -1,0 +1,23 @@
+// Counts a million pseudo-random words: building strings, hashing and maps.
+function main()
+{
+    mut var seed: u64 = 42
+    mut var counts: Map<string, int> = [:]
+    for (_ in 0..<1_000_000)
+    {
+        seed = seed &* 6364136223846793005 &+ 1442695040888963407
+        var word := "word{(seed >> 33) % 5000}"
+        counts[word] = (counts[word] ?? 0) + 1
+    }
+    mut var best := ""
+    mut var most := 0
+    for ((word, count) in counts)
+    {
+        if (count > most || count == most && word < best)
+        {
+            best = word
+            most = count
+        }
+    }
+    print("{counts.length} words, the most common is {best} ({most} times)")
+}

@@ -1,0 +1,78 @@
+// Flips prefixes of every permutation of 1..n: integer arrays and loops.
+function main()
+{
+    var n := 10
+    mut var permutation := (0..<n).toList()
+    mut var count := (0..<n).toList()
+    mut var flipped := (0..<n).toList()
+    mut var maxFlips := 0
+    mut var checksum := 0
+    mut var sign := 1
+    while (true)
+    {
+        if (permutation[0] != 0)
+        {
+            for (i in 0..<n)
+            {
+                flipped[i] = permutation[i]
+            }
+            mut var flips := 0
+            mut var first := flipped[0]
+            while (first != 0)
+            {
+                mut var low := 0
+                mut var high := first
+                while (low < high)
+                {
+                    var swap := flipped[low]
+                    flipped[low] = flipped[high]
+                    flipped[high] = swap
+                    low += 1
+                    high -= 1
+                }
+                flips += 1
+                first = flipped[0]
+            }
+            maxFlips = maxFlips.max(flips)
+            checksum += sign * flips
+        }
+        // The next permutation, in the order the benchmark defines.
+        if (sign == 1)
+        {
+            var swap := permutation[0]
+            permutation[0] = permutation[1]
+            permutation[1] = swap
+            sign = -1
+        }
+        else
+        {
+            var swap := permutation[1]
+            permutation[1] = permutation[2]
+            permutation[2] = swap
+            sign = 1
+            mut var r := 2
+            while (r < n)
+            {
+                if (count[r] != 0)
+                {
+                    break
+                }
+                count[r] = r
+                var first := permutation[0]
+                for (i in 0..<r)
+                {
+                    permutation[i] = permutation[i + 1]
+                }
+                permutation[r] = first
+                r += 1
+            }
+            if (r == n)
+            {
+                print(checksum)
+                print("Pfannkuchen({n}) = {maxFlips}")
+                return
+            }
+            count[r] -= 1
+        }
+    }
+}

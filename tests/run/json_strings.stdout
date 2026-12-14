@@ -1,0 +1,7 @@
+Text(value: "plain")
+Text(value: "tab\tquote\"slash/ué😀")
+Array(items: [Text(value: ""), Text(value: "a\\b"), Text(value: "multi word")])
+invalid JSON: invalid string at offset 13
+invalid JSON: invalid string at offset 7
+invalid JSON: invalid string at offset 10
+2257793 characters, 40000 records, checksum 800608890, record "39999"

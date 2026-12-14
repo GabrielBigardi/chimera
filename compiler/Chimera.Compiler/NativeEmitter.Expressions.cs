@@ -96,7 +96,7 @@ internal sealed partial class NativeEmitter
             case BoundAwait awaited: return EmitAwait(awaited);
             case BoundField field:
             {
-                var receiver = EmitExpression(field.Receiver);
+                var receiver = EmitReceiver(field.Receiver);
                 var value = F.Value($"extractvalue {T(receiver.Type)} {receiver.Ir}, {field.Field.Index}");
                 RetainRaw(value, field.Type);
                 Release(receiver);
@@ -104,9 +104,9 @@ internal sealed partial class NativeEmitter
             }
             case BoundIndex index:
             {
-                var receiver = EmitExpression(index.Receiver);
+                var receiver = EmitReceiver(index.Receiver, index.Index);
                 var at = EmitExpression(index.Index);
-                var address = RawCall("ptr", "chi_list_at", "ptr " + receiver.Ir, "i64 " + at.Ir);
+                var address = ListElement(receiver.Ir, at.Ir, receiver.Type.Element!);
                 var value = Read(new(address, index.Type));
                 Release(at); Release(receiver);
                 return value;
@@ -141,6 +141,26 @@ internal sealed partial class NativeEmitter
     }
     private Place VariablePlace(VariableSymbol variable) => variable.Global ?
         new(Global(GlobalName(variable)), variable.Type) : current.Variables[variable];
+    // A receiver that is only looked into, like `list` in `list[i]` or `point` in `point.x`. A
+    // variable is read without taking a reference when the code that runs before the receiver is
+    // used (`between`) can't call anything, so nothing can change the variable meanwhile.
+    private Value EmitReceiver(BoundExpression receiver, params BoundExpression[] between)
+    {
+        if (receiver is not BoundVariable variable || !between.All(IsInert)) { return EmitExpression(receiver); }
+        var place = VariablePlace(variable.Variable);
+        return new(F.Value($"load {T(place.Type)}, ptr {place.Ir}"), place.Type);
+    }
+    private static bool IsInert(BoundExpression expression) => expression switch
+    {
+        BoundConstant or BoundVariable => true,
+        BoundField field => IsInert(field.Receiver),
+        BoundIndex index => index.Receiver.Type.Kind is TypeKind.List or TypeKind.Array && IsInert(index.Receiver) && IsInert(index.Index),
+        BoundConversion conversion => IsScalar(conversion.Value.Type) && IsScalar(conversion.Type) && IsInert(conversion.Value),
+        BoundUnary unary => IsScalar(unary.Operand.Type) && IsInert(unary.Operand),
+        BoundBinary binary => IsScalar(binary.Left.Type) && IsScalar(binary.Right.Type) && IsInert(binary.Left) && IsInert(binary.Right),
+        _ => false,
+    };
+    private static bool IsScalar(TypeSymbol type) => type.Kind is TypeKind.Boolean or TypeKind.Integer or TypeKind.Float or TypeKind.Character;
     private Place GetPlace(BoundExpression expression)
     {
         if (current.PlaceOverrides.TryGetValue(expression, out var selected)) { return selected; }
@@ -154,7 +174,7 @@ internal sealed partial class NativeEmitter
             }
             case BoundField field when field.Receiver.Type.Kind == TypeKind.Class:
             {
-                var receiver = EmitExpression(field.Receiver);
+                var receiver = inertAssignment && !NeedsRelease(field.Type) ? EmitReceiver(field.Receiver) : EmitExpression(field.Receiver);
                 current.Anchors.Add(receiver);
                 return new(ClassFieldAddress(receiver.Ir, field.Receiver.Type, field.Field.Index), field.Type);
             }
@@ -182,10 +202,13 @@ internal sealed partial class NativeEmitter
                 var at = EmitExpression(index.Index);
                 RawCall("void", "chi_list_unique", "ptr " + receiver.Ir);
                 var list = F.Value($"load ptr, ptr {receiver.Ir}");
-                var address = RawCall("ptr", "chi_list_at", "ptr " + list, "i64 " + at.Ir);
+                var address = ListElement(list, at.Ir, receiver.Type.Element!);
                 // Keep the selected buffer alive even if the right-hand side replaces the variable.
-                RetainRaw(list, receiver.Type);
-                current.Anchors.Add(Own(list, receiver.Type));
+                if (!inertAssignment || NeedsRelease(receiver.Type.Element!))
+                {
+                    RetainRaw(list, receiver.Type);
+                    current.Anchors.Add(Own(list, receiver.Type));
+                }
                 Release(at);
                 return new(address, index.Type);
             }

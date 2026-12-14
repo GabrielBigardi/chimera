@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Numerics;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Chimera.Compiler;
 
@@ -78,6 +79,8 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
     private readonly List<string> globals = [];
     private readonly List<string> functions = [];
     private readonly Dictionary<string, string> declarations = [];
+    // Set while finding the place an assignment of an inert value stores into (EmitAssignment).
+    private bool inertAssignment;
     private readonly Dictionary<string, (TypeSymbol Type, int Id)> helperTypes = [];
     private readonly Dictionary<TypeSymbol, string> structTypes = [];
     private readonly Dictionary<TypeSymbol, string> classTypes = [];
@@ -114,7 +117,30 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             .Concat(classTypes.Select(pair => pair.Value + " = type { ptr, ptr, i64" + string.Concat(pair.Key.Fields.Select(field => ", " + T(field.Type))) + " }")).ToArray();
         return $"source_filename = \"{Escape(unit.Modules[0].Syntax.Source.Path)}\"\ntarget triple = \"{target.Triple}\"\n" +
             string.Join('\n', definitions) + "\n" + string.Join('\n', globals) + "\n" +
-            string.Join('\n', declarations.Values) + "\n" + string.Join('\n', functions) + "\n" + DebugMetadata();
+            string.Join('\n', declarations.Values) + "\n" + string.Join('\n', release ? LimitInlineReferenceCounting() : functions) + "\n" + DebugMetadata();
+    }
+
+    // Release builds count references inline (FastPaths), mostly inside the retain and release
+    // helpers of each type (chi.retain.N, chi.release.N), which LLVM inlines into their callers.
+    // Every one adds a branch, and in a function with hundreds of them that slows LLVM down far
+    // more than it speeds the program up. Such a function calls copies of the helpers that call
+    // the runtime instead, as every function did before inline reference counting.
+    private const int InlineReferenceCountLimit = 128;
+    private static readonly Regex ReferenceCountingCall = new(
+        @"@""chi\.fast\.(?<fast>chi_retain|chi_release)""\(|@""chi\.(?<helper>retain|release)\.(?<id>\d+)""\(", RegexOptions.CultureInvariant);
+    private static readonly Regex HelperDefinition = new(@"^define void @""chi\.(?:retain|release)\.\d+""\(", RegexOptions.CultureInvariant);
+    private static readonly Regex DebugAttachment = new(@",? !dbg !\d+", RegexOptions.CultureInvariant);
+    private static string CallingRuntime(string function) => ReferenceCountingCall.Replace(function, match =>
+        match.Groups["fast"].Success ? $"@\"{match.Groups["fast"].Value}\"(" : $"@\"chi.{match.Groups["helper"].Value}.runtime.{match.Groups["id"].Value}\"(");
+    private List<string> LimitInlineReferenceCounting()
+    {
+        var result = functions.Select(function => ReferenceCountingCall.Count(function) > InlineReferenceCountLimit ? CallingRuntime(function) : function).ToList();
+        // The copies are internal, so LLVM drops those that nothing calls.
+        foreach (var helper in functions.Where(function => HelperDefinition.IsMatch(function)))
+        {
+            result.Add(DebugAttachment.Replace(CallingRuntime(helper), "").Replace("define void ", "define internal void ", StringComparison.Ordinal));
+        }
+        return result;
     }
     private static bool InTest(FunctionSymbol function) => function.Test is not null || function.Parent is not null && InTest(function.Parent);
     private static string GlobalName(VariableSymbol variable) => variable.LinkName ?? $"chi.{variable.Module!.Syntax.Key}.{variable.Name}";
@@ -150,10 +176,148 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
     {
         var types = arguments.Select(argument => argument[..argument.IndexOf(' ')]).ToArray();
         declarations.TryAdd(name, $"declare {result} {Global(name)}({string.Join(", ", types)})");
+        if (release && FastPaths.TryGetValue(name, out var body))
+        {
+            // The common case runs inline; anything unusual still calls the runtime.
+            var fast = "chi.fast." + name;
+            declarations.TryAdd(fast, $"define internal {result} {Global(fast)}{body}");
+            name = fast;
+        }
         var call = $"call {result} {Global(name)}({string.Join(", ", arguments)})";
         if (result == "void") { F.Emit(call); return "zeroinitializer"; }
         return F.Value(call);
     }
+    // The address of a list element. Release builds check the index inline and use the element
+    // size the compiler knows, which lists are created with (NewList), instead of the stored one.
+    private string ListElement(string list, string index, TypeSymbol element)
+    {
+        if (!release) { return RawCall("ptr", "chi_list_at", "ptr " + list, "i64 " + index); }
+        declarations.TryAdd("chi_list_at", $"declare ptr {Global("chi_list_at")}(ptr, i64)");
+        declarations.TryAdd("chi.fast.list_element", $$"""
+            define internal ptr {{Global("chi.fast.list_element")}}(ptr %list, i64 %index, i64 %size) alwaysinline {
+              %lengthField = getelementptr inbounds i8, ptr %list, i64 16
+              %length = load i64, ptr %lengthField
+              %inside = icmp ult i64 %index, %length
+              br i1 %inside, label %fast, label %slow
+            fast:
+              %elementsField = getelementptr inbounds i8, ptr %list, i64 56
+              %elements = load ptr, ptr %elementsField
+              %offset = mul nuw nsw i64 %index, %size
+              %address = getelementptr inbounds i8, ptr %elements, i64 %offset
+              ret ptr %address
+            slow:
+              %trapped = call ptr @"chi_list_at"(ptr %list, i64 %index)
+              ret ptr %trapped
+            }
+            """);
+        return F.Value($"call ptr {Global("chi.fast.list_element")}(ptr {list}, i64 {index}, i64 {Size(element)})");
+    }
+    // Inline versions of the runtime calls that hot loops make, used in release builds. Offsets
+    // follow chi_header and chi_list in chi_runtime.h. Release builds never trace leaks, so
+    // retain and release only need to leave immortal objects (negative counts) to the runtime.
+    private static readonly Dictionary<string, string> FastPaths = new()
+    {
+        ["chi_data"] = """
+            (ptr %object) alwaysinline {
+              %data = getelementptr inbounds i8, ptr %object, i64 16
+              ret ptr %data
+            }
+            """,
+        ["chi_weak_clear"] = """
+            (ptr %object) alwaysinline {
+              %cellField = getelementptr inbounds i8, ptr %object, i64 16
+              %cell = load ptr, ptr %cellField
+              %extraField = getelementptr inbounds i8, ptr %object, i64 24
+              %extra = load ptr, ptr %extraField
+              %noCell = icmp eq ptr %cell, null
+              %noExtra = icmp eq ptr %extra, null
+              %nothing = and i1 %noCell, %noExtra
+              br i1 %nothing, label %done, label %slow
+            slow:
+              call void @"chi_weak_clear"(ptr %object)
+              ret void
+            done:
+              ret void
+            }
+            """,
+        ["chi_list_length"] = """
+            (ptr %list) alwaysinline {
+              %field = getelementptr inbounds i8, ptr %list, i64 16
+              %length = load i64, ptr %field
+              ret i64 %length
+            }
+            """,
+        ["chi_list_at"] = """
+            (ptr %list, i64 %index) alwaysinline {
+              %lengthField = getelementptr inbounds i8, ptr %list, i64 16
+              %length = load i64, ptr %lengthField
+              %inside = icmp ult i64 %index, %length
+              br i1 %inside, label %fast, label %slow
+            fast:
+              %sizeField = getelementptr inbounds i8, ptr %list, i64 32
+              %size = load i64, ptr %sizeField
+              %elementsField = getelementptr inbounds i8, ptr %list, i64 56
+              %elements = load ptr, ptr %elementsField
+              %offset = mul i64 %index, %size
+              %address = getelementptr inbounds i8, ptr %elements, i64 %offset
+              ret ptr %address
+            slow:
+              %trapped = call ptr @"chi_list_at"(ptr %list, i64 %index)
+              ret ptr %trapped
+            }
+            """,
+        ["chi_list_unique"] = """
+            (ptr %place) alwaysinline {
+              %list = load ptr, ptr %place
+              %count = load i64, ptr %list
+              %only = icmp eq i64 %count, 1
+              br i1 %only, label %done, label %slow
+            slow:
+              call void @"chi_list_unique"(ptr %place)
+              ret void
+            done:
+              ret void
+            }
+            """,
+        ["chi_retain"] = """
+            (ptr %object) alwaysinline {
+              %present = icmp ne ptr %object, null
+              br i1 %present, label %check, label %done
+            check:
+              %count = load i64, ptr %object
+              %ordinary = icmp ult i64 %count, 9223372036854775807
+              br i1 %ordinary, label %fast, label %slow
+            fast:
+              %more = add nuw nsw i64 %count, 1
+              store i64 %more, ptr %object
+              ret void
+            slow:
+              call void @"chi_retain"(ptr %object)
+              ret void
+            done:
+              ret void
+            }
+            """,
+        ["chi_release"] = """
+            (ptr %object) alwaysinline {
+              %present = icmp ne ptr %object, null
+              br i1 %present, label %check, label %done
+            check:
+              %count = load i64, ptr %object
+              %shared = icmp sgt i64 %count, 1
+              br i1 %shared, label %fast, label %slow
+            fast:
+              %less = sub nsw i64 %count, 1
+              store i64 %less, ptr %object
+              ret void
+            slow:
+              call void @"chi_release"(ptr %object)
+              ret void
+            done:
+              ret void
+            }
+            """,
+    };
     private string String(string value)
     {
         if (literals.TryGetValue(value, out var existing)) { return existing; }

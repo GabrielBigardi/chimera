@@ -1,0 +1,37 @@
+// Writes a hundred thousand records as JSON and reads them back.
+import std.json
+
+struct Record
+{
+    id: int
+    name: string
+    score: float
+    tags: string[]
+}
+
+struct Dataset
+{
+    records: Record[]
+}
+
+function main(): void or json.JsonError
+{
+    mut var records: Record[] = []
+    for (id in 0..<100_000)
+    {
+        records.push(Record(
+            id: id,
+            name: "record {id}",
+            score: id as float / 4.0,
+            tags: ["a", "b{id % 7}"],
+        ))
+    }
+    var text := Dataset(records: records).toJson()
+    var back := Dataset.fromJson(text)
+    mut var total := 0
+    for (record in back.records)
+    {
+        total += record.id + record.tags.length
+    }
+    print("{back.records.length} records, checksum {total}")
+}

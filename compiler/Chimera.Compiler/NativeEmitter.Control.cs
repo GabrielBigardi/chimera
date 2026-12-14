@@ -101,7 +101,12 @@ internal sealed partial class NativeEmitter
             case { } :
             {
                 var anchors = current.Anchors.Count;
+                // A value that can't call anything can't replace the list or object being
+                // assigned into, so the place needs no reference keeping it alive.
+                inertAssignment = assignment.Operator is not ("??=" or "+=") && IsInert(assignment.Value)
+                    || assignment.Operator == "+=" && IsScalar(assignment.Value.Type) && IsInert(assignment.Value);
                 var place = GetPlace(assignment.Place);
+                inertAssignment = false;
                 if (assignment.Operator == "??=")
                 {
                     var original = F.Value($"load {T(place.Type)}, ptr {place.Ir}");
@@ -281,7 +286,7 @@ internal sealed partial class NativeEmitter
             else
             {
                 var list = F.Value($"load ptr, ptr {snapshot}");
-                element = Read(new(RawCall("ptr", "chi_list_at", "ptr " + list, "i64 " + at), loop.Variable.Type));
+                element = Read(new(ListElement(list, at, collection.Type.Element!), loop.Variable.Type));
             }
             Store(VariablePlace(loop.Variable), element);
             if (loop.Destructure is { } names)

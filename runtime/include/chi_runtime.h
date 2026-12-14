@@ -1,6 +1,7 @@
 #ifndef CHI_RUNTIME_H
 #define CHI_RUNTIME_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef void (*chi_value_fn)(void *);
@@ -63,12 +64,15 @@ void chi_retain(void *object);
 void chi_release(void *object);
 /* Returns -1 unless the runtime was built with lifetime test instrumentation. */
 int64_t chi_live_objects(void);
+size_t chi_object_capacity(void *object);
+void *chi_object_resize(void *object, size_t size);
 int32_t chi_char_upper(int32_t code);
 int32_t chi_char_lower(int32_t code);
 int32_t chi_char_is_upper(int32_t code);
 int32_t chi_char_is_lower(int32_t code);
 int32_t chi_char_is_whitespace(int32_t code);
 chi_list *chi_range_list(int64_t first, int64_t last, int32_t inclusive);
+void chi_list_sort(chi_list *list, chi_list *keys, int32_t (*compare)(const void *, const void *), int32_t descending, int32_t kind);
 extern int32_t chi_leak_tracing_active;
 void chi_leak_start(void);
 void chi_leak_track(void *object, chi_string *type, chi_string *where);

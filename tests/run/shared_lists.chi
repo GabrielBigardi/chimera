@@ -1,0 +1,66 @@
+// Lists and objects shared between variables: writes copy a shared list first, and an
+// assignment whose right-hand side replaces the list it writes into still works.
+class Counter
+{
+    mut count: int
+    mut label: string
+}
+
+mut var global: int[] = [1, 2, 3]
+
+function replaceGlobal(): int
+{
+    global = [10, 20, 30, 40]
+    return 7
+}
+
+function bump(mut values: float[], index: int, by: float)
+{
+    values[index] += by
+    values[index] *= 2.0
+}
+
+function main()
+{
+    var original := [1, 2, 3]
+    mut var copy := original
+    copy[0] = 9
+    copy[1] += original[2]
+    print("{original} {copy}")
+
+    // The right-hand side replaces the list being written into.
+    global[1] = replaceGlobal()
+    print(global)
+
+    mut var grid := [[1, 2], [3, 4]]
+    var row := grid[0]
+    grid[0][1] = grid[1][0] * 10
+    print("{grid} {row}")
+
+    mut var names := ["a", "b"]
+    var alias := names
+    names[0] = names[1] + "!"
+    print("{names} {alias}")
+
+    mut var floats := [0.5, 1.5]
+    bump(mut floats, 1, floats[0])
+    print(floats)
+
+    var counter := Counter(count: 1, label: "x")
+    var same := counter
+    counter.count += same.count
+    counter.label = counter.label + "y"
+    print("{same.count} {same.label}")
+
+    mut var squares: int[] = []
+    for (i in 0..<5)
+    {
+        squares.push(i * i)
+    }
+    mut var total := 0
+    for (i in 0..<squares.length)
+    {
+        total += squares[i]
+    }
+    print("{squares.length} {total}")
+}

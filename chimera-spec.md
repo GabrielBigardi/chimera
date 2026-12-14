@@ -2528,7 +2528,7 @@ The runtime is written in C (23.2) and linked into every program:
 | Component | Responsibilities |
 |---|---|
 | Startup | the C `main` symbol: initialize the runtime, run Chimera's `main` as the first task, flush output, exit with the right code (4.7) |
-| Memory | allocation (start with `malloc`), atomic and non-atomic reference counting, copy-on-write helpers |
+| Memory | allocation (small objects from free lists kept per size class, larger ones with `malloc`), atomic and non-atomic reference counting, copy-on-write helpers; release builds inline the common paths of reference counting and list access |
 | Strings and collections | buffers for strings, lists, maps and sets; UTF-8 handling |
 | Formatting | `toString()` for built-in types, including shortest round-trip float formatting (for example, the Ryu algorithm) |
 | Errors and traps | error boxes, printing uncaught errors (16.7), the trap handler (message, stack trace in debug builds, exit code 70) |
