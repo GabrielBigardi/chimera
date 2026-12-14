@@ -225,6 +225,12 @@ internal sealed partial class NativeEmitter
     }
     private void EmitWhile(BoundWhile loop)
     {
+        var cached = CacheLoopLists(loop);
+        EmitWhileLoop(loop);
+        ForgetLoopLists(cached);
+    }
+    private void EmitWhileLoop(BoundWhile loop)
+    {
         var check = F.Fresh("while.check"); var body = F.Fresh("while.body"); var end = F.Fresh("while.end");
         F.Branch(loop.IsDoWhile ? body : check);
         F.Mark(check);
@@ -238,6 +244,12 @@ internal sealed partial class NativeEmitter
         F.Mark(end);
     }
     private void EmitFor(BoundFor loop)
+    {
+        var cached = CacheLoopLists(loop);
+        EmitForLoop(loop);
+        ForgetLoopLists(cached);
+    }
+    private void EmitForLoop(BoundFor loop)
     {
         var collection = EmitExpression(loop.Collection);
         var snapshot = F.Slot(T(collection.Type));
@@ -318,8 +330,10 @@ internal sealed partial class NativeEmitter
             F.Branch(F.Value($"icmp eq i64 {at}, {limit}"), end, advance);
             F.Mark(advance);
         }
-        F.Emit($"store i64 {Arithmetic(at, "1", Types.Int, "+")}, ptr {cursor}");
-        if (loop.Index is not null) { F.Emit($"store i64 {Arithmetic(F.Value($"load i64, ptr {index}"), "1", Types.Int, "+")}, ptr {index}"); }
+        // The cursor is below its limit here (an inclusive range ended above), so adding one can't
+        // overflow, and neither can the index, which counts the same steps from 0.
+        F.Emit($"store i64 {F.Value($"add nsw i64 {at}, 1")}, ptr {cursor}");
+        if (loop.Index is not null) { F.Emit($"store i64 {F.Value($"add nsw i64 {F.Value($"load i64, ptr {index}")}, 1")}, ptr {index}"); }
         F.Branch(check);
         F.Mark(end);
         CleanupScopes(current.Scopes.Count - 1);

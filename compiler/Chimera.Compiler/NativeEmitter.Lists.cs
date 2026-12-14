@@ -5,6 +5,8 @@ internal sealed partial class NativeEmitter
     private Value EmitListBuiltin(BoundBuiltin builtin)
     {
         var operation = builtin.Name[5..];
+        if (operation is "length" or "isEmpty" && Cached(builtin.Receiver!) is { } cached)
+        { return operation == "length" ? new(cached.Length, Types.Int) : new(F.Value($"icmp eq i64 {cached.Length}, 0"), Types.Bool); }
         var mutating = operation is "push" or "append" or "pop" or "insert" or "removeAt" or "clear";
         var anchorDepth = current.Anchors.Count;
         var place = mutating ? GetPlace(builtin.Receiver!) : null;

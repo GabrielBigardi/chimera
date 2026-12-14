@@ -77,6 +77,8 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         public List<Place> Temps { get; } = [];
         // Temporaries a pointer points into (`cString`, `pointer`), which stay until the function returns.
         public HashSet<string> Kept { get; } = new(StringComparer.Ordinal);
+        // Lists a running loop reads straight from their elements (NativeEmitter.Loops.cs).
+        public Dictionary<VariableSymbol, CachedList> CachedLists { get; } = [];
         public List<Value> Anchors { get; } = [];
         public List<LoopContext> Loops { get; } = [];
         public List<ErrorHandler> Handlers { get; } = [];
@@ -225,10 +227,23 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         return name;
     }
     private string Size(TypeSymbol type) => $"ptrtoint (ptr getelementptr ({T(type)}, ptr null, i32 1) to i64)";
+    // std.math's exact operations, which give the same results as C's and which LLVM makes an
+    // instruction of where the processor has one.
+    private static readonly Dictionary<string, string> MathInstructions = new(StringComparer.Ordinal)
+    {
+        ["chi_math_sqrt"] = "llvm.sqrt.f64", ["chi_math_floor"] = "llvm.floor.f64", ["chi_math_ceil"] = "llvm.ceil.f64",
+        ["chi_math_trunc"] = "llvm.trunc.f64", ["chi_math_round"] = "llvm.round.f64",
+    };
     private string RawCall(string result, string name, params string[] arguments)
     {
+        if (MathInstructions.TryGetValue(name, out var instruction)) { name = instruction; }
         var types = arguments.Select(argument => argument[..argument.IndexOf(' ')]).ToArray();
-        declarations.TryAdd(name, $"declare {result} {Global(name)}({string.Join(", ", types)})");
+        // Traps end the program, which lets LLVM treat the code before them as the rare case. The
+        // rest of std.math reads and writes no memory the program can see (only C's errno), so
+        // values the program keeps in memory stay put across it.
+        var attributes = name is "chi_trap" or "chi_trap_string" ? " noreturn cold" :
+            name.StartsWith("chi_math_", StringComparison.Ordinal) ? " memory(inaccessiblemem: readwrite) nounwind willreturn" : "";
+        declarations.TryAdd(name, $"declare {result} {Global(name)}({string.Join(", ", types)}){attributes}");
         if (release && FastPaths.TryGetValue(name, out var body))
         {
             // The common case runs inline; anything unusual still calls the runtime.
@@ -264,8 +279,8 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
               %address = getelementptr inbounds i8, ptr %elements, i64 %offset
               ret ptr %address
             slow:
-              %trapped = call ptr @"chi_list_at"(ptr %list, i64 %index)
-              ret ptr %trapped
+              call ptr @"chi_list_at"(ptr %list, i64 %index) noreturn
+              unreachable
             }
             """);
         return F.Value($"call ptr {Global("chi.fast.list_element")}(ptr {list}, i64 {index}, i64 {Size(element)})");
@@ -273,6 +288,8 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
     // Inline versions of the runtime calls that hot loops make, used in release builds. Offsets
     // follow chi_header and chi_list in chi_runtime.h. Release builds never trace leaks, so
     // retain and release only need to leave immortal objects (negative counts) to the runtime.
+    // An index out of range goes to chi_list_at only to trap, so LLVM knows the access goes on
+    // only when the index is in range, and can merge and move the checks.
     private static readonly Dictionary<string, string> FastPaths = new()
     {
         ["chi_data"] = """
@@ -320,8 +337,8 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
               %address = getelementptr inbounds i8, ptr %elements, i64 %offset
               ret ptr %address
             slow:
-              %trapped = call ptr @"chi_list_at"(ptr %list, i64 %index)
-              ret ptr %trapped
+              call ptr @"chi_list_at"(ptr %list, i64 %index) noreturn
+              unreachable
             }
             """,
         ["chi_list_unique"] = """

@@ -83,6 +83,16 @@ void chi_leak_reach(void *object);
 void chi_leak_report(void);
 chi_string *chi_string_new(const char *bytes, int64_t length);
 chi_string *chi_string_concat(chi_string *left, chi_string *right);
+/* One piece of an interpolated string: text (a chi_string pointer), or a number or character
+   chi_text_join writes itself, as print does, so it needs no string of its own. */
+typedef struct chi_text_piece
+{
+    int64_t kind;
+    int64_t value;
+} chi_text_piece;
+enum { CHI_PIECE_TEXT = 0, CHI_PIECE_INT = 1, CHI_PIECE_UINT = 2, CHI_PIECE_CHAR = 3 };
+/* The pieces joined into one string, allocated once. */
+chi_string *chi_text_join(const chi_text_piece *pieces, int64_t count);
 chi_string *chi_string_quote(chi_string *text);
 chi_string *chi_int_string(int64_t value);
 chi_string *chi_uint_string(uint64_t value);

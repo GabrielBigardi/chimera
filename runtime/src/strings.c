@@ -324,18 +324,99 @@ chi_string *chi_string_quote(chi_string *text)
     return result;
 }
 
+/* Writes `value` in decimal, preceded by `minus`, ending at `end`; returns where it starts. */
+static char *write_decimal(char *end, uint64_t value, int minus)
+{
+    char *start = end;
+    do { *--start = (char)('0' + value % 10); value /= 10; } while (value != 0);
+    if (minus) { *--start = '-'; }
+    return start;
+}
+static char *write_int(char *end, int64_t value)
+{
+    return write_decimal(end, value < 0 ? 0 - (uint64_t)value : (uint64_t)value, value < 0);
+}
+
 chi_string *chi_int_string(int64_t value)
 {
-    char buffer[32];
-    int length = snprintf(buffer, sizeof(buffer), "%" PRId64, value);
-    return chi_string_new(buffer, length);
+    char buffer[24];
+    char *start = write_int(buffer + sizeof buffer, value);
+    return chi_string_new(start, buffer + sizeof buffer - start);
 }
 
 chi_string *chi_uint_string(uint64_t value)
 {
-    char buffer[32];
-    int length = snprintf(buffer, sizeof(buffer), "%" PRIu64, value);
-    return chi_string_new(buffer, length);
+    char buffer[24];
+    char *start = write_decimal(buffer + sizeof buffer, value, 0);
+    return chi_string_new(start, buffer + sizeof buffer - start);
+}
+
+/* The UTF-8 bytes of a Unicode scalar; traps for anything else, as chi_char_string does. */
+static int write_char(char bytes[4], uint32_t value)
+{
+    if (value < 0x80) { bytes[0] = (char)value; return 1; }
+    if (value < 0x800) { bytes[0] = (char)(0xc0 | (value >> 6)); bytes[1] = (char)(0x80 | (value & 63)); return 2; }
+    if (value < 0x10000 && !(value >= 0xd800 && value <= 0xdfff))
+    { bytes[0] = (char)(0xe0 | (value >> 12)); bytes[1] = (char)(0x80 | ((value >> 6) & 63)); bytes[2] = (char)(0x80 | (value & 63)); return 3; }
+    if (value <= 0x10ffff)
+    { bytes[0] = (char)(0xf0 | (value >> 18)); bytes[1] = (char)(0x80 | ((value >> 12) & 63)); bytes[2] = (char)(0x80 | ((value >> 6) & 63)); bytes[3] = (char)(0x80 | (value & 63)); return 4; }
+    chi_trap("invalid Unicode scalar", 22);
+}
+
+/* An interpolated string: the pieces' lengths first, then their bytes, into one allocation. */
+chi_string *chi_text_join(const chi_text_piece *pieces, int64_t count)
+{
+    int64_t length = 0, characters = 0;
+    char scratch[24];
+    for (int64_t i = 0; i < count; i++)
+    {
+        int64_t bytes;
+        switch (pieces[i].kind)
+        {
+            case CHI_PIECE_TEXT:
+            {
+                chi_string *text = (chi_string *)(intptr_t)pieces[i].value;
+                bytes = text->byte_length;
+                characters += text->char_length;
+                break;
+            }
+            case CHI_PIECE_INT: bytes = scratch + sizeof scratch - write_int(scratch + sizeof scratch, pieces[i].value); characters += bytes; break;
+            case CHI_PIECE_UINT: bytes = scratch + sizeof scratch - write_decimal(scratch + sizeof scratch, (uint64_t)pieces[i].value, 0); characters += bytes; break;
+            default: bytes = write_char(scratch, (uint32_t)pieces[i].value); characters += 1; break;
+        }
+        if (length > INT64_MAX - 17 - bytes) { chi_trap("string size overflow", 20); }
+        length += bytes;
+    }
+    chi_string *text = chi_alloc(16 + length + 1, NULL);
+    text->byte_length = length;
+    text->char_length = characters;
+    char *out = text->bytes;
+    for (int64_t i = 0; i < count; i++)
+    {
+        switch (pieces[i].kind)
+        {
+            case CHI_PIECE_TEXT:
+            {
+                chi_string *piece = (chi_string *)(intptr_t)pieces[i].value;
+                memcpy(out, piece->bytes, (size_t)piece->byte_length);
+                out += piece->byte_length;
+                break;
+            }
+            case CHI_PIECE_INT:
+            case CHI_PIECE_UINT:
+            {
+                char *start = pieces[i].kind == CHI_PIECE_INT ? write_int(scratch + sizeof scratch, pieces[i].value)
+                    : write_decimal(scratch + sizeof scratch, (uint64_t)pieces[i].value, 0);
+                size_t bytes = (size_t)(scratch + sizeof scratch - start);
+                memcpy(out, start, bytes);
+                out += bytes;
+                break;
+            }
+            default: out += write_char(out, (uint32_t)pieces[i].value); break;
+        }
+    }
+    *out = 0;
+    return text;
 }
 
 chi_string *chi_bool_string(int32_t value) { return chi_string_new(value ? "true" : "false", value ? 4 : 5); }
@@ -343,21 +424,59 @@ chi_string *chi_bool_string(int32_t value) { return chi_string_new(value ? "true
 chi_string *chi_char_string(uint32_t value)
 {
     char bytes[4];
-    int length;
-    if (value < 0x80) { bytes[0] = (char)value; length = 1; }
-    else if (value < 0x800) { bytes[0] = (char)(0xc0 | (value >> 6)); bytes[1] = (char)(0x80 | (value & 63)); length = 2; }
-    else if (value < 0x10000 && !(value >= 0xd800 && value <= 0xdfff))
-    { bytes[0] = (char)(0xe0 | (value >> 12)); bytes[1] = (char)(0x80 | ((value >> 6) & 63)); bytes[2] = (char)(0x80 | (value & 63)); length = 3; }
-    else if (value <= 0x10ffff)
-    { bytes[0] = (char)(0xf0 | (value >> 18)); bytes[1] = (char)(0x80 | ((value >> 12) & 63)); bytes[2] = (char)(0x80 | ((value >> 6) & 63)); bytes[3] = (char)(0x80 | (value & 63)); length = 4; }
-    else { chi_trap("invalid Unicode scalar", 22); }
+    int length = write_char(bytes, value);
     return chi_string_new(bytes, length);
+}
+
+/* Most numbers that get printed are short decimals, like 12345.75. For those, the shortest text
+   that reads back as `value` has the fewest fractional digits k for which round(value * 10^k)
+   / 10^k is `value`, found with integer arithmetic instead of the search below. It's exact while
+   |value| * 10^k < 2^50: below that, no number halfway between two candidates can read back as
+   `value`, so rounding the product can't miss a shorter one. Returns the length written, or 0. */
+static int short_decimal(double value, char *out)
+{
+    static const double powers[] = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12,
+        1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22 };
+    const double limit = 1125899906842624.0; /* 2^50 */
+    double magnitude = fabs(value);
+    if (!(magnitude >= 1e-6 && magnitude < limit)) { return 0; }
+    for (int k = 0; k <= 22; k++)
+    {
+        double scaled = magnitude * powers[k];
+        if (scaled >= limit) { return 0; }
+        double rounded = floor(scaled + 0.5);
+        if (rounded / powers[k] != magnitude) { continue; }
+        uint64_t digits = (uint64_t)rounded;
+        uint64_t scale = (uint64_t)powers[k];
+        char *start = out;
+        if (value < 0) { *out++ = '-'; }
+        char integer[24];
+        char *at = write_decimal(integer + sizeof integer, digits / scale, 0);
+        memcpy(out, at, (size_t)(integer + sizeof integer - at));
+        out += integer + sizeof integer - at;
+        *out++ = '.';
+        if (k == 0) { *out++ = '0'; }
+        else
+        {
+            uint64_t fraction = digits % scale;
+            for (int i = k - 1; i >= 0; i--) { out[i] = (char)('0' + fraction % 10); fraction /= 10; }
+            out += k;
+        }
+        return (int)(out - start);
+    }
+    return 0;
 }
 
 chi_string *chi_float_string(double value, int32_t bits)
 {
     if (isnan(value)) { return chi_string_new("NaN", 3); }
     if (isinf(value)) { return chi_string_new(value < 0 ? "-Infinity" : "Infinity", value < 0 ? 9 : 8); }
+    if (bits == 64)
+    {
+        char quick[48];
+        int length = short_decimal(value, quick);
+        if (length > 0) { return chi_string_new(quick, length); }
+    }
     char number[64];
     int digits = bits == 32 ? 9 : 17;
     for (int precision = 1; precision <= digits; precision++)

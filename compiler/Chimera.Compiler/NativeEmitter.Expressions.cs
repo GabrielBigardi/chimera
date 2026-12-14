@@ -110,6 +110,13 @@ internal sealed partial class NativeEmitter
                 Release(receiver);
                 return Own(value, field.Type);
             }
+            case BoundIndex index when Cached(index.Receiver) is { } cached:
+            {
+                var at = EmitExpression(index.Index);
+                var value = Read(new(CachedElement(cached, at.Ir, index.Receiver.Type.Element!), index.Type));
+                Release(at);
+                return value;
+            }
             case BoundIndex index:
             {
                 var receiver = EmitReceiver(index.Receiver, index.Index);
@@ -121,19 +128,7 @@ internal sealed partial class NativeEmitter
             }
             case BoundAggregate aggregate: return EmitAggregate(aggregate);
             case BoundEnum enumeration: return EmitEnum(enumeration);
-            case BoundInterpolation interpolation:
-            {
-                Value result = Own(String(""), Types.String);
-                foreach (var part in interpolation.Parts)
-                {
-                    var value = EmitExpression(part);
-                    var text = ToText(value);
-                    var next = Own(RawCall("ptr", "chi_string_concat", "ptr " + result.Ir, "ptr " + text.Ir), Types.String);
-                    Release(value); Release(text); Release(result);
-                    result = next;
-                }
-                return result;
-            }
+            case BoundInterpolation interpolation: return EmitInterpolation(interpolation);
             case BoundCall call:
             {
                 var result = EmitCall(call);
@@ -158,9 +153,33 @@ internal sealed partial class NativeEmitter
         var place = VariablePlace(variable.Variable);
         return new(F.Value($"load {T(place.Type)}, ptr {place.Ir}"), place.Type);
     }
+    // A variable's value, or an optional variable's unwrapped value, without taking a reference,
+    // for a use that ends before anything can change the variable: a comparison, or an argument,
+    // which the function called takes a reference to as it starts (EmitFunction). Null for
+    // anything else.
+    private Value? Borrowed(BoundExpression expression)
+    {
+        if (F.Dead || current.Overrides.ContainsKey(expression)) { return null; }
+        switch (expression)
+        {
+            case BoundVariable variable:
+            {
+                var place = VariablePlace(variable.Variable);
+                return new(F.Value($"load {T(place.Type)}, ptr {place.Ir}"), place.Type);
+            }
+            case BoundUnwrap { Value: BoundVariable variable } unwrap when !current.Overrides.ContainsKey(unwrap.Value):
+            {
+                var place = VariablePlace(variable.Variable);
+                var optional = F.Value($"load {T(place.Type)}, ptr {place.Ir}");
+                return new(F.Value($"extractvalue {T(place.Type)} {optional}, 1"), unwrap.Type);
+            }
+            default: return null;
+        }
+    }
     private static bool IsInert(BoundExpression expression) => expression switch
     {
         BoundConstant or BoundVariable => true,
+        BoundConversion { Value: BoundConstant { Constant.Value: null } } => true,
         BoundField field => IsInert(field.Receiver),
         BoundIndex index => index.Receiver.Type.Kind is TypeKind.List or TypeKind.Array && IsInert(index.Receiver) && IsInert(index.Index),
         BoundConversion conversion => IsScalar(conversion.Value.Type) && IsScalar(conversion.Type) && IsInert(conversion.Value),
@@ -201,6 +220,14 @@ internal sealed partial class NativeEmitter
                 var receiver = GetPlace(index.Receiver);
                 var at = EmitExpression(index.Index);
                 var address = ArrayElementAddress(receiver.Ir, receiver.Type, at.Ir);
+                Release(at);
+                return new(address, index.Type);
+            }
+            case BoundIndex index when Cached(index.Receiver) is { } cached:
+            {
+                // The loop made the list unique, and nothing in it can share or replace the list.
+                var at = EmitExpression(index.Index);
+                var address = CachedElement(cached, at.Ir, index.Receiver.Type.Element!);
                 Release(at);
                 return new(address, index.Type);
             }
@@ -299,10 +326,16 @@ internal sealed partial class NativeEmitter
         var callee = EmitExpression(call.Callee);
         var arguments = new Value?[call.Arguments.Count];
         var places = new Place?[call.Arguments.Count];
-        foreach (var index in call.EvaluationOrder)
+        var order = call.EvaluationOrder.ToArray();
+        for (var position = 0; position < order.Length; position++)
         {
-            if (callee.Type.MutableParameters[index]) { places[index] = GetPlace(call.Arguments[index]!); }
-            else { arguments[index] = EmitExpression(call.Arguments[index]!); }
+            var index = order[position];
+            if (callee.Type.MutableParameters[index]) { places[index] = GetPlace(call.Arguments[index]!); continue; }
+            // A variable needs no reference of its own when the arguments after it can't call
+            // anything, which could change the variable before the call starts.
+            var later = order.Skip(position + 1).Select(next => call.Arguments[next]);
+            arguments[index] = (later.All(argument => argument is null || IsInert(argument)) ? Borrowed(call.Arguments[index]!) : null)
+                ?? EmitExpression(call.Arguments[index]!);
         }
         var code = F.Value($"extractvalue {{ ptr, ptr }} {callee.Ir}, 0");
         var env = F.Value($"extractvalue {{ ptr, ptr }} {callee.Ir}, 1");
@@ -439,7 +472,10 @@ internal sealed partial class NativeEmitter
     }
     private Value EmitBinary(BoundBinary binary)
     {
-        var left = EmitExpression(binary.Left);
+        // Comparing needs no reference to an operand while nothing can run between reading it and
+        // comparing it: only a user's compareTo, which takes references of its own.
+        var comparison = binary.Operator is "==" or "!=" or "===" or "!==" or "<" or ">" or "<=" or ">=";
+        var left = (comparison && IsInert(binary.Right) ? Borrowed(binary.Left) : null) ?? EmitExpression(binary.Left);
         if (binary.Operator is "&&" or "||")
         {
             return BranchValue(left.Ir, Types.Bool,
@@ -461,7 +497,7 @@ internal sealed partial class NativeEmitter
             Release(left);
             return result;
         }
-        var right = EmitExpression(binary.Right);
+        var right = (comparison ? Borrowed(binary.Right) : null) ?? EmitExpression(binary.Right);
         if (F.Dead) { return new("zeroinitializer", binary.Type); }
         string output;
         if (binary.Operator is "===" or "!==")
@@ -592,6 +628,43 @@ internal sealed partial class NativeEmitter
         return RawCall("ptr", "chi_error_new", "i64 " + value.Type.Id, "ptr " + payload, "ptr " + Take(message));
     }
     // Standard-library functions implemented by the C runtime take Chimera values directly.
+    // The parts are evaluated first, then written into the result by one runtime call, which
+    // formats integers and characters itself (chi_text_join), so the text is allocated once.
+    private Value EmitInterpolation(BoundInterpolation interpolation)
+    {
+        var pieces = new List<(int Kind, string Value)>();
+        var held = new List<Value>();
+        foreach (var part in interpolation.Parts)
+        {
+            if (part is BoundConstant { Constant.Value: string { Length: 0 } }) { continue; }
+            var value = EmitExpression(part);
+            if (F.Dead) { return new("zeroinitializer", Types.String); }
+            switch (value.Type.Kind)
+            {
+                case TypeKind.Integer:
+                    pieces.Add((value.Type.Unsigned ? 2 : 1, value.Type.Bits == 64 ? value.Ir : F.Value($"{(value.Type.Unsigned ? "zext" : "sext")} {T(value.Type)} {value.Ir} to i64")));
+                    break;
+                case TypeKind.Character:
+                    pieces.Add((3, F.Value($"zext i32 {value.Ir} to i64")));
+                    break;
+                default:
+                    var text = ToText(value);
+                    held.Add(value); held.Add(text);
+                    pieces.Add((0, F.Value($"ptrtoint ptr {text.Ir} to i64")));
+                    break;
+            }
+        }
+        if (pieces.Count == 0) { return new(String(""), Types.String); }
+        var array = F.Scratch($"[{pieces.Count} x {{ i64, i64 }}]");
+        for (var index = 0; index < pieces.Count; index++)
+        {
+            F.Emit($"store i64 {pieces[index].Kind}, ptr {F.Value($"getelementptr [{pieces.Count} x {{ i64, i64 }}], ptr {array}, i64 0, i64 {index}, i32 0")}");
+            F.Emit($"store i64 {pieces[index].Value}, ptr {F.Value($"getelementptr [{pieces.Count} x {{ i64, i64 }}], ptr {array}, i64 0, i64 {index}, i32 1")}");
+        }
+        var joined = Own(RawCall("ptr", "chi_text_join", "ptr " + array, "i64 " + pieces.Count), Types.String);
+        foreach (var value in held) { Release(value); }
+        return joined;
+    }
     private Value IntrinsicCall(BoundCall call)
     {
         var target = call.Direct!;

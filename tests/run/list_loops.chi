@@ -1,0 +1,105 @@
+// Loops over lists that release builds run straight from the elements (NativeEmitter.Loops.cs):
+// copy-on-write still separates shared lists, and lists the loop shares or replaces aren't cached.
+function scale(mut values: int[], factor: int)
+{
+    for (i in 0..<values.length)
+    {
+        values[i] *= factor
+    }
+}
+
+function firstNegative(values: float[]): int
+{
+    for (i in 0..<values.length)
+    {
+        if (values[i] < 0.0)
+        {
+            return i
+        }
+    }
+    return -1
+}
+
+struct Point
+{
+    x: float
+    y: float
+}
+
+function main()
+{
+    // Writing a shared list copies it once, before the loop.
+    var original := [1, 2, 3, 4]
+    mut var doubled := original
+    for (i in 0..<doubled.length)
+    {
+        doubled[i] = doubled[i] * 2
+    }
+    print("{original} {doubled}")
+
+    // A `mut` parameter writes the caller's list; a copy made before the call keeps its values.
+    mut var numbers := [5, 6, 7]
+    var before := numbers
+    scale(mut numbers, 10)
+    print("{before} {numbers}")
+
+    // Rows that start out as the same list become separate rows.
+    var row := [0, 0, 0]
+    mut var grid := [row, row]
+    for (i in 0..<grid.length)
+    {
+        for (j in 0..<grid[i].length)
+        {
+            grid[i][j] = i * 10 + j
+        }
+    }
+    print("{row} {grid}")
+
+    // Elements that are references are released when replaced.
+    mut var names := ["ada", "grace", "barbara"]
+    for (i in 0..<names.length)
+    {
+        names[i] = names[i] + "!"
+    }
+    print(names)
+
+    // Struct fields, `while`, `break` and `continue`.
+    mut var points := [Point(x: 1.0, y: 2.0), Point(x: 3.0, y: 4.0), Point(x: 5.0, y: 6.0)]
+    mut var index := 0
+    while (index < points.length)
+    {
+        if (index == 1)
+        {
+            index += 1
+            continue
+        }
+        points[index].x += points[index].y
+        if (points[index].x > 10.0)
+        {
+            break
+        }
+        index += 1
+    }
+    print(points)
+
+    // A list read whole inside the loop isn't cached, and still copies when written.
+    mut var values := [1, 2, 3]
+    mut var snapshots: int[][] = []
+    for (i in 0..<values.length)
+    {
+        var snapshot := values
+        values[i] = 0
+        snapshots.push(snapshot)
+    }
+    print("{values} {snapshots}")
+
+    // Returning from inside the loop, and an empty list.
+    print("{firstNegative([1.5, 2.5, -3.0, 4.0])} {firstNegative([])}")
+    mut var empty: int[] = []
+    mut var total := 0
+    for (i in 0..<empty.length)
+    {
+        total += empty[i]
+    }
+    print(total)
+}
