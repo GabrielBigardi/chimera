@@ -366,7 +366,8 @@ public static class Program
                 "/entry:mainCRTStartup", "/nodefaultlib", "/libpath:" + Kit("lib"), Kit("start.obj"), objectPath, Kit("chimera_runtime.lib")]);
             arguments.AddRange(native.LibraryPaths.Select(directory => "/libpath:" + directory));
             arguments.AddRange(native.Libraries.Select(name => name.EndsWith(".lib", StringComparison.OrdinalIgnoreCase) ? name : name + ".lib"));
-            arguments.AddRange([.. Builtins("clang_rt.builtins.lib"), "ucrtbase.lib", "kernel32.lib", "shell32.lib", "advapi32.lib", "ws2_32.lib", "secur32.lib", "winhttp.lib", "bcrypt.lib"]);
+            arguments.AddRange([.. Builtins("clang_rt.builtins.lib"), "ucrtbase.lib", "kernel32.lib", "shell32.lib", "advapi32.lib", "ws2_32.lib", "secur32.lib", "winhttp.lib", "bcrypt.lib",
+                "crypt32.lib", "ncrypt.lib"]);
             if (!release) { arguments.Add("/debug"); }
         }
         foreach (var directory in native.LibraryPaths.Where(directory => !Directory.Exists(directory)))

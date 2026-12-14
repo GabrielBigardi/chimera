@@ -1,0 +1,169 @@
+// HTTPS: servers whose certificates and keys are PEM text, and a file, for EC and RSA keys in
+// every PEM form (PKCS#8, SEC1 and PKCS#1), with clients that don't check the certificate, since
+// these are self-signed. The keys are for this test only.
+import std.fs
+import std.http
+import std.net
+
+var ecCertificate := """
+-----BEGIN CERTIFICATE-----
+MIIBsjCCAVigAwIBAgIUeNV14Qnx3rAbyEh5x1EJj6TGv6MwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxNDAzMjYwOVoYDzIxMjYxMTIw
+MDMyNjA5WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAAQn8NGrhSfuePIUpEuu4eQB2WpvGrsjKwD1nSXrY1mA8UHsHIE630Ri
+503EtQzxkT4UnVIXdPAMkxkMCTn4ecH/o4GFMIGCMB0GA1UdDgQWBBQFUnyEDpKo
+jRBIoqbrXQEyNEOcezAfBgNVHSMEGDAWgBQFUnyEDpKojRBIoqbrXQEyNEOcezAP
+BgNVHRMBAf8EBTADAQH/MBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATATBgNV
+HSUEDDAKBggrBgEFBQcDATAKBggqhkjOPQQDAgNIADBFAiBBKz6Fp3mkclOS0m1/
+ZWseDHpW0gIpVn5EUYNadjwDCgIhAM0qS8xB+mGRe7dRTQ5ocYk1ewjIiATAYEBx
+zfMc5dDO
+-----END CERTIFICATE-----
+"""
+
+var ecKey := """
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgv6doBEU4QBpnsUu0
+p3ndfwSEu8uLzzseLHw8VD8IoSOhRANCAAQn8NGrhSfuePIUpEuu4eQB2WpvGrsj
+KwD1nSXrY1mA8UHsHIE630Ri503EtQzxkT4UnVIXdPAMkxkMCTn4ecH/
+-----END PRIVATE KEY-----
+"""
+
+var ecKeySec1 := """
+-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIL+naARFOEAaZ7FLtKd53X8EhLvLi887Hix8PFQ/CKEjoAoGCCqGSM49
+AwEHoUQDQgAEJ/DRq4Un7njyFKRLruHkAdlqbxq7IysA9Z0l62NZgPFB7ByBOt9E
+YudNxLUM8ZE+FJ1SF3TwDJMZDAk5+HnB/w==
+-----END EC PRIVATE KEY-----
+"""
+
+var rsaCertificate := """
+-----BEGIN CERTIFICATE-----
+MIIDPjCCAiagAwIBAgIUD8bQLksBWhrX/qvwAymK58xJgUQwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxNDAzMjYwOVoYDzIxMjYx
+MTIwMDMyNjA5WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEB
+AQUAA4IBDwAwggEKAoIBAQCfmraVjjPzIM6N4jzhoLosg36/eXJWQ/dkCWkpyJtb
+0fAD8XSkEFrDNAcUqKdumsdC/c27ZeHVeq4XHc20OdZsGDZTL4xGJa1wFvxqu4q+
+uQB8l6HraLOhHB28lSkQT6j+4uZVIr+CdsaCEMl1JumWYwG8CgescDuX7eTnCUw4
+y93nGZClG09/HdB7a0bCepHGenVV5qTamBVh1uFJfRN6ofTvGn2PKhyr4dWSgF1S
++mTgYJMMDr2yq76WcA5Bv3eEZLpi18emDDbXQGUZP50hpTi02wbvrYYxOGmSJM1P
+MJWpRRPd5oL9+1L4vNFMyZVfnlakTTuG7YGGbNLKayjZAgMBAAGjgYUwgYIwHQYD
+VR0OBBYEFEMjUyQNm6dMXQgIm683aOHF16uuMB8GA1UdIwQYMBaAFEMjUyQNm6dM
+XQgIm683aOHF16uuMA8GA1UdEwEB/wQFMAMBAf8wGgYDVR0RBBMwEYIJbG9jYWxo
+b3N0hwR/AAABMBMGA1UdJQQMMAoGCCsGAQUFBwMBMA0GCSqGSIb3DQEBCwUAA4IB
+AQB/7MWPl9Hc51HykR9KVz1fX4Kn5rIru22Ocb1DCyH6MrIs1JGU1oT5AQ6qdJOM
+lD6lQ6gNEV8RVLOImA9a2yDF2nMAJtUdTEb7YgQQ1MQjVyeAgFuVbKMSTqJ6aNVn
+E69gI9I7guCDExekK5PpAPSm1ZYB9rRkVkQ57FLRdjpP0lsMwaarRburWs3Rm0br
+WRZXOcEV2iAbIWZ/oDHNhAqt216Flm2XSx17vFx37xgCH6rmGLDnvoqdAb1uJi9y
+JwK+gnehiDTgNpQExQ3Xbw+3Xyk70WEcPvE1/yzo4sMtpQLQcsqF+Dfj5zHlMjdI
+Ez3TcMT7POda1UlZmHheq8Th
+-----END CERTIFICATE-----
+"""
+
+var rsaKeyPkcs1 := """
+-----BEGIN RSA PRIVATE KEY-----
+MIIEogIBAAKCAQEAn5q2lY4z8yDOjeI84aC6LIN+v3lyVkP3ZAlpKcibW9HwA/F0
+pBBawzQHFKinbprHQv3Nu2Xh1XquFx3NtDnWbBg2Uy+MRiWtcBb8aruKvrkAfJeh
+62izoRwdvJUpEE+o/uLmVSK/gnbGghDJdSbplmMBvAoHrHA7l+3k5wlMOMvd5xmQ
+pRtPfx3Qe2tGwnqRxnp1Veak2pgVYdbhSX0TeqH07xp9jyocq+HVkoBdUvpk4GCT
+DA69squ+lnAOQb93hGS6YtfHpgw210BlGT+dIaU4tNsG762GMThpkiTNTzCVqUUT
+3eaC/ftS+LzRTMmVX55WpE07hu2BhmzSymso2QIDAQABAoIBAAWShSCqWPe6e9+y
+CApgHlPmyOZ2PubSY2kpl3N7Iqp1ZVX76ITAYezaDIu8+jCHRKD7A8Nw0o5NpNWf
+h6Ks2MbIHyBvIuyBjQFCejBfSSAwzRqsgB2cF5ZuyP6ALjF4uIeipCRRjOJpE3Pv
+0lrN356tqP430u4DMp9ysbjbxx6d+GBG3ZoHdB3Zk0n2bvlhJE0Dd7oMMJeuQqTi
+LW206G/F55Hn27jwJiB2KTDNwTAKniEkEuT1zc/ADCu9XdKlK8wRwK93xqQsHXWn
+KLrOG7foAKnGyZK7nNnhPVRsCS8az/ycaQ1EcYhJuHXxSufdzEfrYh4s0/VP7xoH
+TMmde8ECgYEA3B0Vy6DA3RPvvo50lTy35H/ovz04dDuew7altjg5DOUtynNAgxIo
+E+PL6OcZ19q5XGyAPxwPPgj1edw5Sa7wuQL1h2Tjr6lXUyx52Ef4viJu1Z1NtV7w
+kt/+kG5J44IPL2JYXN8DKluJa7CE7e2Ze9xKVoeALK8SncNdQIwoNZkCgYEAuaAk
+0Px1njNUUXFA0oVJNXJXSDLXmTstecMnn5PZrglzgyEqSAuaGkdcdopC9TTsP9G8
+jLa79iPRqRFBAxYS5pahZEeBmSWOin7AL5iHYeWxT0WKgqpTBEvU3X/WUHOHAZBY
+QdXXheu9xgjvR51CdbUY5QQ8J+cuUkN8AWhQFUECgYB5aEGBU2WNi1WNUZ3UQu1b
+R4HlGatt0QS9Bp1YaKJvDmm3ZOKMaRNaBSePiwiiGq5q4B3MsXlmyiI72NBwZ+G2
+6n7q8yby2QCli76ZIPl+RhfEE0OtanRfTtVmbK6soiwmAqSidQ+V6W9eyrpHUep6
+ewM1vv9fpiEqi3uAAs6a4QKBgGZVdTaJl8YpghiMGTJ2LI/8g0XYUae2SjHQdu2w
+stcRes8V35tsWf6WzNDFFHjePkhItmvU6faedJ2CV5b9+lmJPVxtV3M4k0ai7gzP
+SAOef4u2SNAUWkQKEkYyjdI4fntMOnvBClpYRn0Au/l9JwCBYEIRfaB6AL11Ws3j
+1hKBAoGAEmU+YJfjDpiTHdjTsxozydQEmj+1gZVRtGgoQ7AeI1eNcKC08uPd/zIz
+vqSdJLE2+A+Hcbl1FGZjEy0GZzqAjXPaTtOZjxQXCwxlSeU6RVsUF417k4H3MLfo
++GFOnuY405W8qabVE/9HaJGmEaTfCGe9tOmiFrqb/5jZlpKkg9M=
+-----END RSA PRIVATE KEY-----
+"""
+
+function handle(request: http.Request): http.Response =>
+    http.text("secure {request.method} {request.path}")
+
+function run(server: http.Server)
+{
+    server.serve(handle)
+}
+
+// One request over TLS: the status line and the body.
+function fetch(port: int, path: string): string or net.NetError
+{
+    var connection := net.connect("127.0.0.1", port, tls: true, verify: false)
+    connection.setTimeout(10)
+    connection.writeText("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    var lines := string.fromUtf8Lossy(connection.readAll()).split("\r\n")
+    return "{lines[0]}: {lines[lines.length - 1]}"
+}
+
+function serveWith(label: string, certificate: string, key: string): void or net.NetError
+{
+    var server := http.listen("127.0.0.1", 0, certificate: certificate, key: key)
+    var serving := spawn run(server)
+    var other := spawn fetch(server.port, "/{label}/parallel")
+    print("{label}: {fetch(server.port, "/{label}")}")
+    print("{label}: {await other}")
+    server.close()
+    await serving
+}
+
+function refused(label: string, certificate: string, key: string)
+{
+    try
+    {
+        net.listen("127.0.0.1", 0, certificate: certificate, key: key).close()
+        print("{label}: listening")
+    }
+    catch (error: net.NetError)
+    {
+        print("{label}: {error.message}")
+    }
+}
+
+function main(): void or net.NetError or fs.IoError
+{
+    serveWith("ec", ecCertificate, ecKey)
+    serveWith("ec-sec1", ecCertificate, ecKeySec1)
+    serveWith("rsa-pkcs1", rsaCertificate, rsaKeyPkcs1)
+    fs.write("certificate.pem", ecCertificate)
+    fs.write("key.pem", ecKey)
+    serveWith("files", "certificate.pem", "key.pem")
+
+    // Two requests on one connection, and a client that speaks plain HTTP to the TLS port.
+    var server := http.listen("127.0.0.1", 0, certificate: ecCertificate, key: ecKey)
+    var serving := spawn run(server)
+    var connection := net.connect("127.0.0.1", server.port, tls: true, verify: false)
+    connection.setTimeout(10)
+    connection.writeText("GET /first HTTP/1.1\r\nHost: x\r\n\r\nGET /second HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    var replies := string.fromUtf8Lossy(connection.readAll())
+    print("one connection: {replies.contains("secure GET /first")} {replies.contains("secure GET /second")}")
+    var plain := net.connect("127.0.0.1", server.port)
+    plain.setTimeout(10)
+    plain.writeText("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    try
+    {
+        print("plain HTTP: {plain.readAll().length} bytes back")
+    }
+    catch (_: net.NetError)
+    {
+        print("plain HTTP: the connection broke")
+    }
+    server.close()
+    await serving
+
+    refused("wrong key", ecCertificate, rsaKeyPkcs1)
+    refused("no key", ecCertificate, "")
+    refused("missing file", "no-such-certificate.pem", ecKey)
+    refused("key for certificate", ecKey, ecKey)
+}

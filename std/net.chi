@@ -14,7 +14,8 @@ export enum NetError impl Error
     /// The connection or listener was closed, by this program or, while writing, by the other side.
     Closed
     /// The TLS session couldn't start or broke: the server's certificate isn't trusted or is for
-    /// another host, the two sides share no TLS version, or what came isn't TLS.
+    /// another host, the two sides share no TLS version, or what came isn't TLS; or a listener's
+    /// certificate or key couldn't be used.
     Tls(reason: string)
     Failed(reason: string)
 
@@ -42,6 +43,9 @@ function connectHandle(host: string, port: int, timeout: int): int
 
 @intrinsic("chi_net_connect_tls")
 function connectTlsHandle(host: string, port: int, timeout: int, verify: bool): int
+
+@intrinsic("chi_net_listen_tls")
+function listenTlsHandle(host: string, port: int, certificate: string, key: string): int
 
 @intrinsic("chi_net_listen")
 function listenHandle(host: string, port: int): int
@@ -257,15 +261,35 @@ export function connect(
 
 /// Listens for connections on `port` at `host`: `127.0.0.1` for this computer only, or an empty
 /// host for every address it has. Port 0 lets the system pick a free port; see `Listener.port`.
-export function listen(host: string, port: int): Listener or NetError
+///
+/// With `certificate` and `key`, each connection is encrypted with TLS, as HTTPS's are, the
+/// listener being the server. Both are PEM: the text itself, or the path of a file holding it,
+/// such as `fullchain.pem` and `privkey.pem` from Let's Encrypt. A connection's TLS handshake
+/// happens when it's first read or written, in the task serving it, so a slow client doesn't
+/// hold up `accept`. On Linux and macOS, the system's OpenSSL 3 sends the certificates that
+/// follow the server's in `certificate` too; on Windows, Schannel sends the chain Windows builds,
+/// fetching intermediate authorities' certificates itself, and the key is in the user's key
+/// store only while `listen` hands it to Schannel.
+export function listen(
+    host: string,
+    port: int,
+    certificate: string = "",
+    key: string = "",
+): Listener or NetError
 {
-    var handle := listenHandle(host, port)
+    if (certificate.isEmpty != key.isEmpty)
+    {
+        throw NetError.Tls("a TLS listener needs both a certificate and its private key")
+    }
+    var tls := !certificate.isEmpty
+    var handle := tls ? listenTlsHandle(host, port, certificate, key) : listenHandle(host, port)
     if (handle == 0)
     {
         throw switch (status())
         {
             3 => NetError.AddressInUse(port)
             6 => NetError.BadAddress(host, reason())
+            10 => NetError.Tls(reason())
             _ => NetError.Failed(reason())
         }
     }

@@ -1,0 +1,14 @@
+ec: HTTP/1.1 200 OK: secure GET /ec
+ec: HTTP/1.1 200 OK: secure GET /ec/parallel
+ec-sec1: HTTP/1.1 200 OK: secure GET /ec-sec1
+ec-sec1: HTTP/1.1 200 OK: secure GET /ec-sec1/parallel
+rsa-pkcs1: HTTP/1.1 200 OK: secure GET /rsa-pkcs1
+rsa-pkcs1: HTTP/1.1 200 OK: secure GET /rsa-pkcs1/parallel
+files: HTTP/1.1 200 OK: secure GET /files
+files: HTTP/1.1 200 OK: secure GET /files/parallel
+one connection: true true
+plain HTTP: the connection broke
+wrong key: TLS failed: the private key doesn't belong to the certificate
+no key: TLS failed: a TLS listener needs both a certificate and its private key
+missing file: TLS failed: can't read the certificate file no-such-certificate.pem
+key for certificate: TLS failed: no valid certificate was found in the certificate's PEM text

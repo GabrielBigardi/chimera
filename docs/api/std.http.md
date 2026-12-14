@@ -1,8 +1,8 @@
 # Module `std.http`
 
-HTTP and HTTPS requests, and HTTP servers. A request waits for the whole response while other
-tasks keep running; redirects are followed, and compressed responses are decompressed. A
-server answers each connection in a task of its own.
+HTTP and HTTPS requests, and HTTP and HTTPS servers. A request waits for the whole response
+while other tasks keep running; redirects are followed, and compressed responses are
+decompressed. A server answers each connection in a task of its own.
 
 ## `export enum HttpError impl Error`
 
@@ -72,7 +72,9 @@ server.
 - `serve(handler: (Request) => Response)`: Answers every request with what `handler` returns, serving each connection in a task of its own, until `close()`. A handler can't throw: it answers errors with a response, such as `http.text("...", status: 500)`.
 - `close()`: Stops listening and closes open connections, so `serve` returns.
 
-## `export function listen(host: string, port: int): Server or net.NetError`
+## `export function listen(host: string, port: int, certificate: string = "", key: string = ""): Server or net.NetError`
 
 Listens for HTTP requests on `port` at `host`: `127.0.0.1` for this computer only, or an
 empty host for every address. Port 0 lets the system pick a free port; see `Server.port`.
+With `certificate` and `key`, PEM text or the paths of PEM files, it serves HTTPS instead;
+see `net.listen`.

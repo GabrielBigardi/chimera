@@ -10,7 +10,7 @@ Modules are imported by name, as in `import std.fs`, and used through it: `fs.re
 - [`std.env`](std.env.md) — The program's surroundings: environment variables, the program's own path, the directory it runs in, and the operating system.
 - [`std.fs`](std.fs.md) — Files and directories: reading and writing whole files as text or bytes, `File` for reading and writing a part at a time, listing, creating and removing directories, and copying, renaming and measuring files.
 - [`std.hash`](std.hash.md) — Message digests and checksums of bytes.
-- [`std.http`](std.http.md) — HTTP and HTTPS requests, and HTTP servers.
+- [`std.http`](std.http.md) — HTTP and HTTPS requests, and HTTP and HTTPS servers.
 - [`std.io`](std.io.md) — Standard input, a line at a time.
 - [`std.json`](std.json.md) — JSON of any shape: `parse` reads JSON text into a `JsonValue`, and `format` writes one.
 - [`std.math`](std.math.md) — Mathematical constants, and functions of floats: square roots and powers, rounding, trigonometry, exponentials and logarithms.

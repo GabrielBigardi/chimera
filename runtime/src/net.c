@@ -25,8 +25,12 @@
 #define SCHANNEL_USE_BLACKLISTS
 #include <subauth.h>
 #include <schannel.h>
+#include <wincrypt.h>
+#include <ncrypt.h>
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "secur32.lib")
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "ncrypt.lib")
 typedef SOCKET net_fd;
 #define NET_INVALID INVALID_SOCKET
 #define net_error() WSAGetLastError()
@@ -54,6 +58,7 @@ typedef SOCKET net_fd;
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 typedef int net_fd;
 #define NET_INVALID (-1)
@@ -92,7 +97,14 @@ typedef struct
     int family;
     /* A TLS session over the socket (tls_state), or NULL. */
     void *tls;
+    /* For a listener whose connections are TLS servers: their certificate (tls_server). */
+    void *tls_server;
 } net_socket;
+
+/* The server's side of TLS, defined with the rest of TLS below: a session for a connection a TLS
+   listener accepted, and letting go of a listener's certificate. */
+static void *tls_server_accept(void *server);
+static void tls_server_drop(void *server);
 
 static void net_start(void)
 {
@@ -441,7 +453,11 @@ int64_t chi_net_accept(int64_t handle)
     set_blocking(fd, 0);
     int on = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&on, sizeof on);
-    return wrap(fd, (struct sockaddr *)&peer);
+    int64_t accepted = wrap(fd, (struct sockaddr *)&peer);
+    /* A TLS listener's connection starts its handshake when it's first read or written, in the
+       task that serves it, so a slow client doesn't hold up the next `accept`. */
+    if (listener->tls_server) { ((net_socket *)(intptr_t)accepted)->tls = tls_server_accept(listener->tls_server); }
+    return accepted;
 }
 
 chi_string *chi_net_peer(int64_t handle)
@@ -525,8 +541,109 @@ typedef struct
     pthread_mutex_t lock;
     void *context, *ssl;
 #endif
+    /* The server's side of a connection a TLS listener accepted (`owner` is its certificate),
+       whose handshake starts when it's first read or written: 0 not started, 1 under way,
+       2 done, -1 failed. */
+    int server;
+    volatile int handshake;
+    struct tls_server *owner;
     char message[200];
 } tls_state;
+
+/* A TLS listener's certificate and key, ready for handshakes, shared by the listener and the
+   connections it accepted; the last of them to go frees it. They come and go with the baton
+   held, so the count needs no lock. */
+typedef struct tls_server
+{
+    int references;
+#ifdef _WIN32
+    CredHandle credentials;
+    PCCERT_CONTEXT certificate;
+#else
+    void *context;
+#endif
+} tls_server;
+static void tls_server_release(tls_server *server);
+static tls_state *tls_server_session(tls_server *server);
+static int tls_server_handshake(net_socket *socket_, tls_state *tls, int64_t deadline, int *error, int *waited);
+
+/* A certificate or key: PEM text itself, or the path of a file holding it. NULL with `message`
+   set when the file can't be read. */
+static char *tls_input(const char *given, const char *what, char *message, size_t size)
+{
+    if (strstr(given, "-----BEGIN"))
+    {
+        size_t length = strlen(given) + 1;
+        char *copy = malloc(length);
+        if (!copy) { chi_trap("out of memory", 13); }
+        return memcpy(copy, given, length);
+    }
+#ifdef _WIN32
+    int length = MultiByteToWideChar(CP_UTF8, 0, given, -1, NULL, 0);
+    wchar_t *path = malloc(sizeof(wchar_t) * (size_t)(length > 0 ? length : 1));
+    if (!path) { chi_trap("out of memory", 13); }
+    FILE *file = NULL;
+    if (length > 0 && MultiByteToWideChar(CP_UTF8, 0, given, -1, path, length) && _wfopen_s(&file, path, L"rb") != 0) { file = NULL; }
+    free(path);
+#else
+    FILE *file = fopen(given, "rb");
+#endif
+    if (!file) { snprintf(message, size, "can't read the %s file %s", what, given); return NULL; }
+    size_t capacity = 8192, length_read = 0;
+    char *text = malloc(capacity);
+    for (;;)
+    {
+        if (!text) { chi_trap("out of memory", 13); }
+        length_read += fread(text + length_read, 1, capacity - length_read - 1, file);
+        if (length_read < capacity - 1 || capacity >= (size_t)1 << 24) { break; }
+        capacity *= 2;
+        text = realloc(text, capacity);
+    }
+    fclose(file);
+    text[length_read] = 0;
+    return text;
+}
+
+static void tls_pause(void)
+{
+#ifdef _WIN32
+    Sleep(1);
+#else
+    struct timespec moment = { 0, 1000000 };
+    nanosleep(&moment, NULL);
+#endif
+}
+
+static void tls_lock(tls_state *tls);
+static void tls_unlock(tls_state *tls);
+
+/* A server's side of a connection runs its handshake once, in the first task that reads or
+   writes it; another task that comes meanwhile waits for it. Called without the baton. */
+static int tls_ready(net_socket *socket_, tls_state *tls, int64_t deadline, int *error, int *waited)
+{
+    if (!tls->server) { return 1; }
+    for (;;)
+    {
+        tls_lock(tls);
+        int state = tls->handshake;
+        if (state == 0) { tls->handshake = 1; }
+        tls_unlock(tls);
+        if (state == 2) { return 1; }
+        if (state < 0) { *waited = wait_tls; return 0; }
+        if (state == 0)
+        {
+            int done = tls_server_handshake(socket_, tls, deadline, error, waited);
+            if (!done && !tls->message[0]) { snprintf(tls->message, sizeof tls->message, "the TLS handshake didn't finish"); }
+            tls_lock(tls);
+            tls->handshake = done ? 2 : -1;
+            tls_unlock(tls);
+            return done;
+        }
+        if (socket_->closed) { *waited = wait_closed; return 0; }
+        if (deadline && chi_time_monotonic() > deadline) { *waited = wait_timeout; return 0; }
+        tls_pause();
+    }
+}
 
 static const char *tls_message(net_socket *socket_)
 {
@@ -541,6 +658,19 @@ static void tls_unlock(tls_state *tls) { LeaveCriticalSection(&tls->lock); }
 static void tls_explain(tls_state *tls, SECURITY_STATUS status)
 {
     const char *reason;
+    if (tls->server)
+    {
+        switch ((unsigned long)status)
+        {
+            case 0x80090331: reason = "the client and this server have no TLS version or cipher in common"; break;
+            case 0x80090326: case 0x80090327: reason = "what the client sent isn't TLS"; break;
+            case 0x80090330: reason = "the client couldn't decrypt the server's messages"; break;
+            default: reason = NULL;
+        }
+        if (reason) { snprintf(tls->message, sizeof tls->message, "%s", reason); }
+        else { snprintf(tls->message, sizeof tls->message, "TLS failed with Schannel error 0x%08lx", (unsigned long)status); }
+        return;
+    }
     switch ((unsigned long)status)
     {
         case 0x80090325: reason = "the server's certificate isn't issued by a trusted authority"; break;
@@ -575,6 +705,271 @@ static int tls_fill(net_socket *socket_, tls_state *tls, int64_t deadline, int *
 }
 
 static const DWORD tls_flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_EXTENDED_ERROR;
+static const DWORD tls_server_flags = ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT | ASC_REQ_CONFIDENTIALITY | ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM | ASC_REQ_EXTENDED_ERROR;
+
+/* Runs the handshake from the server's side (also when DecryptMessage asks for it again): feeds
+   Schannel what the client sends and sends what it produces, until the session is established.
+   The context exists once Schannel has accepted the client's first message. */
+static int tls_server_handshake(net_socket *socket_, tls_state *tls, int64_t deadline, int *error, int *waited)
+{
+    for (;;)
+    {
+        if (tls->encrypted_length == 0)
+        {
+            int count = tls_fill(socket_, tls, deadline, error, waited);
+            if (count <= 0) { if (count == 0) { snprintf(tls->message, sizeof tls->message, "the client closed the connection during the TLS handshake"); *waited = wait_tls; } return 0; }
+        }
+        SecBuffer input[2] = { { (ULONG)tls->encrypted_length, SECBUFFER_TOKEN, tls->encrypted }, { 0, SECBUFFER_EMPTY, NULL } };
+        SecBuffer output[1] = { { 0, SECBUFFER_TOKEN, NULL } };
+        SecBufferDesc input_description = { SECBUFFER_VERSION, 2, input }, output_description = { SECBUFFER_VERSION, 1, output };
+        ULONG attributes = 0;
+        tls_lock(tls);
+        SECURITY_STATUS status = AcceptSecurityContext(&tls->owner->credentials, tls->has_context ? &tls->context : NULL, &input_description, tls_server_flags, 0,
+            tls->has_context ? NULL : &tls->context, &output_description, &attributes, NULL);
+        if (status == SEC_E_OK || status == SEC_I_CONTINUE_NEEDED) { tls->has_context = 1; }
+        tls_unlock(tls);
+        /* Also sent on failure: the alert that tells the client why. */
+        if (output[0].cbBuffer > 0 && output[0].pvBuffer)
+        {
+            EnterCriticalSection(&tls->send_lock);
+            int sent = raw_send(socket_, output[0].pvBuffer, output[0].cbBuffer, deadline, error, waited);
+            LeaveCriticalSection(&tls->send_lock);
+            FreeContextBuffer(output[0].pvBuffer);
+            if (!sent && (status == SEC_E_OK || status == SEC_I_CONTINUE_NEEDED)) { return 0; }
+        }
+        if (status == SEC_E_INCOMPLETE_MESSAGE)
+        {
+            int count = tls_fill(socket_, tls, deadline, error, waited);
+            if (count <= 0) { if (count == 0) { snprintf(tls->message, sizeof tls->message, "the client closed the connection during the TLS handshake"); *waited = wait_tls; } return 0; }
+            continue;
+        }
+        if (status == SEC_E_OK || status == SEC_I_CONTINUE_NEEDED)
+        {
+            size_t extra = input[1].BufferType == SECBUFFER_EXTRA ? input[1].cbBuffer : 0;
+            memmove(tls->encrypted, tls->encrypted + tls->encrypted_length - extra, extra);
+            tls->encrypted_length = extra;
+            if (status == SEC_E_OK)
+            {
+                if (QueryContextAttributesW(&tls->context, SECPKG_ATTR_STREAM_SIZES, &tls->sizes) != SEC_E_OK)
+                { snprintf(tls->message, sizeof tls->message, "Windows couldn't size TLS messages"); *waited = wait_tls; return 0; }
+                return 1;
+            }
+            continue;
+        }
+        tls_explain(tls, status);
+        *waited = wait_tls;
+        return 0;
+    }
+}
+
+/* DER, for turning other private key formats into PKCS#8, the one Windows imports: a header's
+   length (0 when it's malformed) and the length of the contents. */
+static size_t der_read(const unsigned char *bytes, size_t length, unsigned char tag, size_t *contents)
+{
+    if (length < 2 || bytes[0] != tag) { return 0; }
+    if (bytes[1] < 0x80) { *contents = bytes[1]; return *contents <= length - 2 ? 2 : 0; }
+    size_t count = bytes[1] & 0x7f, value = 0;
+    if (count == 0 || count > 4 || length < 2 + count) { return 0; }
+    for (size_t i = 0; i < count; i++) { value = (value << 8) | bytes[2 + i]; }
+    *contents = value;
+    return value <= length - 2 - count ? 2 + count : 0;
+}
+static size_t der_header(unsigned char *out, unsigned char tag, size_t length)
+{
+    out[0] = tag;
+    if (length < 0x80) { out[1] = (unsigned char)length; return 2; }
+    size_t count = length > 0xffffff ? 4 : length > 0xffff ? 3 : length > 0xff ? 2 : 1;
+    out[1] = (unsigned char)(0x80 | count);
+    for (size_t i = 0; i < count; i++) { out[2 + i] = (unsigned char)(length >> (8 * (count - 1 - i))); }
+    return 2 + count;
+}
+/* PKCS#8's PrivateKeyInfo: version 0, the key's algorithm (already DER) and the key itself. */
+static unsigned char *der_pkcs8(const unsigned char *algorithm, size_t algorithm_length, const unsigned char *key, size_t key_length, size_t *length)
+{
+    unsigned char key_header[6], outer[6];
+    size_t key_header_length = der_header(key_header, 0x04, key_length);
+    size_t inner = 3 + algorithm_length + key_header_length + key_length;
+    size_t outer_length = der_header(outer, 0x30, inner);
+    unsigned char *result = malloc(outer_length + inner);
+    if (!result) { chi_trap("out of memory", 13); }
+    unsigned char *at = result;
+    memcpy(at, outer, outer_length); at += outer_length;
+    memcpy(at, "\x02\x01\x00", 3); at += 3;
+    memcpy(at, algorithm, algorithm_length); at += algorithm_length;
+    memcpy(at, key_header, key_header_length); at += key_header_length;
+    memcpy(at, key, key_length);
+    *length = outer_length + inner;
+    return result;
+}
+/* The bytes of the PEM block labelled `label`, decoded; NULL when there's none. */
+static unsigned char *pem_block(const char *text, const char *label, DWORD *length)
+{
+    char begin[64], end[64];
+    snprintf(begin, sizeof begin, "-----BEGIN %s-----", label);
+    snprintf(end, sizeof end, "-----END %s-----", label);
+    const char *start = strstr(text, begin), *stop = start ? strstr(start, end) : NULL;
+    if (!stop) { return NULL; }
+    start += strlen(begin);
+    *length = 0;
+    if (!CryptStringToBinaryA(start, (DWORD)(stop - start), CRYPT_STRING_BASE64, NULL, length, NULL, NULL) || *length == 0) { return NULL; }
+    unsigned char *bytes = malloc(*length);
+    if (!bytes) { chi_trap("out of memory", 13); }
+    if (!CryptStringToBinaryA(start, (DWORD)(stop - start), CRYPT_STRING_BASE64, bytes, length, NULL, NULL)) { free(bytes); return NULL; }
+    return bytes;
+}
+/* The private key as PKCS#8: as it is, or from PKCS#1 (RSA) or SEC1 (EC), which name the same
+   keys in other wrappings. */
+static unsigned char *tls_private_key(const char *text, size_t *length, char *message, size_t size)
+{
+    DWORD decoded = 0;
+    unsigned char *bytes = pem_block(text, "PRIVATE KEY", &decoded);
+    if (bytes) { *length = decoded; return bytes; }
+    if ((bytes = pem_block(text, "RSA PRIVATE KEY", &decoded)) != NULL)
+    {
+        static const unsigned char rsa[] = { 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00 };
+        unsigned char *wrapped = der_pkcs8(rsa, sizeof rsa, bytes, decoded, length);
+        free(bytes);
+        return wrapped;
+    }
+    if ((bytes = pem_block(text, "EC PRIVATE KEY", &decoded)) != NULL)
+    {
+        /* ECPrivateKey: SEQUENCE { version, privateKey, [0] the curve's OID, ... }. */
+        size_t contents = 0, header = der_read(bytes, decoded, 0x30, &contents), at = header;
+        const unsigned char *curve = NULL;
+        size_t curve_length = 0;
+        while (header && at < header + contents)
+        {
+            size_t inner = 0, step = 0;
+            if (bytes[at] == 0xa0 && (step = der_read(bytes + at, decoded - at, 0xa0, &inner)) != 0)
+            {
+                size_t oid = 0, oid_header = der_read(bytes + at + step, inner, 0x06, &oid);
+                if (oid_header) { curve = bytes + at + step; curve_length = oid_header + oid; }
+                break;
+            }
+            if (at + 1 >= decoded) { break; }
+            size_t skipped = 0, skip = der_read(bytes + at, decoded - at, bytes[at], &skipped);
+            if (!skip) { break; }
+            at += skip + skipped;
+        }
+        if (!curve || curve_length > 32)
+        {
+            free(bytes);
+            snprintf(message, size, "the EC key doesn't name its curve; write it as PKCS#8 (openssl pkcs8 -topk8 -nocrypt)");
+            return NULL;
+        }
+        unsigned char algorithm[48];
+        static const unsigned char ec[] = { 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 };
+        size_t algorithm_header = der_header(algorithm, 0x30, sizeof ec + curve_length);
+        memcpy(algorithm + algorithm_header, ec, sizeof ec);
+        memcpy(algorithm + algorithm_header + sizeof ec, curve, curve_length);
+        unsigned char *wrapped = der_pkcs8(algorithm, algorithm_header + sizeof ec + curve_length, bytes, decoded, length);
+        free(bytes);
+        return wrapped;
+    }
+    snprintf(message, size, strstr(text, "ENCRYPTED") ? "the key is protected by a password; write it without one (openssl pkcs8 -topk8 -nocrypt)"
+                                                                 : "no private key was found in the key's PEM text");
+    return NULL;
+}
+
+/* The certificate (the first in the text; Windows finds the rest of the chain itself) and its
+   private key, as Schannel credentials. Schannel runs in another process and can't use a key
+   that exists only in this one, so the key goes in the user's key store under a new name while
+   the credentials are acquired, and is deleted straight after: the credentials keep it. */
+static tls_server *tls_server_load(const char *certificate_text, const char *key_text, char *message, size_t size)
+{
+    DWORD certificate_length = 0;
+    unsigned char *certificate_bytes = pem_block(certificate_text, "CERTIFICATE", &certificate_length);
+    if (!certificate_bytes) { snprintf(message, size, "no valid certificate was found in the certificate's PEM text"); return NULL; }
+    PCCERT_CONTEXT certificate = CertCreateCertificateContext(X509_ASN_ENCODING, certificate_bytes, certificate_length);
+    free(certificate_bytes);
+    if (!certificate) { snprintf(message, size, "no valid certificate was found in the certificate's PEM text"); return NULL; }
+    size_t key_length = 0;
+    unsigned char *key_bytes = tls_private_key(key_text, &key_length, message, size);
+    if (!key_bytes) { CertFreeCertificateContext(certificate); return NULL; }
+    static LONG counter;
+    wchar_t name[96];
+    swprintf(name, sizeof name / sizeof name[0], L"chimera-tls-%lu-%ld-%llu", GetCurrentProcessId(), InterlockedIncrement(&counter), (unsigned long long)GetTickCount64());
+    NCRYPT_PROV_HANDLE provider = 0;
+    NCRYPT_KEY_HANDLE key = 0;
+    NCryptBuffer key_name = { (ULONG)((wcslen(name) + 1) * sizeof(wchar_t)), NCRYPTBUFFER_PKCS_KEY_NAME, name };
+    NCryptBufferDesc parameters = { NCRYPTBUFFER_VERSION, 1, &key_name };
+    SECURITY_STATUS status = NCryptOpenStorageProvider(&provider, MS_KEY_STORAGE_PROVIDER, 0);
+    if (status == ERROR_SUCCESS) { status = NCryptImportKey(provider, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &parameters, &key, key_bytes, (DWORD)key_length, NCRYPT_OVERWRITE_KEY_FLAG); }
+    SecureZeroMemory(key_bytes, key_length);
+    free(key_bytes);
+    if (status != ERROR_SUCCESS)
+    {
+        snprintf(message, size, "Windows couldn't read the private key (error 0x%08lx)", (unsigned long)status);
+        if (provider) { NCryptFreeObject(provider); }
+        CertFreeCertificateContext(certificate);
+        return NULL;
+    }
+    CRYPT_KEY_PROV_INFO location = { name, MS_KEY_STORAGE_PROVIDER, 0, 0, 0, NULL, 0 };
+    tls_server *server = calloc(1, sizeof *server);
+    if (!server) { chi_trap("out of memory", 13); }
+    server->references = 1;
+    server->certificate = certificate;
+    SECURITY_STATUS acquired = SEC_E_INTERNAL_ERROR;
+    int matches = 0;
+    if (CertSetCertificateContextProperty(certificate, CERT_KEY_PROV_INFO_PROP_ID, 0, &location))
+    {
+        /* Schannel would take a key that isn't the certificate's and fail every handshake. */
+        HCRYPTPROV_OR_NCRYPT_KEY_HANDLE found = 0;
+        DWORD specification = 0;
+        BOOL release = FALSE;
+        matches = CryptAcquireCertificatePrivateKey(certificate, CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_COMPARE_KEY_FLAG | CRYPT_ACQUIRE_SILENT_FLAG,
+            NULL, &found, &specification, &release) != 0;
+        if (release && found) { NCryptFreeObject(found); }
+    }
+    if (matches)
+    {
+        SCH_CREDENTIALS modern = { 0 };
+        modern.dwVersion = SCH_CREDENTIALS_VERSION;
+        modern.dwFlags = SCH_USE_STRONG_CRYPTO;
+        modern.cCreds = 1;
+        modern.paCred = &server->certificate;
+        SCHANNEL_CRED legacy = { 0 };
+        legacy.dwVersion = SCHANNEL_CRED_VERSION;
+        legacy.dwFlags = SCH_USE_STRONG_CRYPTO;
+        legacy.cCreds = 1;
+        legacy.paCred = &server->certificate;
+        acquired = AcquireCredentialsHandleW(NULL, (SEC_WCHAR *)UNISP_NAME_W, SECPKG_CRED_INBOUND, NULL, &modern, NULL, NULL, &server->credentials, NULL);
+        if (acquired != SEC_E_OK) { acquired = AcquireCredentialsHandleW(NULL, (SEC_WCHAR *)UNISP_NAME_W, SECPKG_CRED_INBOUND, NULL, &legacy, NULL, NULL, &server->credentials, NULL); }
+    }
+    NCryptDeleteKey(key, 0);
+    NCryptFreeObject(provider);
+    (void)CertSetCertificateContextProperty(certificate, CERT_KEY_PROV_INFO_PROP_ID, 0, NULL);
+    if (acquired != SEC_E_OK)
+    {
+        if (!matches || (unsigned long)acquired == 0x8009030e) { snprintf(message, size, "the private key doesn't belong to the certificate"); }
+        else { snprintf(message, size, "Windows couldn't use the certificate and key (Schannel error 0x%08lx)", (unsigned long)acquired); }
+        CertFreeCertificateContext(certificate);
+        free(server);
+        return NULL;
+    }
+    return server;
+}
+
+static void tls_server_release(tls_server *server)
+{
+    if (!server || --server->references > 0) { return; }
+    FreeCredentialsHandle(&server->credentials);
+    CertFreeCertificateContext(server->certificate);
+    free(server);
+}
+
+/* The server's side of a connection, its handshake to come. */
+static tls_state *tls_server_session(tls_server *server)
+{
+    tls_state *tls = calloc(1, sizeof *tls);
+    if (!tls) { chi_trap("out of memory", 13); }
+    InitializeCriticalSection(&tls->lock);
+    InitializeCriticalSection(&tls->send_lock);
+    tls->server = 1;
+    tls->owner = server;
+    server->references++;
+    return tls;
+}
 
 /* Runs the handshake from the client's side (also after DecryptMessage asks for it again, as
    TLS 1.3 does for messages such as new session tickets): sends what Schannel produces and
@@ -668,6 +1063,7 @@ static int tls_start(net_socket *socket_, tls_state *tls, const char *host, int 
 static int tls_receive(net_socket *socket_, char *buffer, size_t wanted, int64_t deadline, int *error, int *waited)
 {
     tls_state *tls = socket_->tls;
+    if (!tls_ready(socket_, tls, deadline, error, waited)) { return -1; }
     for (;;)
     {
         if (tls->plain_length > tls->plain_start)
@@ -704,7 +1100,8 @@ static int tls_receive(net_socket *socket_, char *buffer, size_t wanted, int64_t
                 memmove(tls->encrypted, tls->encrypted + tls->encrypted_length - leftover, leftover);
                 tls->encrypted_length = leftover;
                 if (status == SEC_I_CONTEXT_EXPIRED) { tls->finished = 1; }
-                if (status == SEC_I_RENEGOTIATE && !tls_negotiate(socket_, tls, NULL, deadline, error, waited)) { return -1; }
+                if (status == SEC_I_RENEGOTIATE &&
+                    !(tls->server ? tls_server_handshake(socket_, tls, deadline, error, waited) : tls_negotiate(socket_, tls, NULL, deadline, error, waited))) { return -1; }
                 continue;
             }
             if (status != SEC_E_INCOMPLETE_MESSAGE)
@@ -722,6 +1119,7 @@ static int tls_receive(net_socket *socket_, char *buffer, size_t wanted, int64_t
 static int tls_send(net_socket *socket_, const char *data, size_t length, int64_t deadline, int *error, int *waited)
 {
     tls_state *tls = socket_->tls;
+    if (!tls_ready(socket_, tls, deadline, error, waited)) { return 0; }
     size_t header = tls->sizes.cbHeader, trailer = tls->sizes.cbTrailer, most = tls->sizes.cbMaximumMessage;
     char *message = malloc(header + most + trailer);
     if (!message) { chi_trap("out of memory", 13); }
@@ -764,9 +1162,13 @@ static void tls_close_notify(net_socket *socket_)
     SecBuffer output[1] = { { 0, SECBUFFER_TOKEN, NULL } };
     SecBufferDesc output_description = { SECBUFFER_VERSION, 1, output };
     ULONG attributes = 0;
+    if (tls->server && tls->handshake != 2) { return; }
     tls_lock(tls);
     if (ApplyControlToken(&tls->context, &description) == SEC_E_OK)
-    { (void)InitializeSecurityContextW(&tls->credentials, &tls->context, NULL, tls_flags, 0, 0, NULL, 0, NULL, &output_description, &attributes, NULL); }
+    {
+        if (tls->server) { (void)AcceptSecurityContext(&tls->owner->credentials, &tls->context, NULL, tls_server_flags, 0, NULL, &output_description, &attributes, NULL); }
+        else { (void)InitializeSecurityContextW(&tls->credentials, &tls->context, NULL, tls_flags, 0, 0, NULL, 0, NULL, &output_description, &attributes, NULL); }
+    }
     tls_unlock(tls);
     if (output[0].pvBuffer)
     {
@@ -779,7 +1181,8 @@ static void tls_free(void *state)
 {
     tls_state *tls = state;
     if (tls->has_context) { DeleteSecurityContext(&tls->context); }
-    if (tls->credentials.dwLower || tls->credentials.dwUpper) { FreeCredentialsHandle(&tls->credentials); }
+    if (tls->server) { tls_server_release(tls->owner); }
+    else if (tls->credentials.dwLower || tls->credentials.dwUpper) { FreeCredentialsHandle(&tls->credentials); }
     DeleteCriticalSection(&tls->lock);
     DeleteCriticalSection(&tls->send_lock);
     free(tls->encrypted);
@@ -814,6 +1217,19 @@ static struct
     unsigned long (*error)(void);
     void (*error_text)(unsigned long, char *, size_t);
     const char *(*verify_text)(long);
+    /* For servers. */
+    const void *(*server_method)(void);
+    int (*accept)(void *);
+    int (*use_certificate)(void *, void *);
+    long (*context_control)(void *, int, long, void *);
+    int (*use_private_key)(void *, void *);
+    int (*check_private_key)(const void *);
+    void *(*memory_bio)(const void *, int);
+    int (*bio_free)(void *);
+    void *(*read_certificate)(void *, void *, void *, void *);
+    void *(*read_private_key)(void *, void *, void *, void *);
+    void (*certificate_free)(void *);
+    void (*key_free)(void *);
 } openssl;
 
 /* Called with the baton held, so it runs once. */
@@ -850,6 +1266,18 @@ static int load_openssl(void)
     CHI_SSL(error, "ERR_get_error")
     CHI_SSL(error_text, "ERR_error_string_n")
     CHI_SSL(verify_text, "X509_verify_cert_error_string")
+    CHI_SSL(server_method, "TLS_server_method")
+    CHI_SSL(accept, "SSL_accept")
+    CHI_SSL(use_certificate, "SSL_CTX_use_certificate")
+    CHI_SSL(context_control, "SSL_CTX_ctrl")
+    CHI_SSL(use_private_key, "SSL_CTX_use_PrivateKey")
+    CHI_SSL(check_private_key, "SSL_CTX_check_private_key")
+    CHI_SSL(memory_bio, "BIO_new_mem_buf")
+    CHI_SSL(bio_free, "BIO_free")
+    CHI_SSL(read_certificate, "PEM_read_bio_X509")
+    CHI_SSL(read_private_key, "PEM_read_bio_PrivateKey")
+    CHI_SSL(certificate_free, "X509_free")
+    CHI_SSL(key_free, "EVP_PKEY_free")
 #undef CHI_SSL
     openssl.loaded = 1;
     return 1;
@@ -859,7 +1287,7 @@ enum { ssl_want_read = 2, ssl_want_write = 3, ssl_syscall = 5, ssl_zero_return =
 
 static void tls_explain(tls_state *tls)
 {
-    long verified = openssl.verify_result(tls->ssl);
+    long verified = tls->server ? 0 : openssl.verify_result(tls->ssl);
     if (verified != 0) { snprintf(tls->message, sizeof tls->message, "the server's certificate isn't valid: %s", openssl.verify_text(verified)); return; }
     unsigned long code = openssl.error();
     char text[160] = "the TLS session failed";
@@ -913,6 +1341,7 @@ static int tls_start(net_socket *socket_, tls_state *tls, const char *host, int 
 static int tls_receive(net_socket *socket_, char *buffer, size_t wanted, int64_t deadline, int *error, int *waited)
 {
     tls_state *tls = socket_->tls;
+    if (!tls_ready(socket_, tls, deadline, error, waited)) { return -1; }
     for (;;)
     {
         tls_lock(tls);
@@ -938,6 +1367,7 @@ static int tls_receive(net_socket *socket_, char *buffer, size_t wanted, int64_t
 static int tls_send(net_socket *socket_, const char *data, size_t length, int64_t deadline, int *error, int *waited)
 {
     tls_state *tls = socket_->tls;
+    if (!tls_ready(socket_, tls, deadline, error, waited)) { return 0; }
     size_t sent = 0;
     while (sent < length)
     {
@@ -964,6 +1394,7 @@ static int tls_send(net_socket *socket_, const char *data, size_t length, int64_
 static void tls_close_notify(net_socket *socket_)
 {
     tls_state *tls = socket_->tls;
+    if (!tls->ssl || (tls->server && tls->handshake != 2)) { return; }
     tls_lock(tls);
     (void)openssl.shutdown(tls->ssl);
     tls_unlock(tls);
@@ -974,10 +1405,104 @@ static void tls_free(void *state)
     tls_state *tls = state;
     if (tls->ssl) { openssl.ssl_free(tls->ssl); }
     if (tls->context) { openssl.context_free(tls->context); }
+    if (tls->server) { tls_server_release(tls->owner); }
     pthread_mutex_destroy(&tls->lock);
     free(tls);
 }
+
+/* Runs the handshake from the server's side, on a session made from the listener's context. */
+static int tls_server_handshake(net_socket *socket_, tls_state *tls, int64_t deadline, int *error, int *waited)
+{
+    tls->ssl = openssl.ssl_new(tls->owner->context);
+    if (!tls->ssl || !openssl.set_fd(tls->ssl, socket_->fd))
+    { snprintf(tls->message, sizeof tls->message, "OpenSSL couldn't start a TLS session"); *waited = wait_tls; return 0; }
+    for (;;)
+    {
+        tls_lock(tls);
+        int result = openssl.accept(tls->ssl);
+        tls_unlock(tls);
+        if (result == 1) { return 1; }
+        if (!tls_wait(socket_, tls, result, deadline, error, waited)) { return 0; }
+    }
+}
+
+/* Declines to give a password: without this, OpenSSL would ask for one on the terminal. */
+static int tls_no_password(char *buffer, int size, int writing, void *data)
+{
+    (void)buffer; (void)size; (void)writing; (void)data;
+    return 0;
+}
+
+/* The certificates (the server's first, then the rest of its chain, which OpenSSL sends too) and
+   the private key, in any PEM form OpenSSL reads, as a server context. */
+static tls_server *tls_server_load(const char *certificate_text, const char *key_text, char *message, size_t size)
+{
+    void *context = openssl.context_new(openssl.server_method());
+    if (!context) { snprintf(message, size, "OpenSSL couldn't start a TLS server"); return NULL; }
+    (void)openssl.set_options(context, (uint64_t)1 << 7);
+    void *bio = openssl.memory_bio(certificate_text, -1);
+    void *certificate = bio ? openssl.read_certificate(bio, NULL, (void *)tls_no_password, NULL) : NULL;
+    int ok = certificate && openssl.use_certificate(context, certificate) == 1;
+    if (certificate) { openssl.certificate_free(certificate); }
+    if (!ok) { snprintf(message, size, certificate ? "OpenSSL couldn't use the certificate" : "no valid certificate was found in the certificate's PEM text"); }
+    void *more;
+    /* SSL_CTX_add_extra_chain_cert, which keeps the certificate. */
+    while (ok && (more = openssl.read_certificate(bio, NULL, (void *)tls_no_password, NULL)) != NULL)
+    {
+        if (openssl.context_control(context, 14, 0, more) != 1) { openssl.certificate_free(more); }
+    }
+    while (openssl.error()) { }
+    if (bio) { openssl.bio_free(bio); }
+    if (ok)
+    {
+        void *key_bio = openssl.memory_bio(key_text, -1);
+        void *key = key_bio ? openssl.read_private_key(key_bio, NULL, (void *)tls_no_password, NULL) : NULL;
+        if (key_bio) { openssl.bio_free(key_bio); }
+        if (!key)
+        {
+            snprintf(message, size, strstr(key_text, "ENCRYPTED") ? "the key is protected by a password; write it without one (openssl pkcs8 -topk8 -nocrypt)"
+                                                                 : "no private key was found in the key's PEM text");
+            ok = 0;
+        }
+        else
+        {
+            ok = openssl.use_private_key(context, key) == 1 && openssl.check_private_key(context) == 1;
+            openssl.key_free(key);
+            if (!ok) { snprintf(message, size, "the private key doesn't belong to the certificate"); }
+        }
+        while (openssl.error()) { }
+    }
+    if (!ok) { openssl.context_free(context); return NULL; }
+    tls_server *server = calloc(1, sizeof *server);
+    if (!server) { chi_trap("out of memory", 13); }
+    server->references = 1;
+    server->context = context;
+    return server;
+}
+
+static void tls_server_release(tls_server *server)
+{
+    if (!server || --server->references > 0) { return; }
+    openssl.context_free(server->context);
+    free(server);
+}
+
+/* The server's side of a connection, its handshake to come. Its SSL object holds a reference to
+   the context of its own, so `context` stays NULL here. */
+static tls_state *tls_server_session(tls_server *server)
+{
+    tls_state *tls = calloc(1, sizeof *tls);
+    if (!tls) { chi_trap("out of memory", 13); }
+    pthread_mutex_init(&tls->lock, NULL);
+    tls->server = 1;
+    tls->owner = server;
+    server->references++;
+    return tls;
+}
 #endif
+
+static void *tls_server_accept(void *server) { return tls_server_session(server); }
+static void tls_server_drop(void *server) { tls_server_release(server); }
 
 /* Connects as chi_net_connect does, then starts TLS with `host` as the server's name, checking
    its certificate unless `verify` is 0. */
@@ -1022,6 +1547,43 @@ int64_t chi_net_connect_tls(chi_string *host, int64_t port, int64_t timeout_ms, 
         chi_net_free(handle);
         return 0;
     }
+    return handle;
+}
+
+/* Listens as chi_net_listen does, for connections that are the server's side of TLS sessions,
+   with `certificate` and `key`: PEM text, or the paths of PEM files. */
+int64_t chi_net_listen_tls(chi_string *host, int64_t port, chi_string *certificate, chi_string *key)
+{
+    net_start();
+#ifndef _WIN32
+    if (!load_openssl())
+    {
+        chi_set_status(status_tls,
+#ifdef __APPLE__
+            "TLS needs OpenSSL 3 from Homebrew (brew install openssl@3)");
+#else
+            "TLS needs OpenSSL 3 (libssl.so.3), which wasn't found");
+#endif
+        return 0;
+    }
+#endif
+    char message[200] = "";
+    char *certificate_given = host_text(certificate), *key_given = host_text(key);
+    char *certificate_text = certificate_given ? tls_input(certificate_given, "certificate", message, sizeof message) : NULL;
+    char *key_text = certificate_text && key_given ? tls_input(key_given, "key", message, sizeof message) : NULL;
+    tls_server *server = certificate_text && key_text ? tls_server_load(certificate_text, key_text, message, sizeof message) : NULL;
+    free(certificate_given);
+    free(key_given);
+    free(certificate_text);
+    if (key_text) { memset(key_text, 0, strlen(key_text)); free(key_text); }
+    if (!server)
+    {
+        chi_set_status(status_tls, message[0] ? message : "the certificate or key isn't usable");
+        return 0;
+    }
+    int64_t handle = chi_net_listen(host, port);
+    if (!handle) { tls_server_release(server); return 0; }
+    ((net_socket *)(intptr_t)handle)->tls_server = server;
     return handle;
 }
 
@@ -1167,6 +1729,7 @@ void chi_net_free(int64_t handle)
     net_socket *socket_ = (net_socket *)(intptr_t)handle;
     if (!socket_) { return; }
     if (socket_->tls) { tls_free(socket_->tls); }
+    if (socket_->tls_server) { tls_server_drop(socket_->tls_server); }
     if (socket_->fd != NET_INVALID) { net_close_fd(socket_->fd); }
     free(socket_->pending);
     free(socket_);

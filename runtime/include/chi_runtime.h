@@ -203,6 +203,7 @@ chi_list *chi_net_receive_from(int64_t handle, int64_t limit);
 chi_string *chi_net_peer_host(int64_t handle);
 int64_t chi_net_peer_port(int64_t handle);
 int64_t chi_net_connect_tls(chi_string *host, int64_t port, int64_t timeout_ms, int32_t verify);
+int64_t chi_net_listen_tls(chi_string *host, int64_t port, chi_string *certificate, chi_string *key);
 chi_list *chi_compress(chi_list *bytes, int64_t format);
 chi_list *chi_decompress(chi_list *bytes, int64_t format, int64_t limit);
 int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *directory, int64_t errors);

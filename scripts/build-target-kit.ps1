@@ -64,7 +64,7 @@ $builtins = Join-Path (Split-Path -Parent $bin) "lib\clang\20\lib\windows\clang_
 if (Test-Path $builtins) { Copy-Item $builtins (Join-Path $Output 'clang_rt.builtins.lib') }
 
 # Import libraries: the names each DLL exports, which the linker turns into imports.
-$dlls = 'ucrtbase', 'kernel32', 'advapi32', 'shell32', 'ws2_32', 'secur32', 'winhttp', 'bcrypt', 'crypt32', 'ntdll', 'user32', 'gdi32',
+$dlls = 'ucrtbase', 'kernel32', 'advapi32', 'shell32', 'ws2_32', 'secur32', 'winhttp', 'bcrypt', 'crypt32', 'ncrypt', 'ntdll', 'user32', 'gdi32',
     'ole32', 'oleaut32', 'shlwapi', 'userenv', 'version', 'iphlpapi', 'winmm', 'comdlg32', 'dbghelp', 'dwmapi', 'opengl32'
 foreach ($dll in $dlls)
 {

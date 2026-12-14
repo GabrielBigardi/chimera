@@ -13,7 +13,7 @@ Failures of connections and sockets.
 - `AddressInUse(port: int)`: Another program, or another listener, already has the port.
 - `TimedOut`
 - `Closed`: The connection or listener was closed, by this program or, while writing, by the other side.
-- `Tls(reason: string)`: The TLS session couldn't start or broke: the server's certificate isn't trusted or is for another host, the two sides share no TLS version, or what came isn't TLS.
+- `Tls(reason: string)`: The TLS session couldn't start or broke: the server's certificate isn't trusted or is for another host, the two sides share no TLS version, or what came isn't TLS; or a listener's certificate or key couldn't be used.
 - `Failed(reason: string)`
 - `message: string`: What went wrong, for people.
 
@@ -52,10 +52,19 @@ certificate must be valid for `host` and issued by an authority the system trust
 `verify` is false (only for testing: anyone on the way could then read the connection).
 TLS uses Schannel on Windows and the system's OpenSSL 3 on Linux and macOS.
 
-## `export function listen(host: string, port: int): Listener or NetError`
+## `export function listen(host: string, port: int, certificate: string = "", key: string = ""): Listener or NetError`
 
 Listens for connections on `port` at `host`: `127.0.0.1` for this computer only, or an empty
 host for every address it has. Port 0 lets the system pick a free port; see `Listener.port`.
+
+With `certificate` and `key`, each connection is encrypted with TLS, as HTTPS's are, the
+listener being the server. Both are PEM: the text itself, or the path of a file holding it,
+such as `fullchain.pem` and `privkey.pem` from Let's Encrypt. A connection's TLS handshake
+happens when it's first read or written, in the task serving it, so a slow client doesn't
+hold up `accept`. On Linux and macOS, the system's OpenSSL 3 sends the certificates that
+follow the server's in `certificate` too; on Windows, Schannel sends the chain Windows builds,
+fetching intermediate authorities' certificates itself, and the key is in the user's key
+store only while `listen` hands it to Schannel.
 
 ## `export struct Datagram`
 

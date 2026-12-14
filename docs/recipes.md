@@ -331,6 +331,29 @@ Hello from Chimera!
 Listen on `""` (every address) and a fixed port, such as `http.listen("", 8080)`, to serve for
 real; [`examples/notes_server`](../examples/notes_server) is a complete JSON service.
 
+## An HTTPS server
+
+Give `http.listen` a certificate and its private key, and it serves HTTPS instead:
+
+```chimera skip
+var server := http.listen("", 443, certificate: "fullchain.pem", key: "privkey.pem")
+server.serve(answer)
+```
+
+Both are PEM, as certificate authorities such as Let's Encrypt hand them out: the paths of the
+files, as here, or the PEM text itself, such as one read from a secret store. The key can be
+PKCS#8 (`BEGIN PRIVATE KEY`), or PKCS#1 (`BEGIN RSA PRIVATE KEY`) or SEC1 (`BEGIN EC PRIVATE
+KEY`), but not protected by a password. A certificate that doesn't match its key, or a file that
+isn't there, makes `listen` throw `NetError.Tls`. Each connection's TLS handshake runs in the
+task that serves it, so a slow client doesn't hold up the others. TLS is Schannel's on Windows
+and the system's OpenSSL 3 on Linux and macOS, as for clients. `net.listen` takes the same two
+arguments for TLS over a plain `Connection`.
+
+For a test on your own computer, `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256
+-nodes -keyout key.pem -out certificate.pem -days 365 -subj "/CN=localhost"` makes a certificate
+that clients accept once they're told to trust it, or with `net.connect(..., tls: true, verify:
+false)`.
+
 ## TCP connections
 
 A listener accepts connections; each is read and written as bytes or lines. A server usually

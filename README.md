@@ -70,8 +70,8 @@ on top of C runtime functions:
 | `std.time` | `now`, `sleep`, `stopwatch`, `Instant`, `Duration`, and calendar dates: `DateTime` in UTC, local time or any offset, ISO 8601 with `iso` and `parseIso`, `format(pattern)`, adding days and months |
 | `std.env` | `get`, `programPath`, `currentDirectory`, `os` |
 | `std.process` | `run` (a program's output, with input and a working directory), `start` (a running program with pipes to talk to it while it runs) and `exit` |
-| `std.http` | `get`, `post` and `request` over HTTP and HTTPS, with text or binary bodies, through WinHTTP on Windows and the system's libcurl on Linux and macOS; and an HTTP/1.1 server, `listen` and `serve`, with a task per connection |
-| `std.net` | TCP: `connect` (optionally over TLS, with certificate checks), `listen`, `accept`, and connections that read and write bytes or lines while other tasks run; UDP sockets with `udp` |
+| `std.http` | `get`, `post` and `request` over HTTP and HTTPS, with text or binary bodies, through WinHTTP on Windows and the system's libcurl on Linux and macOS; and an HTTP/1.1 server, `listen` and `serve`, with a task per connection, which serves HTTPS given a certificate and key |
+| `std.net` | TCP: `connect` (optionally over TLS, with certificate checks), `listen` (optionally as a TLS server, with a certificate and key), `accept`, and connections that read and write bytes or lines while other tasks run; UDP sockets with `udp` |
 | `std.json` | `JsonValue`, `parse`, `format`, `JsonError` |
 | `std.compress` | gzip, zlib and raw deflate, both ways |
 | `std.csv` | RFC 4180 `parse`, `records` keyed by the header row, `format` and `formatRecords` |
