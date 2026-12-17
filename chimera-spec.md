@@ -781,6 +781,7 @@ print("{range.min} to {range.max}")
 - Tuple types are written `(int, string)`, optionally with labels: `(min: int, max: int)`.
 - Tuple values are written `(1, "a")` and have at least two elements.
 - Elements are read by label or by destructuring with `var (a, b) := ...`. There is no positional `.0` access in version 1.
+- `(a, b) = value` assigns a tuple's elements to places that already exist: `mut` variables, fields and elements, or `_` to skip one. The whole tuple is worked out first, then the places are assigned from left to right, so `(a, b) = (b, a)` swaps. Only `=` assigns to a tuple of places.
 
 ### 6.11 Function types
 
@@ -2099,7 +2100,7 @@ Attributes start with `@` and go on the line before a declaration. They use `@` 
 |---|---|---|
 | `@extern("C")` | functions without a body | the function is implemented in C; `@extern("C", "Name")` uses the C symbol `Name` **[Proposed]** |
 | `@packed` | structs | no padding between fields |
-| `@export("name")` **[Proposed]** | functions | callable from C under that symbol name |
+| `@export("name")` **[Proposed]** | functions, top-level variables | callable or readable from C under that symbol name |
 | `@layout("C")` **[Proposed]** | structs | C-compatible field order and alignment |
 | `@align(n)` **[Proposed]** | structs | minimum alignment of `n` bytes |
 | `@inline`, `@noinline` **[Proposed]** | functions | inlining hints |
@@ -2116,6 +2117,7 @@ unsafe
 ```
 
 - Pointer types are written `T*`, and `T*?` for pointers that may be null, following the same postfix pattern as `T?` and `T[]`.
+- `list.pointer` points at a list's first element. `array.pointer` points at a fixed-size array's first element where the array is stored, in a variable, a field or an element, so C can fill the array in; an array that is only a value, such as a function's result, is copied to a temporary that lasts until the end of the statement.
 - These operations are allowed only inside an `unsafe` block (CHI0031): reading or writing through a pointer (`*p`), taking an address (`&x`), pointer arithmetic (`p + n`, counted in elements as in C), converting between pointer types or between pointers and integers with `as`, and calling `@extern` functions.
 - Every risky line sits inside an `unsafe` block, so all of them can be found by searching for one word.
 
@@ -2165,6 +2167,17 @@ qsort(numbers.pointer as u8*, numbers.length as usize, 4, compareInts)
 ### 19.4 Calling Chimera from C [Proposed]
 
 `@export("name")` gives a function a fixed C symbol name and the C calling convention. Its parameter and return types must be C-compatible (19.6), and no error may escape it: an exported function whose error set isn't empty is compile error CHI0038.
+
+A top-level variable of a C type (19.6) or a fixed-size array of them can be exported too. C declares it `extern` and reads it, or writes it if it's a `mut var`. On Windows an exported variable is also in the executable's table of exports, where graphics drivers look for these two on laptops with two GPUs:
+
+```chimera
+// Ask for the discrete GPU rather than the integrated one.
+@export("NvOptimusEnablement")
+var nvidiaHighPerformance: u32 = 1
+
+@export("AmdPowerXpressRequestHighPerformance")
+var amdHighPerformance: i32 = 1
+```
 
 ### 19.5 Memory layout
 
@@ -2741,7 +2754,8 @@ statement       = varDecl
                 | IDENT ":" ( for | while | doWhile )          (* labeled loop *)
                 | block ;
 
-assignment      = place assignOp expr ;
+assignment      = place assignOp expr
+                | "(" ( place | "_" ) { "," ( place | "_" ) } ")" "=" expr ;   (* tuple assignment, 6.10 *)
 place           = postfixExpr | "*" unaryExpr ;
 assignOp        = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^="
                 | "<<=" | ">>=" | "??=" ;
@@ -3531,3 +3545,5 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 78 | Leak report | A debug build records each class instance it creates, with its type and source position, in a table whose index the instance keeps in the second hidden word debug builds give class objects, so forgetting a freed instance takes constant time. At exit, the runtime runs each leaked instance's destroy function as a dry run, in which releasing records a reference instead, the destructor and weak clearing are skipped, and lists, maps and boxes are looked inside; Tarjan's algorithm then finds the cycles among the references, and a breadth-first search the shortest loop to show for each | 18.5 |
 | 79 | `std.sqlite` | SQLite 3.55's amalgamation is compiled into the runtime (`runtime/third_party/sqlite`), without extension loading, deprecated interfaces or shared cache and with FTS5 and math functions, so only programs that open a database contain it and it's the same on every target. Each operation holds its connection from preparing a statement to finishing it, so one task at a time uses the connection's SQLite objects; a task finding it held waits without the baton, and statements run without it, so SQLite's own locks are never waited for while holding the baton. Connections wait five seconds for another connection's lock. A query reads all its rows into a list | 21.3 |
 | 80 | Object layout | A class object is a header (its reference count and destroy function), one hidden word that points at a record made when the object first needs a weak cell or a lock for sharing across tasks (debug builds add a second word, for the leak report), and its fields. `T?` of a reference type (a string, list, map, set, class, error or task) is a pointer, null for none, since references are never null; other optionals are a flag and the value. Small objects come from free lists kept per size, each block starting with 8 bytes that hold its size | 7.3, 14 |
+| 81 | Tuple assignment | `(a, b) = value` evaluates `value`, keeps it in a hidden variable, then evaluates each place and assigns it from left to right, so an index in a later place sees what earlier places were assigned. A tuple literal on the right takes its elements' types from the places, as a plain assignment does | 6.10 |
+| 82 | Exported variables | `@export("name")` on a top-level variable names its symbol; a `var` is read-only data and a `mut var` writable. On Windows the symbol is `dllexport`, so executables export it, as drivers expect of `NvOptimusEnablement`; elsewhere it's an ordinary global symbol | 19.4 |

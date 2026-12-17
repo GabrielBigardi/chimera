@@ -188,6 +188,34 @@ public sealed class NativeTests
         Assert.DoesNotContain("leak report", release.Error, StringComparison.Ordinal);
     }
 
+    // A float converts to an integer type only when its whole part, toward zero, fits (6.5).
+    // tests/run/float_to_integer.chi converts the values just inside each limit; these are the
+    // first ones outside, which trap.
+    [Theory]
+    [InlineData("f64", "2147483648.0", "i32")]
+    [InlineData("f64", "-2147483649.0", "i32")]
+    [InlineData("f32", "2147483648.0", "i32")]
+    [InlineData("f32", "-2147483904.0", "i32")]
+    [InlineData("f64", "9223372036854775808.0", "i64")]
+    [InlineData("f64", "-9223372036854777856.0", "i64")]
+    [InlineData("f32", "-9223373136366403584.0", "i64")]
+    [InlineData("f64", "18446744073709551616.0", "u64")]
+    [InlineData("f64", "256.0", "u8")]
+    [InlineData("f64", "-1.0", "u8")]
+    [InlineData("f64", "0.0 / 0.0", "int")]
+    [InlineData("f32", "-1.0 / 0.0", "i32")]
+    public async Task FloatsOutsideAnIntegerTypeTrap(string from, string value, string to)
+    {
+        using var temporary = new TemporaryDirectory();
+        var sourcePath = Path.Combine(temporary.Path, "main.chi");
+        await File.WriteAllTextAsync(sourcePath, $"function convert(value: {from}): {to} => value as {to}\n\n" +
+            $"function main()\n{{\n    var value: {from} = {value}\n    print(convert(value))\n}}\n");
+        var result = await TestSupport.Cli(["run", sourcePath, "-o", Path.Combine(temporary.Path, "program.exe"), .. TestSupport.BuildOptions]);
+        Assert.Equal(70, result.ExitCode);
+        Assert.Equal("", result.Output);
+        Assert.Equal("trap: numeric conversion out of range\n", result.Error);
+    }
+
     [Fact]
     public async Task EmbeddedNulSurvivesNativeCodeGeneration()
     {

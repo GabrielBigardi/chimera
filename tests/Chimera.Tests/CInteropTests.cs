@@ -1,3 +1,4 @@
+using Chimera.Compiler;
 using Xunit;
 
 namespace Chimera.Tests;
@@ -94,6 +95,20 @@ public sealed class CInteropTests
         var result = await TestSupport.Cli(["check", source], temp.Path);
         Assert.Equal(1, result.ExitCode);
         Assert.Contains(message, result.Error);
+    }
+
+    // `@export("name")` gives a top-level variable of a C type a C name (19.4).
+    [Theory]
+    [InlineData("@export(\"names\")\nvar names: string = \"\"", "`string` isn't a C type, so C can't use the variable")]
+    [InlineData("@export(\"two words\")\nvar count: i32 = 0", "`@export` needs a C symbol name")]
+    [InlineData("@export(\"first\")\n@export(\"second\")\nvar count: i32 = 0", "a variable has one C name")]
+    [InlineData("@inline\nvar count: i32 = 0", "`@inline` can't be applied here")]
+    [InlineData("struct Counter\n{\n    value: i32\n\n    @export(\"total\")\n    static var total: i32 = 0\n}", "`@export` can't be applied to a static variable")]
+    public void OnlyTopLevelVariablesOfCTypesAreExported(string declaration, string message)
+    {
+        var exception = Assert.Throws<CompilationException>(() =>
+            new Parser(new SourceText("main.chi", declaration + "\n\nfunction main()\n{\n}\n")).Parse());
+        Assert.Equal(message, exception.Diagnostic.Message);
     }
 
     [Fact]

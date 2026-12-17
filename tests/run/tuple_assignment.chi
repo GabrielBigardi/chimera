@@ -1,0 +1,61 @@
+// `(a, b) = value` assigns a tuple's elements to places that already exist (6.10): the tuple is
+// worked out first, then each place is assigned from left to right.
+struct Point
+{
+    x: f32
+    y: f32
+}
+
+function minMax(values: int[]): (low: int, high: int)
+{
+    mut var low := values[0]
+    mut var high := values[0]
+    for (value in values)
+    {
+        (low, high) = (low.min(value), high.max(value))
+    }
+    return (low, high)
+}
+
+function swapped<T>(pair: (T, T)): (T, T)
+{
+    var (first, second) := pair
+    mut var a := first
+    mut var b := second
+    (a, b) = (b, a)
+    return (a, b)
+}
+
+function main()
+{
+    mut var a := 1
+    mut var b := 2
+    (a, b) = (b, a)
+    print("{a} {b}")
+
+    mut var low := 0
+    mut var high := 0
+    (low, high) = minMax([4, -2, 9, 3])
+    print("{low} {high}")
+
+    // Strings are swapped without copying or leaking them.
+    mut var left := "left"
+    mut var right := "right"
+    (left, right) = (right, left)
+    print("{left} {right}")
+
+    // Fields and elements are places too; `_` skips an element. The index is read after the
+    // tuple is built and before `index` is assigned.
+    mut var point := Point(x: 0, y: 0)
+    mut var items := [10, 20, 30]
+    mut var index := 0
+    (point.x, items[index], index, _) = (1.5, 99, 2, "unused")
+    print("{point} {items} {index}")
+
+    // Literals take the places' types.
+    (point.x, point.y) = (3, 4.25)
+    print(point)
+
+    print(swapped(("x", "y")))
+    print(swapped((7, 8)))
+}

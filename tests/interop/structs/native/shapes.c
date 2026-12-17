@@ -54,3 +54,11 @@ Vector2 mapVector(Vector2 (*f)(Vector2, float), Vector2 v) { return f(v, 0.5f); 
 Big mapBig(Big (*f)(Big), Big b) { return f(b); }
 Rectangle mapRectangle(Rectangle (*f)(Rectangle), Rectangle r) { return f(r); }
 void forEachIndex(int32_t count, void (*visit)(int32_t, void *), void *state) { for (int32_t i = 0; i < count; i++) { visit(i, state); } }
+
+/* Variables Chimera exports, and arrays Chimera passes by pointer. */
+extern int32_t chimeraLimit;
+extern const unsigned short chimeraVersion;
+int32_t raiseLimit(int32_t by) { chimeraLimit += by; return chimeraLimit; }
+unsigned short readVersion(void) { return chimeraVersion; }
+void fillSquares(int32_t *values, int32_t count) { for (int32_t i = 0; i < count; i++) { values[i] = i * i; } }
+int32_t sumOf(const int32_t *values, int32_t count) { int32_t total = 0; for (int32_t i = 0; i < count; i++) { total += values[i]; } return total; }

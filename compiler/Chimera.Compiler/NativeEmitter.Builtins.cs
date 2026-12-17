@@ -65,6 +65,17 @@ internal sealed partial class NativeEmitter
                 if (value.Owner is not null) { current.Kept.Add(value.Owner); }
                 return new(RawCall("ptr", "chi_list_data", "ptr " + value.Ir), builtin.Type);
             }
+            case "array.pointer":
+            {
+                // An array held in a variable, a field or an element is pointed at where it is,
+                // so C can fill it in. Any other array is copied to the stack first.
+                if (Addressable(builtin.Receiver!)) { return new(GetPlace(builtin.Receiver!).Ir, builtin.Type); }
+                var value = EmitExpression(builtin.Receiver!);
+                if (value.Owner is not null) { current.Kept.Add(value.Owner); }
+                var slot = F.Slot(T(value.Type));
+                F.Emit($"store {T(value.Type)} {value.Ir}, ptr {slot}");
+                return new(slot, builtin.Type);
+            }
             case "array.filled": return FilledArray(EmitExpression(builtin.Arguments[0]), builtin.Type);
             case "json.decode": return EmitJsonDecode(builtin);
             case "capture": return EmitCapture(builtin);

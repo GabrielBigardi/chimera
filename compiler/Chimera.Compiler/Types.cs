@@ -105,6 +105,8 @@ public sealed class VariableSymbol(string name, TypeSymbol type, bool mutable, S
     public bool Private { get; init; }
     public TypeSymbol? OwnerType { get; init; }
     public string? LinkName { get; init; }
+    /// The C symbol `@export("name")` gives a top-level variable.
+    public string? ExportName { get; init; }
     public ModuleSymbol? Module { get; init; }
     public FunctionSymbol? Owner { get; init; }
     public VariableDeclaration? Declaration { get; init; }

@@ -31,6 +31,7 @@ public sealed class SemanticTests
     [InlineData("struct T\n{\ntitle: string\n}\nfunction main()\n{\nvar make := (t: string): T => { title: t }\n}", "CHI0028")]
     [InlineData("struct T\n{\ntitle: string\n}\nfunction make(t: string): T => { title: t }\nfunction main()\n{\n}", "CHI0028")]
     [InlineData("function main()\n{\nmut var x := 1\nvar p := &x\n}", "CHI0031")]
+    [InlineData("function main()\n{\nvar values: i32[2] = .filled(0)\nprint(values.pointer)\n}", "CHI0031")]
     [InlineData("@extern(\"C\")\nfunction abs(value: i32): i32\nfunction main()\n{\nprint(abs(-1))\n}", "CHI0031")]
     [InlineData("function id<T>(value: T): T => value\nfunction main()\n{\nprint(id<int, int>(1))\n}", "CHI0033")]
     [InlineData("class Box\n{\nvalue: int\n}\nmut var box: Box? = null\nfunction main()\n{\n}", "CHI0035")]
@@ -52,6 +53,21 @@ public sealed class SemanticTests
         var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", text)).Parse());
         Assert.Equal(code, exception.Diagnostic.Code);
         Assert.Equal("main.chi", exception.Document!.Path);
+    }
+
+    // `(a, b) = value` assigns to places that exist and can change (6.10).
+    [Theory]
+    [InlineData("var a := 1\nmut var b := 2\n(a, b) = (b, a)", "CHI0002")]
+    [InlineData("mut var a := 1\nmut var b := 2\n(a, b) += (1, 2)", "CHI0099", "`+=` can't assign to a tuple of places")]
+    [InlineData("mut var a := 1\nmut var b := 2\n(a, b) = (1, 2, 3)", "CHI0099", "a tuple assignment needs a tuple with one element for each place")]
+    [InlineData("mut var a := 1\nmut var b := 2\n(a, b) = 3", "CHI0099", "a tuple assignment needs a tuple with one element for each place")]
+    [InlineData("mut var a := 1\nmut var b := \"\"\n(a, b) = (\"\", 2)", "CHI0021")]
+    public void TupleAssignmentNeedsMatchingPlacesThatCanChange(string body, string code, string? message = null)
+    {
+        var exception = Assert.Throws<CompilationException>(() =>
+            new Parser(new SourceText("main.chi", "function main()\n{\n" + body + "\nprint(\"{a} {b}\")\n}")).Parse());
+        Assert.Equal(code, exception.Diagnostic.Code);
+        if (message is not null) { Assert.Equal(message, exception.Diagnostic.Message); }
     }
 
     [Fact]

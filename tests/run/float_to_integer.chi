@@ -1,0 +1,26 @@
+// A float converts to an integer type when its whole part, toward zero, fits (6.5), right up to
+// the type's limits. NativeTests checks that values just outside them trap.
+function toI32(value: f64): i32 => value as i32
+
+function toU8(value: f64): u8 => value as u8
+
+function toI64(value: f64): i64 => value as i64
+
+function toU64(value: f64): u64 => value as u64
+
+function singleToI32(value: f32): i32 => value as i32
+
+function singleToI64(value: f32): i64 => value as i64
+
+function singleToI8(value: f32): i8 => value as i8
+
+function main()
+{
+    print("{toI32(2147483647.9)} {toI32(-2147483648.9)} {toI32(-0.5)}")
+    print("{toU8(255.9)} {toU8(-0.9)}")
+    // The largest doubles below 2^63 and 2^64, and -2^63.
+    print("{toI64(9223372036854774784.0)} {toI64(-9223372036854775808.0)} {toU64(18446744073709549568.0)}")
+    // The largest single below 2^31, and -2^31.
+    print("{singleToI32(2147483520.0)} {singleToI32(-2147483648.0)} {singleToI64(-9223372036854775808.0)}")
+    print("{singleToI8(127.9)} {singleToI8(-128.9)}")
+}

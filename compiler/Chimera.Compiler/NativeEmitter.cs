@@ -137,7 +137,10 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             var kind = variable.Mutable ? "global" : "constant";
             var name = Global(GlobalName(variable));
             var value = Constant(variable.Constant!);
-            globals.Add($"{name} = {kind} {T(variable.Type)} {value}", variable.Module!.Syntax.Key, $"{name} = external {kind} {T(variable.Type)}");
+            // On Windows an exported variable is also in the executable's table of exports, where
+            // graphics drivers look for NvOptimusEnablement and AmdPowerXpressRequestHighPerformance.
+            var storage = variable.ExportName is not null && target.ObjectFormat == "COFF" ? "dllexport " : "";
+            globals.Add($"{name} = {storage}{kind} {T(variable.Type)} {value}", variable.Module!.Syntax.Key, $"{name} = external {kind} {T(variable.Type)}");
         }
         var emitted = 0;
         var entry = false;

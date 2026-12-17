@@ -246,6 +246,23 @@ function main()
 (4, 1)
 ```
 
+`(a, b) = ...` assigns a tuple to variables that already exist. The tuple is worked out before
+anything is assigned, so this swaps:
+
+```chimera
+function main()
+{
+    mut var first := "left"
+    mut var second := "right"
+    (first, second) = (second, first)
+    print("{first} {second}")
+}
+```
+
+```output
+right left
+```
+
 ## For free: equality, printing and JSON
 
 Structs and enums get `==`, hashing (so they can be map keys and set elements), `toString()`,

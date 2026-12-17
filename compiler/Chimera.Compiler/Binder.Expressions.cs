@@ -451,6 +451,11 @@ public sealed partial class Binder
             return new BoundBuiltin("list.pointer", receiver, [], Types.Pointer(type.Element!), span);
         }
         if (type.Kind == TypeKind.Array && name is "length") { return new BoundConstant(new(Types.Int, new BigInteger(type.Length)), span); }
+        if (type.Kind == TypeKind.Array && name == "pointer")
+        {
+            RequireUnsafe(span, "`pointer`");
+            return new BoundBuiltin("array.pointer", receiver, [], Types.Pointer(type.Element!), span);
+        }
         if (type.Kind == TypeKind.Map && name is "length" or "isEmpty" or "keys" or "values")
         {
             return new BoundBuiltin("map." + name, receiver, [], name switch

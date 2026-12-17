@@ -184,6 +184,18 @@ function forEachIndex(count: i32, visit: (i32, u8*) => void, state: u8*)
 @extern("C")
 function qsort(base: u8*, count: usize, size: usize, compare: (u8*, u8*) => i32)
 
+@extern("C")
+function raiseLimit(by: i32): i32
+
+@extern("C")
+function readVersion(): u16
+
+@extern("C")
+function fillSquares(values: i32*, count: i32)
+
+@extern("C")
+function sumOf(values: i32*, count: i32): i32
+
 function triple(value: i32): i32 => value * 3
 
 function shrink(r: Rectangle): Rectangle => Rectangle(
@@ -227,6 +239,20 @@ function widen(w: Wide, t: Three): Wide => Wide(a: w.a + t.a as i64, b: w.b * (t
 
 @export("chimeraIsWide")
 function isWide(r: Rectangle): bool => r.width > r.height
+
+// Variables C reads and writes under their C names.
+@export("chimeraLimit")
+mut var limit: i32 = 10
+
+@export("chimeraVersion")
+var version: u16 = 3
+
+function firstThree(): i32[3] => [4, 5, 6]
+
+struct Grid
+{
+    cells: i32[4]
+}
 
 function main()
 {
@@ -272,5 +298,12 @@ function main()
         mut var total: i64 = 0
         forEachIndex(5, addIndex, &total as u8*)
         print(total)
+        print("{raiseLimit(5)} {limit} {readVersion()} {version}")
+        // An array's pointer points at the array itself, so C can fill it in.
+        mut var squares: i32[4] = .filled(0)
+        fillSquares(squares.pointer, 4)
+        mut var grid := Grid(cells: .filled(0))
+        fillSquares(grid.cells.pointer, 3)
+        print("{squares} {grid.cells} {sumOf(firstThree().pointer, 3)}")
     }
 }

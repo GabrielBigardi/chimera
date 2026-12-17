@@ -186,6 +186,15 @@ internal sealed partial class NativeEmitter
         _ => false,
     };
     private static bool IsScalar(TypeSymbol type) => type.Kind is TypeKind.Boolean or TypeKind.Integer or TypeKind.Float or TypeKind.Character;
+    // Whether GetPlace can find where the expression's value is stored.
+    private static bool Addressable(BoundExpression expression) => expression switch
+    {
+        BoundVariable => true,
+        BoundUnary { Operator: "*" } => true,
+        BoundField field => field.Receiver.Type.Kind == TypeKind.Class || Addressable(field.Receiver),
+        BoundIndex index => Addressable(index.Receiver),
+        _ => false,
+    };
     private Place GetPlace(BoundExpression expression)
     {
         if (current.PlaceOverrides.TryGetValue(expression, out var selected)) { return selected; }
@@ -416,11 +425,14 @@ internal sealed partial class NativeEmitter
         {
             if (check)
             {
-                var truncated = RawCall(T(from), "llvm.trunc.f" + from.Bits, T(from) + " " + value.Ir);
-                var lower = to.Unsigned ? 0.0 : -Math.Pow(2, to.Bits - 1);
+                // The value fits when its whole part, toward zero, is from the type's minimum to
+                // its maximum, which is when the value itself is above minimum - 1 and below
+                // maximum + 1. Comparing the value directly spares truncating it, which x86-64
+                // without SSE4.1 can only do by calling truncf.
+                var lowest = to.Unsigned ? System.Numerics.BigInteger.MinusOne : -(System.Numerics.BigInteger.One << (to.Bits - 1)) - 1;
                 var upper = Math.Pow(2, to.Unsigned ? to.Bits : to.Bits - 1);
-                var goodLow = F.Value($"fcmp oge {T(from)} {truncated}, {FloatConstant(lower)}");
-                var goodHigh = F.Value($"fcmp olt {T(from)} {truncated}, {FloatConstant(upper)}");
+                var goodLow = F.Value($"fcmp ogt {T(from)} {value.Ir}, {FloatConstant(AtOrBelow(lowest, from.Bits))}");
+                var goodHigh = F.Value($"fcmp olt {T(from)} {value.Ir}, {FloatConstant(upper)}");
                 TrapIf(F.Value($"xor i1 {F.Value($"and i1 {goodLow}, {goodHigh}")}, true"), "numeric conversion out of range");
             }
             return new(F.Value($"{(to.Unsigned ? "fptoui" : "fptosi")} {T(from)} {value.Ir} to {T(to)}"), to);
@@ -447,6 +459,18 @@ internal sealed partial class NativeEmitter
         throw new InvalidOperationException("invalid lowered conversion");
     }
     private static string FloatConstant(double value) => "0x" + unchecked((ulong)BitConverter.DoubleToInt64Bits(value)).ToString("X16", CultureInfo.InvariantCulture);
+    // The largest float of `bits` bits (32 or 64) that is at most `whole`. A value is above
+    // `whole` exactly when it is above that float, since no float lies between the two.
+    private static double AtOrBelow(System.Numerics.BigInteger whole, int bits)
+    {
+        if (bits == 32)
+        {
+            var single = (float)whole;
+            return new System.Numerics.BigInteger(single) > whole ? MathF.BitDecrement(single) : single;
+        }
+        var number = (double)whole;
+        return new System.Numerics.BigInteger(number) > whole ? Math.BitDecrement(number) : number;
+    }
     private Value EmitUnary(BoundUnary unary)
     {
         if (unary.Operator == "&")

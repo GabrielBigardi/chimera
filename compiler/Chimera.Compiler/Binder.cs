@@ -112,7 +112,18 @@ public sealed partial class Binder
         {
             module = item;
             foreach (var declaration in item.Syntax.Declarations.Where(declaration => declaration is VariableDeclaration or ExtensionDeclaration && declaration.Attributes.Count > 0))
-            { throw Error(declaration.Attributes[0].Span, $"\u0060@{declaration.Attributes[0].Name}\u0060 can't be applied here", "use attributes on functions and structs (19.1)"); }
+            {
+                // A top-level variable can be exported to C under a name of its own (19.4).
+                foreach (var attribute in declaration.Attributes.Where(attribute => declaration is VariableDeclaration && attribute.Name == "export"))
+                {
+                    if (attribute.Arguments is not [TextLiteral { Value: var symbol }] || !CSymbolName(symbol))
+                    { throw Error(attribute.Span, "`@export` needs a C symbol name", "write `@export(\"name\")`, with letters, digits and underscores, starting with a letter or underscore"); }
+                }
+                if (declaration.Attributes.Count > 1 && declaration.Attributes.All(attribute => attribute.Name == "export"))
+                { throw Error(declaration.Attributes[1].Span, "a variable has one C name", "keep one `@export`"); }
+                if (declaration.Attributes.FirstOrDefault(attribute => declaration is not VariableDeclaration || attribute.Name != "export") is { } other)
+                { throw Error(other.Span, $"\u0060@{other.Name}\u0060 can't be applied here", declaration is VariableDeclaration ? "variables take only `@export(\"name\")` (19.1)" : "use attributes on functions and structs (19.1)"); }
+            }
         }
         void EachType(Action<TypeSymbol> pass, Func<TypeSymbol, bool>? applies = null)
         {
@@ -202,10 +213,13 @@ public sealed partial class Binder
     }
     private VariableSymbol DeclareGlobal(VariableDeclaration declaration, ModuleSymbol owner, TypeSymbol? ownerType = null)
     {
+        // `@export("name")` names the variable for C, which uses it even if Chimera code doesn't.
+        var exportName = ownerType is null && declaration.Attributes is [{ Name: "export", Arguments: [TextLiteral { Value: var symbol }] }] ? symbol : null;
         var variable = new VariableSymbol(declaration.Name, Types.Void, declaration.Mutable, declaration.Span)
         {
             Global = true, Module = owner, Declaration = declaration, Exported = declaration.Exported || ownerType is not null, OwnerType = ownerType,
-            Private = declaration.Private, LinkName = ownerType is null ? null : $"chi.{owner.Syntax.Key}.{ownerType.Declaration!.Name}.{declaration.Name}"
+            Private = declaration.Private, ExportName = exportName, Used = exportName is not null,
+            LinkName = ownerType is null ? exportName : $"chi.{owner.Syntax.Key}.{ownerType.Declaration!.Name}.{declaration.Name}"
         };
         Globals.Add(variable);
         variables.Add(variable);
@@ -221,6 +235,8 @@ public sealed partial class Binder
     private static bool CPlain(TypeSymbol type) => type.Kind is TypeKind.Boolean or TypeKind.Integer or TypeKind.Float or TypeKind.Pointer || CStruct(type);
     private static bool CStruct(TypeSymbol type) =>
         type.Kind == TypeKind.Struct && (type.Root.CLayout || type.Root.Packed) && type.Fields.Count > 0 && type.Fields.All(field => CField(field.Type));
+    internal static bool CSymbolName(string symbol) =>
+        symbol.Length > 0 && (char.IsAsciiLetter(symbol[0]) || symbol[0] == '_') && symbol.All(character => char.IsAsciiLetterOrDigit(character) || character == '_');
     private static bool CField(TypeSymbol type) => CPlain(type) || type.Kind == TypeKind.Array && type.Length > 0 && CField(type.Element!);
     // A C function may take a callback: a function type of C types, with no `mut` and no errors.
     internal static bool CCallback(TypeSymbol type) => type.Kind == TypeKind.Function && type.Elements.All(CCompatible) &&
@@ -496,6 +512,8 @@ public sealed partial class Binder
         RequireLocalTask(variable.Type, declaration.Span, "stored in a top-level variable");
         if (variable.Mutable && ContainsPlainClass(variable.Type, []))
         { throw Error(declaration.Span, "a top-level \u0060mut var\u0060 can't hold a plain class instance, because other tasks could use it at the same time", "declare the class as \u0060shared class\u0060", "CHI0035"); }
+        if (variable.ExportName is not null && !(CField(variable.Type) || NullablePointer(variable.Type)))
+        { throw Error(declaration.Span, $"\u0060{Display(variable.Type)}\u0060 isn't a C type, so C can't use the variable", CTypeHelp(variable.Type)); }
         variable.Initializer = Convert(value, variable.Type, declaration.Span);
         variable.Constant = ConstantEvaluator.Evaluate(variable.Initializer,
             (span, message) => Error(span, message, "assign runtime values inside a function; top-level values must be constant", "CHI0007"));
@@ -590,6 +608,47 @@ public sealed partial class Binder
                 if (expression.Expression is not (CallExpression or ThrowExpression or UnaryExpression { Operator: "await" or "spawn" }))
                 { throw Error(expression.Span, "this expression's value isn't used", "assign it to a variable, or remove it", "CHI0025"); }
                 return new BoundExpressionStatement(BindExpression(expression.Expression), expression.Span);
+            }
+            // `(a, b) = value` works out the whole tuple first, then assigns its elements left
+            // to right, so `(a, b) = (b, a)` swaps (6.10). It runs as a block that keeps the tuple
+            // in a hidden variable.
+            case AssignmentStatement { Target: TupleExpression targets } assignment:
+            {
+                if (assignment.Operator != "=")
+                { throw Error(assignment.Span, $"`{assignment.Operator}` can't assign to a tuple of places", "use `=`, or update each place on its own"); }
+                var places = targets.Elements.Select(item => item is NameExpression { Name: "_" } ? null : BindPlace(item)).ToArray();
+                for (var index = 0; index < places.Length; index++)
+                {
+                    if (places[index] is { } place) { RequireMutable(place, targets.Elements[index].Span, false); }
+                }
+                BoundExpression value;
+                if (assignment.Value is TupleExpression literal && literal.Elements.Count == places.Length)
+                {
+                    // Each element takes its place's type, as literals do in a plain assignment.
+                    var elements = literal.Elements.Select((item, index) => places[index] is { } place
+                        ? Convert(BindExpression(item, place.Type), place.Type, item.Span) : BindExpression(item)).ToArray();
+                    foreach (var element in elements) { RequireValueType(element.Type, element.Span); }
+                    value = new BoundAggregate(elements, Types.Tuple(elements.Select(element => element.Type).ToArray()), literal.Span);
+                }
+                else
+                {
+                    var expected = places.All(place => place is not null) && assignment.Value is not TupleExpression
+                        ? Types.Tuple(places.Select(place => place!.Type).ToArray()) : null;
+                    value = BindExpression(assignment.Value, expected);
+                }
+                if (value.Type.Kind != TypeKind.Tuple || value.Type.Elements.Count != places.Length)
+                { throw Error(assignment.Span, "a tuple assignment needs a tuple with one element for each place", "write one place, or `_` to skip an element, per tuple element"); }
+                var tuple = new VariableSymbol("(tuple)", value.Type, false, assignment.Span) { Owner = function, Module = module, Used = true };
+                var statements = new List<BoundStatement> { new BoundVariableStatement(tuple, value, assignment.Span) };
+                for (var index = 0; index < places.Length; index++)
+                {
+                    if (places[index] is not { } place) { continue; }
+                    var label = index < value.Type.Labels.Count && value.Type.Labels[index] is { } named ? named : index.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    var element = new BoundField(new BoundVariable(tuple, assignment.Span), new(label, value.Type.Elements[index], null, index), targets.Elements[index].Span);
+                    statements.Add(new BoundAssignment(place, "=", Convert(element, place.Type, targets.Elements[index].Span), targets.Elements[index].Span));
+                    if (RootVariable(place) is { } root) { InvalidateNarrowing(root); }
+                }
+                return new BoundBlock(statements, [tuple], assignment.Span);
             }
             case AssignmentStatement assignment:
             {

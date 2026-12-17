@@ -237,6 +237,8 @@ public sealed partial class Binder
             { throw Error(variable.Span, $"`{variable.Name}` is already declared in this type", "rename it", "CHI0032"); }
             if (type.Generic) { throw Error(variable.Span, "a generic type can't declare static variables", "move the variable to the top level"); }
             ValidateName(variable.Name, variable.Span);
+            if (variable.Attributes.Count > 0)
+            { throw Error(variable.Attributes[0].Span, $"\u0060@{variable.Attributes[0].Name}\u0060 can't be applied to a static variable", "export a top-level variable instead (19.4)"); }
             type.Statics.Add(variable.Name, DeclareGlobal(variable, module, type));
         }
         type.MembersBound = true;
@@ -434,7 +436,7 @@ public sealed partial class Binder
                     if (callable.OwnerType is not null || callable.Parent is not null) { throw Error(attribute.Span, "only top-level functions can be external", "move the declaration to the top level"); }
                     // The second argument names the C symbol, so a binding can follow Chimera's naming convention.
                     var symbol = attribute.Arguments is [_, TextLiteral { Value: var given }] ? given : callable.Name;
-                    if (symbol.Length == 0 || !(char.IsAsciiLetter(symbol[0]) || symbol[0] == '_') || !symbol.All(character => char.IsAsciiLetterOrDigit(character) || character == '_'))
+                    if (!CSymbolName(symbol))
                     { throw Error(attribute.Span, $"`{symbol}` isn't a valid C symbol name", "use letters, digits and underscores, starting with a letter or underscore"); }
                     callable.ExternName = symbol;
                     callable.LinkName = symbol;
