@@ -111,7 +111,7 @@ internal sealed partial class NativeEmitter
             case BoundIndex index when Cached(index.Receiver) is { } cached:
             {
                 var at = EmitExpression(index.Index);
-                var value = Read(new(CachedElement(cached, at.Ir, index.Receiver.Type.Element!), index.Type));
+                var value = Read(new(CachedElement(cached, at.Ir, index.Receiver.Type.Element!, KnownInRange(index)), index.Type));
                 Release(at);
                 return value;
             }
@@ -234,7 +234,7 @@ internal sealed partial class NativeEmitter
             {
                 // The loop made the list unique, and nothing in it can share or replace the list.
                 var at = EmitExpression(index.Index);
-                var address = CachedElement(cached, at.Ir, index.Receiver.Type.Element!);
+                var address = CachedElement(cached, at.Ir, index.Receiver.Type.Element!, KnownInRange(index));
                 Release(at);
                 return new(address, index.Type);
             }

@@ -245,12 +245,15 @@ internal sealed partial class NativeEmitter
     private void EmitFor(BoundFor loop)
     {
         var cached = CacheLoopLists(loop);
-        EmitForLoop(loop);
+        if (CounterIndexedLists(loop) is { Count: > 0 } lists) { EmitVersionedLoop(loop, lists); }
+        else { EmitForLoop(loop); }
         ForgetLoopLists(cached);
     }
-    private void EmitForLoop(BoundFor loop)
+    // `evaluated` is the collection when the caller worked it out already: a range, which needs
+    // no cleanup, so two copies of a loop can share it (EmitVersionedLoop).
+    private void EmitForLoop(BoundFor loop, Value? evaluated = null)
     {
-        var collection = EmitExpression(loop.Collection);
+        var collection = evaluated ?? EmitExpression(loop.Collection);
         var snapshot = F.Slot(T(collection.Type));
         F.Emit($"store {T(collection.Type)} {Take(collection)}, ptr {snapshot}");
         current.Scopes.Add([new(snapshot, collection.Type)]);

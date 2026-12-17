@@ -6,6 +6,12 @@ namespace Chimera.Compiler;
 // from the list itself. In a loop that calls nothing and never shares, resizes or replaces a list,
 // none of that can change while the loop runs: the list is made unique once before the loop, and
 // its length and elements are read once, so each access is a range check and a load or store.
+//
+// An innermost loop over a range that indexes such lists with its counter, as in `x[i]`, is also
+// versioned: one check before the loop tells whether every index the range gives is inside each
+// of those lists, and if so, a copy of the loop without those accesses' range checks runs instead.
+// Otherwise the loop runs with them, so it traps where it always would, and a loop that leaves
+// before reaching a bad index doesn't trap.
 internal sealed partial class NativeEmitter
 {
     private sealed record CachedList(string List, string Length, string Data);
@@ -35,18 +41,75 @@ internal sealed partial class NativeEmitter
         foreach (var variable in cached) { current.CachedLists.Remove(variable); }
     }
 
-    // The address of a cached list's element; an index out of range traps, as chi_list_at does.
-    private string CachedElement(CachedList cached, string index, TypeSymbol element)
+    // The address of a cached list's element; an index out of range traps, as chi_list_at does,
+    // unless the loop's check showed it can't be (`known`).
+    private string CachedElement(CachedList cached, string index, TypeSymbol element, bool known = false)
     {
-        declarations.TryAdd("chi_list_at", $"declare ptr {Global("chi_list_at")}(ptr, i64)");
-        var inside = F.Fresh("in.range"); var outside = F.Fresh("out.of.range");
-        F.Branch(F.Value($"icmp ult i64 {index}, {cached.Length}"), inside, outside);
-        F.Mark(outside);
-        F.Emit($"call ptr {Global("chi_list_at")}(ptr {cached.List}, i64 {index}) noreturn");
-        F.Emit("unreachable");
-        F.Mark(inside);
+        if (!known)
+        {
+            declarations.TryAdd("chi_list_at", $"declare ptr {Global("chi_list_at")}(ptr, i64)");
+            var inside = F.Fresh("in.range"); var outside = F.Fresh("out.of.range");
+            F.Branch(F.Value($"icmp ult i64 {index}, {cached.Length}"), inside, outside);
+            F.Mark(outside);
+            F.Emit($"call ptr {Global("chi_list_at")}(ptr {cached.List}, i64 {index}) noreturn");
+            F.Emit("unreachable");
+            F.Mark(inside);
+        }
         var offset = F.Value($"mul nuw nsw i64 {index}, {Size(element)}");
         return F.Value($"getelementptr inbounds i8, ptr {cached.Data}, i64 {offset}");
+    }
+
+    // Whether `index` is `list[i]` in the unchecked copy of a versioned loop counting with `i`.
+    private bool KnownInRange(BoundIndex index) =>
+        current.InRange is { } range && index.Index is BoundVariable counter && counter.Variable == range.Counter &&
+        index.Receiver is BoundVariable list && range.Lists.Contains(list.Variable);
+
+    // The cached lists an innermost loop over a range indexes with its counter, or none when the
+    // loop can't be versioned.
+    private HashSet<VariableSymbol> CounterIndexedLists(BoundFor loop)
+    {
+        if (!release || loop.Collection.Type != Types.Range || current.InRange is not null || ContainsLoop(loop.Body)) { return []; }
+        return Binder.StatementNodes(loop.Body).OfType<BoundIndex>()
+            .Where(index => index.Index is BoundVariable counter && counter.Variable == loop.Variable)
+            .Select(index => index.Receiver is BoundVariable list && current.CachedLists.ContainsKey(list.Variable) ? list.Variable : null)
+            .OfType<VariableSymbol>().ToHashSet();
+    }
+
+    private static bool ContainsLoop(BoundStatement statement) => statement switch
+    {
+        BoundWhile or BoundFor => true,
+        BoundBlock block => block.Statements.Any(ContainsLoop),
+        BoundIf conditional => ContainsLoop(conditional.Then) || conditional.Else is not null && ContainsLoop(conditional.Else),
+        _ => false
+    };
+
+    // Runs `loop` without the range checks of `lists[i]` when the range's indexes are all inside
+    // those lists: when it starts at 0 or above and ends at or below each list's length.
+    private void EmitVersionedLoop(BoundFor loop, HashSet<VariableSymbol> lists)
+    {
+        var range = EmitExpression(loop.Collection);
+        var start = F.Value($"extractvalue {T(Types.Range)} {range.Ir}, 0");
+        var limit = F.Value($"extractvalue {T(Types.Range)} {range.Ir}, 1");
+        var inclusive = F.Value($"extractvalue {T(Types.Range)} {range.Ir}, 2");
+        var inside = F.Value($"icmp sge i64 {start}, 0");
+        foreach (var list in lists)
+        {
+            var length = current.CachedLists[list].Length;
+            // An inclusive range's last index is its limit, an exclusive one's the one before.
+            var fits = F.Value($"select i1 {inclusive}, i1 {F.Value($"icmp slt i64 {limit}, {length}")}, i1 {F.Value($"icmp sle i64 {limit}, {length}")}");
+            inside = F.Value($"and i1 {inside}, {fits}");
+        }
+        var fast = F.Fresh("loop.unchecked"); var checkedLoop = F.Fresh("loop.checked"); var done = F.Fresh("loop.done");
+        F.Branch(inside, fast, checkedLoop);
+        F.Mark(fast);
+        current.InRange = (loop.Variable, lists);
+        EmitForLoop(loop, range);
+        current.InRange = null;
+        if (!F.Dead) { F.Branch(done); }
+        F.Mark(checkedLoop);
+        EmitForLoop(loop, range);
+        if (!F.Dead) { F.Branch(done); }
+        F.Mark(done);
     }
 
     private CachedList? Cached(BoundExpression receiver) =>

@@ -1,0 +1,75 @@
+// Release builds check once, before a loop over a range, that every index it gives is inside the
+// lists it indexes with its counter, and then run a copy without those checks
+// (NativeEmitter.Loops.cs). When the check fails the loop runs with them, so loops that stop
+// early or guard their indexes behave as they always did; index_trap.chi traps in one.
+function sumFirst(values: int[], count: int): int
+{
+    mut var total := 0
+    for (i in 0..<count)
+    {
+        if (i == values.length)
+        {
+            break
+        }
+        total += values[i]
+    }
+    return total
+}
+
+function guarded(values: int[], from: int, to: int): int
+{
+    mut var total := 0
+    for (i in from..<to)
+    {
+        if (i >= 0 && i < values.length)
+        {
+            total += values[i]
+        }
+    }
+    return total
+}
+
+function smooth(mut values: f32[], weights: f32[])
+{
+    for (i in 1..<values.length)
+    {
+        values[i] = values[i] * weights[i] + values[i - 1] * (1.0 - weights[i])
+    }
+}
+
+function firstAbove(values: int[], limit: int): int?
+{
+    for (i in 0..=values.length - 1)
+    {
+        if (values[i] > limit)
+        {
+            return i
+        }
+    }
+    return null
+}
+
+function main()
+{
+    var values := [1, 2, 3, 4]
+    // Ranges inside, past the end (left early), before the start (guarded) and empty.
+    print("{sumFirst(values, 4)} {sumFirst(values, 10)} {sumFirst(values, 0)}")
+    print("{guarded(values, -2, 6)} {guarded(values, 1, 3)} {guarded(values, 3, 1)}")
+    // An inclusive range, and a result returned from inside the loop.
+    print("{firstAbove(values, 2) ?? -1} {firstAbove(values, 9) ?? -1}")
+
+    // Writing through the counter, reading the element before it and a second list.
+    mut var series: f32[] = [1.0, 5.0, 3.0, 9.0]
+    var weights: f32[] = [1.0, 0.5, 0.5, 0.25]
+    smooth(mut series, weights)
+    print(series)
+
+    // A list shorter than the range is read only where the loop gets to.
+    mut var copies: int[] = [0, 0, 0, 0, 0, 0]
+    var short := [7, 8]
+    for (i in 0..<copies.length)
+    {
+        copies[i] = i < short.length ? short[i] : -1
+    }
+    print(copies)
+}
