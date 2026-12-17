@@ -1,0 +1,573 @@
+/// The battle: two armies on a field of `width` by `height` pixels, divided into a grid of
+/// cells `cellSize` pixels across. Soldiers are stored as a structure of arrays, one list per
+/// property, so each pass reads only what it needs, from memory that lies in a row:
+///
+/// - `bin` finds each soldier's cell and counts each army's soldiers per cell;
+/// - `flow` gives each army a flow field, a direction in each cell toward the nearest cell with
+///   enemies, by a breadth-first search from those cells, and the crowd's pressure, which pushes
+///   soldiers from fuller cells to emptier ones, so the armies spread and flow like a fluid;
+/// - `step` moves each soldier along its army's flow field and the pressure, and has soldiers in
+///   a cell with enemies trade blows;
+/// - `bury` packs the living into the front of the lists;
+/// - `sortByCell` reorders soldiers by cell, so the soldiers a pass reads one after another
+///   look up the same few cells, which stay in the processor's cache.
+///
+/// Every pass is a loop over lists that calls nothing, so release builds read and write the
+/// lists' elements directly, as C does with arrays, and check an index like `x[i]` once,
+/// before the loop.
+
+import std.math
+
+export var width: f32 = 1600.0
+export var height: f32 = 900.0
+export var cellSize: f32 = 4.0
+var inverseCell: f32 = 0.25
+export var columns: int = 400
+export var rows: int = 225
+export var cells: int = 90000
+var unreached: i32 = 1000000000
+
+var acceleration: f32 = 140.0
+var pressure: f32 = 0.8
+var comfortable: i32 = 12
+var jitter: f32 = 60.0
+var damping: f32 = 0.96
+var damage: f32 = 55.0
+var maximumSpeed: f32 = 60.0
+
+/// A list of `count` copies of `value`.
+export function filled<T>(count: int, value: T): T[]
+{
+    mut var result: T[] = []
+    for (_ in 0..<count)
+    {
+        result.push(value)
+    }
+    return result
+}
+
+/// A number from 0 up to 1, from a linear congruential generator's `state`.
+function random(mut state: u32): float
+{
+    state = state &* 1664525 &+ 1013904223
+    return (state >> 8) as float / 16777216.0
+}
+
+/// How long each pass of a frame took, in seconds.
+export struct Timings
+{
+    bin: float = 0.0
+    flow: float = 0.0
+    step: float = 0.0
+    bury: float = 0.0
+    sort: float = 0.0
+
+    total: float => bin + flow + step + bury + sort
+
+    /// These times and `other`'s, pass by pass.
+    plus(other: Timings): Timings => Timings(
+        bin: bin + other.bin,
+        flow: flow + other.flow,
+        step: step + other.step,
+        bury: bury + other.bury,
+        sort: sort + other.sort,
+    )
+
+    /// Every time multiplied by `factor`.
+    times(factor: float): Timings =>
+        Timings(
+            bin: bin * factor,
+            flow: flow * factor,
+            step: step * factor,
+            bury: bury * factor,
+            sort: sort * factor,
+        )
+}
+
+/// Places `perSide` soldiers of each army, the red army (team 0) on the left and the blue army
+/// (team 1) on the right, each as a few round blobs of different sizes, with 80 to 120 health
+/// each. The same `seed` gives the same armies.
+export function deploy(
+    perSide: int,
+    seed: int,
+    mut x: f32[],
+    mut y: f32[],
+    mut vx: f32[],
+    mut vy: f32[],
+    mut health: f32[],
+    mut team: u8[],
+)
+{
+    mut var state: u32 = ((seed &* 7919) & 0xFFFFFFFF) as u32
+    var blobs := 6
+    mut var centerX: float[] = []
+    mut var centerY: float[] = []
+    mut var radius: float[] = []
+    for (b in 0..<blobs * 2)
+    {
+        var left := b < blobs ? 80.0 : 980.0
+        centerX.push(left + random(mut state) * 540.0)
+        centerY.push(130.0 + random(mut state) * 640.0)
+        radius.push(70.0 + random(mut state) * 120.0)
+    }
+    for (i in 0..<perSide * 2)
+    {
+        var side := i < perSide ? 0 : 1
+        // A blob of the soldier's army, the larger ones more often, then a point in it.
+        mut var total := 0.0
+        for (b in 0..<blobs)
+        {
+            total += radius[side * blobs + b] * radius[side * blobs + b]
+        }
+        mut var pick := random(mut state) * total
+        mut var blob := side * blobs
+        while (blob < side * blobs + blobs - 1 && pick > radius[blob] * radius[blob])
+        {
+            pick -= radius[blob] * radius[blob]
+            blob += 1
+        }
+        var reach := radius[blob] * math.sqrt(random(mut state))
+        var angle := random(mut state) * 6.283185307
+        x[i] = (centerX[blob] + reach * math.cos(angle)).max(1.0).min(1598.0) as f32
+        y[i] = (centerY[blob] + reach * math.sin(angle)).max(1.0).min(898.0) as f32
+        vx[i] = 0.0
+        vy[i] = 0.0
+        health[i] = (80.0 + random(mut state) * 40.0) as f32
+        team[i] = side as u8
+    }
+}
+
+/// Each soldier's cell, and how many soldiers of each army each cell holds: `counts[team *
+/// cells + cell]`.
+export function bin(alive: int, x: f32[], y: f32[], team: u8[], mut cell: i32[], mut counts: i32[])
+{
+    for (c in 0..<counts.length)
+    {
+        counts[c] = 0
+    }
+    for (i in 0..<alive)
+    {
+        var c := ((y[i] * inverseCell) as int) * columns + ((x[i] * inverseCell) as int)
+        cell[i] = c as i32
+        counts[(team[i] as int) * cells + c] += 1
+    }
+}
+
+/// Each army's flow field, `directionX` and `directionY` at `team * cells + cell`: the way to
+/// the neighbouring cell closest to an enemy, by a breadth-first search over the grid from every
+/// cell with enemies in it. And the crowd's pressure per cell, from how many soldiers of both
+/// armies the neighbouring cells hold.
+export function flow(
+    counts: i32[],
+    mut distance: i32[],
+    mut queue: i32[],
+    mut directionX: f32[],
+    mut directionY: f32[],
+    mut pressureX: f32[],
+    mut pressureY: f32[],
+)
+{
+    for (team in 0..<2)
+    {
+        var enemy := 1 - team
+        var base := team * cells
+        mut var head := 0
+        mut var tail := 0
+        for (c in 0..<cells)
+        {
+            if (counts[enemy * cells + c] > 0)
+            {
+                distance[base + c] = 0
+                queue[tail] = c as i32
+                tail += 1
+            }
+            else
+            {
+                distance[base + c] = unreached
+            }
+        }
+        while (head < tail)
+        {
+            var c := queue[head] as int
+            head += 1
+            var next := distance[base + c] + 1
+            var column := c % columns
+            if (column > 0 && distance[base + c - 1] > next)
+            {
+                distance[base + c - 1] = next
+                queue[tail] = (c - 1) as i32
+                tail += 1
+            }
+            if (column < columns - 1 && distance[base + c + 1] > next)
+            {
+                distance[base + c + 1] = next
+                queue[tail] = (c + 1) as i32
+                tail += 1
+            }
+            if (c >= columns && distance[base + c - columns] > next)
+            {
+                distance[base + c - columns] = next
+                queue[tail] = (c - columns) as i32
+                tail += 1
+            }
+            if (c < cells - columns && distance[base + c + columns] > next)
+            {
+                distance[base + c + columns] = next
+                queue[tail] = (c + columns) as i32
+                tail += 1
+            }
+        }
+        // Each cell points down the distance's slope: from the side farther from an enemy to the
+        // nearer one, which favours no direction where neighbours are equally near.
+        for (c in 0..<cells)
+        {
+            var column := c % columns
+            var here := distance[base + c]
+            var left := column > 0 ? distance[base + c - 1] : here
+            var right := column < columns - 1 ? distance[base + c + 1] : here
+            var up := c >= columns ? distance[base + c - columns] : here
+            var down := c < cells - columns ? distance[base + c + columns] : here
+            var slopeX := (left - right) as f32
+            var slopeY := (up - down) as f32
+            var length := math.sqrt((slopeX * slopeX + slopeY * slopeY) as float) as f32
+            directionX[base + c] = here == unreached || length == 0.0 ? 0.0 : slopeX / length
+            directionY[base + c] = here == unreached || length == 0.0 ? 0.0 : slopeY / length
+        }
+    }
+    // The pressure pushes from the fuller side of a cell toward the emptier one, with the
+    // square of how far each side's crowd is beyond a comfortable one, so the armies resist
+    // being packed together and spread sideways and back instead, as liquids do.
+    for (c in 0..<cells)
+    {
+        var column := c % columns
+        var here := counts[c] + counts[cells + c]
+        var left := ((column > 0 ? counts[c - 1] + counts[cells + c - 1] : here) - comfortable)
+            .max(0) as f32
+        var right := ((column < columns - 1 ? counts[c + 1] + counts[cells + c + 1] : here) - comfortable)
+            .max(0) as f32
+        var up := ((c >= columns ? counts[c - columns] + counts[cells + c - columns] : here) - comfortable)
+            .max(0) as f32
+        var down := ((c < cells - columns ? counts[c + columns] + counts[cells + c + columns] : here) - comfortable)
+            .max(0) as f32
+        pressureX[c] = (left * left - right * right) * pressure
+        pressureY[c] = (up * up - down * down) * pressure
+    }
+}
+
+/// Moves each soldier along its army's flow field and the crowd's pressure, with a little noise
+/// so the armies swirl, and has every soldier in a cell with enemies take damage in proportion
+/// to how many more enemies than friends the cell holds. Soldiers in a fight slow down.
+export function step(
+    alive: int,
+    dt: f32,
+    frame: int,
+    mut x: f32[],
+    mut y: f32[],
+    mut vx: f32[],
+    mut vy: f32[],
+    mut health: f32[],
+    team: u8[],
+    cell: i32[],
+    counts: i32[],
+    directionX: f32[],
+    directionY: f32[],
+    pressureX: f32[],
+    pressureY: f32[],
+)
+{
+    var tick: u32 = ((frame & 0xFFFF) as u32) &* 0x9E3779B9
+    for (i in 0..<alive)
+    {
+        var c := cell[i] as int
+        var side := team[i] as int
+        var own := counts[side * cells + c]
+        var enemies := counts[(1 - side) * cells + c]
+        var field := side * cells + c
+        // A hash of the soldier and the frame, for the noise, that mixes every bit of both, so
+        // neighbours in the lists, who are neighbours on the field too, get unrelated noise.
+        mut var hash: u32 = ((i & 0xFFFFFFFF) as u32) ^ tick
+        hash = (hash ^ (hash >> 16)) &* 0x7FEB352D
+        hash = (hash ^ (hash >> 15)) &* 0x846CA68B
+        hash = hash ^ (hash >> 16)
+        var noiseX := ((hash >> 8) & 0xFF) as f32 / 255.0 - 0.5
+        var noiseY := ((hash >> 16) & 0xFF) as f32 / 255.0 - 0.5
+        // Healthier soldiers press on harder.
+        var vigour := health[i] * 0.01
+        var ax := directionX[field] * acceleration * vigour + pressureX[c] + noiseX * jitter
+        var ay := directionY[field] * acceleration * vigour + pressureY[c] + noiseY * jitter
+        mut var nvx := (vx[i] + ax * dt) * damping
+        mut var nvy := (vy[i] + ay * dt) * damping
+        if (enemies > 0)
+        {
+            nvx = nvx * 0.5
+            nvy = nvy * 0.5
+            health[i] = health[i] - damage * dt * (enemies as f32) / (own as f32)
+        }
+        nvx = nvx.max(-maximumSpeed).min(maximumSpeed)
+        nvy = nvy.max(-maximumSpeed).min(maximumSpeed)
+        mut var nx := x[i] + nvx * dt
+        mut var ny := y[i] + nvy * dt
+        if (nx < 0.0)
+        {
+            nx = 0.0
+            nvx = 0.0
+        }
+        if (nx > width - 0.01)
+        {
+            nx = width - 0.01
+            nvx = 0.0
+        }
+        if (ny < 0.0)
+        {
+            ny = 0.0
+            nvy = 0.0
+        }
+        if (ny > height - 0.01)
+        {
+            ny = height - 0.01
+            nvy = 0.0
+        }
+        x[i] = nx
+        y[i] = ny
+        vx[i] = nvx
+        vy[i] = nvy
+    }
+}
+
+/// Packs the living soldiers into the front of the lists, keeping their order; returns how many
+/// there are.
+export function bury(
+    alive: int,
+    mut x: f32[],
+    mut y: f32[],
+    mut vx: f32[],
+    mut vy: f32[],
+    mut health: f32[],
+    mut team: u8[],
+    mut cell: i32[],
+): int
+{
+    mut var kept := 0
+    for (i in 0..<alive)
+    {
+        if (health[i] > 0.0 && kept == i)
+        {
+            kept += 1
+        }
+        else if (health[i] > 0.0)
+        {
+            x[kept] = x[i]
+            y[kept] = y[i]
+            vx[kept] = vx[i]
+            vy[kept] = vy[i]
+            health[kept] = health[i]
+            team[kept] = team[i]
+            cell[kept] = cell[i]
+            kept += 1
+        }
+    }
+    return kept
+}
+
+/// Copies the soldiers into the `sorted` lists in the order of their cells, by a counting sort:
+/// how many soldiers each cell holds, where each cell's soldiers start, then each soldier to
+/// the next place of its cell.
+export function sortByCell(
+    alive: int,
+    x: f32[],
+    y: f32[],
+    vx: f32[],
+    vy: f32[],
+    health: f32[],
+    team: u8[],
+    cell: i32[],
+    mut start: i32[],
+    mut sortedX: f32[],
+    mut sortedY: f32[],
+    mut sortedVx: f32[],
+    mut sortedVy: f32[],
+    mut sortedHealth: f32[],
+    mut sortedTeam: u8[],
+    mut sortedCell: i32[],
+)
+{
+    for (c in 0..<cells)
+    {
+        start[c] = 0
+    }
+    for (i in 0..<alive)
+    {
+        start[cell[i] as int] += 1
+    }
+    mut var total: i32 = 0
+    for (c in 0..<cells)
+    {
+        var here := start[c]
+        start[c] = total
+        total += here
+    }
+    for (i in 0..<alive)
+    {
+        var c := cell[i] as int
+        var place := start[c] as int
+        start[c] += 1
+        sortedX[place] = x[i]
+        sortedY[place] = y[i]
+        sortedVx[place] = vx[i]
+        sortedVy[place] = vy[i]
+        sortedHealth[place] = health[i]
+        sortedTeam[place] = team[i]
+        sortedCell[place] = cell[i]
+    }
+}
+
+/// How many soldiers of each army are alive, from `counts` after `bin`.
+export function armies(counts: i32[]): (red: int, blue: int)
+{
+    mut var red := 0
+    mut var blue := 0
+    for (c in 0..<cells)
+    {
+        red += counts[c] as int
+        blue += counts[cells + c] as int
+    }
+    return (red, blue)
+}
+
+test "bin finds each soldier's cell and counts each army's soldiers per cell"
+{
+    var x: f32[] = [1.0, 2.5, 9.0]
+    var y: f32[] = [1.0, 3.0, 5.0]
+    var team: u8[] = [0, 0, 1]
+    mut var cell: i32[] = filled(3, 0 as i32)
+    mut var counts: i32[] = filled(cells * 2, 0 as i32)
+    bin(3, x, y, team, mut cell, mut counts)
+    assertEqual(cell[0..<2], [0, 0])
+    assertEqual(cell[2] as int, columns + 2)
+    assertEqual(counts[0], 2 as i32)
+    assertEqual(counts[cells + columns + 2], 1 as i32)
+    var (red, blue) := armies(counts)
+    assertEqual(red, 2)
+    assertEqual(blue, 1)
+}
+
+test "each army's flow field leads toward the nearest enemy"
+{
+    mut var counts: i32[] = filled(cells * 2, 0 as i32)
+    // One blue soldier, in row 10 and column 200; no red ones.
+    var enemy := 10 * columns + 200
+    counts[cells + enemy] = 1
+    mut var distance: i32[] = filled(cells * 2, 0 as i32)
+    mut var queue: i32[] = filled(cells, 0 as i32)
+    mut var directionX: f32[] = filled(cells * 2, 0.0 as f32)
+    mut var directionY: f32[] = filled(cells * 2, 0.0 as f32)
+    mut var pressureX: f32[] = filled(cells, 0.0 as f32)
+    mut var pressureY: f32[] = filled(cells, 0.0 as f32)
+    flow(
+        counts,
+        mut distance,
+        mut queue,
+        mut directionX,
+        mut directionY,
+        mut pressureX,
+        mut pressureY,
+    )
+    // Red, to the soldier's left, goes right; red below it goes up, toward smaller y.
+    var left := enemy - 50
+    var below := enemy + 20 * columns
+    assert(directionX[left] == 1.0 && directionY[left] == 0.0)
+    assert(directionX[below] == 0.0 && directionY[below] == -1.0)
+    // Blue has no enemies to go to.
+    assert(directionX[cells + left] == 0.0 && directionY[cells + left] == 0.0)
+}
+
+test "soldiers in a cell with enemies take damage and slow down"
+{
+    var counts: i32[] = filled(cells * 2, 1 as i32)
+    var still: f32[] = filled(cells * 2, 0.0 as f32)
+    mut var x: f32[] = [10.0]
+    mut var y: f32[] = [10.0]
+    mut var vx: f32[] = [40.0]
+    mut var vy: f32[] = [0.0]
+    mut var health: f32[] = [100.0]
+    step(
+        1,
+        0.1,
+        0,
+        mut x,
+        mut y,
+        mut vx,
+        mut vy,
+        mut health,
+        [0],
+        [0],
+        counts,
+        still,
+        still,
+        still,
+        still,
+    )
+    assert(health[0] < 100.0 - damage * 0.1 + 0.001 && health[0] > 100.0 - damage * 0.1 - 0.001)
+    assert(vx[0] < 21.0)
+}
+
+test "bury packs the living into the front, in order"
+{
+    mut var x: f32[] = [1.0, 2.0, 3.0, 4.0]
+    mut var y: f32[] = [1.0, 2.0, 3.0, 4.0]
+    mut var vx: f32[] = filled(4, 0.0 as f32)
+    mut var vy: f32[] = filled(4, 0.0 as f32)
+    mut var health: f32[] = [5.0, -1.0, 7.0, 0.0]
+    mut var team: u8[] = [0, 1, 1, 0]
+    mut var cell: i32[] = [0, 1, 2, 3]
+    var alive := bury(4, mut x, mut y, mut vx, mut vy, mut health, mut team, mut cell)
+    assertEqual(alive, 2)
+    assertEqual(x[0..<2], [1.0, 3.0])
+    assertEqual(team[0..<2], [0, 1])
+    assertEqual(cell[0..<2], [0, 2])
+}
+
+test "sortByCell orders the soldiers by cell and keeps each one's properties together"
+{
+    var x: f32[] = [9.0, 1.0, 5.0]
+    var y: f32[] = [1.0, 2.0, 3.0]
+    var vx: f32[] = [0.9, 0.1, 0.5]
+    var vy: f32[] = filled(3, 0.0 as f32)
+    var health: f32[] = [90.0, 10.0, 50.0]
+    var team: u8[] = [1, 0, 1]
+    var cell: i32[] = [2, 0, 1]
+    mut var start: i32[] = filled(cells, 0 as i32)
+    mut var sortedX: f32[] = filled(3, 0.0 as f32)
+    mut var sortedY: f32[] = filled(3, 0.0 as f32)
+    mut var sortedVx: f32[] = filled(3, 0.0 as f32)
+    mut var sortedVy: f32[] = filled(3, 0.0 as f32)
+    mut var sortedHealth: f32[] = filled(3, 0.0 as f32)
+    mut var sortedTeam: u8[] = filled(3, 0 as u8)
+    mut var sortedCell: i32[] = filled(3, 0 as i32)
+    sortByCell(3, x, y, vx, vy, health, team, cell, mut start, mut sortedX, mut sortedY, mut sortedVx, mut sortedVy, mut sortedHealth,
+        mut sortedTeam, mut sortedCell)
+    assertEqual(sortedCell, [0, 1, 2])
+    assertEqual(sortedX, [1.0, 5.0, 9.0])
+    assertEqual(sortedVx, [0.1, 0.5, 0.9])
+    assertEqual(sortedHealth, [10.0, 50.0, 90.0])
+    assertEqual(sortedTeam, [0, 1, 1])
+}
+
+test "the same seed deploys the same armies, on the field"
+{
+    mut var x: f32[] = filled(1000, 0.0 as f32)
+    mut var y: f32[] = filled(1000, 0.0 as f32)
+    mut var vx: f32[] = filled(1000, 0.0 as f32)
+    mut var vy: f32[] = filled(1000, 0.0 as f32)
+    mut var health: f32[] = filled(1000, 0.0 as f32)
+    mut var team: u8[] = filled(1000, 0 as u8)
+    deploy(500, 11, mut x, mut y, mut vx, mut vy, mut health, mut team)
+    var firstX := x
+    var firstHealth := health
+    deploy(500, 11, mut x, mut y, mut vx, mut vy, mut health, mut team)
+    assertEqual(x, firstX)
+    assertEqual(health, firstHealth)
+    assert(x.all(value => value >= 0.0 && value < width) && y.all(value => value >= 0.0 && value < height))
+    assert(health.all(value => value >= 80.0 && value <= 120.0))
+    assertEqual(team.count(side => side == 0), 500)
+}

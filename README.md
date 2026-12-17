@@ -308,6 +308,7 @@ Each directory under [`examples/`](examples) is a package with doc comments and 
 | [`notes_server`](examples/notes_server) | a JSON notes service: the `std.http` server with a task per connection, a `shared class` store, `toJson`/`fromJson`, `std.args` and one-line raw strings; without `--serve` it starts, sends itself requests and stops |
 | [`quill`](examples/quill) | a static site generator, the largest example: a Markdown parser (nested lists, GitHub tables, code spans), syntax highlighting, navigation and link checking, and a preview server; `chi run -- serve docs` serves this repository's documentation |
 | [`orb_catcher`](examples/orb_catcher) | a small game on raylib: a C library linked through `[native]`, `@layout("C")` structs passed by value, a safe binding module, `std.random`; its rules are tested without a window. It needs raylib in its `vendor` folder, so the test suite only checks and format-checks it |
+| [`battle`](examples/battle) | a million soldiers in two armies, flowing along flow fields and fighting, at 60 frames a second: a structure of arrays, passes that are plain loops over lists, a counting sort for the cache, one instanced draw call fed straight from list memory, `@export` to ask for the faster GPU, and the same simulation in C to compare with. Like `orb_catcher`, it needs raylib in its `vendor` folder |
 | [`local-packages`](examples/local-packages) | a package that depends on a local library package |
 
 Run an example and its tests, from the repository root:
@@ -351,7 +352,8 @@ each supported platform. A function-typed parameter of an `@extern` function, su
 a C callback, so `qsort` or a library's event handlers can call back into Chimera;
 [`tests/interop`](tests/interop/structs) checks structs and callbacks in both
 directions on every CI target. See [`examples/orb_catcher`](examples/orb_catcher) for
-a game built on raylib.
+a game built on raylib, and [`examples/battle`](examples/battle) for a million soldiers drawn
+with raylib's lower-level rlgl in one instanced draw call.
 
 ## Editor support
 

@@ -24,7 +24,7 @@ public sealed class ExamplesTests
 
     [Fact]
     public void OnlyExamplesWithVendoredLibrariesAreLeftOut() =>
-        Assert.Equal(["orb_catcher"], All.Where(NeedsVendoredLibraries).ToArray());
+        Assert.Equal(["battle", "orb_catcher"], All.Where(NeedsVendoredLibraries).ToArray());
 
     [Theory]
     [MemberData(nameof(Packages))]

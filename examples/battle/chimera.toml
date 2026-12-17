@@ -1,0 +1,21 @@
+[package]
+name = "battle"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+
+# raylib 6.2 (https://github.com/raysan5/raylib/releases/tag/6.2), unpacked into vendor/raylib.
+[native]
+libraries = ["raylib"]
+library-paths = ["vendor/raylib/lib"]
+
+[native.windows]
+libraries = ["opengl32", "gdi32", "winmm", "user32", "shell32"]
+c-runtime = "dynamic"
+
+[native.linux]
+libraries = ["GL", "m", "pthread", "dl", "rt", "X11"]
+
+[native.macos]
+frameworks = ["CoreVideo", "IOKit", "Cocoa", "GLUT", "OpenGL"]

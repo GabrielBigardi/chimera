@@ -1,0 +1,245 @@
+/// A battle of a million soldiers, 500,000 a side, flowing toward each other like two fluids and
+/// fighting where they meet, drawn with one instanced draw call.
+///
+/// Space pauses, R deploys new armies, and S turns the sort by cell on and off, to see what
+/// keeping neighbours together in memory is worth. `--per-side N` changes the armies' size,
+/// `--uncapped` lifts the cap of 60 frames a second, and `--frames N --screenshot file.png` runs
+/// N frames, saves the last and prints the timings. `--headless N` runs N frames of the
+/// simulation alone, with no window, and prints each pass's average time, to compare with
+/// compare/battle.c; `--unsorted` turns the sort by cell off.
+import battle
+import gpu
+import std.time
+
+struct Options
+{
+    perSide: int = 500000
+    uncapped: bool = false
+    frames: int = 0
+    screenshot: string = ""
+    headless: int = 0
+    sorting: bool = true
+}
+
+function options(args: string[]): Options
+{
+    mut var result := Options()
+    mut var index := 0
+    while (index < args.length)
+    {
+        var argument := args[index]
+        var next := index + 1 < args.length ? args[index + 1] : ""
+        if (argument == "--uncapped")
+        {
+            result = result with { uncapped: true }
+        }
+        else if (argument == "--unsorted")
+        {
+            result = result with { sorting: false }
+        }
+        else if (argument == "--headless")
+        {
+            result = result with { headless: int.parse(next) ?? 0 }
+            index += 1
+        }
+        else if (argument == "--per-side")
+        {
+            result = result with { perSide: int.parse(next) ?? result.perSide }
+            index += 1
+        }
+        else if (argument == "--frames")
+        {
+            result = result with { frames: int.parse(next) ?? 0 }
+            index += 1
+        }
+        else if (argument == "--screenshot")
+        {
+            result = result with { screenshot: next }
+            index += 1
+        }
+        index += 1
+    }
+    return result
+}
+
+/// Seconds as milliseconds with two decimals.
+function milliseconds(seconds: float): string => (seconds * 1000.0).format(decimals: 2)
+
+/// How long each pass took, for the screen and the console.
+function describe(timings: battle.Timings): string =>
+    "simulation {milliseconds(timings.total)} ms: bin {milliseconds(timings.bin)}, flow {milliseconds(timings.flow)}, " +
+    "step {milliseconds(timings.step)}, bury {milliseconds(timings.bury)}, sort {milliseconds(timings.sort)}"
+
+function main(args: string[])
+{
+    var settings := options(args)
+    var capacity := settings.perSide * 2
+    var windowed := settings.headless == 0
+
+    // The soldiers, one list per property, and a second set of lists the sort copies into. The
+    // lists hold room for every soldier; the first `alive` are the living.
+    mut var x: f32[] = battle.filled(capacity, 0.0 as f32)
+    mut var y: f32[] = battle.filled(capacity, 0.0 as f32)
+    mut var vx: f32[] = battle.filled(capacity, 0.0 as f32)
+    mut var vy: f32[] = battle.filled(capacity, 0.0 as f32)
+    mut var health: f32[] = battle.filled(capacity, 0.0 as f32)
+    mut var team: u8[] = battle.filled(capacity, 0 as u8)
+    mut var cell: i32[] = battle.filled(capacity, 0 as i32)
+    mut var sortedX: f32[] = battle.filled(capacity, 0.0 as f32)
+    mut var sortedY: f32[] = battle.filled(capacity, 0.0 as f32)
+    mut var sortedVx: f32[] = battle.filled(capacity, 0.0 as f32)
+    mut var sortedVy: f32[] = battle.filled(capacity, 0.0 as f32)
+    mut var sortedHealth: f32[] = battle.filled(capacity, 0.0 as f32)
+    mut var sortedTeam: u8[] = battle.filled(capacity, 0 as u8)
+    mut var sortedCell: i32[] = battle.filled(capacity, 0 as i32)
+
+    // The grid: soldiers per cell and army, the flow fields, the pressure and the sort's starts.
+    mut var counts: i32[] = battle.filled(battle.cells * 2, 0 as i32)
+    mut var distance: i32[] = battle.filled(battle.cells * 2, 0 as i32)
+    mut var queue: i32[] = battle.filled(battle.cells, 0 as i32)
+    mut var directionX: f32[] = battle.filled(battle.cells * 2, 0.0 as f32)
+    mut var directionY: f32[] = battle.filled(battle.cells * 2, 0.0 as f32)
+    mut var pressureX: f32[] = battle.filled(battle.cells, 0.0 as f32)
+    mut var pressureY: f32[] = battle.filled(battle.cells, 0.0 as f32)
+    mut var start: i32[] = battle.filled(battle.cells, 0 as i32)
+
+    battle.deploy(settings.perSide, 7, mut x, mut y, mut vx, mut vy, mut health, mut team)
+    mut var alive := capacity
+    mut var red := settings.perSide
+    mut var blue := settings.perSide
+    mut var frame := 0
+    mut var paused := false
+    mut var sorting := settings.sorting
+    var dt: f32 = 1.0 / 60.0
+    var clock := time.stopwatch()
+    // Every pass's time added up, for `--headless`, and running averages for the screen, which
+    // hold still long enough to read.
+    mut var spent := battle.Timings()
+    mut var shown := battle.Timings()
+    mut var drawTime := 0.0
+
+    // Headless, the loop runs the frames asked for, with no window.
+    var renderer: gpu.Renderer? = windowed ? gpu.openWindow(
+        1600,
+        900,
+        "Chimera: a million soldiers",
+        settings.uncapped,
+        capacity,
+    ) : null
+    var graphics := windowed ? gpu.renderer() : ""
+    var white := gpu.Color(r: 235, g: 235, b: 240, a: 255)
+    var grey := gpu.Color(r: 150, g: 155, b: 165, a: 255)
+    while (windowed ? !gpu.windowShouldClose() : frame < settings.headless)
+    {
+        if (windowed && gpu.keyPressed(gpu.keySpace))
+        {
+            paused = !paused
+        }
+        if (windowed && gpu.keyPressed(gpu.keyS))
+        {
+            sorting = !sorting
+        }
+        if (windowed && gpu.keyPressed(gpu.keyR))
+        {
+            battle.deploy(
+                settings.perSide,
+                frame,
+                mut x,
+                mut y,
+                mut vx,
+                mut vy,
+                mut health,
+                mut team,
+            )
+            alive = capacity
+        }
+        if (!paused)
+        {
+            var began := clock.seconds
+            battle.bin(alive, x, y, team, mut cell, mut counts)
+            var binned := clock.seconds
+            battle.flow(
+                counts,
+                mut distance,
+                mut queue,
+                mut directionX,
+                mut directionY,
+                mut pressureX,
+                mut pressureY,
+            )
+            var flowed := clock.seconds
+            battle.step(alive, dt, frame, mut x, mut y, mut vx, mut vy, mut health, team, cell, counts, directionX, directionY, pressureX,
+                pressureY)
+            var stepped := clock.seconds
+            (red, blue) = battle.armies(counts)
+            alive = battle.bury(alive, mut x, mut y, mut vx, mut vy, mut health, mut team, mut cell)
+            var buried := clock.seconds
+            if (sorting && frame % 4 == 0)
+            {
+                battle.sortByCell(alive, x, y, vx, vy, health, team, cell, mut start, mut sortedX, mut sortedY, mut sortedVx,
+                    mut sortedVy, mut sortedHealth, mut sortedTeam, mut sortedCell)
+                // The sorted lists become the soldiers, and the old ones the next sort's room.
+                (x, sortedX) = (sortedX, x)
+                (y, sortedY) = (sortedY, y)
+                (vx, sortedVx) = (sortedVx, vx)
+                (vy, sortedVy) = (sortedVy, vy)
+                (health, sortedHealth) = (sortedHealth, health)
+                (team, sortedTeam) = (sortedTeam, team)
+                (cell, sortedCell) = (sortedCell, cell)
+            }
+            var timings := battle.Timings(bin: binned - began, flow: flowed - binned, step: stepped - flowed, bury: buried - stepped,
+                sort: clock.seconds - buried)
+            spent = spent.plus(timings)
+            shown = frame == 0 ? timings : shown.times(0.95).plus(timings.times(0.05))
+            frame += 1
+        }
+        if (renderer == null)
+        {
+            continue
+        }
+
+        var drawing := clock.seconds
+        gpu.beginFrame()
+        gpu.drawSoldiers(renderer, alive, x, y, team, health, battle.width, battle.height, 1.6)
+        var drawn := clock.seconds - drawing
+        drawTime = drawTime == 0.0 ? drawn : drawTime * 0.95 + drawn * 0.05
+        gpu.drawText(
+            "red {red}   blue {blue}   alive {alive}   {gpu.fps()} fps{paused ? "   paused" : ""}",
+            12,
+            10,
+            20,
+            white,
+        )
+        gpu.drawText(describe(shown) + (sorting ? "" : " (off)"), 12, 36, 18, grey)
+        gpu.drawText(
+            "upload and draw {milliseconds(drawTime)} ms, one instanced draw call, on {graphics}",
+            12,
+            58,
+            18,
+            grey,
+        )
+        gpu.drawText("[space] pause   [s] sort by cell   [r] new armies", 12, 80, 18, grey)
+        var last := settings.frames > 0 && frame >= settings.frames
+        if (last && settings.screenshot.length > 0)
+        {
+            gpu.screenshot(settings.screenshot)
+        }
+        gpu.endFrame()
+        if (last)
+        {
+            print("{frame} frames: red {red}, blue {blue}, alive {alive}")
+            print(describe(shown))
+            print("upload and draw {milliseconds(drawTime)} ms, on {graphics}")
+            break
+        }
+    }
+    if (windowed)
+    {
+        gpu.closeWindow()
+    }
+    else
+    {
+        print("{frame} frames, sort {sorting ? "on" : "off"}: red {red}, blue {blue}, alive {alive}")
+        print(describe(spent.times(1.0 / frame.max(1) as float)))
+    }
+}
