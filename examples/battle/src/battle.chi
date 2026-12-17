@@ -12,19 +12,21 @@
 /// - `sortByCell` reorders soldiers by cell, so the soldiers a pass reads one after another
 ///   look up the same few cells, which stay in the processor's cache.
 ///
-/// Every pass is a loop over lists that calls nothing, so release builds read and write the
-/// lists' elements directly, as C does with arrays, and check an index like `x[i]` once,
-/// before the loop.
+/// `Battlefield` holds the lists and runs the passes, a frame at a time. Every pass is a loop
+/// over lists, which it takes as parameters, that calls nothing, so release builds read and
+/// write the lists' elements directly, as C does with arrays, and check an index like `x[i]`
+/// once, before the loop.
 
 import std.math
+import std.time
 
 export var width: f32 = 1600.0
 export var height: f32 = 900.0
-export var cellSize: f32 = 4.0
-var inverseCell: f32 = 0.25
-export var columns: int = 400
-export var rows: int = 225
-export var cells: int = 90000
+var cellSize: f32 = 4.0
+var inverseCell: f32 = 1.0 / cellSize
+var columns: int = (width / cellSize) as int
+var rows: int = (height / cellSize) as int
+var cells: int = columns * rows
 var unreached: i32 = 1000000000
 
 var acceleration: f32 = 140.0
@@ -36,7 +38,7 @@ var damage: f32 = 55.0
 var maximumSpeed: f32 = 60.0
 
 /// A list of `count` copies of `value`.
-export function filled<T>(count: int, value: T): T[]
+function filled<T>(count: int, value: T): T[]
 {
     mut var result: T[] = []
     for (_ in 0..<count)
@@ -84,10 +86,152 @@ export struct Timings
         )
 }
 
+/// The two armies, with their soldiers as one list per property, a second set of lists the sort
+/// copies into, and the grid: soldiers per cell and army, the flow fields and the pressure. The
+/// lists hold room for every soldier; the first `alive` are the living.
+export struct Battlefield
+{
+    perSide: int
+    alive: int
+    red: int
+    blue: int
+    frame: int = 0
+    x: f32[]
+    y: f32[]
+    vx: f32[]
+    vy: f32[]
+    health: f32[]
+    team: u8[]
+    cell: i32[]
+    sortedX: f32[]
+    sortedY: f32[]
+    sortedVx: f32[]
+    sortedVy: f32[]
+    sortedHealth: f32[]
+    sortedTeam: u8[]
+    sortedCell: i32[]
+    counts: i32[]
+    distance: i32[]
+    queue: i32[]
+    directionX: f32[]
+    directionY: f32[]
+    pressureX: f32[]
+    pressureY: f32[]
+    start: i32[]
+
+    /// Runs one frame of `dt` seconds, sorting the soldiers by cell every fourth frame if
+    /// `sorting`, and returns how long each pass took on `clock`. The passes take the lists as
+    /// `mut` parameters, so their loops run straight over the elements.
+    mut advance(dt: f32, sorting: bool, clock: time.Stopwatch): Timings
+    {
+        var began := clock.seconds
+        bin(alive, x, y, team, mut cell, mut counts)
+        var binned := clock.seconds
+        flow(
+            counts,
+            mut distance,
+            mut queue,
+            mut directionX,
+            mut directionY,
+            mut pressureX,
+            mut pressureY,
+        )
+        var flowed := clock.seconds
+        step(
+            alive,
+            dt,
+            frame,
+            mut x,
+            mut y,
+            mut vx,
+            mut vy,
+            mut health,
+            team,
+            cell,
+            counts,
+            directionX,
+            directionY,
+            pressureX,
+            pressureY,
+        )
+        var stepped := clock.seconds
+        (red, blue) = armies(counts)
+        alive = bury(alive, mut x, mut y, mut vx, mut vy, mut health, mut team, mut cell)
+        var buried := clock.seconds
+        if (sorting && frame % 4 == 0)
+        {
+            sortByCell(alive, x, y, vx, vy, health, team, cell, mut start, mut sortedX, mut sortedY, mut sortedVx, mut sortedVy,
+                mut sortedHealth, mut sortedTeam, mut sortedCell)
+            // The sorted lists become the soldiers, and the old ones the next sort's room.
+            (x, sortedX) = (sortedX, x)
+            (y, sortedY) = (sortedY, y)
+            (vx, sortedVx) = (sortedVx, vx)
+            (vy, sortedVy) = (sortedVy, vy)
+            (health, sortedHealth) = (sortedHealth, health)
+            (team, sortedTeam) = (sortedTeam, team)
+            (cell, sortedCell) = (sortedCell, cell)
+        }
+        var sorted := clock.seconds
+        frame += 1
+        return Timings(
+            bin: binned - began,
+            flow: flowed - binned,
+            step: stepped - flowed,
+            bury: buried - stepped,
+            sort: sorted - buried,
+        )
+    }
+
+    /// Deploys new armies at full strength, from `seed`.
+    mut redeploy(seed: int)
+    {
+        deploy(perSide, seed, mut x, mut y, mut vx, mut vy, mut health, mut team)
+        alive = perSide * 2
+        red = perSide
+        blue = perSide
+    }
+}
+
+/// A battlefield with `perSide` soldiers in each army, deployed from `seed`.
+export function battlefield(perSide: int, seed: int): Battlefield
+{
+    var capacity := perSide * 2
+    mut var field := Battlefield(
+        perSide: perSide,
+        alive: capacity,
+        red: perSide,
+        blue: perSide,
+        x: filled(capacity, 0.0 as f32),
+        y: filled(capacity, 0.0 as f32),
+        vx: filled(capacity, 0.0 as f32),
+        vy: filled(capacity, 0.0 as f32),
+        health: filled(capacity, 0.0 as f32),
+        team: filled(capacity, 0 as u8),
+        cell: filled(capacity, 0 as i32),
+        sortedX: filled(capacity, 0.0 as f32),
+        sortedY: filled(capacity, 0.0 as f32),
+        sortedVx: filled(capacity, 0.0 as f32),
+        sortedVy: filled(capacity, 0.0 as f32),
+        sortedHealth: filled(capacity, 0.0 as f32),
+        sortedTeam: filled(capacity, 0 as u8),
+        sortedCell: filled(capacity, 0 as i32),
+        counts: filled(cells * 2, 0 as i32),
+        distance: filled(cells * 2, 0 as i32),
+        queue: filled(cells, 0 as i32),
+        directionX: filled(cells * 2, 0.0 as f32),
+        directionY: filled(cells * 2, 0.0 as f32),
+        pressureX: filled(cells, 0.0 as f32),
+        pressureY: filled(cells, 0.0 as f32),
+        start: filled(cells, 0 as i32),
+    )
+    field.redeploy(seed)
+    return field
+}
+
 /// Places `perSide` soldiers of each army, the red army (team 0) on the left and the blue army
 /// (team 1) on the right, each as a few round blobs of different sizes, with 80 to 120 health
 /// each. The same `seed` gives the same armies.
-export function deploy(
+function deploy(
     perSide: int,
     seed: int,
     mut x: f32[],
@@ -139,7 +283,7 @@ export function deploy(
 
 /// Each soldier's cell, and how many soldiers of each army each cell holds: `counts[team *
 /// cells + cell]`.
-export function bin(alive: int, x: f32[], y: f32[], team: u8[], mut cell: i32[], mut counts: i32[])
+function bin(alive: int, x: f32[], y: f32[], team: u8[], mut cell: i32[], mut counts: i32[])
 {
     for (c in 0..<counts.length)
     {
@@ -157,7 +301,7 @@ export function bin(alive: int, x: f32[], y: f32[], team: u8[], mut cell: i32[],
 /// the neighbouring cell closest to an enemy, by a breadth-first search over the grid from every
 /// cell with enemies in it. And the crowd's pressure per cell, from how many soldiers of both
 /// armies the neighbouring cells hold.
-export function flow(
+function flow(
     counts: i32[],
     mut distance: i32[],
     mut queue: i32[],
@@ -257,7 +401,7 @@ export function flow(
 /// Moves each soldier along its army's flow field and the crowd's pressure, with a little noise
 /// so the armies swirl, and has every soldier in a cell with enemies take damage in proportion
 /// to how many more enemies than friends the cell holds. Soldiers in a fight slow down.
-export function step(
+function step(
     alive: int,
     dt: f32,
     frame: int,
@@ -336,7 +480,7 @@ export function step(
 
 /// Packs the living soldiers into the front of the lists, keeping their order; returns how many
 /// there are.
-export function bury(
+function bury(
     alive: int,
     mut x: f32[],
     mut y: f32[],
@@ -372,7 +516,7 @@ export function bury(
 /// Copies the soldiers into the `sorted` lists in the order of their cells, by a counting sort:
 /// how many soldiers each cell holds, where each cell's soldiers start, then each soldier to
 /// the next place of its cell.
-export function sortByCell(
+function sortByCell(
     alive: int,
     x: f32[],
     y: f32[],
@@ -422,7 +566,7 @@ export function sortByCell(
 }
 
 /// How many soldiers of each army are alive, from `counts` after `bin`.
-export function armies(counts: i32[]): (red: int, blue: int)
+function armies(counts: i32[]): (red: int, blue: int)
 {
     mut var red := 0
     mut var blue := 0
@@ -555,19 +699,31 @@ test "sortByCell orders the soldiers by cell and keeps each one's properties tog
 
 test "the same seed deploys the same armies, on the field"
 {
-    mut var x: f32[] = filled(1000, 0.0 as f32)
-    mut var y: f32[] = filled(1000, 0.0 as f32)
-    mut var vx: f32[] = filled(1000, 0.0 as f32)
-    mut var vy: f32[] = filled(1000, 0.0 as f32)
-    mut var health: f32[] = filled(1000, 0.0 as f32)
-    mut var team: u8[] = filled(1000, 0 as u8)
-    deploy(500, 11, mut x, mut y, mut vx, mut vy, mut health, mut team)
-    var firstX := x
-    var firstHealth := health
-    deploy(500, 11, mut x, mut y, mut vx, mut vy, mut health, mut team)
-    assertEqual(x, firstX)
-    assertEqual(health, firstHealth)
-    assert(x.all(value => value >= 0.0 && value < width) && y.all(value => value >= 0.0 && value < height))
-    assert(health.all(value => value >= 80.0 && value <= 120.0))
-    assertEqual(team.count(side => side == 0), 500)
+    var first := battlefield(500, 11)
+    var second := battlefield(500, 11)
+    assertEqual(first.x, second.x)
+    assertEqual(first.health, second.health)
+    assert(first.x.all(value => value >= 0.0 && value < width) && first.y.all(value => value >= 0.0 && value < height))
+    assert(first.health.all(value => value >= 80.0 && value <= 120.0))
+    assertEqual(first.team.count(side => side == 0), 500)
+}
+
+test "frames keep the soldiers on the field, and a sorting frame leaves them in cell order"
+{
+    mut var field := battlefield(2000, 3)
+    var clock := time.stopwatch()
+    // The fifth frame sorts, as the first did.
+    for (_ in 0..<5)
+    {
+        assert(field.advance(1.0 / 60.0, true, clock).total >= 0.0)
+    }
+    assertEqual(field.frame, 5)
+    for (i in 0..<field.alive)
+    {
+        assert(field.x[i] >= 0.0 && field.x[i] < width && field.y[i] >= 0.0 && field.y[i] < height)
+    }
+    for (i in 1..<field.alive)
+    {
+        assert(field.cell[i - 1] <= field.cell[i])
+    }
 }

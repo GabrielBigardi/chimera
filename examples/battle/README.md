@@ -10,10 +10,12 @@ It shows how to write data-oriented code in Chimera, the way games do:
 - **A structure of arrays.** Each soldier property is its own list: `x`, `y`, `vx`, `vy` and
   `health` are `f32[]`, `team` is `u8[]`, `cell` is `i32[]`. A pass reads only the lists it
   needs, each one contiguous memory.
-- **Passes that are plain loops over lists.** [`src/battle.chi`](src/battle.chi) takes the
-  lists as parameters, and its loops call nothing, so release builds read and write the
-  elements directly, as C does with arrays. In a loop like `for (i in 0..<alive)`, an index
-  like `x[i]` is checked once, before the loop.
+- **Passes that are plain loops over lists.** In [`src/battle.chi`](src/battle.chi), a
+  `Battlefield` struct holds the lists, and its `mut advance()` method runs a frame by passing
+  its own fields to each pass as `mut` parameters, as in `bin(alive, x, y, team, mut cell,
+  mut counts)`. The passes' loops call nothing, so release builds read and write the elements
+  directly, as C does with arrays. In a loop like `for (i in 0..<alive)`, an index like `x[i]`
+  is checked once, before the loop.
 - **A grid** of 4×4-pixel cells counts each army's soldiers per cell (`bin`). From that,
   `flow` builds a flow field per army, a breadth-first search from every cell holding enemies,
   then the slope of the distance, and a crowd pressure that grows with the square of how
