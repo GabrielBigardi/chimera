@@ -638,6 +638,42 @@ public sealed partial class Binder
         }
         throw Error(expression.Span, "this expression isn't an assignable place", "assign to a variable, field or list element");
     }
+    // A place as its variable and the steps into it: a field's index, or -1 for a list element or
+    // a map entry, which can be any of them. Places in class objects and behind pointers have none,
+    // as they have no root variable.
+    private sealed record PlacePath(VariableSymbol Root, int[] Steps)
+    {
+        // Whether the places can share memory: one is the other or contains it. Distinct fields
+        // don't. Anything in the same list does, whatever the elements: their indexes can be
+        // equal, and passing an element makes the list unique while the call holds it, which
+        // passing another element would undo by copying the list.
+        public bool Overlaps(PlacePath other)
+        {
+            if (Root != other.Root) { return false; }
+            foreach (var (first, second) in Steps.Zip(other.Steps))
+            {
+                if (first < 0 || second < 0) { return true; }
+                if (first != second) { return false; }
+            }
+            return true;
+        }
+    }
+    private static PlacePath? PathOf(BoundExpression place)
+    {
+        var steps = new List<int>();
+        while (true)
+        {
+            switch (place)
+            {
+                case BoundVariable variable: steps.Reverse(); return new(variable.Variable, [.. steps]);
+                case BoundField field when field.Receiver.Type.Kind != TypeKind.Class: steps.Add(field.Field.Index); place = field.Receiver; break;
+                case BoundIndex index: steps.Add(-1); place = index.Receiver; break;
+                case BoundMapEntry entry: steps.Add(-1); place = entry.Receiver; break;
+                case BoundUnwrap unwrap: place = unwrap.Value; break;
+                default: return null;
+            }
+        }
+    }
     private static VariableSymbol? RootVariable(BoundExpression place) => place switch
     {
         BoundVariable variable => variable.Variable,

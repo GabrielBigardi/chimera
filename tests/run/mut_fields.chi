@@ -1,0 +1,77 @@
+// Distinct fields of one variable can be passed as `mut` in one call (10.2), since they don't
+// share memory, and so can a mutating method's own fields.
+struct Size
+{
+    width: int
+    height: int
+}
+
+struct Box
+{
+    size: Size
+    origin: Size
+    tags: string[]
+}
+
+struct Buffers
+{
+    front: int[]
+    back: int[]
+    frames: int = 0
+
+    // Writes the next frame into `back`, then trades it for `front`.
+    mut flip()
+    {
+        render(frames, mut back, mut frames)
+        (front, back) = (back, front)
+    }
+}
+
+function grow(mut width: int, mut height: int)
+{
+    width += 1
+    height *= 2
+}
+
+function swapFirst(mut first: int[], mut second: int[])
+{
+    var held := first[0]
+    first[0] = second[0]
+    second[0] = held
+}
+
+function render(value: int, mut target: int[], mut count: int)
+{
+    for (i in 0..<target.length)
+    {
+        target[i] = value * 10 + i
+    }
+    count += 1
+}
+
+function tag(mut tags: string[], mut width: int)
+{
+    tags.push("wide")
+    width *= 10
+}
+
+function main()
+{
+    mut var box := Box(size: Size(width: 2, height: 3), origin: Size(width: 0, height: 0), tags: [])
+    grow(mut box.size.width, mut box.size.height)
+    grow(mut box.origin.width, mut box.size.width)
+    tag(mut box.tags, mut box.size.width)
+    print(box)
+
+    mut var lists := Buffers(front: [1, 2, 3], back: [4, 5, 6])
+    swapFirst(mut lists.front, mut lists.back)
+    print("{lists.front} {lists.back}")
+    lists.flip()
+    lists.flip()
+    print("{lists.front} {lists.back} {lists.frames}")
+
+    // A list shared with another variable is copied before either field is written.
+    var saved := lists.front
+    swapFirst(mut lists.front, mut lists.back)
+    print("{saved} {lists.front} {lists.back}")
+}

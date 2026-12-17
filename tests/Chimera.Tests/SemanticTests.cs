@@ -55,6 +55,25 @@ public sealed class SemanticTests
         Assert.Equal("main.chi", exception.Document!.Path);
     }
 
+    // `mut` arguments of one call can't share memory: the same variable, a variable and its
+    // field, or anything in the same list. Distinct fields can (tests/run/mut_fields.chi).
+    [Theory]
+    [InlineData("f(mut box, mut box.size)")]
+    [InlineData("f(mut box.size, mut box.size.width)")]
+    [InlineData("f(mut box.size.width, mut box.size.width)")]
+    [InlineData("f(mut boxes[0].size.width, mut boxes[1].size.height)")]
+    [InlineData("f(mut boxes[0].size.width, mut boxes[0].origin.width)")]
+    public void MutArgumentsCantOverlap(string call)
+    {
+        var text = "struct Size\n{\nwidth: int\nheight: int\n}\nstruct Box\n{\nsize: Size\norigin: Size\n}\n" +
+            "function f<T, U>(mut first: T, mut second: U)\n{\n}\n" +
+            "function main()\n{\nmut var box := Box(size: Size(width: 1, height: 2), origin: Size(width: 0, height: 0))\n" +
+            "mut var boxes := [box, box]\n" + call + "\nprint(\"{box} {boxes}\")\n}";
+        var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", text)).Parse());
+        Assert.Equal("CHI0022", exception.Diagnostic.Code);
+        Assert.Equal("this `mut` argument overlaps an earlier one in the call", exception.Diagnostic.Message);
+    }
+
     // `(a, b) = value` assigns to places that exist and can change (6.10).
     [Theory]
     [InlineData("var a := 1\nmut var b := 2\n(a, b) = (b, a)", "CHI0002")]

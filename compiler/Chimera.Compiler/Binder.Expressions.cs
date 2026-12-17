@@ -541,12 +541,12 @@ public sealed partial class Binder
         var names = callee.Type.Elements.Select((_, index) => $"argument{index + 1}").ToArray();
         var indexes = MapArguments(names, call.Arguments, call.Span);
         var values = new BoundExpression?[names.Length];
-        var mutableRoots = new HashSet<VariableSymbol>();
+        var mutablePlaces = new List<PlacePath>();
         for (var argumentIndex = 0; argumentIndex < call.Arguments.Count; argumentIndex++)
         {
             var index = indexes[argumentIndex];
             var argument = call.Arguments[argumentIndex];
-            values[index] = BindArgument(argument, callee.Type.Elements[index], callee.Type.MutableParameters[index], names[index], mutableRoots);
+            values[index] = BindArgument(argument, callee.Type.Elements[index], callee.Type.MutableParameters[index], names[index], mutablePlaces);
         }
         for (var index = 0; index < values.Length; index++)
         {
@@ -560,7 +560,7 @@ public sealed partial class Binder
         type.Kind == TypeKind.Set && name is "add" or "remove" or "clear" ||
         FindMethod(type, name)?.Mutating == true;
 
-    private BoundExpression BindArgument(ArgumentSyntax argument, TypeSymbol parameterType, bool mutable, string name, HashSet<VariableSymbol> mutableRoots)
+    private BoundExpression BindArgument(ArgumentSyntax argument, TypeSymbol parameterType, bool mutable, string name, List<PlacePath> mutablePlaces)
     {
         if (mutable != argument.Mutable)
         {
@@ -572,10 +572,14 @@ public sealed partial class Binder
             var place = BindPlace(argument.Value);
             RequireMutable(place, argument.Span, false);
             if (!Types.Same(place.Type, parameterType)) { throw Error(argument.Span, "a mutable argument must have exactly the parameter's type", "use a variable of the declared parameter type", "CHI0021"); }
-            if (RootVariable(place) is { } root)
+            // Two `mut` arguments of one call can't share memory, but distinct fields of one variable
+            // don't, so `mut point.x, mut point.y` can be passed together (10.2).
+            if (PathOf(place) is { } path)
             {
-                if (!mutableRoots.Add(root)) { throw Error(argument.Span, "the same variable can't be passed as `mut` twice in one call", "pass distinct variables", "CHI0022"); }
-                InvalidateNarrowing(root);
+                if (mutablePlaces.Any(earlier => earlier.Overlaps(path)))
+                { throw Error(argument.Span, "this `mut` argument overlaps an earlier one in the call", "pass distinct variables, or distinct fields of one", "CHI0022"); }
+                mutablePlaces.Add(path);
+                InvalidateNarrowing(path.Root);
             }
             return place;
         }
@@ -600,7 +604,7 @@ public sealed partial class Binder
         var names = parameters.Select(parameter => parameter.Name).ToArray();
         var indexes = MapArguments(names, arguments, span);
         var values = new BoundExpression?[parameters.Length];
-        var mutableRoots = new HashSet<VariableSymbol>();
+        var mutablePlaces = new List<PlacePath>();
         var inferred = target.TypeParameters.Where(parameter => !map.ContainsKey(parameter)).ToHashSet<TypeSymbol>(ReferenceEqualityComparer.Instance);
         if (inferred.Count > 0 && target.Parent is not null) { throw Error(span, "local functions can't be generic", "move the function to the top level"); }
         // Bind arguments that don't need inferred types first, so lambdas see concrete parameter types.
@@ -632,7 +636,7 @@ public sealed partial class Binder
                     Unify(parameters[index].Type, BindPlace(argument.Value).Type, inferred, map);
                     parameterType = Substitute(parameters[index].Type, map);
                 }
-                values[index] = BindArgument(argument, parameterType, parameters[index].Mutable, names[index], mutableRoots);
+                values[index] = BindArgument(argument, parameterType, parameters[index].Mutable, names[index], mutablePlaces);
             }
         }
         if (inferred.Count > 0 && expected is not null) { Unify(target.ReturnType, expected, inferred, map); }
@@ -910,9 +914,9 @@ public sealed partial class Binder
         var names = local.Parameters.Select(parameter => parameter.Name).ToArray();
         var indexes = MapArguments(names, call.Arguments, call.Span);
         var values = new BoundExpression?[names.Length];
-        var roots = new HashSet<VariableSymbol>();
+        var places = new List<PlacePath>();
         for (var index = 0; index < call.Arguments.Count; index++)
-        { values[indexes[index]] = BindArgument(call.Arguments[index], callee.Type.Elements[indexes[index]], callee.Type.MutableParameters[indexes[index]], names[indexes[index]], roots); }
+        { values[indexes[index]] = BindArgument(call.Arguments[index], callee.Type.Elements[indexes[index]], callee.Type.MutableParameters[indexes[index]], names[indexes[index]], places); }
         // A parameter left out takes its default, which the function evaluates itself.
         for (var index = 0; index < values.Length; index++)
         {
@@ -927,9 +931,9 @@ public sealed partial class Binder
         var names = callee.Type.Elements.Select((_, index) => $"argument{index + 1}").ToArray();
         var indexes = MapArguments(names, call.Arguments, call.Span);
         var values = new BoundExpression?[names.Length];
-        var roots = new HashSet<VariableSymbol>();
+        var places = new List<PlacePath>();
         for (var index = 0; index < call.Arguments.Count; index++)
-        { values[indexes[index]] = BindArgument(call.Arguments[index], callee.Type.Elements[indexes[index]], callee.Type.MutableParameters[indexes[index]], names[indexes[index]], roots); }
+        { values[indexes[index]] = BindArgument(call.Arguments[index], callee.Type.Elements[indexes[index]], callee.Type.MutableParameters[indexes[index]], names[indexes[index]], places); }
         if (values.Any(value => value is null)) { throw Error(call.Span, "a stored function value needs every argument", "pass each argument"); }
         return new BoundCall(callee, null, values, indexes, call.Span);
     }
