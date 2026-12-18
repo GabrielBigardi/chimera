@@ -147,7 +147,11 @@ public sealed record LambdaExpression(IReadOnlyList<ParameterSyntax> Parameters,
 public sealed record InterpolationExpression(IReadOnlyList<Expression> Parts, SourceSpan Span) : Expression(Span);
 public sealed record ListExpression(IReadOnlyList<Expression> Elements, SourceSpan Span) : Expression(Span);
 public sealed record MapExpression(IReadOnlyList<(Expression Key, Expression Value)> Entries, SourceSpan Span) : Expression(Span);
-public sealed record TupleExpression(IReadOnlyList<Expression> Elements, SourceSpan Span) : Expression(Span);
+public sealed record TupleExpression(IReadOnlyList<Expression> Elements, SourceSpan Span) : Expression(Span)
+{
+    // Each element's label, as in `(min: 1, max: 9)`, or null for an element without one.
+    public IReadOnlyList<string?>? Labels { get; init; }
+}
 public sealed record ObjectExpression(IReadOnlyList<(Token Name, Expression Value)> Fields, SourceSpan Span) : Expression(Span);
 public sealed record WithExpression(Expression Value, ObjectExpression Changes, SourceSpan Span) : Expression(Span);
 public sealed record IsExpression(Expression Value, PatternSyntax Pattern, SourceSpan Span) : Expression(Span);

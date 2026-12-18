@@ -216,6 +216,19 @@ public sealed class NativeTests
         Assert.Equal("trap: numeric conversion out of range\n", result.Error);
     }
 
+    // `as` on a list checks every element, as it checks one number.
+    [Fact]
+    public async Task ListConversionsTrapOnAnElementThatDoesntFit()
+    {
+        using var temporary = new TemporaryDirectory();
+        var sourcePath = Path.Combine(temporary.Path, "main.chi");
+        await File.WriteAllTextAsync(sourcePath, "function main()\n{\n    var values := [1, 200, 300]\n    print(values as u8[])\n}\n");
+        var result = await TestSupport.Cli(["run", sourcePath, "-o", Path.Combine(temporary.Path, "program.exe"), .. TestSupport.BuildOptions]);
+        Assert.Equal(70, result.ExitCode);
+        Assert.Equal("", result.Output);
+        Assert.Equal("trap: numeric conversion out of range\n", result.Error);
+    }
+
     [Fact]
     public async Task EmbeddedNulSurvivesNativeCodeGeneration()
     {

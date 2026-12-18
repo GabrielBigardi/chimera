@@ -918,13 +918,36 @@ public sealed class Parser
         if (Match("("))
         {
             expressionNesting++;
+            // A tuple's elements can be labeled, as in `(min: 1, max: 9)`; no expression starts with
+            // a name and a colon, and a lambda's parameters were told apart before.
+            var labels = new List<string?>();
+            string? Label()
+            {
+                SkipLines();
+                if (Current.Kind != TokenKind.Identifier || Peek(1).Text != ":") { return null; }
+                var name = Take().Text;
+                Take();
+                return name;
+            }
+            labels.Add(Label());
             var first = ParseExpression();
             var elements = new List<Expression> { first };
-            if (Match(",")) { while (!At(")")) { elements.Add(ParseExpression()); SkipLines(); if (!Match(",")) { break; } } }
+            if (Match(","))
+            {
+                while (!At(")"))
+                {
+                    labels.Add(Label());
+                    elements.Add(ParseExpression());
+                    SkipLines();
+                    if (!Match(",")) { break; }
+                }
+            }
             SkipLines();
             Expect(")");
             expressionNesting--;
-            return elements.Count == 1 ? first : new TupleExpression(elements, token.Span);
+            if (elements.Count == 1 && labels[0] is not null)
+            { throw Error(token.Span, "a tuple has at least two elements", "remove the label, or add an element"); }
+            return elements.Count == 1 ? first : new TupleExpression(elements, token.Span) { Labels = labels.Any(label => label is not null) ? labels : null };
         }
         if (Match("["))
         {

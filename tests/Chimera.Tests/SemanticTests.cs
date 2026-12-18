@@ -74,6 +74,22 @@ public sealed class SemanticTests
         Assert.Equal("this `mut` argument overlaps an earlier one in the call", exception.Diagnostic.Message);
     }
 
+    // Labeled tuple literals (6.10) and `as` on lists and arrays of numbers (6.5).
+    [Theory]
+    [InlineData("var range: (low: int, high: int) = (high: 1, low: 2)", "this element is labeled `high`, but `(low: int, high: int)` calls it `low`")]
+    [InlineData("var point := (x: 1, x: 2)", "a tuple's labels must be distinct")]
+    [InlineData("var single := (x: 1)", "a tuple has at least two elements")]
+    [InlineData("mut var a := 1\nmut var b := 2\n(first: a, second: b) = (b, a)", "the places a tuple is assigned to have no labels")]
+    [InlineData("var names := [\"a\"]\nprint(names as int[])", "`as` converts numbers, and lists and fixed-size arrays of them")]
+    [InlineData("var pair: f32[2] = [1.0, 2.0]\nprint(pair as f32[3])", "`as` converts numbers, and lists and fixed-size arrays of them")]
+    [InlineData("var values := [1.5]\nprint(values as f32[1])", "`as` converts numbers, and lists and fixed-size arrays of them")]
+    public void LabeledTuplesAndCollectionConversionsAreChecked(string body, string message)
+    {
+        var exception = Assert.Throws<CompilationException>(() =>
+            new Parser(new SourceText("main.chi", "function main()\n{\n" + body + "\n}")).Parse());
+        Assert.Equal(message, exception.Diagnostic.Message);
+    }
+
     // A mutating method changes the value it's called on, so a `mut` argument can't be part of it.
     [Theory]
     [InlineData("counter.bump(mut counter.count)")]

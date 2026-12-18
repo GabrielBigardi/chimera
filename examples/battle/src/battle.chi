@@ -201,28 +201,28 @@ export function battlefield(perSide: int, seed: int): Battlefield
         alive: capacity,
         red: perSide,
         blue: perSide,
-        x: filled(capacity, 0.0 as f32),
-        y: filled(capacity, 0.0 as f32),
-        vx: filled(capacity, 0.0 as f32),
-        vy: filled(capacity, 0.0 as f32),
-        health: filled(capacity, 0.0 as f32),
-        team: filled(capacity, 0 as u8),
-        cell: filled(capacity, 0 as i32),
-        sortedX: filled(capacity, 0.0 as f32),
-        sortedY: filled(capacity, 0.0 as f32),
-        sortedVx: filled(capacity, 0.0 as f32),
-        sortedVy: filled(capacity, 0.0 as f32),
-        sortedHealth: filled(capacity, 0.0 as f32),
-        sortedTeam: filled(capacity, 0 as u8),
-        sortedCell: filled(capacity, 0 as i32),
-        counts: filled(cells * 2, 0 as i32),
-        distance: filled(cells * 2, 0 as i32),
-        queue: filled(cells, 0 as i32),
-        directionX: filled(cells * 2, 0.0 as f32),
-        directionY: filled(cells * 2, 0.0 as f32),
-        pressureX: filled(cells, 0.0 as f32),
-        pressureY: filled(cells, 0.0 as f32),
-        start: filled(cells, 0 as i32),
+        x: filled(capacity, 0.0),
+        y: filled(capacity, 0.0),
+        vx: filled(capacity, 0.0),
+        vy: filled(capacity, 0.0),
+        health: filled(capacity, 0.0),
+        team: filled(capacity, 0),
+        cell: filled(capacity, 0),
+        sortedX: filled(capacity, 0.0),
+        sortedY: filled(capacity, 0.0),
+        sortedVx: filled(capacity, 0.0),
+        sortedVy: filled(capacity, 0.0),
+        sortedHealth: filled(capacity, 0.0),
+        sortedTeam: filled(capacity, 0),
+        sortedCell: filled(capacity, 0),
+        counts: filled(cells * 2, 0),
+        distance: filled(cells * 2, 0),
+        queue: filled(cells, 0),
+        directionX: filled(cells * 2, 0.0),
+        directionY: filled(cells * 2, 0.0),
+        pressureX: filled(cells, 0.0),
+        pressureY: filled(cells, 0.0),
+        start: filled(cells, 0),
     )
     field.redeploy(seed)
     return field
@@ -583,30 +583,28 @@ test "bin finds each soldier's cell and counts each army's soldiers per cell"
     var x: f32[] = [1.0, 2.5, 9.0]
     var y: f32[] = [1.0, 3.0, 5.0]
     var team: u8[] = [0, 0, 1]
-    mut var cell: i32[] = filled(3, 0 as i32)
-    mut var counts: i32[] = filled(cells * 2, 0 as i32)
+    mut var cell: i32[] = filled(3, 0)
+    mut var counts: i32[] = filled(cells * 2, 0)
     bin(3, x, y, team, mut cell, mut counts)
     assertEqual(cell[0..<2], [0, 0])
     assertEqual(cell[2] as int, columns + 2)
-    assertEqual(counts[0], 2 as i32)
-    assertEqual(counts[cells + columns + 2], 1 as i32)
-    var (red, blue) := armies(counts)
-    assertEqual(red, 2)
-    assertEqual(blue, 1)
+    assertEqual(counts[0], 2)
+    assertEqual(counts[cells + columns + 2], 1)
+    assertEqual(armies(counts), (red: 2, blue: 1))
 }
 
 test "each army's flow field leads toward the nearest enemy"
 {
-    mut var counts: i32[] = filled(cells * 2, 0 as i32)
+    mut var counts: i32[] = filled(cells * 2, 0)
     // One blue soldier, in row 10 and column 200; no red ones.
     var enemy := 10 * columns + 200
     counts[cells + enemy] = 1
-    mut var distance: i32[] = filled(cells * 2, 0 as i32)
-    mut var queue: i32[] = filled(cells, 0 as i32)
-    mut var directionX: f32[] = filled(cells * 2, 0.0 as f32)
-    mut var directionY: f32[] = filled(cells * 2, 0.0 as f32)
-    mut var pressureX: f32[] = filled(cells, 0.0 as f32)
-    mut var pressureY: f32[] = filled(cells, 0.0 as f32)
+    mut var distance: i32[] = filled(cells * 2, 0)
+    mut var queue: i32[] = filled(cells, 0)
+    mut var directionX: f32[] = filled(cells * 2, 0.0)
+    mut var directionY: f32[] = filled(cells * 2, 0.0)
+    mut var pressureX: f32[] = filled(cells, 0.0)
+    mut var pressureY: f32[] = filled(cells, 0.0)
     flow(
         counts,
         mut distance,
@@ -627,8 +625,8 @@ test "each army's flow field leads toward the nearest enemy"
 
 test "soldiers in a cell with enemies take damage and slow down"
 {
-    var counts: i32[] = filled(cells * 2, 1 as i32)
-    var still: f32[] = filled(cells * 2, 0.0 as f32)
+    var counts: i32[] = filled(cells * 2, 1)
+    var still: f32[] = filled(cells * 2, 0.0)
     mut var x: f32[] = [10.0]
     mut var y: f32[] = [10.0]
     mut var vx: f32[] = [40.0]
@@ -659,8 +657,8 @@ test "bury packs the living into the front, in order"
 {
     mut var x: f32[] = [1.0, 2.0, 3.0, 4.0]
     mut var y: f32[] = [1.0, 2.0, 3.0, 4.0]
-    mut var vx: f32[] = filled(4, 0.0 as f32)
-    mut var vy: f32[] = filled(4, 0.0 as f32)
+    mut var vx: f32[] = filled(4, 0.0)
+    mut var vy: f32[] = filled(4, 0.0)
     mut var health: f32[] = [5.0, -1.0, 7.0, 0.0]
     mut var team: u8[] = [0, 1, 1, 0]
     mut var cell: i32[] = [0, 1, 2, 3]
@@ -676,18 +674,18 @@ test "sortByCell orders the soldiers by cell and keeps each one's properties tog
     var x: f32[] = [9.0, 1.0, 5.0]
     var y: f32[] = [1.0, 2.0, 3.0]
     var vx: f32[] = [0.9, 0.1, 0.5]
-    var vy: f32[] = filled(3, 0.0 as f32)
+    var vy: f32[] = filled(3, 0.0)
     var health: f32[] = [90.0, 10.0, 50.0]
     var team: u8[] = [1, 0, 1]
     var cell: i32[] = [2, 0, 1]
-    mut var start: i32[] = filled(cells, 0 as i32)
-    mut var sortedX: f32[] = filled(3, 0.0 as f32)
-    mut var sortedY: f32[] = filled(3, 0.0 as f32)
-    mut var sortedVx: f32[] = filled(3, 0.0 as f32)
-    mut var sortedVy: f32[] = filled(3, 0.0 as f32)
-    mut var sortedHealth: f32[] = filled(3, 0.0 as f32)
-    mut var sortedTeam: u8[] = filled(3, 0 as u8)
-    mut var sortedCell: i32[] = filled(3, 0 as i32)
+    mut var start: i32[] = filled(cells, 0)
+    mut var sortedX: f32[] = filled(3, 0.0)
+    mut var sortedY: f32[] = filled(3, 0.0)
+    mut var sortedVx: f32[] = filled(3, 0.0)
+    mut var sortedVy: f32[] = filled(3, 0.0)
+    mut var sortedHealth: f32[] = filled(3, 0.0)
+    mut var sortedTeam: u8[] = filled(3, 0)
+    mut var sortedCell: i32[] = filled(3, 0)
     sortByCell(3, x, y, vx, vy, health, team, cell, mut start, mut sortedX, mut sortedY, mut sortedVx, mut sortedVy, mut sortedHealth,
         mut sortedTeam, mut sortedCell)
     assertEqual(sortedCell, [0, 1, 2])

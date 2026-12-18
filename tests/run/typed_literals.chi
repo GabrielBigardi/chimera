@@ -1,0 +1,52 @@
+// Literal arguments of generic calls take their type from the expected result (15.2), tuple
+// literals can label their elements (6.10), and `as` converts lists and fixed-size arrays of
+// numbers (6.5).
+function filled<T>(count: int, value: T): T[]
+{
+    mut var result: T[] = []
+    for (_ in 0..<count)
+    {
+        result.push(value)
+    }
+    return result
+}
+
+function largest<T impl Comparable<T>>(first: T, second: T): T => first.compareTo(second) >= 0 ? first : second
+
+function bounds(values: int[]): (low: int, high: int) => (low: values.min() ?? 0, high: values.max() ?? 0)
+
+struct Samples
+{
+    weights: f32[]
+    flags: u8[]
+}
+
+function main()
+{
+    // The expected type picks the literal's type; without one, literals keep theirs.
+    var weights: f32[] = filled(2, 0.5)
+    var samples := Samples(weights: filled(3, 0.25), flags: filled(2, 1))
+    var ratio: float = largest(3, 4)
+    var plain := filled(2, 1.5)
+    print("{weights} {samples} {ratio} {plain}")
+    // An argument bound before the literal decides the type.
+    var wide: f64 = 2.0
+    print(largest(wide, 1.5))
+
+    // Labeled tuples.
+    var point := (x: 1.5, y: -2.0)
+    print("{point.x} {point.y}")
+    var range := bounds([4, 1, 9])
+    print("{range.low} {range.high} {range == (low: 1, high: 9)}")
+    var unlabeled: (int, int) = (first: 1, second: 2)
+    var mixed: (low: int, high: int) = (low: 3, 4)
+    print("{unlabeled} {mixed.high}")
+
+    // Lists and arrays of numbers, converted element by element.
+    var readings := [1.5, -2.25, 300.75]
+    print("{readings as f32[]} {readings as int[]} {[1, 2, 255] as u8[]}")
+    var corners: f64[4] = [0.5, 1.5, 2.5, 3.5]
+    print(corners as i32[4])
+    var empty: float[] = []
+    print(empty as i64[])
+}

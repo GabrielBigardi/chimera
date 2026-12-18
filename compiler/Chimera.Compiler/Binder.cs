@@ -616,6 +616,7 @@ public sealed partial class Binder
             {
                 if (assignment.Operator != "=")
                 { throw Error(assignment.Span, $"`{assignment.Operator}` can't assign to a tuple of places", "use `=`, or update each place on its own"); }
+                if (targets.Labels is not null) { throw Error(targets.Span, "the places a tuple is assigned to have no labels", "remove the labels"); }
                 var places = targets.Elements.Select(item => item is NameExpression { Name: "_" } ? null : BindPlace(item)).ToArray();
                 for (var index = 0; index < places.Length; index++)
                 {

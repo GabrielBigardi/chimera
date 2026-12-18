@@ -403,6 +403,8 @@ internal sealed partial class NativeEmitter
         if (from.Kind == TypeKind.Never || F.Dead) { return new("zeroinitializer", to); }
         if (to.Kind == TypeKind.Interface && from.Kind != TypeKind.Interface) { return BoxInterface(value, to); }
         if (to == Types.Error && from.IsError) { return Own(ErrorBox(value), Types.Error); }
+        if (from.Kind == TypeKind.List && to.Kind == TypeKind.List) { return ConvertList(value, to, check); }
+        if (from.Kind == TypeKind.Array && to.Kind == TypeKind.Array) { return ConvertArray(value, to, check); }
         if (from.Kind == TypeKind.Pointer && to.Kind == TypeKind.Pointer) { return value with { Type = to }; }
         if (from.Kind == TypeKind.Pointer) { return new(F.Value($"ptrtoint ptr {value.Ir} to i64"), to); }
         if (to.Kind == TypeKind.Pointer) { return new(F.Value($"inttoptr i64 {value.Ir} to ptr"), to); }
@@ -457,6 +459,51 @@ internal sealed partial class NativeEmitter
             return new(result, to);
         }
         throw new InvalidOperationException("invalid lowered conversion");
+    }
+    // `values as f32[]`: a new list of each number converted, checked as one `as` is.
+    private Value ConvertList(Value list, TypeSymbol to, bool check)
+    {
+        var from = list.Type.Element!;
+        var result = F.Slot("ptr");
+        F.Emit($"store ptr {Take(NewList(to))}, ptr {result}");
+        var length = RawCall("i64", "chi_list_length", "ptr " + list.Ir);
+        var cursor = F.Slot("i64");
+        F.Emit($"store i64 0, ptr {cursor}");
+        var next = F.Fresh("convert.check"); var body = F.Fresh("convert.body"); var end = F.Fresh("convert.end");
+        F.Branch(next);
+        F.Mark(next);
+        var at = F.Value($"load i64, ptr {cursor}");
+        F.Branch(F.Value($"icmp slt i64 {at}, {length}"), body, end);
+        F.Mark(body);
+        var item = new Value(F.Value($"load {T(from)}, ptr {ListElement(list.Ir, at, from)}"), from);
+        RawCall("void", "chi_list_push", "ptr " + result, "ptr " + Address(ConvertValue(item, to.Element!, check)));
+        F.Emit($"store i64 {F.Value($"add i64 {at}, 1")}, ptr {cursor}");
+        F.Branch(next);
+        F.Mark(end);
+        Release(list);
+        return Own(F.Value($"load ptr, ptr {result}"), to);
+    }
+    // `values as f32[4]`: each element of a fixed-size array of numbers converted.
+    private Value ConvertArray(Value array, TypeSymbol to, bool check)
+    {
+        var from = array.Type;
+        var source = Address(array);
+        var result = F.Slot(T(to));
+        var cursor = F.Slot("i64");
+        F.Emit($"store i64 0, ptr {cursor}");
+        var next = F.Fresh("convert.check"); var body = F.Fresh("convert.body"); var end = F.Fresh("convert.end");
+        F.Branch(next);
+        F.Mark(next);
+        var at = F.Value($"load i64, ptr {cursor}");
+        F.Branch(F.Value($"icmp slt i64 {at}, {to.Length}"), body, end);
+        F.Mark(body);
+        var item = new Value(F.Value($"load {T(from.Element!)}, ptr {F.Value($"getelementptr {T(from)}, ptr {source}, i64 0, i64 {at}")}"), from.Element!);
+        var converted = ConvertValue(item, to.Element!, check);
+        F.Emit($"store {T(to.Element!)} {converted.Ir}, ptr {F.Value($"getelementptr {T(to)}, ptr {result}, i64 0, i64 {at}")}");
+        F.Emit($"store i64 {F.Value($"add i64 {at}, 1")}, ptr {cursor}");
+        F.Branch(next);
+        F.Mark(end);
+        return new(F.Value($"load {T(to)}, ptr {result}"), to);
     }
     private static string FloatConstant(double value) => "0x" + unchecked((ulong)BitConverter.DoubleToInt64Bits(value)).ToString("X16", CultureInfo.InvariantCulture);
     // The largest float of `bits` bits (32 or 64) that is at most `whole`. A value is above

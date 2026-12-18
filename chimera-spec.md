@@ -691,6 +691,7 @@ Conversions that can never lose information happen automatically:
 - Everything else needs `as`, which is checked: it traps if the value doesn't fit the target type (`300 as u8`, `-1 as u32`).
 - Float to integer conversion truncates toward zero, and traps on NaN, infinity, or values out of range.
 - To keep only the low bits of an integer on purpose, mask first: `(x & 0xFF) as u8`.
+- `as` also converts a list or fixed-size array of numbers element by element, into a new one: `readings as f32[]`, `corners as i32[4]`. Each element is checked as a single `as` is.
 - `int` doesn't convert to `float` automatically, because an `int` above 2^53 can't be represented exactly. Write `count as float`.
 - When an operator mixes two numeric types, the narrower operand converts automatically if the table allows it. Otherwise it's compile error CHI0021, which suggests `as`.
 
@@ -779,7 +780,7 @@ print("{range.min} to {range.max}")
 ```
 
 - Tuple types are written `(int, string)`, optionally with labels: `(min: int, max: int)`.
-- Tuple values are written `(1, "a")` and have at least two elements.
+- Tuple values are written `(1, "a")` and have at least two elements. Their elements can be labeled, as in `(min: 1, max: 9)`, which gives a tuple of type `(min: int, max: int)`. Where a tuple type is expected, a labeled element must have the label that type gives it; an element without one takes the expected type's label.
 - Elements are read by label or by destructuring with `var (a, b) := ...`. There is no positional `.0` access in version 1.
 - `(a, b) = value` assigns a tuple's elements to places that already exist: `mut` variables, fields and elements, or `_` to skip one. The whole tuple is worked out first, then the places are assigned from left to right, so `(a, b) = (b, a)` swaps. Only `=` assigns to a tuple of places.
 
@@ -940,7 +941,7 @@ Narrowing applies to `var` variables and parameters, to fields reached only thro
 
 ### 7.13 Conversions with `as` [Proposed]
 
-`value as Type` converts numbers (checked, 6.5) and, inside `unsafe` code, pointers (19.2). It is not a general cast between unrelated types.
+`value as Type` converts numbers and lists and fixed-size arrays of numbers (checked, 6.5) and, inside `unsafe` code, pointers (19.2). It is not a general cast between unrelated types.
 
 ### 7.14 `throw` as an expression [Proposed]
 
@@ -1760,7 +1761,10 @@ Type arguments are always inferred, from the arguments or from the expected type
 ```chimera
 var pair := Pair(first: "Ada", second: 36)      // Pair<string, int>
 var nothing: Pair<string, int>? = null
+var weights: f32[] = filled(3, 0.5)             // T is f32, so 0.5 is an f32
 ```
+
+A numeric literal passed where a type argument is still unknown takes its type from the expected result, as literals take the type their context expects (3.6): above, `f32[]` makes `T` an `f32`. Any other argument decides the type argument itself.
 
 ### 15.3 Checking [Proposed]
 
@@ -2814,7 +2818,8 @@ primary         = literal | IDENT | "this" | "null"
                 | "." IDENT                                    (* leading-dot member *)
                 | switch
                 | "throw" expr ;                               (* only where 7.14 allows *)
-tupleLiteral    = "(" expr "," expr { "," expr } [ "," ] ")" ;
+tupleLiteral    = "(" tupleItem "," tupleItem { "," tupleItem } [ "," ] ")" ;
+tupleItem       = [ IDENT ":" ] expr ;
 listLiteral     = "[" [ expr { "," expr } [ "," ] ] "]" ;
 mapLiteral      = "[" ":" "]"
                 | "[" expr ":" expr { "," expr ":" expr } [ "," ] "]" ;
@@ -3548,3 +3553,4 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 81 | Tuple assignment | `(a, b) = value` evaluates `value`, keeps it in a hidden variable, then evaluates each place and assigns it from left to right, so an index in a later place sees what earlier places were assigned. A tuple literal on the right takes its elements' types from the places, as a plain assignment does | 6.10 |
 | 82 | Exported variables | `@export("name")` on a top-level variable names its symbol; a `var` is read-only data and a `mut var` writable. On Windows the symbol is `dllexport`, so executables export it, as drivers expect of `NvOptimusEnablement`; elsewhere it's an ordinary global symbol | 19.4 |
 | 83 | Overlapping `mut` arguments | Each `mut` argument is a variable and a path of fields and elements into it. Two overlap when they have the same variable and neither path leaves the other by a different field before reaching an element of a list or map: elements count as the same, since their indexes can be equal and passing one makes the list unique for the call. A mutating method's receiver counts as one of its call's `mut` places. Fields of class objects and places behind pointers aren't checked, as before | 10.2 |
+| 84 | Literals in generic calls | Before a generic call's arguments are bound, its result type is matched with the expected type, giving the type arguments it fixes. A numeric literal argument whose parameter still needs an unknown type argument is bound as that type, if it's numeric; arguments bound earlier win over the expected type, so `largest(x, 1.0)` with an `f64` `x` stays `f64` | 15.2 |

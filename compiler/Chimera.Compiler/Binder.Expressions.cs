@@ -85,7 +85,11 @@ public sealed partial class Binder
                     var raw = new BoundBuiltin("enum.rawValue", value, [], value.Type.RawType, cast.Span);
                     return Types.Same(raw.Type, type) ? raw : new BoundConversion(raw, type, true, cast.Span);
                 }
-                if (!value.Type.Numeric || !type.Numeric) { throw Error(cast.Span, "`as` converts numeric values", "use a compatible numeric type"); }
+                // A list or fixed-size array of numbers converts element by element (6.5).
+                var collection = value.Type.Kind == type.Kind && (type.Kind == TypeKind.List || type.Kind == TypeKind.Array && type.Length == value.Type.Length);
+                var (from, to) = collection ? (value.Type.Element!, type.Element!) : (value.Type, type);
+                if (!from.Numeric || !to.Numeric)
+                { throw Error(cast.Span, "`as` converts numbers, and lists and fixed-size arrays of them", "use a compatible numeric type, or a list or array of one"); }
                 return new BoundConversion(value, type, true, cast.Span);
             }
             case InterpolationExpression interpolation:
@@ -100,7 +104,18 @@ public sealed partial class Binder
             {
                 var values = tuple.Elements.Select((item, index) => BindExpression(item,
                     expected?.Kind == TypeKind.Tuple && index < expected.Elements.Count ? expected.Elements[index] : null)).ToArray();
-                var type = expected?.Kind == TypeKind.Tuple ? expected : Types.Tuple(values.Select(value => value.Type).ToArray());
+                if (tuple.Labels is { } labels)
+                {
+                    var named = labels.OfType<string>().ToList();
+                    if (named.Distinct(StringComparer.Ordinal).Count() != named.Count) { throw Error(tuple.Span, "a tuple's labels must be distinct", "give each element its own label"); }
+                    // A labeled element must match the label the expected type gives it, if any.
+                    for (var index = 0; expected?.Kind == TypeKind.Tuple && index < Math.Min(labels.Count, expected.Labels.Count); index++)
+                    {
+                        if (labels[index] is { } label && expected.Labels[index] is { } wanted && label != wanted)
+                        { throw Error(tuple.Elements[index].Span, $"this element is labeled `{label}`, but `{Display(expected)}` calls it `{wanted}`", $"label it `{wanted}`"); }
+                    }
+                }
+                var type = expected?.Kind == TypeKind.Tuple ? expected : Types.Tuple(values.Select(value => value.Type).ToArray(), tuple.Labels?.ToArray());
                 if (values.Length != type.Elements.Count) { throw Error(tuple.Span, "tuple element count doesn't match its type", "provide every tuple element"); }
                 foreach (var value in values) { RequireValueType(value.Type, value.Span); }
                 for (var index = 0; index < values.Length; index++) { RecordFunctionStorage(values[index], type.Elements[index], expected?.Kind == TypeKind.Tuple); }
@@ -614,6 +629,11 @@ public sealed partial class Binder
         { mutablePlaces.Add(receiverPath with { ChangedBy = target.Name }); }
         var inferred = target.TypeParameters.Where(parameter => !map.ContainsKey(parameter)).ToHashSet<TypeSymbol>(ReferenceEqualityComparer.Instance);
         if (inferred.Count > 0 && target.Parent is not null) { throw Error(span, "local functions can't be generic", "move the function to the top level"); }
+        // The type arguments the expected result fixes, such as `T` = `f32` for `var x: f32[] =
+        // filled(n, 0.0)`. Numeric literals take their types from them, as literals adapt to the
+        // type expected elsewhere; other arguments decide the type arguments themselves.
+        var fromResult = new Dictionary<TypeSymbol, TypeSymbol>(map, ReferenceEqualityComparer.Instance);
+        if (inferred.Count > 0 && expected is not null) { Unify(target.ReturnType, expected, inferred, fromResult); }
         // Bind arguments that don't need inferred types first, so lambdas see concrete parameter types.
         var pending = Enumerable.Range(0, arguments.Count).ToList();
         for (var round = 0; round < 2; round++)
@@ -629,6 +649,7 @@ public sealed partial class Binder
                 if (inferred.Count > 0 && !parameters[index].Mutable)
                 {
                     var hint = ContainsAny(parameterType, inferred, map) ? HintType(parameterType, inferred, map) : parameterType;
+                    if (hint is null && IsNumericLiteral(argument.Value) && Substitute(parameterType, fromResult) is { Numeric: true } literalType) { hint = literalType; }
                     var value = BindExpression(argument.Value, hint);
                     Unify(parameters[index].Type, value.Type, inferred, map);
                     parameterType = Substitute(parameters[index].Type, map);

@@ -82,7 +82,8 @@ function main()
 200
 ```
 
-`300 as u8` would trap, since 300 doesn't fit in a byte.
+`300 as u8` would trap, since 300 doesn't fit in a byte. `as` converts a list of numbers too,
+element by element: `readings as f32[]`.
 
 ## Strings
 

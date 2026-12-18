@@ -263,6 +263,22 @@ function main()
 right left
 ```
 
+Labels name a tuple's elements, so they can be read by name as well as by destructuring:
+
+```chimera
+function bounds(values: int[]): (low: int, high: int) => (low: values.min() ?? 0, high: values.max() ?? 0)
+
+function main()
+{
+    var range := bounds([4, 1, 9])
+    print("{range.low} to {range.high}")
+}
+```
+
+```output
+1 to 9
+```
+
 ## For free: equality, printing and JSON
 
 Structs and enums get `==`, hashing (so they can be map keys and set elements), `toString()`,
