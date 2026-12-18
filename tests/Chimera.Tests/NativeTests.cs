@@ -216,6 +216,26 @@ public sealed class NativeTests
         Assert.Equal("trap: numeric conversion out of range\n", result.Error);
     }
 
+    // Release builds check a grid loop's indexes, and the sums that work them out, once before it
+    // runs, so the loop runs without checks and LLVM vectorizes it as it does the same loop in C
+    // (NativeEmitter.Loops.cs).
+    [Fact]
+    public void GridLoopsVectorizeOnceTheirIndexesAreCheckedBeforehand()
+    {
+        using var temporary = new TemporaryDirectory();
+        const string blur = "function blur(source: f32[], mut target: f32[], width: int, height: int)\n{\n" +
+            "    for (row in 1..<height - 1)\n    {\n        var above := (row - 1) * width\n        var here := row * width\n        var below := (row + 1) * width\n" +
+            "        for (column in 1..<width - 1)\n        {\n" +
+            "            target[here + column] = (source[above + column] + source[below + column] + source[here + column - 1] + source[here + column + 1]) * 0.25\n" +
+            "        }\n    }\n}\n\nfunction main()\n{\n    mut var grid: f32[] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]\n" +
+            "    blur([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], mut grid, 3, 3)\n    print(grid)\n}\n";
+        var unit = new Parser(new SourceText("main.chi", blur)).Parse();
+        var ir = LlvmBackend.EmitObject(unit, TargetPlatform.Host, Path.Combine(temporary.Path, "main.o"), release: true);
+        var start = ir.IndexOf("@chi.main.blur(", StringComparison.Ordinal);
+        Assert.True(start >= 0, "no blur function in the IR");
+        Assert.Contains("fadd <4 x float>", ir[start..ir.IndexOf("\n}\n", start, StringComparison.Ordinal)]);
+    }
+
     // `as` on a list checks every element, as it checks one number.
     [Fact]
     public async Task ListConversionsTrapOnAnElementThatDoesntFit()

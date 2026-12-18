@@ -79,9 +79,11 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         public HashSet<string> Kept { get; } = new(StringComparer.Ordinal);
         // Lists a running loop reads straight from their elements (NativeEmitter.Loops.cs).
         public Dictionary<VariableSymbol, CachedList> CachedLists { get; } = [];
-        // While the unchecked copy of a versioned loop is emitted: its counter, and the lists it
-        // indexes with it that the check before the loop found long enough (NativeEmitter.Loops.cs).
-        public (VariableSymbol Counter, HashSet<VariableSymbol> Lists)? InRange { get; set; }
+        // While the unchecked copy of a versioned loop is emitted: the element accesses the check
+        // before the loop found always inside their lists (NativeEmitter.Loops.cs).
+        public HashSet<BoundIndex>? InRange { get; set; }
+        // And the sums in those accesses' indexes that the check found can't overflow.
+        public HashSet<BoundExpression>? NoOverflow { get; set; }
         public List<Value> Anchors { get; } = [];
         public List<LoopContext> Loops { get; } = [];
         public List<ErrorHandler> Handlers { get; } = [];

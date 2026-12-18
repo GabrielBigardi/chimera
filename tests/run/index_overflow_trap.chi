@@ -1,0 +1,14 @@
+// Working out an index can overflow before its value is reached: `i + large - large` overflows at
+// `i + large`, and that traps, also in a loop that release builds check before it runs
+// (NativeEmitter.Loops.cs), whose check sees the overflow and runs the loop with its checks.
+function main()
+{
+    var values := [1, 2, 3]
+    var large := 9_223_372_036_854_775_806
+    mut var total := 0
+    for (i in 0..<values.length)
+    {
+        total += values[i + large - large]
+    }
+    print(total)
+}

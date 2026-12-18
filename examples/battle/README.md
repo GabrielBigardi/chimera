@@ -73,18 +73,22 @@ clang -O2 compare/battle.c -o build/battle-c.exe
 ```
 
 Milliseconds per frame with a million soldiers, on a Ryzen 7 4800H, with C built by the clang
-20 that `chi` uses:
+20 that `chi` uses. Built with `-DSAFE`, the C version makes the checks Chimera keeps in a
+release build:
 
-| Pass | C | Chimera |
-| --- | ---: | ---: |
-| bin | 1.6 | 2.5 |
-| flow | 1.5 | 2.2 |
-| step | 7.1 | 7.7 |
-| bury | 1.0 | 1.1 |
-| sort | 1.8 | 1.9 |
-| total | 13.0 | 15.4 |
+| Pass | C | C with Chimera's checks | Chimera |
+| --- | ---: | ---: | ---: |
+| bin | 1.5 | 2.6 | 2.5 |
+| flow | 1.5 | 1.7 | 2.1 |
+| step | 7.1 | 7.5 | 7.7 |
+| bury | 1.0 | 0.9 | 1.1 |
+| sort | 1.9 | 1.9 | 1.9 |
+| total | 13.0 | 14.8 | 15.2 |
 
-The difference is Chimera's checks: an index computed from other values, such as
-`counts[team * cells + c]`, must be inside its list, integer arithmetic must not overflow, and a
-float converted to an integer must fit. C built with only the last of those
-(`clang -O2 -DCHECKED`) takes 2.3 ms in `bin`.
+Most of the difference is what safety costs in any language. Chimera checks an index once, before
+the loop, when it's the loop's counter plus something the loop doesn't change, like `x[i]` or
+`counts[cells + c]`, along with the arithmetic that works it out, and integer arithmetic LLVM can
+prove safe isn't checked at all. What's left
+depends on data: `counts[team * cells + c]` reads `c` from a list, so no compiler can tell it's in
+range, and Rust checks it too. C skips those checks, and an index out of range there reads or
+writes some other memory instead of stopping the program.

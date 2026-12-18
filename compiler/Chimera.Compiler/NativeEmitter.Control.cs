@@ -245,7 +245,7 @@ internal sealed partial class NativeEmitter
     private void EmitFor(BoundFor loop)
     {
         var cached = CacheLoopLists(loop);
-        if (CounterIndexedLists(loop) is { Count: > 0 } lists) { EmitVersionedLoop(loop, lists); }
+        if (HoistableIndexes(loop) is { Count: > 0 } accesses) { EmitVersionedLoop(loop, accesses); }
         else { EmitForLoop(loop); }
         ForgetLoopLists(cached);
     }

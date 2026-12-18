@@ -598,6 +598,8 @@ internal sealed partial class NativeEmitter
             output = F.Value($"insertvalue {T(Types.Range)} {output}, i64 {right.Ir}, 1");
             output = F.Value($"insertvalue {T(Types.Range)} {output}, i1 {(binary.Operator == "..=" ? "true" : "false")}, 2");
         }
+        // A sum in an index the check before a versioned loop found can't overflow (NativeEmitter.Loops.cs).
+        else if (current.NoOverflow?.Contains(binary) == true) { output = F.Value($"{(binary.Operator == "+" ? "add" : "sub")} nsw i64 {left.Ir}, {right.Ir}"); }
         else { output = Arithmetic(left.Ir, right.Ir, left.Type, binary.Operator, right.Type); }
         Release(left); Release(right);
         return Own(output, binary.Type);
