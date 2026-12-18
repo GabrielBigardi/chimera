@@ -266,7 +266,8 @@ right left
 Labels name a tuple's elements, so they can be read by name as well as by destructuring:
 
 ```chimera
-function bounds(values: int[]): (low: int, high: int) => (low: values.min() ?? 0, high: values.max() ?? 0)
+function bounds(values: int[]): (low: int, high: int) =>
+    (low: values.min() ?? 0, high: values.max() ?? 0)
 
 function main()
 {

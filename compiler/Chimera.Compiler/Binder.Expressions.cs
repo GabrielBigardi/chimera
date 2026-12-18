@@ -85,10 +85,7 @@ public sealed partial class Binder
                     var raw = new BoundBuiltin("enum.rawValue", value, [], value.Type.RawType, cast.Span);
                     return Types.Same(raw.Type, type) ? raw : new BoundConversion(raw, type, true, cast.Span);
                 }
-                // A list or fixed-size array of numbers converts element by element (6.5).
-                var collection = value.Type.Kind == type.Kind && (type.Kind == TypeKind.List || type.Kind == TypeKind.Array && type.Length == value.Type.Length);
-                var (from, to) = collection ? (value.Type.Element!, type.Element!) : (value.Type, type);
-                if (!from.Numeric || !to.Numeric)
+                if (!Convertible(value.Type, type))
                 { throw Error(cast.Span, "`as` converts numbers, and lists and fixed-size arrays of them", "use a compatible numeric type, or a list or array of one"); }
                 return new BoundConversion(value, type, true, cast.Span);
             }
@@ -104,17 +101,7 @@ public sealed partial class Binder
             {
                 var values = tuple.Elements.Select((item, index) => BindExpression(item,
                     expected?.Kind == TypeKind.Tuple && index < expected.Elements.Count ? expected.Elements[index] : null)).ToArray();
-                if (tuple.Labels is { } labels)
-                {
-                    var named = labels.OfType<string>().ToList();
-                    if (named.Distinct(StringComparer.Ordinal).Count() != named.Count) { throw Error(tuple.Span, "a tuple's labels must be distinct", "give each element its own label"); }
-                    // A labeled element must match the label the expected type gives it, if any.
-                    for (var index = 0; expected?.Kind == TypeKind.Tuple && index < Math.Min(labels.Count, expected.Labels.Count); index++)
-                    {
-                        if (labels[index] is { } label && expected.Labels[index] is { } wanted && label != wanted)
-                        { throw Error(tuple.Elements[index].Span, $"this element is labeled `{label}`, but `{Display(expected)}` calls it `{wanted}`", $"label it `{wanted}`"); }
-                    }
-                }
+                if (tuple.Labels is not null) { CheckTupleLabels(tuple, expected); }
                 var type = expected?.Kind == TypeKind.Tuple ? expected : Types.Tuple(values.Select(value => value.Type).ToArray(), tuple.Labels?.ToArray());
                 if (values.Length != type.Elements.Count) { throw Error(tuple.Span, "tuple element count doesn't match its type", "provide every tuple element"); }
                 foreach (var value in values) { RequireValueType(value.Type, value.Span); }
@@ -181,6 +168,25 @@ public sealed partial class Binder
         }
     }
 
+    // A tuple literal's labels are distinct, and each matches the label the expected type gives its
+    // element, if any. Kept out of BindExpressionCore, whose stack frame every nested expression
+    // takes.
+    private void CheckTupleLabels(TupleExpression tuple, TypeSymbol? expected)
+    {
+        var labels = tuple.Labels!;
+        var named = labels.OfType<string>().ToList();
+        if (named.Distinct(StringComparer.Ordinal).Count() != named.Count) { throw Error(tuple.Span, "a tuple's labels must be distinct", "give each element its own label"); }
+        for (var index = 0; expected?.Kind == TypeKind.Tuple && index < Math.Min(labels.Count, expected.Labels.Count); index++)
+        {
+            if (labels[index] is { } label && expected.Labels[index] is { } wanted && label != wanted)
+            { throw Error(tuple.Elements[index].Span, $"this element is labeled `{label}`, but `{Display(expected)}` calls it `{wanted}`", $"label it `{wanted}`"); }
+        }
+    }
+    // Whether `as` converts `from` to `to`: numbers, and lists and fixed-size arrays of them,
+    // element by element (6.5).
+    private static bool Convertible(TypeSymbol from, TypeSymbol to) =>
+        from.Numeric && to.Numeric ||
+        from.Kind == to.Kind && (to.Kind == TypeKind.List || to.Kind == TypeKind.Array && to.Length == from.Length) && from.Element!.Numeric && to.Element!.Numeric;
     private static bool IsNumericLiteral(Expression expression) => expression switch
     {
         LiteralExpression { Value: IntegerLiteral or FloatLiteral } => true,

@@ -11,9 +11,11 @@ function filled<T>(count: int, value: T): T[]
     return result
 }
 
-function largest<T impl Comparable<T>>(first: T, second: T): T => first.compareTo(second) >= 0 ? first : second
+function largest<T impl Comparable<T>>(first: T, second: T): T =>
+    first.compareTo(second) >= 0 ? first : second
 
-function bounds(values: int[]): (low: int, high: int) => (low: values.min() ?? 0, high: values.max() ?? 0)
+function bounds(values: int[]): (low: int, high: int) =>
+    (low: values.min() ?? 0, high: values.max() ?? 0)
 
 struct Samples
 {
