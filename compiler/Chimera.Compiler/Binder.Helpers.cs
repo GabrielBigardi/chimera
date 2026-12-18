@@ -643,6 +643,9 @@ public sealed partial class Binder
     // as they have no root variable.
     private sealed record PlacePath(VariableSymbol Root, int[] Steps)
     {
+        // The mutating method called on this place, when it's the receiver rather than an argument.
+        public string? ChangedBy { get; init; }
+
         // Whether the places can share memory: one is the other or contains it. Distinct fields
         // don't. Anything in the same list does, whatever the elements: their indexes can be
         // equal, and passing an element makes the list unique while the call holds it, which

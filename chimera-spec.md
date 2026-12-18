@@ -1222,7 +1222,7 @@ function main()
 Ship v1.0 #release
 ```
 
-- A `mut` argument must be a mutable place: a `mut var`, a field or element of one, or another `mut` parameter. The `mut` arguments of one call can't overlap (CHI0022): the same variable can't be passed twice, nor a variable and one of its fields, nor two places in the same list. Distinct fields of one variable can be passed together, as in `resize(mut box.width, mut box.height)`, and so can a mutating method's own fields. Leaving out `mut` at the call site is CHI0022.
+- A `mut` argument must be a mutable place: a `mut var`, a field or element of one, or another `mut` parameter. The `mut` arguments of one call can't overlap (CHI0022): the same variable can't be passed twice, nor a variable and one of its fields, nor two places in the same list. Distinct fields of one variable can be passed together, as in `resize(mut box.width, mut box.height)`, and so can a mutating method's own fields. A mutating method changes the value it's called on, so its `mut` arguments can't be part of that value: `counter.bump(mut counter.count)` is rejected. Leaving out `mut` at the call site is CHI0022.
 
 ### 10.3 Calls and named arguments [Decided]
 
@@ -2353,7 +2353,7 @@ Positions count characters, as strings do. Patterns are easiest to write as one-
 | `chi build` | compiles, in debug mode by default, where a rebuild compiles only the modules that changed; `--release` for an optimized build; `--target <RID>` builds for another system (`linux-x64`, `linux-arm64`, `win-x64`, `win-arm64`, or `wasi-wasm` for a WebAssembly module) with LLVM's linker and that target's kit, from any machine |
 | `chi run [-- args]` | builds and runs the program |
 | `chi test [--filter text]` | builds and runs the tests |
-| `chi check` | type-checks without generating code |
+| `chi check` | type-checks without generating code, `test` blocks included |
 | `chi fmt` | formats every file in the canonical style |
 | `chi doc` | generates Markdown documentation from `///` comments; `chi doc --std` documents the standard library |
 | `chi add <package>` | adds a dependency: `--path` for a local package, `--git <url>` with `--tag`, `--branch` or `--rev` for one in a git repository |
@@ -3547,4 +3547,4 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 80 | Object layout | A class object is a header (its reference count and destroy function), one hidden word that points at a record made when the object first needs a weak cell or a lock for sharing across tasks (debug builds add a second word, for the leak report), and its fields. `T?` of a reference type (a string, list, map, set, class, error or task) is a pointer, null for none, since references are never null; other optionals are a flag and the value. Small objects come from free lists kept per size, each block starting with 8 bytes that hold its size | 7.3, 14 |
 | 81 | Tuple assignment | `(a, b) = value` evaluates `value`, keeps it in a hidden variable, then evaluates each place and assigns it from left to right, so an index in a later place sees what earlier places were assigned. A tuple literal on the right takes its elements' types from the places, as a plain assignment does | 6.10 |
 | 82 | Exported variables | `@export("name")` on a top-level variable names its symbol; a `var` is read-only data and a `mut var` writable. On Windows the symbol is `dllexport`, so executables export it, as drivers expect of `NvOptimusEnablement`; elsewhere it's an ordinary global symbol | 19.4 |
-| 83 | Overlapping `mut` arguments | Each `mut` argument is a variable and a path of fields and elements into it. Two overlap when they have the same variable and neither path leaves the other by a different field before reaching an element of a list or map: elements count as the same, since their indexes can be equal and passing one makes the list unique for the call. Fields of class objects and places behind pointers aren't checked, as before | 10.2 |
+| 83 | Overlapping `mut` arguments | Each `mut` argument is a variable and a path of fields and elements into it. Two overlap when they have the same variable and neither path leaves the other by a different field before reaching an element of a list or map: elements count as the same, since their indexes can be equal and passing one makes the list unique for the call. A mutating method's receiver counts as one of its call's `mut` places. Fields of class objects and places behind pointers aren't checked, as before | 10.2 |

@@ -2,7 +2,7 @@ namespace Chimera.Compiler;
 
 public sealed partial class Binder
 {
-    private void ReportWarnings(bool includeTests)
+    private void ReportWarnings()
     {
         void Report(SourceText source, string code, SourceSpan span, string message, string help) =>
             Diagnostics.Add(new(new(code, span, message, help), source));
@@ -62,7 +62,7 @@ public sealed partial class Binder
             if (!variable.Used && !variable.Exported && variable.Name != "_")
             { Report(source, "CHI0302", variable.Span, $"variable \u0060{variable.Name}\u0060 isn't used", "remove it, or use \u0060_\u0060 to discard an evaluated value"); }
         }
-        if (!includeTests && Main is { Errors.Count: > 0 })
+        if (Main is { Errors.Count: > 0 })
         { Report(Main.Module.Syntax.Source, "CHI0400", Main.Span, "these error types can escape main: " + string.Join(", ", Main.Errors.Select(Display).Order(StringComparer.Ordinal)), "catch them, or allow them to end the program with exit code 1"); }
     }
 }

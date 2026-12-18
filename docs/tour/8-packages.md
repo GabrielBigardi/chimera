@@ -141,7 +141,7 @@ would change.
 | `chi build` | a debug build in `build/`: debug information for debuggers, and the leak report |
 | `chi build --release` | an optimized build without either |
 | `chi build -o path` | chooses the output file |
-| `chi check` | type-checks without building, which is fast |
+| `chi check` | type-checks, tests included, without building, which is fast |
 
 A library package builds a static library (`.lib` on Windows, `.a` elsewhere) that C programs can
 link, with functions exported to C ([next chapter](9-c.md)).

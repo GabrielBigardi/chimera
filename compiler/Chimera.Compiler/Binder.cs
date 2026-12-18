@@ -193,7 +193,7 @@ public sealed partial class Binder
             module = Main.Module;
             throw Error(Main.Span, "\u0060main\u0060 must return \u0060void\u0060 or \u0060int\u0060 and accept either no parameters or \u0060args: string[]\u0060", "use a main signature from section 4.6");
         }
-        ReportWarnings(includeTests);
+        ReportWarnings();
         Monomorphize();
     }
 

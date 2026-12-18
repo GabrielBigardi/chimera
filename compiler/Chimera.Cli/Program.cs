@@ -116,7 +116,8 @@ public static class Program
             { throw new ArgumentException("--emit-object and --target are build options"); }
             if (command is "check" or "test" && outputPath.Length != 0) { throw new ArgumentException("-o is a build or run option"); }
             var input = Packages.Load(sourcePath, system: target?.System);
-            var unit = input.Bind(requireMain: command == "run", includeTests: command == "test", target: target);
+            // `check` checks the tests too, as `test` and the editor do; only building leaves them out.
+            var unit = input.Bind(requireMain: command == "run", includeTests: command is "test" or "check", target: target);
             foreach (var diagnostic in unit.Diagnostics) { Console.Error.Write(diagnostic.Diagnostic.Format(diagnostic.Source)); }
             if (command == "check") { return 0; }
             if (command == "test") { return await RunTests(input, unit, filter, release, TimeSpan.FromSeconds(timeout)); }

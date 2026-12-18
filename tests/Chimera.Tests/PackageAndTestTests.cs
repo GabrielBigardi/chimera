@@ -111,6 +111,7 @@ public sealed class PackageAndTestTests
         Assert.Single(before.Except(after));
     }
 
+    // Building leaves test blocks out; `check` and `test` check them, as the editor does.
     [Fact]
     public async Task OrdinaryBuildDoesNotTypeCheckOrLinkTestBodies()
     {
@@ -123,6 +124,21 @@ public sealed class PackageAndTestTests
         var test = await TestSupport.Cli(["test", source], temp.Path);
         Assert.Equal(1, test.ExitCode);
         Assert.Contains("unknownFunction", test.Error);
+        var check = await TestSupport.Cli(["check", source], temp.Path);
+        Assert.Equal(1, check.ExitCode);
+        Assert.Contains("unknownFunction", check.Error);
+    }
+
+    [Fact]
+    public async Task CheckReportsErrorsThatCanEscapeMainWithTestsPresent()
+    {
+        using var temp = new TemporaryDirectory();
+        var source = Path.Combine(temp.Path, "main.chi");
+        await File.WriteAllTextAsync(source, "enum Problem impl Error\n{\n    Bad\n}\n\nfunction main()\n{\n    throw Problem.Bad\n}\n\n" +
+            "test \"arithmetic\"\n{\n    assertEqual(1 + 1, 2)\n}\n");
+        var check = await TestSupport.Cli(["check", source], temp.Path);
+        Assert.Equal(0, check.ExitCode);
+        Assert.Contains("note CHI0400: these error types can escape main: Problem", check.Error);
     }
 
     [Fact]

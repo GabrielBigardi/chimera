@@ -27,6 +27,30 @@ struct Buffers
     }
 }
 
+struct Counter
+{
+    count: int
+
+    // Adds one to the count and ten to `extra`.
+    mut bump(mut extra: int)
+    {
+        count += 1
+        extra += 10
+    }
+
+    // Reads the count, and adds it to `total`; the counter itself doesn't change.
+    addTo(mut total: int)
+    {
+        total += count
+    }
+}
+
+struct Holder
+{
+    counter: Counter
+    spare: int
+}
+
 function grow(mut width: int, mut height: int)
 {
     width += 1
@@ -69,6 +93,13 @@ function main()
     lists.flip()
     lists.flip()
     print("{lists.front} {lists.back} {lists.frames}")
+
+    // A mutating method can take a `mut` argument from outside the value it changes, and one
+    // that doesn't change its value can take one from inside it.
+    mut var holder := Holder(counter: Counter(count: 1), spare: 0)
+    holder.counter.bump(mut holder.spare)
+    holder.counter.addTo(mut holder.counter.count)
+    print(holder)
 
     // A list shared with another variable is copied before either field is written.
     var saved := lists.front

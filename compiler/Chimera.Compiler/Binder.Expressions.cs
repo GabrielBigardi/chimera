@@ -576,8 +576,12 @@ public sealed partial class Binder
             // don't, so `mut point.x, mut point.y` can be passed together (10.2).
             if (PathOf(place) is { } path)
             {
-                if (mutablePlaces.Any(earlier => earlier.Overlaps(path)))
-                { throw Error(argument.Span, "this `mut` argument overlaps an earlier one in the call", "pass distinct variables, or distinct fields of one", "CHI0022"); }
+                if (mutablePlaces.FirstOrDefault(earlier => earlier.Overlaps(path)) is { } overlapped)
+                {
+                    throw overlapped.ChangedBy is { } method
+                        ? Error(argument.Span, $"this `mut` argument is part of the value `{method}` changes", "pass a variable that isn't in the value the method is called on", "CHI0022")
+                        : Error(argument.Span, "this `mut` argument overlaps an earlier one in the call", "pass distinct variables, or distinct fields of one", "CHI0022");
+                }
                 mutablePlaces.Add(path);
                 InvalidateNarrowing(path.Root);
             }
@@ -604,7 +608,10 @@ public sealed partial class Binder
         var names = parameters.Select(parameter => parameter.Name).ToArray();
         var indexes = MapArguments(names, arguments, span);
         var values = new BoundExpression?[parameters.Length];
+        // A mutating method changes the value it's called on, so its `mut` arguments can't be in it.
         var mutablePlaces = new List<PlacePath>();
+        if (target.Mutating && receiver is not null && PathOf(receiver) is { } receiverPath)
+        { mutablePlaces.Add(receiverPath with { ChangedBy = target.Name }); }
         var inferred = target.TypeParameters.Where(parameter => !map.ContainsKey(parameter)).ToHashSet<TypeSymbol>(ReferenceEqualityComparer.Instance);
         if (inferred.Count > 0 && target.Parent is not null) { throw Error(span, "local functions can't be generic", "move the function to the top level"); }
         // Bind arguments that don't need inferred types first, so lambdas see concrete parameter types.

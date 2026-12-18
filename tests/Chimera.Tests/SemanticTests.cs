@@ -74,6 +74,30 @@ public sealed class SemanticTests
         Assert.Equal("this `mut` argument overlaps an earlier one in the call", exception.Diagnostic.Message);
     }
 
+    // A mutating method changes the value it's called on, so a `mut` argument can't be part of it.
+    [Theory]
+    [InlineData("counter.bump(mut counter.count)")]
+    [InlineData("holder.counter.bump(mut holder.counter.count)")]
+    [InlineData("holder.twice()")]
+    public void MutArgumentsCantBeInAMutatingMethodsReceiver(string call)
+    {
+        var text = "struct Counter\n{\ncount: int\nmut bump(mut extra: int)\n{\ncount += 1\nextra += 10\n}\n}\n" +
+            "struct Holder\n{\ncounter: Counter\nspare: int\nmut twice()\n{\ncounter.bump(mut counter.count)\n}\n}\n" +
+            "function main()\n{\nmut var counter := Counter(count: 1)\nmut var holder := Holder(counter: counter, spare: 0)\n" + call + "\nprint(\"{counter} {holder}\")\n}";
+        var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", text)).Parse());
+        Assert.Equal("CHI0022", exception.Diagnostic.Code);
+        Assert.Equal("this `mut` argument is part of the value `bump` changes", exception.Diagnostic.Message);
+    }
+
+    [Fact]
+    public void AMutatingMethodCantPassItsOwnFieldToAnotherOnItself()
+    {
+        var text = "struct Counter\n{\ncount: int\nmut bump(mut extra: int)\n{\ncount += 1\nextra += 10\n}\n" +
+            "mut again()\n{\nbump(mut count)\n}\n}\nfunction main()\n{\nmut var counter := Counter(count: 1)\ncounter.again()\nprint(counter)\n}";
+        var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", text)).Parse());
+        Assert.Equal("CHI0022", exception.Diagnostic.Code);
+    }
+
     // `(a, b) = value` assigns to places that exist and can change (6.10).
     [Theory]
     [InlineData("var a := 1\nmut var b := 2\n(a, b) = (b, a)", "CHI0002")]

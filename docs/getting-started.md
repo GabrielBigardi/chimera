@@ -150,7 +150,7 @@ Everything after `--` goes to the program.
 | `chi run [-- arguments]` | builds the program and runs it |
 | `chi build` | builds it into `build/`; `--release` makes an optimized build, `--target linux-x64` one for another system |
 | `chi test [--filter text]` | runs the `test` blocks |
-| `chi check` | finds errors without building anything |
+| `chi check` | finds errors, in tests too, without building anything |
 | `chi fmt` | formats the code in Chimera's one style; `--check` only reports |
 | `chi doc` | writes Markdown documentation from `///` comments |
 | `chi add`, `chi update` | add and update dependencies ([Packages and tools](tour/8-packages.md)) |
