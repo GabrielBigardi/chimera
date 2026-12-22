@@ -8,7 +8,7 @@ On Windows, in PowerShell:
 irm https://github.com/GabrielBigardi/chimera/releases/latest/download/install.ps1 | iex
 ```
 
-On Linux or macOS:
+On Linux, or macOS on Apple silicon:
 
 ```sh
 curl -fsSL https://github.com/GabrielBigardi/chimera/releases/latest/download/install.sh | sh

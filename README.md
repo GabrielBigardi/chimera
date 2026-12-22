@@ -111,7 +111,7 @@ Install a release, which needs no .NET SDK, CMake or LLVM. On Windows, in PowerS
 irm https://github.com/GabrielBigardi/chimera/releases/latest/download/install.ps1 | iex
 ```
 
-On Linux or macOS:
+On Linux, or macOS on Apple silicon:
 
 ```sh
 curl -fsSL https://github.com/GabrielBigardi/chimera/releases/latest/download/install.sh | sh
@@ -122,10 +122,11 @@ program. `chi` brings the LLVM it generates code with; linking needs a C toolcha
 system: on Windows, Visual Studio or its Build Tools with the C++ workload (the release
 includes clang and lld, which use Microsoft's C runtime and the Windows SDK from there);
 on Linux, `clang` from the distribution (`sudo apt-get install clang`); on macOS, the
-Xcode command-line tools (`xcode-select --install`), and on Intel Macs also Homebrew's
-`llvm@20`. `chi doctor` says what's missing. Set `CHIMERA_VERSION` (such as `0.4.0`) to
-install a release other than the latest. Each release also has the VS Code extension's
-`.vsix` and `SHA256SUMS`, which the installers check downloads against.
+Xcode command-line tools (`xcode-select --install`). `chi doctor` says what's missing.
+On macOS, `chi` needs a Mac with Apple silicon; Intel Macs aren't supported. Set
+`CHIMERA_VERSION` (such as `0.4.0`) to install a release other than the latest. Each release
+also has the VS Code extension's `.vsix` and `SHA256SUMS`, which the installers check
+downloads against.
 
 ### From this repository
 
@@ -483,18 +484,17 @@ and manual dispatch. Each platform runs both Debug and Release builds:
 | Windows | ARM64 | `windows-11-arm` | `win-arm64` |
 | Linux | x64 | `ubuntu-24.04` | `linux-x64` |
 | Linux | ARM64 | `ubuntu-24.04-arm` | `linux-arm64` |
-| macOS | x64 | `macos-15-intel` | `osx-x64` |
 | macOS | ARM64 | `macos-15` | `osx-arm64` |
 
 These are [GitHub's standard native runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
 [The release workflow](.github/workflows/release.yml) runs when a tag such as `v0.4.0`
-is pushed (it must match `Toolchain.Version`): on the same six runners it builds and tests
+is pushed (it must match `Toolchain.Version`): on the same five runners it builds and tests
 a Release `chi`, packages it with [`scripts/package-release.ps1`](scripts/package-release.ps1),
 installs the package with [the release installer](scripts/release) and builds a program
 with it, then publishes a GitHub release with the packages, the VS Code extension, the
 installers and `SHA256SUMS`.
 Tests check the compiler process's architecture against the matrix RID, emit and
-inspect COFF/ELF/Mach-O objects for all six targets, then link and execute programs
+inspect COFF/ELF/Mach-O objects for every target, then link and execute programs
 on the native host. Release jobs test and upload the published compiler; every job
 uploads test reports, including failures.
 

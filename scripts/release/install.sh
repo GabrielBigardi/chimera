@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs chi on Linux or macOS from a GitHub release:
+# Installs chi on Linux, or macOS on Apple silicon, from a GitHub release:
 #
 #     curl -fsSL https://github.com/GabrielBigardi/chimera/releases/latest/download/install.sh | sh
 #
@@ -30,6 +30,11 @@ case "$(uname -m)" in
     aarch64 | arm64) arch=arm64 ;;
     *) fail "there's no chi for $(uname -m) processors" ;;
 esac
+if [ "$os-$arch" = osx-x64 ]; then
+    # A terminal under Rosetta reports x86_64 on Apple silicon too.
+    [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] || fail "chi doesn't support Intel Macs; it needs a Mac with Apple silicon"
+    arch=arm64
+fi
 name="chi-$os-$arch.tar.gz"
 bin="$prefix/bin"
 temporary=$(mktemp -d 2>/dev/null || mktemp -d -t chi-install)
@@ -108,6 +113,5 @@ else
     elif command -v dnf >/dev/null 2>&1; then echo "    sudo dnf install clang"
     elif command -v pacman >/dev/null 2>&1; then echo "    sudo pacman -S clang"
     else echo "    install clang with your package manager"; fi
-    if [ "$os-$arch" = osx-x64 ]; then echo "On Intel Macs, chi also needs LLVM 20: brew install llvm@20"; fi
     echo "Then run chi doctor again."
 fi
