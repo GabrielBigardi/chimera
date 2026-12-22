@@ -2,16 +2,20 @@ name: Release
 
 # Pushing a tag such as v0.4.0 builds the target kits (for chi build --target), then builds, tests
 # and packages chi on every platform with every kit, installs each package and builds a program
-# with it for its own platform and for others, then publishes a GitHub release with the packages,
-# the VS Code extension, the installers and SHA256SUMS. The tag must match Toolchain.Version.
+# with it for its own platform and for others, then drafts a GitHub release with the packages, the
+# VS Code extension, the installers and SHA256SUMS. The tag must match Toolchain.Version, and its
+# notes are in .github/releases/<tag>.md. Nobody sees the draft until someone publishes it.
+#
+# Run by hand without a tag, it does all of that for the branch except draft the release, which
+# rehearses one before there's a tag.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'An existing tag to release, such as v0.4.0'
-        required: true
+        description: 'An existing tag to release, such as v0.4.0. Leave it empty to rehearse a release of this branch.'
+        required: false
 
 permissions:
   contents: read
@@ -92,8 +96,10 @@ jobs:
         platform:
           - { runner: windows-2022, rid: win-x64, arch: x64 }
           - { runner: windows-11-arm, rid: win-arm64, arch: arm64 }
-          - { runner: ubuntu-24.04, rid: linux-x64, arch: x64 }
-          - { runner: ubuntu-24.04-arm, rid: linux-arm64, arch: arm64 }
+          # The oldest Ubuntu the runners have, as for the kits: programs link the runtime built
+          # here, so it mustn't need a newer glibc than the oldest one releases support.
+          - { runner: ubuntu-22.04, rid: linux-x64, arch: x64 }
+          - { runner: ubuntu-22.04-arm, rid: linux-arm64, arch: arm64 }
           - { runner: macos-15, rid: osx-arm64, arch: arm64 }
     defaults:
       run:
@@ -106,10 +112,12 @@ jobs:
         with:
           ref: ${{ env.TAG }}
 
-      - name: Check that the tag matches chi's version
+      - name: Check that the tag matches chi's version and has release notes
+        if: inputs.tag || github.ref_type == 'tag'
         run: |
           $version = (Select-String -LiteralPath compiler/Chimera.Compiler/Toolchain.cs -Pattern 'Version = "([^"]+)"').Matches[0].Groups[1].Value
           if ($env:TAG -ne "v$version") { throw "the tag $env:TAG doesn't match chi's version $version in Toolchain.cs" }
+          if (!(Test-Path -LiteralPath ".github/releases/$env:TAG.md")) { throw "there are no release notes in .github/releases/$env:TAG.md" }
 
       - name: Install .NET 10
         uses: actions/setup-dotnet@v5
@@ -128,7 +136,7 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg
-          echo 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' | sudo tee /etc/apt/sources.list.d/llvm20.list
+          echo 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main' | sudo tee /etc/apt/sources.list.d/llvm20.list
           sudo apt-get update
           sudo apt-get install -y clang-20 llvm-20 libllvm20 lld-20 libclang-rt-20-dev ninja-build
           echo "CHIMERA_CLANG=$(command -v clang-20)" >> "$GITHUB_ENV"
@@ -229,7 +237,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish the release
+    name: Draft the release
     needs: [build, extension]
     runs-on: ubuntu-24.04
     permissions:
@@ -250,7 +258,13 @@ jobs:
           cd dist
           sha256sum chi-* chimera-*.vsix install.ps1 install.sh > SHA256SUMS
           cat SHA256SUMS
-      - name: Create the release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: everything
+          path: dist/
+          if-no-files-found: error
+      - name: Draft the release
+        if: inputs.tag || github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$TAG" dist/* --verify-tag --title "Chimera ${TAG#v}" --generate-notes
+        run: gh release create "$TAG" dist/* --draft --verify-tag --title "Chimera ${TAG#v}" --notes-file ".github/releases/$TAG.md"

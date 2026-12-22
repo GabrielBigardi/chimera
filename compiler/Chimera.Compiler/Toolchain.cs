@@ -10,7 +10,7 @@ namespace Chimera.Compiler;
 // Linux and macOS.
 public static class Toolchain
 {
-    public const string Version = "0.4.0";
+    public const string Version = "0.5.0";
 
     private sealed record Installed(string? Clang, string? Llvm);
     private static readonly Lazy<Installed> Recorded = new(() =>

@@ -491,11 +491,13 @@ and manual dispatch. Each platform runs both Debug and Release builds:
 
 These are [GitHub's standard native runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
 [The release workflow](.github/workflows/release.yml) runs when a tag such as `v0.4.0`
-is pushed (it must match `Toolchain.Version`): on the same five runners it builds and tests
-a Release `chi`, packages it with [`scripts/package-release.ps1`](scripts/package-release.ps1),
+is pushed (it must match `Toolchain.Version`): on the same runners, except for Ubuntu
+22.04 on Linux, it builds and tests a Release `chi`, packages it with
+[`scripts/package-release.ps1`](scripts/package-release.ps1),
 installs the package with [the release installer](scripts/release) and builds a program
-with it, then publishes a GitHub release with the packages, the VS Code extension, the
-installers and `SHA256SUMS`.
+with it, then drafts a GitHub release with the packages, the VS Code extension, the
+installers and `SHA256SUMS`, with the notes in `.github/releases/<tag>.md`, for someone to
+check and publish. Run by hand without a tag, it does everything but draft the release.
 Tests check the compiler process's architecture against the matrix RID, emit and
 inspect COFF/ELF/Mach-O objects for every target, then link and execute programs
 on the native host. Release jobs test and upload the published compiler; every job
