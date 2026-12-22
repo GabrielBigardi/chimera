@@ -242,6 +242,9 @@ Setup reuses LLVM 20.1.8 from `Program Files/LLVM` or `PATH` when Clang, LLD and
 the C API DLL match the requested architecture. Otherwise it uses the verified
 repository cache or downloads the pinned archive with visible progress, a
 three-minute limit per attempt and one retry. CI limits the setup step to ten minutes.
+LLVM's own ARM64 release can't generate WebAssembly, so on ARM64 the scripts leave
+`CHIMERA_LLVM_LIBRARY` unset and use the LLVM library from the libLLVM package instead,
+the one `chi` is published with.
 
 On Linux, install `clang-20`, `llvm-20`, `libllvm20` and `ninja-build` from
 [apt.llvm.org](https://apt.llvm.org/). On macOS, use `brew install llvm@20 ninja`.

@@ -19,7 +19,8 @@ public static unsafe class LlvmBackend
         { throw new InvalidOperationException($"LLVM {RequiredMajorVersion} is required; loaded {major}.{minor}.{patch}"); }
         LLVM.InitializeX86TargetInfo(); LLVM.InitializeX86Target(); LLVM.InitializeX86TargetMC(); LLVM.InitializeX86AsmPrinter();
         LLVM.InitializeAArch64TargetInfo(); LLVM.InitializeAArch64Target(); LLVM.InitializeAArch64TargetMC(); LLVM.InitializeAArch64AsmPrinter();
-        // WebAssembly (wasi-wasm), when this LLVM library was built with it, as LLVM's releases are.
+        // WebAssembly (wasi-wasm), when this LLVM library was built with it. The libLLVM package chi is
+        // published with is, and so are LLVM's releases, except the one for Windows on ARM64.
         try
         {
             LLVM.InitializeWebAssemblyTargetInfo(); LLVM.InitializeWebAssemblyTarget(); LLVM.InitializeWebAssemblyTargetMC(); LLVM.InitializeWebAssemblyAsmPrinter();
@@ -122,7 +123,11 @@ public static unsafe class LlvmBackend
         if (!context.TryParseIR(buffer, out var parsed, out var parseError))
         { throw new InvalidOperationException($"invalid generated LLVM IR: {parseError}"); }
         using var module = parsed;
-        var llvmTarget = LLVMTargetRef.GetTargetFromTriple(target.Triple);
+        if (!LLVMTargetRef.TryGetTargetFromTriple(target.Triple, out var llvmTarget, out _))
+        {
+            throw new InvalidOperationException($"this LLVM library can't generate code for {target.RuntimeIdentifier}, since it was built without that target" +
+                (LoadedFrom is { } loaded ? $": {loaded}" : "") + "; set CHIMERA_LLVM_LIBRARY to one that has it");
+        }
         var triple = Encoding.UTF8.GetBytes(target.Triple + '\0');
         var cpu = Encoding.UTF8.GetBytes("generic\0");
         var features = new byte[] { 0 };

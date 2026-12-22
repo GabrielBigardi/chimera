@@ -151,14 +151,15 @@ function main(): void or net.NetError or fs.IoError
     var plain := net.connect("127.0.0.1", server.port)
     plain.setTimeout(10)
     plain.writeText("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    // The server hangs up, which this end sees as the connection closing or breaking.
+    mut var reply := ""
     try
     {
-        print("plain HTTP: {plain.readAll().length} bytes back")
+        reply = string.fromUtf8Lossy(plain.readAll())
     }
     catch (_: net.NetError)
-    {
-        print("plain HTTP: the connection broke")
-    }
+    { }
+    print("plain HTTP answered: {reply.contains("secure")}")
     server.close()
     await serving
 

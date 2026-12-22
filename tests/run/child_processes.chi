@@ -61,10 +61,10 @@ function main(arguments: string[]): int
         sleeper.kill()
         print("killed: {sleeper.wait() != 0} {sleeper.running()}")
 
+        var plain := process.start(env.programPath, ["--both"], errorOutput: .Discard)
         try
         {
             upper.readErrorLine()
-            var plain := process.start(env.programPath, ["--both"], errorOutput: .Discard)
             plain.readErrorLine()
         }
         catch (error: process.ProcessError)
@@ -75,6 +75,8 @@ function main(arguments: string[]): int
                 _ => "{error}"
             })
         }
+        // A child still running when this program ends would keep its file from being deleted.
+        plain.wait()
         process.start("no-such-program-for-chimera")
     }
     catch (error: process.ProcessError)

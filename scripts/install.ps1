@@ -79,8 +79,10 @@ if (!$clang) {
 $clang = (Resolve-Path -LiteralPath $clang).Path
 
 # LLVM's shared C library: CHIMERA_LLVM_LIBRARY, or next to clang. Elsewhere, chi searches the system.
+# On Windows on ARM64, LLVM's release can't generate WebAssembly, so chi uses the one published beside it.
 $llvm = $env:CHIMERA_LLVM_LIBRARY
-if (!$llvm) {
+$bundled = $rid -eq 'win-arm64' -and !$llvm
+if (!$llvm -and !$bundled) {
     $clangDirectory = Split-Path -Parent $clang
     if (!$onWindows) {
         # /usr/bin/clang-20 links to the LLVM install that holds the library.
@@ -106,7 +108,7 @@ if (!(Get-Command cmake -ErrorAction SilentlyContinue) -or !(Get-Command ninja -
 
 Write-Host "Installing chi $rid into $binPath"
 Write-Host "  clang: $clang"
-Write-Host "  LLVM:  $(if ($llvm) { $llvm } else { 'found by the system when chi runs' })"
+Write-Host "  LLVM:  $(if ($llvm) { $llvm } elseif ($bundled) { 'the copy published with chi' } else { 'found by the system when chi runs' })"
 
 # CMake also needs LLVM's other tools, such as llvm-rc on Windows, from beside clang.
 $env:PATH = (Split-Path -Parent $clang) + [IO.Path]::PathSeparator + $env:PATH

@@ -70,7 +70,8 @@ Invoke-Checked $clang ($flags + @('-c', (Join-Path $repo 'runtime\targets\window
 $builtins = Join-Path (Split-Path -Parent $bin) "lib\clang\20\lib\windows\clang_rt.builtins-$(if ($machine -eq 'x64') { 'x86_64' } else { 'aarch64' }).lib"
 if (Test-Path $builtins) { Copy-Item $builtins (Join-Path $Output 'clang_rt.builtins.lib') }
 
-# Import libraries: the names each DLL exports, which the linker turns into imports.
+# Import libraries: the names each DLL exports, which the linker turns into imports. Case matters:
+# ucrtbase.dll has both _exit and _Exit, and Sort-Object would take them for the same name.
 $dlls = 'ucrtbase', 'kernel32', 'advapi32', 'shell32', 'ws2_32', 'secur32', 'winhttp', 'bcrypt', 'crypt32', 'ncrypt', 'ntdll', 'user32', 'gdi32',
     'ole32', 'oleaut32', 'shlwapi', 'userenv', 'version', 'iphlpapi', 'winmm', 'comdlg32', 'dbghelp', 'dwmapi', 'opengl32'
 foreach ($dll in $dlls)
@@ -78,7 +79,7 @@ foreach ($dll in $dlls)
     $path = Join-Path $env:SystemRoot "System32\$dll.dll"
     if (!(Test-Path $path)) { continue }
     $names = Invoke-Checked (Join-Path $bin 'llvm-readobj.exe') @('--coff-exports', $path) |
-        Where-Object { $_ -match '^\s*Name: (\S+)$' } | ForEach-Object { $Matches[1] } | Sort-Object -Unique
+        Where-Object { $_ -match '^\s*Name: (\S+)$' } | ForEach-Object { $Matches[1] } | Sort-Object -Unique -CaseSensitive
     $definition = Join-Path $work "$dll.def"
     Set-Content -Encoding ascii $definition (@("LIBRARY $dll.dll", 'EXPORTS') + ($names | ForEach-Object { "    $_" }))
     Invoke-Checked (Join-Path $bin 'llvm-lib.exe') @('/nologo', "/def:$definition", "/machine:$machine", "/out:$(Join-Path $Output "lib\$dll.lib")") | Out-Null

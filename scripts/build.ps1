@@ -40,6 +40,17 @@ try {
     if ($RuntimeIdentifier) { $env:CHIMERA_EXPECTED_RID = $RuntimeIdentifier }
     $env:CHIMERA_TEST_CONFIGURATION = $Configuration
 
+    # LLVM's release for Windows on ARM64 can't generate WebAssembly. The libLLVM package that chi is
+    # published with can, so chi and its tests use the library from there.
+    if ($runtimeName.EndsWith('.lib') -and $architecture -eq 'arm64' -and !$env:CHIMERA_LLVM_LIBRARY) {
+        Invoke-Checked dotnet @('restore', 'compiler/Chimera.Cli/Chimera.Cli.csproj', '-r', "win-$architecture",
+            "-p:NuGetLockFilePath=packages.win-$architecture.lock.json", '-p:RestoreLockedMode=false')
+        $packages = (& dotnet nuget locals global-packages --list) -replace '^global-packages:\s*', ''
+        $library = Get-ChildItem -Path (Join-Path $packages.Trim() "libllvm.runtime.win-$architecture") -Filter 'libLLVM.dll' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (!$library) { throw "libLLVM.dll wasn't found in the libLLVM.runtime.win-$architecture package under $packages" }
+        $env:CHIMERA_LLVM_LIBRARY = $library.FullName
+        Write-Host "Using LLVM from $($library.FullName)"
+    }
     Invoke-Checked dotnet @('restore', 'Chimera.slnx', '--locked-mode')
     Invoke-Checked dotnet @('build', 'Chimera.slnx', '-c', $Configuration, '--no-restore')
     Invoke-Checked dotnet @('test', 'tests/Chimera.Tests/Chimera.Tests.csproj', '-c', $Configuration,

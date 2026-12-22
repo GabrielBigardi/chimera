@@ -126,11 +126,13 @@ if (!$selectedPath) {
 $clangPath = Join-Path $selectedPath 'bin/clang.exe'
 $libraryPath = Join-Path $selectedPath 'bin/LLVM-C.dll'
 $env:CHIMERA_CLANG = $clangPath
-$env:CHIMERA_LLVM_LIBRARY = $libraryPath
+# LLVM's release for Windows on ARM64 can't generate WebAssembly, so there scripts/build.ps1 and
+# scripts/install.ps1 use the LLVM library from the libLLVM package, which chi is published with.
+if ($Architecture -ne 'arm64') { $env:CHIMERA_LLVM_LIBRARY = $libraryPath }
 $env:PATH = "$(Join-Path $selectedPath 'bin');$env:PATH"
 if ($env:GITHUB_ENV) {
     "CHIMERA_CLANG=$clangPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-    "CHIMERA_LLVM_LIBRARY=$libraryPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+    if ($Architecture -ne 'arm64') { "CHIMERA_LLVM_LIBRARY=$libraryPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
     (Join-Path $selectedPath 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 }
 & $clangPath --version

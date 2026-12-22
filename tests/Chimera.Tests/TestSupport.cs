@@ -23,7 +23,17 @@ internal sealed class TemporaryDirectory : IDisposable
         }
         // Git marks its object files read-only, which Windows won't delete.
         foreach (var file in Directory.EnumerateFiles(resolved, "*", SearchOption.AllDirectories)) { File.SetAttributes(file, FileAttributes.Normal); }
-        Directory.Delete(resolved, recursive: true);
+        // Windows also refuses while something has a file open, such as a virus scanner looking at a
+        // program that was just built. That passes, so try for five seconds before failing.
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                Directory.Delete(resolved, recursive: true);
+                return;
+            }
+            catch (Exception error) when (attempt < 50 && OperatingSystem.IsWindows() && error is IOException or UnauthorizedAccessException) { Thread.Sleep(100); }
+        }
     }
 }
 
