@@ -1,0 +1,166 @@
+// A call checks for an error only when the function called can throw one, as the compiler infers.
+// These are the less obvious ways a function can: defaults, properties, callbacks, interfaces,
+// generic functions, functions that call each other, and `finally`.
+enum Broken impl Error
+{
+    Because(text: string)
+
+    message: string => switch (this)
+    {
+        .Because(text) => text
+    }
+}
+
+function fail(text: string): int
+{
+    throw Broken.Because(text)
+}
+
+struct Settings
+{
+    size: int = fail("field default")
+}
+
+class Machine
+{
+    size: int = fail("class field default")
+    speed: int => fail("property")
+}
+
+interface Shape
+{
+    area(): int or Broken
+}
+
+struct Square impl Shape
+{
+    side: int
+
+    area(): int or Broken => side < 0 ? fail("interface") : side
+}
+
+function parameter(value: int = fail("parameter default")): int => value
+
+function throughDefault(): int => parameter()
+
+function settings(): Settings => Settings()
+
+function machine(): Machine => Machine()
+
+function property(): int => Machine(size: 1).speed
+
+function each<T>(items: T[], action: (T) => int): int
+{
+    mut var sum := 0
+    for (item in items)
+    {
+        sum += action(item)
+    }
+    return sum
+}
+
+function callback(): int => each([1, 2], x => x == 2 ? fail("callback") : x)
+
+function mapped(): int => [1, 2].map(x => fail("list callback")).length
+
+function dispatched(): int
+{
+    var shape: Shape = Square(-1)
+    return shape.area()
+}
+
+function areaOf<T impl Shape>(shape: T): int => shape.area()
+
+function generic(): int => areaOf(Square(-1))
+
+function isEven(n: int): bool => n == 0 ? fail("functions that call each other") == 0 : isOdd(n - 1)
+
+function isOdd(n: int): bool => n == 0 ? false : isEven(n - 1)
+
+function text(): string => "{fail("interpolation")}"
+
+function chosen(n: int): int => switch (n)
+{
+    1 => fail("switch arm")
+    _ => 0
+}
+
+function local(): int
+{
+    function inner(): int => fail("local function")
+    var result := inner()
+    print("never printed")
+    return result
+}
+
+struct Action
+{
+    run: () => int or Broken
+}
+
+function stored(): int
+{
+    var action := Action(() => fail("stored function"))
+    var result := action.run()
+    print("never printed")
+    return result
+}
+
+function handled(): int
+{
+    try
+    {
+        return fail("handled")
+    }
+    catch
+    {
+        return 1
+    }
+}
+
+function cleanup(): int
+{
+    try
+    {
+        return 1
+    }
+    finally
+    {
+        fail("finally")
+    }
+}
+
+function fallback(value: int?): int => value ?? fail("fallback")
+
+function main()
+{
+    var actions: (() => string or Broken)[] = [
+        () => "{throughDefault()}",
+        () => "{settings().size}",
+        () => "{machine().size}",
+        () => "{property()}",
+        () => "{callback()}",
+        () => "{mapped()}",
+        () => "{dispatched()}",
+        () => "{generic()}",
+        () => "{isEven(4)}",
+        () => text(),
+        () => "{chosen(1)}",
+        () => "{local()}",
+        () => "{stored()}",
+        () => "{handled()}",
+        () => "{cleanup()}",
+        () => "{fallback(null)}",
+    ]
+    for (action in actions)
+    {
+        try
+        {
+            print("returned {action()}")
+        }
+        catch (error: Broken)
+        {
+            print("threw {error.message}")
+        }
+    }
+}

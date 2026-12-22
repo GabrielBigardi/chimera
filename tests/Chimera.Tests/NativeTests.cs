@@ -236,6 +236,73 @@ public sealed class NativeTests
         Assert.Contains("fadd <4 x float>", ir[start..ir.IndexOf("\n}\n", start, StringComparison.Ordinal)]);
     }
 
+    // A call of a function that can't throw is just the call: no check for an error after it, and no
+    // reference to count for the function, which is a constant (NativeEmitter.Errors.cs). A switch
+    // over integers is one LLVM switch, whichever way its arms list them.
+    [Fact]
+    public void CallsAndIntegerSwitchesCompileToWhatTheyNeed()
+    {
+        using var temporary = new TemporaryDirectory();
+        // Functions that call themselves twice aren't inlined, so their calls stay in the IR.
+        const string source = """
+            enum Broken impl Error
+            {
+                Because
+
+                message: string => "broken"
+            }
+
+            function safe(n: int): int => n < 2 ? n : safe(n - 1) &+ safe(n - 2)
+            function risky(n: int): int
+            {
+                if (n == 1000) { throw Broken.Because }
+                return n < 2 ? n : risky(n - 1) &+ risky(n - 2)
+            }
+            function pick(n: int): int
+            {
+                switch (n)
+                {
+                    1 => print("one")
+                    2 or 3 or 9 => return pick(n - 1) &+ pick(n - 2)
+                    4 => print("four")
+                    5 or 6 => print("five")
+                    7 => print("seven")
+                    _ => print("other")
+                }
+                return n
+            }
+
+            mut var slots: int[] = [0, 0]
+            function store(n: int): int
+            {
+                slots[n & 1] = n < 2 ? n : store(n - 1) &+ store(n - 2)
+                return n
+            }
+
+            function main()
+            {
+                print(safe(5) + risky(6) + pick(3) + store(4))
+            }
+            """;
+        var unit = new Parser(new SourceText("main.chi", source.ReplaceLineEndings("\n"))).Parse();
+        var ir = LlvmBackend.EmitObject(unit, TargetPlatform.Host, Path.Combine(temporary.Path, "main.o"), release: true);
+        string Body(string name)
+        {
+            var start = ir.IndexOf($"@chi.main.{name}(", StringComparison.Ordinal);
+            while (start >= 0 && !ir[(ir.LastIndexOf('\n', start) + 1)..start].StartsWith("define ", StringComparison.Ordinal))
+            { start = ir.IndexOf($"@chi.main.{name}(", start + 1, StringComparison.Ordinal); }
+            Assert.True(start >= 0, $"no {name} function in the IR");
+            return ir[start..ir.IndexOf("\n}\n", start, StringComparison.Ordinal)];
+        }
+        Assert.Contains("call", Body("safe"));
+        Assert.DoesNotContain("load ptr, ptr %error", Body("safe"));
+        Assert.DoesNotContain("chi_release", Body("safe"));
+        Assert.Contains("load ptr, ptr %error", Body("risky"));
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(Body("pick"), "switch i64 %"));
+        // Nothing runs between finding an element and storing into it, so its list isn't held.
+        Assert.DoesNotContain("chi_release", Body("store"));
+    }
+
     // `as` on a list checks every element, as it checks one number.
     [Fact]
     public async Task ListConversionsTrapOnAnElementThatDoesntFit()

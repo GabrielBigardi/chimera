@@ -1,0 +1,16 @@
+// The list a call changes can't become null while the call's arguments are evaluated.
+mut var maybe: int[]? = [1, 2]
+
+function clearIt(): int
+{
+    maybe = null
+    return 7
+}
+
+function main()
+{
+    maybe?.push(3)
+    print(maybe?.length ?? 0)
+    maybe?.push(clearIt())
+    print("unreachable")
+}

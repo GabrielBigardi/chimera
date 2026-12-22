@@ -1,0 +1,92 @@
+// Writes whose value never arrives, because working it out throws or ends the program.
+import std.process
+
+enum Broken impl Error
+{
+    Because
+
+    message: string => "broken"
+}
+
+struct Point
+{
+    x: int
+}
+
+mut var items: int[] = [1, 2]
+mut var maybe: int[]? = [1]
+mut var points: Point[] = [Point(1)]
+mut var counts: Map<string, int>[] = [["a": 1]]
+
+function stop(code: int): int
+{
+    process.exit(code)
+}
+
+function set(mut place: int, value: int)
+{
+    place = value
+}
+
+function pick(n: int): int
+{
+    items[0] = switch (n)
+    {
+        1 => throw Broken.Because
+        _ => throw Broken.Because
+    }
+    return 1
+}
+
+function pick2(n: int): int
+{
+    points[n].x = n == 0 ? throw Broken.Because : throw Broken.Because
+    return 1
+}
+
+function pick3(n: int?): int
+{
+    items[0] = n ?? throw Broken.Because
+    counts[0]["b"] = n ?? throw Broken.Because
+    maybe?.push(n ?? throw Broken.Because)
+    set(mut items[1], n ?? throw Broken.Because)
+    points[0].x += n ?? throw Broken.Because
+    return items[0]
+}
+
+function pick4(): int
+{
+    items[0] = process.exit(3)
+    return 1
+}
+
+function main()
+{
+    try
+    {
+        print(pick(1))
+    }
+    catch
+    {
+        print("one")
+    }
+    try
+    {
+        print(pick2(0))
+    }
+    catch
+    {
+        print("two")
+    }
+    try
+    {
+        print(pick3(null))
+    }
+    catch
+    {
+        print("three")
+    }
+    print(pick3(9))
+    print("{items} {counts} {maybe} {points[0].x}")
+    pick4()
+}

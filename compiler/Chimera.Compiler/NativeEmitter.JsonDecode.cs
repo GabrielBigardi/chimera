@@ -376,6 +376,7 @@ internal sealed partial class NativeEmitter
         var errorType = B.JsonErrorType!;
         var error = MakeCase(errorType.Cases[0], reason);
         var box = ErrorBox(error);
+        LeavesErrorHere();
         F.Emit($"store ptr {box}, ptr {current.Error}");
         ErrorFrame(box, builtin.Span, true);
         PropagateError();

@@ -1,5 +1,5 @@
 // Lists and objects shared between variables: writes copy a shared list first, and an
-// assignment whose right-hand side replaces the list it writes into still works.
+// assignment whose right-hand side replaces the list writes into the new one.
 class Counter
 {
     mut count: int
@@ -28,7 +28,7 @@ function main()
     copy[1] += original[2]
     print("{original} {copy}")
 
-    // The right-hand side replaces the list being written into.
+    // The right-hand side replaces the list, and the write goes into the list it leaves.
     global[1] = replaceGlobal()
     print(global)
 

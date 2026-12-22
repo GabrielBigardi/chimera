@@ -51,16 +51,16 @@ internal sealed partial class NativeEmitter
             {
                 var anchorDepth = current.Anchors.Count;
                 var mutating = access.Access is BoundBuiltin { Name: "list.push" or "list.pop" or "list.insert" or "list.removeAt" or "list.clear" };
-                var place = mutating ? GetPlace(access.Receiver) : null;
-                var receiver = place is null ? EmitExpression(access.Receiver) : Read(place);
+                var find = mutating ? PlaceBefore(access.Receiver, ((BoundBuiltin)access.Access).Arguments) : null;
+                var receiver = find is null ? EmitExpression(access.Receiver) : Read(find());
                 var flag = HasValue(receiver.Ir, receiver.Type);
                 var result = BranchValue(flag, access.Type, () =>
                 {
                     current.Overrides.Add(access.Receiver, receiver with { Owner = null });
-                    if (place is not null) { current.PlaceOverrides.Add(access.Receiver, place); }
+                    if (find is not null) { current.PlaceOverrides.Add(access.Receiver, find); }
                     var value = EmitExpression(access.Access);
                     current.Overrides.Remove(access.Receiver);
-                    if (place is not null) { current.PlaceOverrides.Remove(access.Receiver); }
+                    if (find is not null) { current.PlaceOverrides.Remove(access.Receiver); }
                     if (access.Type == Types.Void || access.Access.Type.Kind == TypeKind.Optional) { return value; }
                     return Own(Wrap(Take(value), access.Type), access.Type);
                 }, () => new("zeroinitializer", access.Type));
@@ -147,7 +147,7 @@ internal sealed partial class NativeEmitter
     // used (`between`) can't call anything, so nothing can change the variable meanwhile.
     private Value EmitReceiver(BoundExpression receiver, params BoundExpression[] between)
     {
-        if (receiver is not BoundVariable variable || !between.All(IsInert)) { return EmitExpression(receiver); }
+        if (receiver is not BoundVariable variable || !between.All(IsInert) || current.Overrides.ContainsKey(receiver)) { return EmitExpression(receiver); }
         var place = VariablePlace(variable.Variable);
         return new(F.Value($"load {T(place.Type)}, ptr {place.Ir}"), place.Type);
     }
@@ -195,15 +195,76 @@ internal sealed partial class NativeEmitter
         BoundIndex index => Addressable(index.Receiver),
         _ => false,
     };
+    // Prepares a place that is written once `later` has been evaluated, and returns how to find it.
+    // What the place needs, such as an index, is evaluated now, but an element of a list is found
+    // when the result is called: `later` may write, grow or replace the list, and the element must
+    // be the one in the list it leaves. It can be called more than once. `usedAtOnce` says no code
+    // runs between finding the place and being done with it, so nothing needs to hold its list.
+    private Func<Place> PlaceBefore(BoundExpression expression, IEnumerable<BoundExpression?> later, bool usedAtOnce = false)
+    {
+        if (!CanMove(expression) || later.All(item => item is null || IsInert(item)))
+        {
+            var place = GetPlace(expression);
+            return () => place;
+        }
+        var operands = new List<(BoundExpression Expression, Value Value)>();
+        EvaluatePlaceOperands(expression, operands);
+        return () =>
+        {
+            var before = current.PlaceMayBeNull;
+            current.PlaceMayBeNull = true;
+            // An optional call registers this very function as the way to find its receiver.
+            var overridden = current.PlaceOverrides.Remove(expression, out var registered);
+            foreach (var (operand, value) in operands) { current.Overrides[operand] = value; }
+            inertAssignment = usedAtOnce;
+            var place = GetPlace(expression);
+            inertAssignment = false;
+            foreach (var (operand, _) in operands) { current.Overrides.Remove(operand); }
+            if (overridden) { current.PlaceOverrides.Add(expression, registered!); }
+            current.PlaceMayBeNull = before;
+            return place;
+        };
+    }
+    // Whether running other code can move the place or make it null: it's in a list or an optional.
+    private bool CanMove(BoundExpression expression) => expression switch
+    {
+        BoundUnwrap => true,
+        BoundField field => field.Receiver.Type.Kind != TypeKind.Class && CanMove(field.Receiver),
+        BoundIndex index => index.Receiver.Type.Kind != TypeKind.Array && Cached(index.Receiver) is null || CanMove(index.Receiver),
+        _ => current.PlaceOverrides.ContainsKey(expression),
+    };
+    private void EvaluatePlaceOperands(BoundExpression expression, List<(BoundExpression, Value)> operands)
+    {
+        if (current.PlaceOverrides.ContainsKey(expression)) { return; }
+        switch (expression)
+        {
+            case BoundUnwrap unwrap: EvaluatePlaceOperands(unwrap.Value, operands); break;
+            case BoundField { Receiver.Type.Kind: TypeKind.Class } field: Keep(field.Receiver); break;
+            case BoundField field: EvaluatePlaceOperands(field.Receiver, operands); break;
+            case BoundUnary { Operator: "*" } dereference: Keep(dereference.Operand); break;
+            case BoundIndex index: EvaluatePlaceOperands(index.Receiver, operands); Keep(index.Index); break;
+        }
+        void Keep(BoundExpression operand)
+        {
+            var value = EmitExpression(operand);
+            current.Anchors.Add(value);
+            operands.Add((operand, value with { Owner = null }));
+        }
+    }
     private Place GetPlace(BoundExpression expression)
     {
-        if (current.PlaceOverrides.TryGetValue(expression, out var selected)) { return selected; }
+        if (current.PlaceOverrides.TryGetValue(expression, out var selected)) { return selected(); }
         switch (expression)
         {
             case BoundVariable variable: return VariablePlace(variable.Variable);
             case BoundUnwrap unwrap:
             {
                 var optional = GetPlace(unwrap.Value);
+                if (current.PlaceMayBeNull)
+                {
+                    var flag = HasValue(F.Value($"load {T(optional.Type)}, ptr {optional.Ir}"), optional.Type);
+                    TrapIf(F.Value($"xor i1 {flag}, true"), "a value being changed became null");
+                }
                 return new(ValueAddress(optional.Ir, optional.Type), unwrap.Type);
             }
             case BoundField field when field.Receiver.Type.Kind == TypeKind.Class:
@@ -303,10 +364,12 @@ internal sealed partial class NativeEmitter
     }
     private Value EmitClosure(FunctionSymbol callable)
     {
+        // A function that captures nothing is a constant, which takes no reference to release.
+        if (callable.Captures.Count == 0) { return new($"{{ ptr {Global(callable.LinkName)}, ptr null }}", callable.Type); }
         var environment = "null";
-        if (callable == current.Symbol && callable.Captures.Count > 0)
+        if (callable == current.Symbol)
         { environment = "%env"; RawCall("void", "chi_retain", "ptr " + environment); }
-        else if (callable.Captures.Count > 0)
+        else
         {
             var type = Types.Tuple(callable.Captures.Select(capture => capture.Copy.Type).ToArray());
             environment = RawCall("ptr", "chi_alloc", "i64 " + Size(type), "ptr " + DestroyHelper(type));
@@ -332,12 +395,12 @@ internal sealed partial class NativeEmitter
         var anchorDepth = current.Anchors.Count;
         var callee = EmitExpression(call.Callee);
         var arguments = new Value?[call.Arguments.Count];
-        var places = new Place?[call.Arguments.Count];
+        var places = new Func<Place>?[call.Arguments.Count];
         var order = call.EvaluationOrder.ToArray();
         for (var position = 0; position < order.Length; position++)
         {
             var index = order[position];
-            if (callee.Type.MutableParameters[index]) { places[index] = GetPlace(call.Arguments[index]!); continue; }
+            if (callee.Type.MutableParameters[index]) { places[index] = PlaceBefore(call.Arguments[index]!, order.Skip(position + 1).Select(next => call.Arguments[next])); continue; }
             // A variable needs no reference of its own when the arguments after it can't call
             // anything, which could change the variable before the call starts.
             var later = order.Skip(position + 1).Select(next => call.Arguments[next]);
@@ -350,14 +413,14 @@ internal sealed partial class NativeEmitter
         for (var index = 0; index < arguments.Length; index++)
         {
             var mutable = callee.Type.MutableParameters[index];
-            var value = mutable ? places[index]?.Ir : arguments[index]?.Ir;
+            var value = mutable ? places[index]?.Invoke().Ir : arguments[index]?.Ir;
             values.Add((mutable ? "ptr" : T(callee.Type.Elements[index])) + " " + (value ?? "zeroinitializer"));
             values.Add("i1 " + (call.Arguments[index] is null ? "false" : "true"));
         }
         var instruction = $"call {T(call.Type)} {(call.Direct is { } direct ? Global(direct.LinkName) : code)}({string.Join(", ", values)})";
         var result = NoValue(call.Type) ? "zeroinitializer" : F.Value(instruction);
         if (NoValue(call.Type)) { F.Emit(instruction); }
-        CheckError(call.Span);
+        if (call.Direct is null || !release || CanThrow(call.Direct)) { CheckError(call.Span); }
         foreach (var argument in arguments) { if (argument is not null) { Release(argument); } }
         Release(callee);
         ReleaseAnchors(anchorDepth);

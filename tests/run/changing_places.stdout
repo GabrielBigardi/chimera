@@ -1,0 +1,15 @@
+assign [101, 7, 3]
+compound [201, 14, 3]
+mut argument [301, 7, 3]
+grown [301, 7, 9] 1003
+replaced [10, 8, 30]
+field 50 7
+method 50 7 8
+push [[1, 7], [2], [9]]
+append [[1, 7], [2, 7], [9], [9]]
+order ["row", "column", "value"] [1, 5]
+map [["a": 1, "b": 2], ["c": 14]]
+fill ["new", "changed"]
+class field [100, 7, 3]
+own list [6, 5]
+a copy stays [10, 8, 30] [110, 7, 30]

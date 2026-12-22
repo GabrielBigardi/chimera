@@ -89,7 +89,9 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         public List<ErrorHandler> Handlers { get; } = [];
         public List<FinallyContext> Finalizers { get; } = [];
         public Dictionary<BoundExpression, Value> Overrides { get; } = new(ReferenceEqualityComparer.Instance);
-        public Dictionary<BoundExpression, Place> PlaceOverrides { get; } = new(ReferenceEqualityComparer.Instance);
+        // Set while GetPlace finds a place again after other code ran, which may have made an optional null.
+        public bool PlaceMayBeNull { get; set; }
+        public Dictionary<BoundExpression, Func<Place>> PlaceOverrides { get; } = new(ReferenceEqualityComparer.Instance);
     }
     private sealed record LoopContext(string? Name, string Break, string Continue, int ScopeDepth);
     private sealed record ErrorHandler(string Label, int ScopeDepth, int FinallyDepth, int TempDepth);
@@ -100,7 +102,7 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
     private readonly PieceList globals = new();
     private readonly PieceList functions = new();
     private readonly Dictionary<string, string> declarations = [];
-    // Set while finding the place an assignment of an inert value stores into (EmitAssignment).
+    // Set while finding a place that an assignment stores into before any other code runs.
     private bool inertAssignment;
     private readonly Dictionary<string, (TypeSymbol Type, int Id)> helperTypes = [];
     private readonly Dictionary<TypeSymbol, string> structTypes = [];
@@ -537,6 +539,7 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         var symbol = current.Symbol!;
         if (current.ScopeMarker is { } marker)
         {
+            LeavesErrorHere();
             var failure = RawCall("ptr", "chi_scope_exit", "i64 " + marker);
             var pending = F.Value($"load ptr, ptr {current.Error}");
             var keep = F.Value($"icmp ne ptr {pending}, null");

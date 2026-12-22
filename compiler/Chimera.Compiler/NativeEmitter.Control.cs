@@ -112,8 +112,9 @@ internal sealed partial class NativeEmitter
                 // assigned into, so the place needs no reference keeping it alive.
                 inertAssignment = assignment.Operator is not ("??=" or "+=") && IsInert(assignment.Value)
                     || assignment.Operator == "+=" && IsScalar(assignment.Value.Type) && IsInert(assignment.Value);
-                var place = GetPlace(assignment.Place);
+                var find = PlaceBefore(assignment.Place, [assignment.Value], usedAtOnce: true);
                 inertAssignment = false;
+                var place = assignment.Operator == "=" ? null! : find();
                 if (assignment.Operator == "??=")
                 {
                     var original = F.Value($"load {T(place.Type)}, ptr {place.Ir}");
@@ -124,7 +125,7 @@ internal sealed partial class NativeEmitter
                     var item = EmitExpression(assignment.Value);
                     var wrapped = Own(Wrap(Take(item), place.Type), place.Type);
                     if (assignment.Place is BoundField { Field.Weak: true }) { wrapped = WeakValue(wrapped); }
-                    Store(place, wrapped);
+                    Store(find(), wrapped);
                     F.Branch(filled);
                     F.Mark(filled);
                 }
@@ -132,7 +133,7 @@ internal sealed partial class NativeEmitter
                 {
                     // Appends in place, so a loop of `+=` takes time in proportion to what it adds.
                     var items = EmitExpression(assignment.Value);
-                    RawCall("void", "chi_list_append", "ptr " + place.Ir, "ptr " + items.Ir);
+                    RawCall("void", "chi_list_append", "ptr " + find().Ir, "ptr " + items.Ir);
                     Release(items);
                 }
                 else
@@ -149,7 +150,7 @@ internal sealed partial class NativeEmitter
                         value = Own(combined, place.Type);
                     }
                     if (assignment.Place is BoundField { Field.Weak: true }) { value = WeakValue(value); }
-                    Store(place, value);
+                    Store(find(), value);
                 }
                 ReleaseAnchors(anchors);
                 break;
@@ -201,13 +202,13 @@ internal sealed partial class NativeEmitter
     private void EmitMapAssignment(BoundMapEntry entry, BoundAssignment assignment)
     {
         var anchors = current.Anchors.Count;
-        var place = GetPlace(entry.Receiver);
+        var find = PlaceBefore(entry.Receiver, [entry.Key, assignment.Value]);
         var key = EmitExpression(entry.Key);
         Value value;
         if (assignment.Operator == "=") { value = EmitExpression(assignment.Value); }
         else
         {
-            var found = RawCall("ptr", "chi_map_find", "ptr " + F.Value($"load ptr, ptr {place.Ir}"), "ptr " + Address(key));
+            var found = RawCall("ptr", "chi_map_find", "ptr " + F.Value($"load ptr, ptr {find().Ir}"), "ptr " + Address(key));
             TrapIf(F.Value($"icmp eq ptr {found}, null"), "map key not found");
             var previous = Read(new(found, entry.Type));
             var change = EmitExpression(assignment.Value);
@@ -218,7 +219,7 @@ internal sealed partial class NativeEmitter
             Release(previous); Release(change);
             value = Own(combined, entry.Type);
         }
-        RawCall("void", "chi_map_put", "ptr " + place.Ir, "ptr " + Address(key), "ptr " + Address(value));
+        RawCall("void", "chi_map_put", "ptr " + find().Ir, "ptr " + Address(key), "ptr " + Address(value));
         Release(key); Release(value);
         ReleaseAnchors(anchors);
     }
@@ -344,6 +345,7 @@ internal sealed partial class NativeEmitter
 
     private void CheckError(SourceSpan span)
     {
+        LeavesErrorHere();
         var error = F.Value($"load ptr, ptr {current.Error}");
         var failed = F.Fresh("call.failed"); var ready = F.Fresh("call.ready");
         F.Branch(F.Value($"icmp ne ptr {error}, null"), failed, ready);
@@ -356,6 +358,7 @@ internal sealed partial class NativeEmitter
     {
         var value = EmitExpression(thrown.Value);
         var error = value.Type == Types.Error ? Take(value) : ErrorBox(value);
+        LeavesErrorHere();
         F.Emit($"store ptr {error}, ptr {current.Error}");
         ErrorFrame(error, thrown.Span, true);
         PropagateError();

@@ -1,0 +1,131 @@
+// What a place needs, such as an index, is evaluated before the value written to it, and the place
+// itself is found after, so a write reaches the list the value's own code left.
+struct Point
+{
+    x: int
+    y: int
+
+    mut moveTo(newX: int, newY: int)
+    {
+        x = newX
+        y = newY
+    }
+}
+
+class Holder
+{
+    mut items: int[]
+}
+
+mut var items: int[] = [1, 2, 3]
+mut var points: Point[] = [Point(1, 2), Point(3, 4)]
+mut var rows: int[][] = [[1], [2]]
+mut var counts: Map<string, int>[] = [["a": 1], [:]]
+mut var names: string?[] = [null, "x"]
+mut var log: string[] = []
+
+function change(): int
+{
+    items[0] += 100
+    return 7
+}
+
+function grow(): int
+{
+    for (i in 0..<1000)
+    {
+        items.push(i)
+    }
+    return 9
+}
+
+function replace(): int
+{
+    items = [10, 20, 30]
+    return 8
+}
+
+function movePoint(): int
+{
+    points[0] = Point(50, 60)
+    return 7
+}
+
+function addRow(): int
+{
+    rows.push([9])
+    return 7
+}
+
+function addCount(): int
+{
+    counts[0]["b"] = 2
+    return 7
+}
+
+function rename(): string
+{
+    names[1] = "changed"
+    return "new"
+}
+
+function set(mut place: int, value: int)
+{
+    place = value
+}
+
+function changeHolder(holder: Holder): int
+{
+    holder.items[0] = 100
+    return 7
+}
+
+function note(name: string, value: int): int
+{
+    log.push(name)
+    return value
+}
+
+function main()
+{
+    items[1] = change()
+    print("assign {items}")
+    items[1] += change()
+    print("compound {items}")
+    set(mut items[1], change())
+    print("mut argument {items}")
+    items[2] = grow()
+    print("grown {items.slice(0, 3)} {items.length}")
+    items[1] = replace()
+    print("replaced {items}")
+
+    points[1].x = movePoint()
+    print("field {points[0].x} {points[1].x}")
+    points[0] = Point(1, 2)
+    points[1].moveTo(movePoint(), 8)
+    print("method {points[0].x} {points[1].x} {points[1].y}")
+
+    rows[0].push(addRow())
+    print("push {rows}")
+    rows[1] += [addRow()]
+    print("append {rows}")
+    rows[note("row", 0)][note("column", 1)] = note("value", 5)
+    print("order {log} {rows[0]}")
+
+    counts[1]["c"] = addCount()
+    counts[1]["c"] += addCount()
+    print("map {counts}")
+    names[0] ??= rename()
+    print("fill {names}")
+
+    var holder := Holder([1, 2, 3])
+    holder.items[1] = changeHolder(holder)
+    print("class field {holder.items}")
+
+    mut var mine := [4, 5, 6]
+    mine[0] = mine.pop() ?? 0
+    print("own list {mine}")
+    var kept := items
+    items[1] = change()
+    print("a copy stays {kept} {items}")
+}

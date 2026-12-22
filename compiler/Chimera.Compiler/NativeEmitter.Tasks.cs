@@ -91,6 +91,7 @@ internal sealed partial class NativeEmitter
         var failed = F.Fresh("await.failed"); var ready = F.Fresh("await.ready");
         F.Branch(F.Value($"icmp ne ptr {error}, null"), failed, ready);
         F.Mark(failed);
+        LeavesErrorHere();
         F.Emit($"store ptr {error}, ptr {current.Error}");
         ErrorFrame(error, awaited.Span, false);
         PropagateError();

@@ -9,12 +9,14 @@ internal sealed partial class NativeEmitter
         { return operation == "length" ? new(cached.Length, Types.Int) : new(F.Value($"icmp eq i64 {cached.Length}, 0"), Types.Bool); }
         var mutating = operation is "push" or "append" or "pop" or "insert" or "removeAt" or "clear";
         var anchorDepth = current.Anchors.Count;
-        var place = mutating ? GetPlace(builtin.Receiver!) : null;
-        var receiver = mutating ? new Value(F.Value($"load ptr, ptr {place!.Ir}"), builtin.Receiver!.Type)
+        var find = mutating ? PlaceBefore(builtin.Receiver!, builtin.Arguments) : null;
+        // An operation that changes the list only needs its place.
+        var receiver = mutating ? new Value("null", builtin.Receiver!.Type)
             : operation is "length" or "isEmpty" ? EmitReceiver(builtin.Receiver!) : EmitExpression(builtin.Receiver!);
         var element = receiver.Type.Element!;
         var args = new Value[builtin.Arguments.Count];
         foreach (var index in builtin.EvaluationOrder ?? Enumerable.Range(0, args.Length).ToArray()) { args[index] = EmitExpression(builtin.Arguments[index]); }
+        var place = find?.Invoke();
         Value result;
         switch (operation)
         {

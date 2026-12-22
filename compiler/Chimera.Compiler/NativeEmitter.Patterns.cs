@@ -78,6 +78,25 @@ internal sealed partial class NativeEmitter
         }
         return match;
     }
+    // Labels for the arms when every pattern is an integer or `_`: one LLVM switch then goes straight
+    // to the right arm. LLVM rebuilds only parts of such a switch from tests made one after another.
+    private string[]? SwitchTable(IReadOnlyList<BoundArm> arms, Value subject)
+    {
+        if (subject.Type.Kind != TypeKind.Integer || F.Dead) { return null; }
+        if (arms.Any(arm => arm.Guard is not null || !arm.Patterns.All(pattern => pattern is BoundLiteralPattern or BoundBindingPattern { Variable: null }))) { return null; }
+        var labels = arms.Select(_ => F.Fresh("arm.body")).ToArray();
+        var targets = new Dictionary<string, string>();
+        string? otherwise = null;
+        for (var index = 0; index < arms.Count && otherwise is null; index++)
+        {
+            foreach (var literal in arms[index].Patterns.OfType<BoundLiteralPattern>()) { targets.TryAdd(Constant(literal.Value), labels[index]); }
+            if (arms[index].Patterns.Any(pattern => pattern is BoundBindingPattern)) { otherwise = labels[index]; }
+        }
+        var missing = F.Fresh("arm.missing");
+        var type = T(subject.Type);
+        F.Emit($"switch {type} {subject.Ir}, label %{otherwise ?? missing} [ {string.Join(" ", targets.Select(target => $"{type} {target.Key}, label %{target.Value}"))} ]");
+        return [.. labels, missing];
+    }
     private Value EmitSwitchValue(BoundSwitch switched)
     {
         var subject = EmitExpression(switched.Subject);
@@ -85,13 +104,15 @@ internal sealed partial class NativeEmitter
         if (slot is not null && NeedsRelease(switched.Type)) { current.Temps.Add(new(slot, switched.Type)); }
         var end = F.Fresh("switch.end");
         var reachable = false;
-        foreach (var arm in switched.Arms)
+        var table = SwitchTable(switched.Arms, subject);
+        for (var index = 0; index < switched.Arms.Count; index++)
         {
+            var arm = switched.Arms[index];
             current.Scopes.Add([]);
             foreach (var variable in arm.Variables) { AllocateLocal(variable); }
-            var body = F.Fresh("arm.body"); var next = F.Fresh("arm.next");
-            F.Branch(ArmCondition(arm, subject), body, next);
-            F.Mark(body);
+            var body = table?[index] ?? F.Fresh("arm.body"); var next = table?[index + 1] ?? F.Fresh("arm.next");
+            if (table is null) { F.Branch(ArmCondition(arm, subject), body, next); F.Mark(body); }
+            else if (index == 0) { F.Mark(body); }
             var value = EmitExpression(arm.Value!);
             if (!F.Dead)
             {
@@ -117,13 +138,15 @@ internal sealed partial class NativeEmitter
         Protected([switched.Subject], () => subject = EmitExpression(switched.Subject));
         var end = F.Fresh("switch.end");
         var reachable = false;
-        foreach (var arm in switched.Arms)
+        var table = SwitchTable(switched.Arms, subject);
+        for (var index = 0; index < switched.Arms.Count; index++)
         {
+            var arm = switched.Arms[index];
             current.Scopes.Add([]);
             foreach (var variable in arm.Variables) { AllocateLocal(variable); }
-            var body = F.Fresh("arm.body"); var next = F.Fresh("arm.next");
-            F.Branch(ArmCondition(arm, subject), body, next);
-            F.Mark(body);
+            var body = table?[index] ?? F.Fresh("arm.body"); var next = table?[index + 1] ?? F.Fresh("arm.next");
+            if (table is null) { F.Branch(ArmCondition(arm, subject), body, next); F.Mark(body); }
+            else if (index == 0) { F.Mark(body); }
             EmitStatement(arm.Body!);
             if (!F.Dead) { CleanupScopes(current.Scopes.Count - 1); reachable = true; F.Branch(end); }
             F.Mark(next);

@@ -150,10 +150,12 @@ internal sealed partial class NativeEmitter
     {
         var mutating = operation is "remove" or "clear" or "add";
         var anchorDepth = current.Anchors.Count;
-        var place = mutating ? GetPlace(builtin.Receiver!) : null;
-        var receiver = mutating ? new Value(F.Value($"load ptr, ptr {place!.Ir}"), builtin.Receiver!.Type) : EmitExpression(builtin.Receiver!);
+        var find = mutating ? PlaceBefore(builtin.Receiver!, builtin.Arguments) : null;
+        // An operation that changes the collection only needs its place.
+        var receiver = mutating ? new Value("null", builtin.Receiver!.Type) : EmitExpression(builtin.Receiver!);
         var args = new Value[builtin.Arguments.Count];
         foreach (var index in builtin.EvaluationOrder ?? Enumerable.Range(0, args.Length).ToArray()) { args[index] = EmitExpression(builtin.Arguments[index]); }
+        var place = find?.Invoke();
         var type = receiver.Type;
         var isMap = type.Kind == TypeKind.Map;
         Value result;
