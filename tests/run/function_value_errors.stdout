@@ -1,0 +1,15 @@
+Because(text: "local function")
+Because(text: "local function passed")
+Because(text: "assigned")
+Because(text: "list")
+Because(text: "contract")
+Because(text: "chosen")
+Because(text: "any error")
+returned 5
+returned 2
+Because(text: "kept")
+Because(text: "through a local function")
+Because(text: "recursion")
+Because(text: "optional")
+returned 0
+Because(text: "method")

@@ -1,0 +1,4 @@
+main.chi:31:18: error CHI0026: this function can throw `SaveError`, but `button` keeps the one it's given, and the type of `action` doesn't declare that
+   31 |     print(button(save).onClick())
+      |                  ^^^^
+  help: add `or SaveError` to the parameter's type, or catch the error inside the function you pass

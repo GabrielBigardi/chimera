@@ -17,7 +17,6 @@ public sealed partial class Binder
     private readonly HashSet<VariableSymbol> initializing = [];
     private HashSet<(VariableSymbol Root, string Path)> narrowed = [];
     private readonly List<string?> loops = [];
-    private readonly List<(BoundExpression Value, TypeSymbol Expected, SourceSpan Span, SourceText Source, bool Written)> functionConversions = [];
     public IReadOnlyList<ModuleSymbol> Modules { get; }
     public List<FunctionSymbol> Functions { get; } = [];
     public List<VariableSymbol> Globals { get; } = [];
@@ -584,8 +583,6 @@ public sealed partial class Binder
                 { Owner = function, Module = module, Declaration = declaration };
                 AddLocal(variable);
                 var initializer = Convert(value, type, declaration.Span);
-                if (value.Type.Kind == TypeKind.Function)
-                { functionConversions.Add((value, type, declaration.Span, module.Syntax.Source, declaration.Type is not null)); }
                 variable.Initializer = initializer;
                 return new BoundVariableStatement(variable, initializer, statement.Span);
             }

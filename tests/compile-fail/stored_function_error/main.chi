@@ -1,0 +1,23 @@
+enum SaveError impl Error
+{
+    Full
+}
+
+function save(): int
+{
+    throw SaveError.Full
+}
+
+function main()
+{
+    // The mistake is the variable's type, not the `catch`.
+    var action := save
+    try
+    {
+        print(action())
+    }
+    catch (error: SaveError)
+    {
+        print(error)
+    }
+}

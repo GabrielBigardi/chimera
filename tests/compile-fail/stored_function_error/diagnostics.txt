@@ -1,0 +1,4 @@
+main.chi:14:19: error CHI0026: this function can throw `SaveError`, which the type it's stored as doesn't declare
+   14 |     var action := save
+      |                   ^^^^
+  help: write a function type that ends in `or SaveError`, or catch the error inside the function

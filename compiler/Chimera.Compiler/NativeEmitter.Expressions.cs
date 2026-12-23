@@ -466,6 +466,8 @@ internal sealed partial class NativeEmitter
         if (from.Kind == TypeKind.Never || F.Dead) { return new("zeroinitializer", to); }
         if (to.Kind == TypeKind.Interface && from.Kind != TypeKind.Interface) { return BoxInterface(value, to); }
         if (to == Types.Error && from.IsError) { return Own(ErrorBox(value), Types.Error); }
+        // Function types that differ only in the errors they declare are the same at run time.
+        if (from.Kind == TypeKind.Function && to.Kind == TypeKind.Function) { return value with { Type = to }; }
         if (from.Kind == TypeKind.List && to.Kind == TypeKind.List) { return ConvertList(value, to, check); }
         if (from.Kind == TypeKind.Array && to.Kind == TypeKind.Array) { return ConvertArray(value, to, check); }
         if (from.Kind == TypeKind.Pointer && to.Kind == TypeKind.Pointer) { return value with { Type = to }; }

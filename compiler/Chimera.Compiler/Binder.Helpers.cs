@@ -350,7 +350,6 @@ public sealed partial class Binder
         if (value.Type.Kind == TypeKind.Function && target.Kind == TypeKind.Function)
         {
             CheckFunctionShape(value.Type, target, span);
-            functionConversions.Add((value, target, span, module.Syntax.Source, true));
             return value;
         }
         if (!Types.Lossless(value.Type, target))

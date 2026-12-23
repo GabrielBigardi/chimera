@@ -98,6 +98,7 @@ public sealed partial class Binder
 
     private void InferErrors()
     {
+        foreach (var callable in Functions) { if (callable.LocalVariable is { } held) { localFunctions.TryAdd(held, callable); } }
         bool changed;
         do
         {
@@ -162,6 +163,9 @@ public sealed partial class Binder
                 $"deferred code can throw {string.Join(", ", escaping.Select(type => $"\u0060{Display(type)}\u0060").Order(StringComparer.Ordinal))}",
                 "catch it inside the deferred code, with `try` and `catch`; an error there would replace the one that may be ending the block"), source);
         }
+        // Before the `catch` clauses: one for an undeclared error of a stored function would be
+        // reported as catching nothing, which hides the actual mistake.
+        CheckStoredFunctions();
         foreach (var (guarded, source, owner) in tries)
         {
             spawnErrors = SpawnErrors(owner);
@@ -178,25 +182,8 @@ public sealed partial class Binder
                 if (handler.Type == Types.Error) { remaining.Clear(); } else { remaining.Remove(handler.Type); }
             }
         }
-        foreach (var conversion in functionConversions)
-        {
-            var errors = FunctionErrors(conversion.Value);
-            if (errors.Count != 0 && (!conversion.Written || !conversion.Expected.Errors.Contains(Types.Error) &&
-                errors.Any(type => !conversion.Expected.Errors.Contains(type))))
-            {
-                throw new CompilationException(new("CHI0026", conversion.Span,
-                    "a stored function value must declare the errors it can produce",
-                    "write a function type with \u0060or ErrorType\u0060"), conversion.Source);
-            }
-        }
     }
 
-    private static HashSet<TypeSymbol> FunctionErrors(BoundExpression expression) => expression switch
-    {
-        BoundFunction callable => (callable.Function.Contract ?? callable.Function.Errors.ToArray()).ToHashSet(),
-        BoundConversion conversion => FunctionErrors(conversion.Value),
-        _ => expression.Type.Errors.ToHashSet()
-    };
     private static VariableSymbol ParameterOrigin(VariableSymbol variable)
     {
         while (variable.Captured)
@@ -244,30 +231,25 @@ public sealed partial class Binder
             {
                 CollectErrors(call.Callee, errors, parameters);
                 foreach (var argument in call.Arguments) { if (argument is not null) { CollectErrors(argument, errors, parameters); } }
-                if (call.Direct is { } direct)
+                if ((call.Direct ?? LocalFunction(call.Callee)) is { } direct)
                 {
                     errors.UnionWith(direct.Contract ?? direct.Errors.ToArray());
                     foreach (var effect in direct.ErrorParameters)
                     {
                         var index = direct.Parameters.IndexOf(effect);
                         if (index < 0) { parameters.Add(effect); }
-                        else if (call.Arguments[index] is { } argument) { CollectCallbackErrors(argument, errors, parameters); }
+                        else if (call.Arguments[index] is { } argument) { FunctionErrors(argument, errors, parameters); }
                     }
                 }
-                else
-                {
-                    errors.UnionWith(call.Callee.Type.Errors);
-                    if (call.Callee is BoundVariable variable && ParameterOrigin(variable.Variable) is { Parameter: true } parameter)
-                    { parameters.Add(parameter); }
-                }
+                else { FunctionErrors(call.Callee, errors, parameters); }
                 break;
             }
             case BoundBuiltin builtin:
                 if (builtin.Name == "json.decode" && JsonErrorType is { } jsonError) { errors.Add(jsonError); }
                 if (builtin.Receiver is not null) { CollectErrors(builtin.Receiver, errors, parameters); }
                 foreach (var argument in builtin.Arguments) { CollectErrors(argument, errors, parameters); }
-                if (builtin.Name.StartsWith("list.", StringComparison.Ordinal))
-                { foreach (var callback in builtin.Arguments.Where(argument => argument.Type.Kind == TypeKind.Function)) { CollectCallbackErrors(callback, errors, parameters); } }
+                if (builtin.Name.StartsWith("list.", StringComparison.Ordinal) && builtin.Name is not ("list.push" or "list.insert"))
+                { foreach (var callback in builtin.Arguments.Where(argument => argument.Type.Kind == TypeKind.Function)) { FunctionErrors(callback, errors, parameters); } }
                 break;
             case BoundConversion conversion: CollectErrors(conversion.Value, errors, parameters); break;
             case BoundUnary unary: CollectErrors(unary.Operand, errors, parameters); break;
@@ -289,12 +271,6 @@ public sealed partial class Binder
             case BoundWith with: CollectErrors(with.Value, errors, parameters); foreach (var change in with.Changes) { CollectErrors(change.Value, errors, parameters); } break;
             case BoundMapEntry entry: CollectErrors(entry.Receiver, errors, parameters); CollectErrors(entry.Key, errors, parameters); break;
         }
-    }
-    private void CollectCallbackErrors(BoundExpression value, HashSet<TypeSymbol> errors, HashSet<VariableSymbol> parameters)
-    {
-        errors.UnionWith(FunctionErrors(value));
-        if (value is BoundFunction callable) { parameters.UnionWith(callable.Function.ErrorParameters); }
-        if (value is BoundVariable variable && ParameterOrigin(variable.Variable) is { Parameter: true } parameter) { parameters.Add(parameter); }
     }
     private void CollectArmErrors(IReadOnlyList<BoundArm> arms, HashSet<TypeSymbol> errors, HashSet<VariableSymbol> parameters)
     {

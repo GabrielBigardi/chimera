@@ -105,7 +105,6 @@ public sealed partial class Binder
                 var type = expected?.Kind == TypeKind.Tuple ? expected : Types.Tuple(values.Select(value => value.Type).ToArray(), tuple.Labels?.ToArray());
                 if (values.Length != type.Elements.Count) { throw Error(tuple.Span, "tuple element count doesn't match its type", "provide every tuple element"); }
                 foreach (var value in values) { RequireValueType(value.Type, value.Span); }
-                for (var index = 0; index < values.Length; index++) { RecordFunctionStorage(values[index], type.Elements[index], expected?.Kind == TypeKind.Tuple); }
                 return new BoundAggregate(values.Select((value, index) => Convert(value, type.Elements[index], value.Span)).ToArray(), type, tuple.Span);
             }
             case ObjectExpression value:
@@ -271,7 +270,7 @@ public sealed partial class Binder
             bound.Add(value);
         }
         RequireValueType(element!, list.Span);
-        var converted = bound.Select((value, index) => { RecordFunctionStorage(value, element!, written); return Convert(value, element!, list.Elements[index].Span); }).ToArray();
+        var converted = bound.Select((value, index) => Convert(value, element!, list.Elements[index].Span)).ToArray();
         return new BoundAggregate(converted, Types.List(element!), list.Span);
     }
 
@@ -1064,11 +1063,6 @@ public sealed partial class Binder
             (scope, module, function, narrowed) = previous;
         }
     }
-    private void RecordFunctionStorage(BoundExpression value, TypeSymbol type, bool written)
-    {
-        if (type.Kind == TypeKind.Function) { functionConversions.Add((value, type, value.Span, module.Syntax.Source, written)); }
-    }
-
     private IReadOnlyList<BoundExpression> BindFieldArguments(IReadOnlyList<FieldSymbol> fields, IReadOnlyList<ArgumentSyntax> arguments, SourceSpan span, out IReadOnlyList<int> order, bool optionalDefaults = true, TypeSymbol? owner = null)
     {
         var indexes = MapArguments(fields.Select(field => field.Name).ToArray(), arguments, span);
@@ -1079,7 +1073,6 @@ public sealed partial class Binder
             var field = fields[indexes[index]];
             if (owner is not null) { CheckPrivate(field.Private, owner, arguments[index].Span, field.Name); }
             values[indexes[index]] = Convert(BindExpression(arguments[index].Value, field.Type), field.Type, arguments[index].Span);
-            RecordFunctionStorage(values[indexes[index]]!, field.Type, true);
         }
         var evaluation = indexes.ToList();
         for (var index = 0; index < fields.Count; index++)

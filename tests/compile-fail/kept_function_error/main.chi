@@ -1,0 +1,32 @@
+enum SaveError impl Error
+{
+    Full
+}
+
+struct Button
+{
+    onClick: () => int
+}
+
+function save(): int
+{
+    throw SaveError.Full
+}
+
+// Only calls its parameter, so the caller learns what it throws.
+function twice(action: () => int): int => action() + action()
+
+function button(action: () => int): Button => Button(action)
+
+function main()
+{
+    try
+    {
+        print(twice(save))
+    }
+    catch (error: SaveError)
+    {
+        print(error)
+    }
+    print(button(save).onClick())
+}

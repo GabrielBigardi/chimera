@@ -1,0 +1,164 @@
+// What a function value can throw: local functions are known like any other, a stored function's
+// type declares it, and a parameter that's only called passes on whatever its argument throws.
+enum Broken impl Error
+{
+    Because(text: string)
+}
+
+function fail(text: string): int
+{
+    throw Broken.Because(text)
+}
+
+function risky(): int or Broken => fail("contract")
+
+struct Holder
+{
+    action: () => int or Broken
+}
+
+struct Adder
+{
+    amount: int
+
+    run(action: () => int): int => action() + amount
+}
+
+mut var registered: (() => int)[] = []
+
+function register(action: () => int)
+{
+    registered.push(action)
+}
+
+function keep(action: () => int or Broken): Holder => Holder(action)
+
+function twice(action: () => int): int => action() + action()
+
+function repeated(action: () => int, times: int): int =>
+    times == 0 ? 0 : action() + repeated(action, times - 1)
+
+function maybe(action: (() => int)? = null): int => action == null ? 0 : action()
+
+function through(action: () => int): int
+{
+    function inner(): int => action()
+    return inner()
+}
+
+function local(): int
+{
+    function middle(): int
+    {
+        function deepest(): int => fail("local function")
+        return deepest()
+    }
+    return middle()
+}
+
+function localPassed(): int
+{
+    function inner(): int => fail("local function passed")
+    return twice(inner)
+}
+
+function assigned(): int
+{
+    mut var action: () => int or Broken = () => 1
+    action = () => fail("assigned")
+    return action()
+}
+
+function collections(): int
+{
+    var actions: Map<string, () => int or Broken> = ["a": () => 1]
+    mut var list: (() => int or Broken)[] = []
+    list.push(() => fail("list"))
+    var found := actions["a"]
+    return (found == null ? 0 : found()) + list[0]()
+}
+
+function fromContract(): int
+{
+    // The type comes from the contract, so it declares the error.
+    var action := risky
+    return action()
+}
+
+function chosen(): int
+{
+    var n := 3
+    return twice(n > 2 ? () => fail("chosen") : () => 1)
+}
+
+function anyError(): int
+{
+    var action: () => int or Error = () => fail("any error")
+    try
+    {
+        return action()
+    }
+    catch (error: Broken)
+    {
+        throw error
+    }
+    catch
+    {
+        return 0
+    }
+}
+
+function handledInside(): int
+{
+    var action: () => int = () =>
+    {
+        try
+        {
+            return fail("handled inside")
+        }
+        catch
+        {
+            return 5
+        }
+    }
+    return action()
+}
+
+function safeKept(): int
+{
+    var n := 2
+    register(() => n)
+    return registered[0]()
+}
+
+function main()
+{
+    var actions: (() => int or Broken)[] = [
+        local,
+        localPassed,
+        assigned,
+        collections,
+        fromContract,
+        chosen,
+        anyError,
+        handledInside,
+        safeKept,
+        () => keep(() => fail("kept")).action(),
+        () => through(() => fail("through a local function")),
+        () => repeated(() => fail("recursion"), 2),
+        () => maybe(() => fail("optional")),
+        () => maybe(),
+        () => Adder(1).run(() => fail("method")),
+    ]
+    for (action in actions)
+    {
+        try
+        {
+            print("returned {action()}")
+        }
+        catch (error: Broken)
+        {
+            print(error)
+        }
+    }
+}

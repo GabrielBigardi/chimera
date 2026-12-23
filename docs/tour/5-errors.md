@@ -145,8 +145,9 @@ TooMuch(available: 100)
 
 Contracts suit exported functions, where they document the module for its users. Interfaces and
 stored function values must declare their errors, since the compiler can't see the code behind
-them. Everywhere else, letting the compiler infer is fine; your editor shows what a function can
-throw when you hover over it.
+them: a variable or field that holds a function that can throw has a type such as
+`() => int or WithdrawError`. Everywhere else, letting the compiler infer is fine; your editor
+shows what a function can throw when you hover over it.
 
 ## Cleanup with `defer`
 

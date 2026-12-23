@@ -795,7 +795,7 @@ var onDone: () => void = () => print("done")
 ```
 
 - Function types are written `(ParameterTypes) => ReturnType`, optionally followed by `or ErrorType` (16.5).
-- A function value stored in a variable, field or collection must declare its errors in its type, because inference can't see through stored function values (16.4).
+- A function value stored in a variable, field or collection must declare its errors in its type, because inference can't see through stored function values (16.4). So must one that's returned, or passed to a function that keeps it (16.9).
 - A field that holds a function is called like a method: `renderer.link(target)` calls the function in the field `link`, when the type has no method of that name.
 
 ### 6.12 Other types
@@ -1833,7 +1833,7 @@ function loadConfig(path: string): Config      // can fail with IoError and Json
 - A function's error set is the errors it throws itself, plus the error sets of everything it calls, awaits or spawns (17.5) without catching, minus what its `catch` clauses handle.
 - Error sets contain error types, not individual cases. Catching `ParseError` catches all of its cases.
 - **Calls are not marked.** There's no `try` before a call. Any call can pass an error up to its caller, and the compiler keeps track.
-- Errors can't be inferred through calls whose target isn't known at compile time: interface methods (13.5) and stored function values (6.11). Those must declare their errors, and using one that would throw undeclared errors is CHI0026.
+- Errors can't be inferred through calls whose target isn't known at compile time: interface methods (13.5) and stored function values (6.11). Those must declare their errors, and using one that would throw undeclared errors is CHI0026. A local function (10.4) is always known, so its errors are inferred like any other function's.
 - `@extern("C")` functions never throw (19.3).
 
 ### 16.5 Explicit error contracts with `or` [Decided]
@@ -1935,6 +1935,19 @@ var levels := inputs.map(text => parsePriority(text))    // this call can fail w
 ```
 
 The `map` call can fail with whatever the lambda can fail with, and the enclosing function's inferred set includes it.
+
+That holds for a parameter the function only calls, or passes on to a function that only calls it. A function that *keeps* one, by storing it, returning it or using it in a closure it stores, may call it after the caller is done, or never. The parameter's type then counts as written, and passing a function that can throw anything it doesn't declare is CHI0026:
+
+```chimera
+struct Button
+{
+    onClick: () => void or SaveError
+}
+
+function button(action: () => void or SaveError): Button => Button(action)    // keeps `action`
+```
+
+An interface method may do either, depending on the type behind it, so its function parameters count as kept.
 
 ### 16.10 Errors as values [Proposed]
 
