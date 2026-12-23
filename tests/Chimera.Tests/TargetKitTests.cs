@@ -92,6 +92,15 @@ public sealed class TargetKitTests
     [InlineData("index_trap")]
     [InlineData("json_round_trip")]
     [InlineData("sqlite_database")]
+    // WebAssembly checks that every indirect call has its function's exact signature, which other
+    // processors don't, so these cover calls through interfaces, closures and stored functions.
+    [InlineData("language_features")]
+    [InlineData("functions_values")]
+    [InlineData("function_value_errors")]
+    [InlineData("errors_through_calls")]
+    [InlineData("changing_places")]
+    [InlineData("held_places")]
+    [InlineData("held_place_trap")]
     public async Task WebAssemblyProgramsRunWithNode(string name)
     {
         var node = TestSupport.FindOnPath("node");

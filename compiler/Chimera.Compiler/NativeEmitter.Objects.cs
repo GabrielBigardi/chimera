@@ -187,12 +187,13 @@ internal sealed partial class NativeEmitter
             var thunk = prefix + "." + index;
             thunks.Add(Global(thunk));
             var target = entry.Method;
-            var parameters = target is null ? [] : target.Parameters.Skip(1).Select(parameter => parameter.Type).ToArray();
+            // A `mut` parameter takes its argument's address, as the method behind it does (Signature).
+            string[] parameters = target is null ? [] : target.Parameters.Skip(1).Select(parameter => parameter.Mutable ? "ptr" : T(parameter.Type)).ToArray();
             var returnType = target?.ReturnType ?? entry.Field!.Type;
-            var signature = "ptr %env, ptr %error" + string.Concat(parameters.Select((parameter, position) => $", {T(parameter)} %a{position}, i1 %h{position}"));
+            var signature = "ptr %env, ptr %error" + string.Concat(parameters.Select((parameter, position) => $", {parameter} %a{position}, i1 %h{position}"));
             current = new(null, new(thunk, T(returnType), signature), "%error");
             var self = RawCall("ptr", "chi_data", "ptr %env");
-            var arguments = string.Concat(parameters.Select((parameter, position) => $", {T(parameter)} %a{position}, i1 %h{position}"));
+            var arguments = string.Concat(parameters.Select((parameter, position) => $", {parameter} %a{position}, i1 %h{position}"));
             if (target is null)
             {
                 var value = F.Value($"load {T(table.Type)}, ptr {self}");

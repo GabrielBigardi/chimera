@@ -3,6 +3,7 @@
 interface Filler
 {
     fill(mut target: int)
+    fillAll(mut ratio: float, mut text: string, by: float, mut list: int[])
 }
 
 struct Seven impl Filler
@@ -12,6 +13,12 @@ struct Seven impl Filler
     fill(mut target: int)
     {
         target += n
+    }
+    fillAll(mut ratio: float, mut text: string, by: float, mut list: int[])
+    {
+        ratio *= by
+        text += "!"
+        list.push(n)
     }
 }
 
@@ -104,6 +111,10 @@ function main()
     mut var mine := 1
     filler.fill(mut mine)
     print("interface {items} {mine}")
+    mut var ratio := 1.5
+    mut var text := "hey"
+    filler.fillAll(mut ratio, mut text, 3.0, mut rows[0])
+    print("interface {ratio} {text} {rows}")
     var holder := Holder([[1], [2]])
     set(mut holder.rows[1][0], 3)
     print("object {holder.rows}")
