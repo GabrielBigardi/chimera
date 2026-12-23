@@ -227,9 +227,17 @@ internal sealed partial class NativeEmitter
     }
     private Value DispatchCall(BoundCall call)
     {
+        var anchorDepth = current.Anchors.Count;
         var receiver = EmitExpression(call.Arguments[0]!);
         var arguments = new Value?[call.Arguments.Count];
-        foreach (var index in call.EvaluationOrder.Where(index => index > 0)) { arguments[index] = EmitExpression(call.Arguments[index]!); }
+        var places = new HeldPlace?[call.Arguments.Count];
+        var order = call.EvaluationOrder.Where(index => index > 0).ToArray();
+        for (var position = 0; position < order.Length; position++)
+        {
+            var index = order[position];
+            if (call.Direct!.Parameters[index].Mutable) { places[index] = HoldPlace(call.Arguments[index]!, order.Skip(position + 1).Select(next => call.Arguments[next])); }
+            else { arguments[index] = EmitExpression(call.Arguments[index]!); }
+        }
         var box = F.Value($"extractvalue {{ ptr, ptr }} {receiver.Ir}, 0");
         var table = F.Value($"extractvalue {{ ptr, ptr }} {receiver.Ir}, 1");
         var slot = F.Value($"getelementptr ptr, ptr {table}, i64 {InterfaceSlot(call.Direct!) + 1}");
@@ -237,15 +245,19 @@ internal sealed partial class NativeEmitter
         var values = new List<string> { "ptr " + box, "ptr " + current.Error };
         for (var index = 1; index < arguments.Length; index++)
         {
-            values.Add($"{T(call.Arguments[index]?.Type ?? call.Direct!.Parameters[index].Type)} {arguments[index]?.Ir ?? "zeroinitializer"}");
+            values.Add(call.Direct!.Parameters[index].Mutable
+                ? $"ptr {(places[index] is { } held ? FindHeld(held, call.Arguments[index]!).Ir : "null")}"
+                : $"{T(call.Arguments[index]?.Type ?? call.Direct!.Parameters[index].Type)} {arguments[index]?.Ir ?? "zeroinitializer"}");
             values.Add("i1 " + (call.Arguments[index] is null ? "false" : "true"));
         }
         var instruction = $"call {T(call.Type)} {code}({string.Join(", ", values)})";
         var result = NoValue(call.Type) ? "zeroinitializer" : F.Value(instruction);
         if (NoValue(call.Type)) { F.Emit(instruction); }
+        CheckHeld(places);
         CheckError(call.Span);
         foreach (var argument in arguments) { if (argument is not null) { Release(argument); } }
         Release(receiver);
+        ReleaseAnchors(anchorDepth);
         return Own(result, call.Type);
     }
 

@@ -1,0 +1,24 @@
+// A list can't change by another way while a call has one of its elements as `mut`. Here an object
+// hides the change from the compiler, so the program finds it when the call ends.
+class Holder
+{
+    mut items: int[]
+}
+
+function set(mut place: int, holder: Holder, value: int)
+{
+    holder.items[0] = 5
+    place = value
+}
+
+function main()
+{
+    var holder := Holder([1, 2, 3])
+    set(mut holder.items[1], Holder([4]), 7)
+    print(holder.items)
+    // Nothing is lost when the element already has the value.
+    set(mut holder.items[1], holder, 7)
+    print(holder.items)
+    set(mut holder.items[1], holder, 8)
+    print("unreachable")
+}

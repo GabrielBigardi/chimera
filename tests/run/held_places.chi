@@ -1,0 +1,118 @@
+// What a call with a list element as a `mut` argument may still do: change that element, read the
+// list, change copies of it, other lists and other fields, and change a list it was given whole.
+interface Filler
+{
+    fill(mut target: int)
+}
+
+struct Seven impl Filler
+{
+    n: int
+
+    fill(mut target: int)
+    {
+        target += n
+    }
+}
+
+enum Broken impl Error
+{
+    Bad
+}
+
+struct Enemy
+{
+    hp: int
+
+    mut hit()
+    {
+        hp -= 1
+        state.score += 10
+        log.push("hit {hp}")
+    }
+}
+
+struct State
+{
+    enemies: Enemy[]
+    score: int
+}
+
+class Holder
+{
+    mut rows: int[][]
+}
+
+mut var items: int[] = [1, 2, 3]
+mut var rows: int[][] = [[1, 2], [3, 4]]
+mut var state: State = State([Enemy(3), Enemy(4)], 0)
+mut var log: string[] = []
+
+function set(mut place: int, value: int)
+{
+    place = value
+}
+
+function average(mut place: int)
+{
+    place = items.sum() / items.length
+}
+
+function copies(mut place: int)
+{
+    mut var copy := items
+    copy.push(9)
+    place = 7
+    print("copy {copy}")
+}
+
+function swap(mut a: int, mut b: int)
+{
+    (a, b) = (b, a)
+}
+
+function fill(mut list: int[])
+{
+    items.push(4)
+    list[0] = 8
+}
+
+function risky(mut place: int)
+{
+    place = 6
+    throw Broken.Bad
+}
+
+function main()
+{
+    set(mut items[2], 6)
+    average(mut items[0])
+    print("average {items}")
+    copies(mut items[1])
+    print("original {items}")
+    fill(mut items)
+    print("whole {items}")
+    swap(mut items[0], mut rows[1][0])
+    print("swap {items} {rows}")
+    for (i in 0..<state.enemies.length)
+    {
+        state.enemies[i].hit()
+    }
+    print("{state} {log}")
+    var filler: Filler = Seven(7)
+    filler.fill(mut items[1])
+    mut var mine := 1
+    filler.fill(mut mine)
+    print("interface {items} {mine}")
+    var holder := Holder([[1], [2]])
+    set(mut holder.rows[1][0], 3)
+    print("object {holder.rows}")
+    try
+    {
+        risky(mut items[2])
+    }
+    catch (error: Broken)
+    {
+        print("{error} {items}")
+    }
+}

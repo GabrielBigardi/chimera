@@ -1,0 +1,4 @@
+main.chi:32:5: error CHI0022: `Enemy.hit` is given an element of `state.enemies` as `mut`, but it runs `removeDead`, which changes `state.enemies` by name, and one of the changes could be lost
+   32 |     state.enemies[0].hit()
+      |     ^^^^^
+  help: change the list only through the `mut` argument, or pass the whole list and an index instead of the element

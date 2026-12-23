@@ -176,6 +176,7 @@ public sealed partial class Binder
         ThrowErrors();
         InferErrors();
         CheckCallbacks();
+        CheckMutAccess();
         CheckConcurrency();
         var mains = Functions.Where(callable => callable.Declaration?.Name == "main" && callable.Parent is null && callable.OwnerType is null &&
             callable.Module.Syntax.EntryPackage && !callable.Module.Syntax.Standard).ToArray();

@@ -1,0 +1,34 @@
+struct Enemy
+{
+    hp: int
+
+    mut hit()
+    {
+        hp -= 1
+        if (hp == 0)
+        {
+            removeDead()
+        }
+    }
+}
+
+struct State
+{
+    enemies: Enemy[]
+    score: int
+}
+
+mut var state: State = State([Enemy(1), Enemy(2)], 0)
+
+// Changes the list that holds the enemy `hit` is changing.
+function removeDead()
+{
+    state.enemies = state.enemies.filter(enemy => enemy.hp > 0)
+    state.score += 1
+}
+
+function main()
+{
+    state.enemies[0].hit()
+    print(state)
+}

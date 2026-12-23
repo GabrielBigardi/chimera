@@ -14,6 +14,13 @@ internal sealed partial class NativeEmitter
     private Value EmitExpressionCore(BoundExpression expression)
     {
         if (F.Dead) { return new("zeroinitializer", expression.Type); }
+        // Evaluating an index or an object is no part of the place it's for.
+        if (current.Held is { } held)
+        {
+            current.Held = null;
+            try { return EmitExpressionCore(expression); }
+            finally { current.Held = held; }
+        }
         if (current.Overrides.TryGetValue(expression, out var overridden))
         { RetainRaw(overridden.Ir, overridden.Type); return Own(overridden.Ir, overridden.Type); }
         switch (expression)
@@ -311,6 +318,7 @@ internal sealed partial class NativeEmitter
                 {
                     RetainRaw(list, receiver.Type);
                     current.Anchors.Add(Own(list, receiver.Type));
+                    current.Held?.Add(new(receiver.Ir, list, receiver.Type.Element!));
                 }
                 Release(at);
                 return new(address, index.Type);
@@ -395,12 +403,12 @@ internal sealed partial class NativeEmitter
         var anchorDepth = current.Anchors.Count;
         var callee = EmitExpression(call.Callee);
         var arguments = new Value?[call.Arguments.Count];
-        var places = new Func<Place>?[call.Arguments.Count];
+        var places = new HeldPlace?[call.Arguments.Count];
         var order = call.EvaluationOrder.ToArray();
         for (var position = 0; position < order.Length; position++)
         {
             var index = order[position];
-            if (callee.Type.MutableParameters[index]) { places[index] = PlaceBefore(call.Arguments[index]!, order.Skip(position + 1).Select(next => call.Arguments[next])); continue; }
+            if (callee.Type.MutableParameters[index]) { places[index] = HoldPlace(call.Arguments[index]!, order.Skip(position + 1).Select(next => call.Arguments[next])); continue; }
             // A variable needs no reference of its own when the arguments after it can't call
             // anything, which could change the variable before the call starts.
             var later = order.Skip(position + 1).Select(next => call.Arguments[next]);
@@ -413,13 +421,14 @@ internal sealed partial class NativeEmitter
         for (var index = 0; index < arguments.Length; index++)
         {
             var mutable = callee.Type.MutableParameters[index];
-            var value = mutable ? places[index]?.Invoke().Ir : arguments[index]?.Ir;
+            var value = mutable ? places[index] is { } held ? FindHeld(held, call.Arguments[index]!).Ir : null : arguments[index]?.Ir;
             values.Add((mutable ? "ptr" : T(callee.Type.Elements[index])) + " " + (value ?? "zeroinitializer"));
             values.Add("i1 " + (call.Arguments[index] is null ? "false" : "true"));
         }
         var instruction = $"call {T(call.Type)} {(call.Direct is { } direct ? Global(direct.LinkName) : code)}({string.Join(", ", values)})";
         var result = NoValue(call.Type) ? "zeroinitializer" : F.Value(instruction);
         if (NoValue(call.Type)) { F.Emit(instruction); }
+        CheckHeld(places);
         if (call.Direct is null || !release || CanThrow(call.Direct)) { CheckError(call.Span); }
         foreach (var argument in arguments) { if (argument is not null) { Release(argument); } }
         Release(callee);

@@ -1,0 +1,1 @@
+trap: a list changed while a `mut` argument was one of its elements

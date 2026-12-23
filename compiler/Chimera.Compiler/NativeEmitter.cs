@@ -85,6 +85,8 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         // And the sums in those accesses' indexes that the check found can't overflow.
         public HashSet<BoundExpression>? NoOverflow { get; set; }
         public List<Value> Anchors { get; } = [];
+        // Set while finding a `mut` argument's place: the lists held to reach it (CheckHeld).
+        public List<HeldList>? Held { get; set; }
         public List<LoopContext> Loops { get; } = [];
         public List<ErrorHandler> Handlers { get; } = [];
         public List<FinallyContext> Finalizers { get; } = [];
