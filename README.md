@@ -218,7 +218,8 @@ SQLite work as on other systems. WASI 0.1 has no threads, sockets or processes, 
 Node's WASI can't list folders on Windows (`fs.listDirectory`); Wasmtime can. The kit holds
 [wasi-libc](https://github.com/WebAssembly/wasi-libc), WASI's C library, and LLVM's builtins for
 wasm32; programs link them statically, so the `.wasm` file is all they need. Release packages
-carry it, and `bash scripts/build-target-kit.sh wasi-wasm` builds it from wasi-libc's source.
+carry it, and `bash scripts/build-target-kit.sh wasi-wasm` builds it from wasi-libc's source,
+which `scripts/fetch-wasi.sh` downloads.
 
 ## Build and test
 
@@ -490,6 +491,8 @@ and manual dispatch. Each platform runs both Debug and Release builds:
 | macOS | ARM64 | `macos-15` | `osx-arm64` |
 
 These are [GitHub's standard native runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
+On Windows and Linux the tests also run programs as WebAssembly, in Node, with a kit the workflow
+builds first; `CHIMERA_REQUIRE_WASI=1` makes them fail instead of skipping those without it.
 [The release workflow](.github/workflows/release.yml) runs when a tag such as `v0.4.0`
 is pushed (it must match `Toolchain.Version`): on the same runners, except for Ubuntu
 22.04 on Linux, it builds and tests a Release `chi`, packages it with

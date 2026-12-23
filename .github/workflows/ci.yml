@@ -13,8 +13,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The kit that chi build --target wasi-wasm links with, for the tests that run WebAssembly
+  # programs. It's the same for every platform, and changes only with the runtime.
+  wasi-kit:
+    name: WebAssembly kit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Reuse the kit if nothing it's built from changed
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: build/targets/wasi-wasm
+          key: wasi-kit-${{ hashFiles('runtime/include/**', 'runtime/src/**', 'runtime/third_party/**', 'scripts/build-target-kit.sh', 'scripts/fetch-wasi.sh', 'compiler/Chimera.Compiler/Toolchain.cs') }}
+      - name: Build the kit
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main' | sudo tee /etc/apt/sources.list.d/llvm20.list
+          sudo apt-get update
+          sudo apt-get install -y clang-20 llvm-20 cmake ninja-build
+          wasi=$(bash scripts/fetch-wasi.sh "$RUNNER_TEMP/wasi")
+          eval "$wasi"
+          CHIMERA_CLANG=$(command -v clang-20) bash scripts/build-target-kit.sh wasi-wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasi-kit
+          path: build/targets/
+          if-no-files-found: error
+
   build:
     name: ${{ matrix.platform.rid }} (${{ matrix.configuration }})
+    needs: wasi-kit
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 45
     strategy:
@@ -34,6 +67,9 @@ jobs:
       DOTNET_NOLOGO: '1'
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       CHIMERA_EXPECTED_RID: ${{ matrix.platform.rid }}
+      # The tests fail, rather than skip the WebAssembly programs, if they can't run them.
+      # macOS has no kits yet, so chi can't link there (TargetKitTests.cs).
+      CHIMERA_REQUIRE_WASI: ${{ !startsWith(matrix.platform.rid, 'osx-') && '1' || '' }}
 
     steps:
       - uses: actions/checkout@v5
@@ -86,6 +122,12 @@ jobs:
           llvm_prefix=$(brew --prefix llvm@20)
           echo "CHIMERA_CLANG=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
           echo "CHIMERA_LLVM_LIBRARY=$llvm_prefix/lib/libLLVM.dylib" >> "$GITHUB_ENV"
+
+      - name: Download the WebAssembly kit
+        uses: actions/download-artifact@v4
+        with:
+          name: wasi-kit
+          path: build/targets
 
       - name: Build and test compiler and runtime
         run: |

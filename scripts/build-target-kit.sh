@@ -5,6 +5,8 @@
 #   scripts/build-target-kit.sh linux-x64 [output directory]
 #   WASI_LIBC_SOURCE=... WASI_BUILTINS=... scripts/build-target-kit.sh wasi-wasm [output directory]
 #
+# scripts/fetch-wasi.sh downloads what those two name and prints them.
+#
 # A wasi-wasm kit holds the runtime compiled for WebAssembly, and WASI's C library, wasi-libc, built
 # from its source (WASI_LIBC_SOURCE, such as the wasi-sdk-34 tag of github.com/WebAssembly/wasi-libc)
 # with LLVM's compiler-rt builtins for wasm32 (WASI_BUILTINS, the wasm32-wasip1 libclang_rt.builtins.a

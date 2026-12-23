@@ -104,7 +104,14 @@ public sealed class TargetKitTests
     public async Task WebAssemblyProgramsRunWithNode(string name)
     {
         var node = TestSupport.FindOnPath("node");
-        if (!HostHasKits || node == null || !File.Exists(Path.Combine(Kits, "wasi-wasm", "kit.txt"))) { return; }
+        var hasKit = File.Exists(Path.Combine(Kits, "wasi-wasm", "kit.txt"));
+        if (!HostHasKits || node == null || !hasKit)
+        {
+            // CI sets this, so that programs it didn't run can't pass for programs that work.
+            Assert.False(Environment.GetEnvironmentVariable("CHIMERA_REQUIRE_WASI") == "1",
+                $"WebAssembly programs can't run here: {(!HostHasKits ? "this system has no kits" : node == null ? "node isn't on PATH" : $"{Kits} has no wasi-wasm kit")}");
+            return;
+        }
         using var temporary = new TemporaryDirectory();
         var module = Path.Combine(temporary.Path, name + ".wasm");
         var source = Path.Combine(AppContext.BaseDirectory, "run", name + ".chi");

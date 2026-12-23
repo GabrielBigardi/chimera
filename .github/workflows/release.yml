@@ -66,17 +66,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang-20 llvm-20 libclang-rt-20-dev cmake ninja-build
           if [ '${{ matrix.kit.name }}' = wasi-wasm ]; then
-            # wasi-libc's source and wasi-sdk's compiler-rt builtins for wasm32, pinned.
-            wasi="$RUNNER_TEMP/wasi"
-            mkdir -p "$wasi"
-            curl -fsSL -o "$wasi/wasi-libc.tar.gz" https://github.com/WebAssembly/wasi-libc/archive/refs/tags/wasi-sdk-34.tar.gz
-            curl -fsSL -o "$wasi/libclang_rt.tar.gz" https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/libclang_rt-34.0.tar.gz
-            echo "21bc47f96cf0eb535e532697dce4cdfdbc91f59223bdc00d8495d191888c5fe8  $wasi/wasi-libc.tar.gz" | sha256sum -c -
-            echo "eee3e634dcf71aa22b1333391623cf5c9965a637dc428a27b1a858c026c587f1  $wasi/libclang_rt.tar.gz" | sha256sum -c -
-            tar -xzf "$wasi/wasi-libc.tar.gz" -C "$wasi"
-            tar -xzf "$wasi/libclang_rt.tar.gz" -C "$wasi"
-            export WASI_LIBC_SOURCE="$wasi/wasi-libc-wasi-sdk-34"
-            export WASI_BUILTINS="$wasi/libclang_rt-34.0/wasm32-unknown-wasip1/libclang_rt.builtins.a"
+            wasi=$(bash scripts/fetch-wasi.sh "$RUNNER_TEMP/wasi")
+            eval "$wasi"
           fi
           CHIMERA_CLANG=$(command -v clang-20) bash scripts/build-target-kit.sh '${{ matrix.kit.name }}'
       - uses: actions/upload-artifact@v4
@@ -106,6 +97,8 @@ jobs:
         shell: pwsh
     env:
       CHIMERA_EXPECTED_RID: ${{ matrix.platform.rid }}
+      # The tests fail, rather than skip the WebAssembly programs, if they can't run them.
+      CHIMERA_REQUIRE_WASI: ${{ !startsWith(matrix.platform.rid, 'osx-') && '1' || '' }}
 
     steps:
       - uses: actions/checkout@v5
@@ -156,6 +149,12 @@ jobs:
           llvm_prefix=$(brew --prefix llvm@20)
           echo "CHIMERA_CLANG=$llvm_prefix/bin/clang" >> "$GITHUB_ENV"
           echo "CHIMERA_LLVM_LIBRARY=$llvm_prefix/lib/libLLVM.dylib" >> "$GITHUB_ENV"
+
+      - name: Download the WebAssembly kit for the tests
+        uses: actions/download-artifact@v4
+        with:
+          name: kit-wasi-wasm
+          path: build/targets
 
       - name: Build, test and publish
         run: ./scripts/build.ps1 -Configuration Release -RuntimeIdentifier '${{ matrix.platform.rid }}' -Publish
