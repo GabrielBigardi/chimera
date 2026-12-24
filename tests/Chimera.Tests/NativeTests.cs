@@ -303,6 +303,30 @@ public sealed class NativeTests
         Assert.DoesNotContain("chi_release", Body("store"));
     }
 
+    // A square root of an f32, worked out as a float and converted back, fits an f32 without a
+    // check, so LLVM computes it as an f32 (NativeEmitter.Expressions.cs). A root of a float that
+    // may be out of an f32's range keeps its check.
+    [Fact]
+    public void SquareRootsOfSinglesAreComputedAsSingles()
+    {
+        using var temporary = new TemporaryDirectory();
+        const string source = "import std.math\n\nfunction length(x: f32, y: f32): f32 => math.sqrt((x * x + y * y) as float) as f32\n\n" +
+            "function root(x: float): f32 => math.sqrt(x) as f32\n\nfunction main()\n{\n    print(\"{length(3.0, 4.0)} {root(16.0)}\")\n}\n";
+        var unit = new Parser(new SourceText("main.chi", source)).Parse();
+        var ir = LlvmBackend.EmitObject(unit, TargetPlatform.Host, Path.Combine(temporary.Path, "main.o"), release: true);
+        string Body(string name)
+        {
+            var start = ir.IndexOf($"@chi.main.{name}(", StringComparison.Ordinal);
+            Assert.True(start >= 0, $"no {name} function in the IR");
+            return ir[start..ir.IndexOf("\n}\n", start, StringComparison.Ordinal)];
+        }
+        Assert.Contains("@llvm.sqrt.f32(", Body("length"));
+        Assert.DoesNotContain("double", Body("length"));
+        Assert.DoesNotContain("chi_trap", Body("length"));
+        Assert.Contains("@llvm.sqrt.f64(", Body("root"));
+        Assert.Contains("chi_trap", Body("root"));
+    }
+
     // `as` on a list checks every element, as it checks one number.
     [Fact]
     public async Task ListConversionsTrapOnAnElementThatDoesntFit()

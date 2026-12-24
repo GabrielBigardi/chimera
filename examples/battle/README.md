@@ -79,11 +79,11 @@ release build:
 | Pass | C | C with Chimera's checks | Chimera |
 | --- | ---: | ---: | ---: |
 | bin | 1.5 | 2.6 | 2.5 |
-| flow | 1.5 | 1.7 | 2.1 |
+| flow | 1.5 | 1.7 | 1.8 |
 | step | 7.1 | 7.5 | 7.7 |
 | bury | 1.0 | 0.9 | 1.1 |
 | sort | 1.9 | 1.9 | 1.9 |
-| total | 13.0 | 14.8 | 15.2 |
+| total | 13.0 | 14.8 | 14.9 |
 
 Most of the difference is what safety costs in any language. Chimera checks an index once, before
 the loop, when it's the loop's counter plus something the loop doesn't change, like `x[i]` or

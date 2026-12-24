@@ -466,8 +466,18 @@ internal sealed partial class NativeEmitter
             var item = ConvertValue(value, to.Element!, conversion.Checked);
             return Own(Wrap(Take(item), to), to);
         }
-        return ConvertValue(value, to, conversion.Checked);
+        return ConvertValue(value, to, conversion.Checked && !(to.Kind == TypeKind.Float && to.Bits == 32 && FitsSingle(conversion.Value)));
     }
+    // Whether a float is always in an f32's range (or infinite, or not a number), so converting it
+    // needs no check. A check reads the float itself, which keeps LLVM from working out
+    // `math.sqrt(x as float) as f32` as the f32 square root it equals, a much faster instruction.
+    private static bool FitsSingle(BoundExpression value) => value switch
+    {
+        BoundConversion { Value.Type: { Kind: TypeKind.Integer } or { Kind: TypeKind.Float, Bits: 32 } } => true,
+        BoundUnary { Operator: "-" } unary => FitsSingle(unary.Operand),
+        BoundCall { Direct.Intrinsic: { } name, Arguments: [{ } argument] } => MathInstructions.ContainsKey(name) && FitsSingle(argument),
+        _ => false,
+    };
     private Value ConvertValue(Value value, TypeSymbol to, bool check)
     {
         var from = value.Type;

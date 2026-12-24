@@ -1,0 +1,23 @@
+import std.math
+
+// math's functions take floats, so an f32 goes through one and back. What comes back fits an f32
+// without a check when it went in as one, whatever the value; other floats are checked
+// (narrowing_trap.chi).
+function root(value: f32): f32 => math.sqrt(value as float) as f32
+
+function upper(value: f32): f32 => -math.floor(-(value as float)) as f32
+
+function nearest(value: f32): f32 => math.round(math.trunc(value as float * 2.0)) as f32
+
+function ofInteger(value: int): f32 => math.sqrt(value as float) as f32
+
+function main()
+{
+    var largest: f32 = 340282346638528859811704183484516925440.0
+    var infinite := 1.0 / 0.0
+    print("{root(2.0)} {root(0.0)} {root(largest)}")
+    print("{root(infinite as f32)} {root(-1.0)}")
+    print("{upper(2.25)} {upper(-2.25)} {upper(largest) == largest}")
+    print("{nearest(1.3)} {nearest(-1.3)}")
+    print("{ofInteger(9223372036854775807)} {ofInteger(144)}")
+}
