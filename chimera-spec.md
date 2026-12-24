@@ -939,7 +939,7 @@ if (todo.assignee == null)
 print(todo.assignee.toUpper())       // string, not string?
 ```
 
-Narrowing applies to `var` variables and parameters, to fields reached only through them, and to local `mut var`s until they are next assigned. It never applies to top-level `mut var`s or class fields, which another task could change.
+Narrowing applies to `var` variables and parameters, to fields reached only through them, and to local `mut var`s until they are next assigned, passed as a `mut` argument or have their address taken (19.2). It never applies to top-level `mut var`s or class fields, which another task could change.
 
 ### 7.13 Conversions with `as` [Proposed]
 

@@ -163,6 +163,47 @@ public sealed class SemanticTests
         Assert.DoesNotContain(unit.Diagnostics, diagnostic => diagnostic.Diagnostic.Code == "CHI0302");
     }
 
+    // A null check holds until something may have changed the variable: a `mut` argument, or whoever
+    // has its address, wherever in the code before that happens.
+    [Theory]
+    [InlineData("change(mut x)\nprint(x.length)")]
+    [InlineData("reach(&x)\nprint(x.length)")]
+    [InlineData("var done := flag && change(mut x)\nprint(x.length)")]
+    [InlineData("var done := flag || reach(&x)\nprint(x.length)")]
+    [InlineData("var done := flag ? change(mut x) : false\nprint(x.length)")]
+    [InlineData("var done := flag ? false : reach(&x)\nprint(x.length)")]
+    [InlineData("if (reach(&x) && x.length > 0) { print(1) }")]
+    [InlineData("*pointer = 1")]
+    [InlineData("print(*pointer)")]
+    [InlineData("var done := flag && x.length > 1 ? x.length : 2\nprint(x.length)", false)]
+    [InlineData("var address := &fixed\nprint(fixed.length)", false)]
+    public void ANullCheckHoldsUntilTheVariableMayChange(string body, bool refused = true)
+    {
+        var source = "function change(mut value: string?): bool\n{\nvalue = null\nreturn true\n}\n" +
+            "function reach(value: string?*): bool\n{\nunsafe\n{\n*value = null\n}\nreturn true\n}\n" +
+            "function main()\n{\nvar flag := \"a\".length == 1\nmut var x: string? = \"x\"\nvar fixed: string? = \"y\"\nvar pointer: int*? = null\n" +
+            "unsafe\n{\nif (x != null && fixed != null)\n{\n" + body + "\n}\nprint(pointer == null)\n}\n}";
+        if (!refused) { _ = new Parser(new SourceText("main.chi", source)).Parse(); return; }
+        var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", source)).Parse());
+        Assert.Equal("CHI0014", exception.Diagnostic.Code);
+    }
+
+    // Whoever has a variable's address can read it, and writing through a pointer reads the pointer.
+    [Theory]
+    [InlineData("var x := 1\nshow(&x)")]
+    [InlineData("var x := (left: 1, right: 2)\nshow(&x.right)")]
+    [InlineData("var x := [1, 2]\nshow(&x[1])")]
+    [InlineData("var x := C()\nshow(&x.count)")]
+    [InlineData("mut var target := 0\nvar x := &target\nx[0] = 1\nshow(&target)")]
+    [InlineData("mut var target := 0\nvar x := &target\n*x = 1\nshow(&target)")]
+    [InlineData("var x := 1", true)]
+    public void TakingAnAddressUsesTheVariable(string body, bool unused = false)
+    {
+        var unit = new Parser(new SourceText("main.chi", "class C\n{\nmut count: int = 0\n}\nfunction show(p: int*)\n{\nunsafe\n{\nprint(*p)\n}\n}\n" +
+            "function main()\n{\nunsafe\n{\n" + body + "\n}\n}")).Parse();
+        Assert.Equal(unused, unit.Diagnostics.Any(diagnostic => diagnostic.Diagnostic.Code == "CHI0302"));
+    }
+
     [Fact]
     public void CaptureNamesTheSingleDeclaredErrorType()
     {

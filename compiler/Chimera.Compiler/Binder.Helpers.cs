@@ -625,6 +625,7 @@ public sealed partial class Binder
             if (place.Type.Kind == TypeKind.Pointer)
             {
                 RequireUnsafe(index.Span, "writing through a pointer");
+                MarkUsed(place);
                 return new BoundUnary("*", new BoundBinary(place, "+", Convert(BindExpression(index.Index, Types.Int), Types.Int, index.Span), place.Type, index.Span), place.Type.Element!, index.Span);
             }
         }
@@ -632,6 +633,7 @@ public sealed partial class Binder
         {
             RequireUnsafe(dereference.Span, "writing through a pointer");
             var pointer = BindExpression(dereference.Operand);
+            if (NullablePointer(pointer.Type)) { CheckNotOptional(pointer, dereference.Operand.Span); }
             if (pointer.Type.Kind != TypeKind.Pointer) { throw Error(dereference.Span, "only pointers can be dereferenced", "use a pointer value"); }
             return new BoundUnary("*", pointer, pointer.Type.Element!, dereference.Span);
         }
@@ -690,6 +692,22 @@ public sealed partial class Binder
         BoundField field when field.Receiver.Type.Kind != TypeKind.Class && NarrowedPlace(field.Receiver) is { } receiver => (receiver.Root, receiver.Path + "." + field.Field.Index),
         _ => null
     };
+    // Marks the variable a place is in, or is reached through, as used (CHI0302).
+    private static void MarkUsed(BoundExpression place)
+    {
+        for (var item = place; ;)
+        {
+            switch (item)
+            {
+                case BoundVariable { Variable: var variable }: variable.Used = true; return;
+                case BoundField field: item = field.Receiver; break;
+                case BoundIndex index: item = index.Receiver; break;
+                case BoundMapEntry entry: item = entry.Receiver; break;
+                case BoundUnwrap unwrap: item = unwrap.Value; break;
+                default: return;
+            }
+        }
+    }
     private void InvalidateNarrowing(VariableSymbol variable) => narrowed.RemoveWhere(place => place.Root == variable);
     private void RequireMutable(BoundExpression place, SourceSpan span, bool method)
     {
@@ -698,14 +716,7 @@ public sealed partial class Binder
             if (item is BoundField { Receiver.Type.Kind: TypeKind.Class } classField)
             {
                 // Changing an object through a variable uses that variable.
-                for (var receiver = classField.Receiver; ;)
-                {
-                    if (receiver is BoundVariable { Variable: var used }) { used.Used = true; break; }
-                    if (receiver is BoundField nested) { receiver = nested.Receiver; }
-                    else if (receiver is BoundIndex indexed) { receiver = indexed.Receiver; }
-                    else if (receiver is BoundUnwrap unwrapped) { receiver = unwrapped.Value; }
-                    else { break; }
-                }
+                MarkUsed(classField.Receiver);
                 if (classField.Field.Mutable) { return; }
                 throw Error(span, $"field \u0060{classField.Field.Name}\u0060 can't be changed because it isn't declared \u0060mut\u0060",
                     $"declare it as \u0060mut {classField.Field.Name}: {Display(classField.Field.Type)}\u0060 in the class", method ? "CHI0003" : "CHI0002");
@@ -785,6 +796,7 @@ public sealed partial class Binder
                 foreach (var variable in ModifiedVariables(binary.Left).Concat(ModifiedVariables(binary.Right))) { yield return variable; }
                 break;
             case BoundUnary unary:
+                if (unary.Operator == "&" && RootVariable(unary.Operand) is { Mutable: true } addressed) { yield return addressed; }
                 foreach (var variable in ModifiedVariables(unary.Operand)) { yield return variable; }
                 break;
             case BoundConversion conversion:

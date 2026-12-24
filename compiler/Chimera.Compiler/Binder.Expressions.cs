@@ -41,7 +41,8 @@ public sealed partial class Binder
                     var before = new HashSet<(VariableSymbol Root, string Path)>(narrowed);
                     ApplyNarrowing(left, binary.Operator == "&&");
                     var right = RequireBool(BindExpression(binary.Right), binary.Right.Span);
-                    narrowed = before;
+                    // The right side may not run, so nothing it proves holds after, nor what it changes.
+                    narrowed.IntersectWith(before);
                     return new BoundBinary(left, binary.Operator, right, Types.Bool, binary.Span);
                 }
                 if (binary.Operator == "??")
@@ -61,10 +62,13 @@ public sealed partial class Binder
                 var before = new HashSet<(VariableSymbol Root, string Path)>(narrowed);
                 ApplyNarrowing(condition, true);
                 var then = BindExpression(conditional.Then, expected);
+                var afterThen = narrowed;
                 narrowed = new(before);
                 ApplyNarrowing(condition, false);
                 var otherwise = BindExpression(conditional.Else, expected ?? (then.Type.Kind == TypeKind.Never ? null : then.Type));
-                narrowed = before;
+                // What was known before holds after, unless either side changed it.
+                narrowed.IntersectWith(before);
+                narrowed.IntersectWith(afterThen);
                 var type = CommonType(then.Type, otherwise.Type, conditional.Span);
                 return new BoundConditional(condition, Convert(then, type, then.Span), Convert(otherwise, type, otherwise.Span), type, conditional.Span);
             }
@@ -222,12 +226,17 @@ public sealed partial class Binder
             {
                 RequireUnsafe(unary.Span, "taking an address");
                 var place = BindPlace(unary.Operand);
+                // Whoever gets the address can read the variable through it, and change a `mut var`,
+                // so what a null check proved about it no longer holds.
+                MarkUsed(place);
+                if (RootVariable(place) is { Mutable: true } changeable) { InvalidateNarrowing(changeable); }
                 return new BoundUnary("&", place, Types.Pointer(place.Type), unary.Span);
             }
             case "*":
             {
                 RequireUnsafe(unary.Span, "reading through a pointer");
                 var pointer = BindExpression(unary.Operand);
+                if (NullablePointer(pointer.Type)) { CheckNotOptional(pointer, unary.Operand.Span); }
                 if (pointer.Type.Kind != TypeKind.Pointer) { throw Error(unary.Span, "only pointers can be dereferenced", "use a pointer value"); }
                 return new BoundUnary("*", pointer, pointer.Type.Element!, unary.Span);
             }
