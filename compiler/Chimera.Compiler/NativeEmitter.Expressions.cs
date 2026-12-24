@@ -509,6 +509,7 @@ internal sealed partial class NativeEmitter
         { return new(F.Value($"{(from.Unsigned ? "uitofp" : "sitofp")} {T(from)} {value.Ir} to {T(to)}"), to); }
         if (from.Kind == TypeKind.Float && to.Kind == TypeKind.Integer)
         {
+            if (check && target.IsX64 && !(to.Unsigned && to.Bits == 64)) { return new(FloatToInteger(value, to), to); }
             if (check)
             {
                 // The value fits when its whole part, toward zero, is from the type's minimum to
@@ -527,22 +528,46 @@ internal sealed partial class NativeEmitter
         {
             if (check)
             {
-                if (!from.Unsigned && to.Unsigned) { TrapIf(F.Value($"icmp slt {T(from)} {value.Ir}, 0"), "numeric conversion out of range"); }
-                if (to.Bits < from.Bits || from.Unsigned && !to.Unsigned && to.Bits <= from.Bits)
-                {
-                    var maximum = (System.Numerics.BigInteger.One << (to.Unsigned ? to.Bits : to.Bits - 1)) - 1;
-                    TrapIf(F.Value($"icmp {(from.Unsigned ? "ugt" : "sgt")} {T(from)} {value.Ir}, {maximum}"), "numeric conversion out of range");
-                    if (!from.Unsigned && !to.Unsigned)
-                    {
-                        var minimum = -(System.Numerics.BigInteger.One << (to.Bits - 1));
-                        TrapIf(F.Value($"icmp slt {T(from)} {value.Ir}, {minimum}"), "numeric conversion out of range");
-                    }
-                }
+                // One trap for both ends, which LLVM makes a single comparison.
+                var below = from.Unsigned || !to.Unsigned && to.Bits >= from.Bits ? null :
+                    F.Value($"icmp slt {T(from)} {value.Ir}, {(to.Unsigned ? 0 : -(System.Numerics.BigInteger.One << (to.Bits - 1)))}");
+                var above = to.Bits < from.Bits || from.Unsigned && !to.Unsigned && to.Bits <= from.Bits ?
+                    F.Value($"icmp {(from.Unsigned ? "ugt" : "sgt")} {T(from)} {value.Ir}, {(System.Numerics.BigInteger.One << (to.Unsigned ? to.Bits : to.Bits - 1)) - 1}") : null;
+                if ((below is not null && above is not null ? F.Value($"or i1 {below}, {above}") : below ?? above) is { } outside)
+                { TrapIf(outside, "numeric conversion out of range"); }
             }
             var result = to.Bits == from.Bits ? value.Ir : F.Value($"{(to.Bits < from.Bits ? "trunc" : from.Unsigned ? "zext" : "sext")} {T(from)} {value.Ir} to {T(to)}");
             return new(result, to);
         }
         throw new InvalidOperationException("invalid lowered conversion");
+    }
+    // A checked conversion to any integer type but u64 on x86-64, whose instruction for it returns
+    // the least i64 when the value doesn't fit an i64. Checking the integer it returns takes one
+    // comparison, where checking the float before takes two.
+    private string FloatToInteger(Value value, TypeSymbol to)
+    {
+        var single = value.Type.Bits == 32;
+        var vector = single ? "<4 x float>" : "<2 x double>";
+        var name = single ? "llvm.x86.sse.cvttss2si64" : "llvm.x86.sse2.cvttsd2si64";
+        declarations.TryAdd(name, $"declare i64 {Global(name)}({vector})");
+        var operand = F.Value($"insertelement {vector} poison, {T(value.Type)} {value.Ir}, i64 0");
+        var whole = F.Value($"call i64 {Global(name)}({vector} {operand})");
+        if (to.Bits < 64)
+        {
+            var least = to.Unsigned ? System.Numerics.BigInteger.Zero : -(System.Numerics.BigInteger.One << (to.Bits - 1));
+            var offset = F.Value($"sub i64 {whole}, {least}");
+            TrapIf(F.Value($"icmp ugt i64 {offset}, {(System.Numerics.BigInteger.One << to.Bits) - 1}"), "numeric conversion out of range");
+            return F.Value($"trunc i64 {whole} to {T(to)}");
+        }
+        // The least i64 is also the right answer for the one float equal to it.
+        var suspect = F.Fresh("convert.suspect"); var converted = F.Fresh("convert.done");
+        var minimum = F.Value($"icmp eq i64 {whole}, {long.MinValue}");
+        F.Branch(RawCall("i1", "llvm.expect.i1", "i1 " + minimum, "i1 false"), suspect, converted);
+        F.Mark(suspect);
+        TrapIf(F.Value($"fcmp une {T(value.Type)} {value.Ir}, {FloatConstant(long.MinValue)}"), "numeric conversion out of range");
+        F.Branch(converted);
+        F.Mark(converted);
+        return whole;
     }
     // `values as f32[]`: a new list of each number converted, checked as one `as` is.
     private Value ConvertList(Value list, TypeSymbol to, bool check)

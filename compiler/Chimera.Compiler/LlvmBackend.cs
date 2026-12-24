@@ -26,6 +26,15 @@ public static unsafe class LlvmBackend
             LLVM.InitializeWebAssemblyTargetInfo(); LLVM.InitializeWebAssemblyTarget(); LLVM.InitializeWebAssemblyTargetMC(); LLVM.InitializeWebAssemblyAsmPrinter();
         }
         catch (EntryPointNotFoundException) { }
+        // On x86-64, converting an integer to a float writes only part of a register, so it waits for
+        // whatever wrote the register last. LLVM clears the register first when that was up to 64
+        // instructions back, but in a loop longer than that, each iteration then waits for the one
+        // before. Clearing it costs nothing, so look much further back.
+        fixed (byte* name = "chi\0"u8, clearance = "-partial-reg-update-clearance=512\0"u8)
+        {
+            var arguments = stackalloc sbyte*[] { (sbyte*)name, (sbyte*)clearance };
+            LLVM.ParseCommandLineOptions(2, arguments, null);
+        }
         return $"{major}.{minor}.{patch}";
     }
     // The library that was loaded, for `chi doctor`.
@@ -148,16 +157,15 @@ public static unsafe class LlvmBackend
             if (release)
             {
                 using var options = LLVMPassBuilderOptionsRef.Create();
-                var pipeline = Encoding.UTF8.GetBytes("default<O2>\0");
-                fixed (byte* passes = pipeline)
+                fixed (byte* passes = "default<O2>\0"u8) { CheckPasses(LLVM.RunPasses(module, (sbyte*)passes, machine, options)); }
+                if (target.IsX64)
                 {
-                    var failure = LLVM.RunPasses(module, (sbyte*)passes, machine, options);
-                    if (failure != null)
+                    fixed (byte* passes = "scalarizer<load-store>,instcombine<no-verify-fixpoint>,early-cse\0"u8)
                     {
-                        var message = LLVM.GetErrorMessage(failure);
-                        var details = Marshal.PtrToStringUTF8((IntPtr)message);
-                        LLVM.DisposeErrorMessage(message);
-                        throw new InvalidOperationException($"LLVM optimization failed: {details}");
+                        for (var function = module.FirstFunction; function.Handle != IntPtr.Zero; function = function.NextFunction)
+                        {
+                            if (PicksPackedPairsApart(function)) { CheckPasses(LLVM.RunPassesOnFunction(function, (sbyte*)passes, machine, options)); }
+                        }
                     }
                 }
             }
@@ -168,4 +176,38 @@ public static unsafe class LlvmBackend
         }
         finally { LLVM.DisposeTargetData(layout); LLVM.DisposeTargetMachine(machine); }
     }
+    private static void CheckPasses(LLVMOpaqueError* failure)
+    {
+        if (failure == null) { return; }
+        var message = LLVM.GetErrorMessage(failure);
+        var details = Marshal.PtrToStringUTF8((IntPtr)message);
+        LLVM.DisposeErrorMessage(message);
+        throw new InvalidOperationException($"LLVM optimization failed: {details}");
+    }
+    // Whether LLVM packed pairs of f32s, such as an x and a y, only to pick comparisons of them apart
+    // again, as in `if (x < 0.0) { x = 0.0  speed = 0.0 }` for each. x86-64 has no instruction that
+    // chooses a float by one bit of a packed comparison, so it moves the bits out and branches on
+    // them, where comparing one number at a time needs no branch. A pair fills only half a register,
+    // so undoing the packing loses little; a function that also fills whole registers is left alone.
+    private static bool PicksPackedPairsApart(LLVMValueRef function)
+    {
+        var apart = false;
+        for (var block = function.FirstBasicBlock; block.Handle != IntPtr.Zero; block = block.Next)
+        {
+            for (var instruction = block.FirstInstruction; instruction.Handle != IntPtr.Zero; instruction = instruction.NextInstruction)
+            {
+                if (VectorBits(instruction.TypeOf) >= 128) { return false; }
+                if (instruction.InstructionOpcode != LLVMOpcode.LLVMExtractElement) { continue; }
+                var packed = instruction.GetOperand(0);
+                apart |= packed.IsAFCmpInst.Handle != IntPtr.Zero && VectorBits(packed.GetOperand(0).TypeOf) == 64;
+            }
+        }
+        return apart;
+    }
+    private static uint VectorBits(LLVMTypeRef type) => type.Kind != LLVMTypeKind.LLVMVectorTypeKind ? 0 : type.VectorSize * type.ElementType.Kind switch
+    {
+        LLVMTypeKind.LLVMIntegerTypeKind => type.ElementType.IntWidth,
+        LLVMTypeKind.LLVMFloatTypeKind => 32u,
+        _ => 64u,
+    };
 }

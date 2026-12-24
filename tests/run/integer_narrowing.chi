@@ -1,0 +1,27 @@
+// An integer converts to another integer type when that type has it (6.5), right up to the type's
+// limits. NativeTests checks that integers just outside them trap.
+function toI32(value: int): i32 => value as i32
+
+function toU32(value: int): u32 => value as u32
+
+function toU64(value: int): u64 => value as u64
+
+function toInt(value: u64): int => value as int
+
+function toI8(value: i16): i8 => value as i8
+
+function toU8(value: i32): u8 => value as u8
+
+function toU16(value: u32): u16 => value as u16
+
+function signed(value: u8): i8 => value as i8
+
+function main()
+{
+    print("{toI32(2147483647)} {toI32(-2147483648)} {toI32(-1)}")
+    print("{toU32(4294967295)} {toU32(0)}")
+    print("{toU64(9223372036854775807)} {toU64(0)} {toInt(9223372036854775807)}")
+    print("{toI8(127)} {toI8(-128)}")
+    print("{toU8(255)} {toU8(0)}")
+    print("{toU16(65535)} {signed(127)}")
+}

@@ -204,7 +204,22 @@ public sealed class NativeTests
     [InlineData("f64", "-1.0", "u8")]
     [InlineData("f64", "0.0 / 0.0", "int")]
     [InlineData("f32", "-1.0 / 0.0", "i32")]
-    public async Task FloatsOutsideAnIntegerTypeTrap(string from, string value, string to)
+    [InlineData("f32", "0.0 / 0.0", "i64")]
+    [InlineData("f64", "-1.0 / 0.0", "i64")]
+    [InlineData("f64", "4294967296.0", "u32")]
+    [InlineData("f32", "-129.0", "i8")]
+    // Integers convert to an integer type only when it has them. tests/run/integer_narrowing.chi
+    // converts the ones at each limit.
+    [InlineData("i64", "2147483648", "i32")]
+    [InlineData("i64", "-2147483649", "i32")]
+    [InlineData("i16", "-129", "i8")]
+    [InlineData("i32", "256", "u8")]
+    [InlineData("i32", "-1", "u8")]
+    [InlineData("i32", "-1", "u64")]
+    [InlineData("u64", "9223372036854775808", "i64")]
+    [InlineData("u32", "65536", "u16")]
+    [InlineData("u8", "128", "i8")]
+    public async Task NumbersOutsideAnIntegerTypeTrap(string from, string value, string to)
     {
         using var temporary = new TemporaryDirectory();
         var sourcePath = Path.Combine(temporary.Path, "main.chi");
@@ -325,6 +340,87 @@ public sealed class NativeTests
         Assert.DoesNotContain("chi_trap", Body("length"));
         Assert.Contains("@llvm.sqrt.f64(", Body("root"));
         Assert.Contains("chi_trap", Body("root"));
+    }
+
+    // On x86-64, LLVM packs the x and y here into one vector, then takes their comparisons with 0.0
+    // out of it a bit at a time and branches on them. chi undoes that packing (LlvmBackend.cs), but
+    // not the packing of floats two at a time in `scale`, which fills whole registers.
+    [Fact]
+    public void PairsOfSinglesArentPackedOnlyToBePickedApart()
+    {
+        using var temporary = new TemporaryDirectory();
+        const string source = """
+            function move(mut x: f32[], mut y: f32[], mut vx: f32[], mut vy: f32[], cell: i32[], push: f32[], dt: f32)
+            {
+                for (i in 0..<cell.length)
+                {
+                    var force := push[cell[i] as int]
+                    var speedX := ((vx[i] + force * dt) * 0.5).max(-60.0).min(60.0)
+                    var speedY := ((vy[i] + force * dt) * 0.5).max(-60.0).min(60.0)
+                    mut var newX := x[i] + speedX * dt
+                    mut var newY := y[i] + speedY * dt
+                    mut var keptX := speedX
+                    mut var keptY := speedY
+                    if (newX < 0.0)
+                    {
+                        newX = 0.0
+                        keptX = 0.0
+                    }
+                    if (newY < 0.0)
+                    {
+                        newY = 0.0
+                        keptY = 0.0
+                    }
+                    x[i] = newX
+                    y[i] = newY
+                    vx[i] = keptX
+                    vy[i] = keptY
+                }
+            }
+
+            function scale(mut values: float[], by: float)
+            {
+                for (i in 0..<values.length) { values[i] = values[i] * by }
+            }
+
+            function main()
+            {
+                mut var x: f32[] = [1.0, 2.0]
+                mut var y: f32[] = [3.0, 4.0]
+                mut var vx: f32[] = [-8.0, 1.0]
+                mut var vy: f32[] = [2.0, -20.0]
+                move(mut x, mut y, mut vx, mut vy, [1, 0], [0.0, 2.0], 1.0)
+                mut var values := [1.0, 2.0, 3.0]
+                scale(mut values, 2.0)
+                print("{x} {y} {vx} {vy} {values}")
+            }
+            """;
+        var unit = new Parser(new SourceText("main.chi", source.ReplaceLineEndings("\n"))).Parse();
+        var ir = LlvmBackend.EmitObject(unit, TargetPlatform.Get("linux-x64"), Path.Combine(temporary.Path, "main.o"), release: true);
+        Assert.Contains("@chi.main.move(", ir);
+        Assert.DoesNotContain("<2 x i1>", ir);
+        Assert.Contains("fmul <2 x double>", ir);
+    }
+
+    // x86-64's own conversion says when a float doesn't fit an integer type, which takes one
+    // comparison to check. Other processors' don't, so there the float is checked first.
+    [Theory]
+    [InlineData("linux-x64", "@llvm.x86.sse.cvttss2si64(", "fcmp")]
+    [InlineData("linux-arm64", "fcmp", "@llvm.x86.")]
+    [InlineData("wasi-wasm", "fcmp", "@llvm.x86.")]
+    public void FloatToIntegerChecksUseWhatTheProcessorOffers(string runtimeIdentifier, string expected, string unexpected)
+    {
+        using var temporary = new TemporaryDirectory();
+        const string source = "function whole(value: f32): i32 => value as i32\n\nfunction main()\n{\n    print(whole(2.5))\n}\n";
+        var unit = new Parser(new SourceText("main.chi", source)).Parse();
+        string ir;
+        try { ir = LlvmBackend.EmitObject(unit, TargetPlatform.Get(runtimeIdentifier), Path.Combine(temporary.Path, "main.o"), release: true); }
+        catch (InvalidOperationException error) when (error.Message.Contains("built without that target", StringComparison.Ordinal)) { return; }
+        var start = ir.IndexOf("@chi.main.whole(", StringComparison.Ordinal);
+        Assert.True(start >= 0, "no whole function in the IR");
+        var body = ir[start..ir.IndexOf("\n}\n", start, StringComparison.Ordinal)];
+        Assert.Contains(expected, body);
+        Assert.DoesNotContain(unexpected, body);
     }
 
     // `as` on a list checks every element, as it checks one number.

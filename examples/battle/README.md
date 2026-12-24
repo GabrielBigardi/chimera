@@ -78,12 +78,12 @@ release build:
 
 | Pass | C | C with Chimera's checks | Chimera |
 | --- | ---: | ---: | ---: |
-| bin | 1.5 | 2.6 | 2.5 |
+| bin | 1.5 | 2.6 | 2.0 |
 | flow | 1.5 | 1.7 | 1.8 |
-| step | 7.1 | 7.5 | 7.7 |
+| step | 7.1 | 7.5 | 7.0 |
 | bury | 1.0 | 0.9 | 1.1 |
 | sort | 1.9 | 1.9 | 1.9 |
-| total | 13.0 | 14.8 | 14.9 |
+| total | 13.0 | 14.8 | 13.7 |
 
 Most of the difference is what safety costs in any language. Chimera checks an index once, before
 the loop, when it's the loop's counter plus something the loop doesn't change, like `x[i]` or
@@ -92,3 +92,8 @@ prove safe isn't checked at all. What's left
 depends on data: `counts[team * cells + c]` reads `c` from a list, so no compiler can tell it's in
 range, and Rust checks it too. C skips those checks, and an index out of range there reads or
 writes some other memory instead of stopping the program.
+
+Chimera's checks cost less than the C version's. In `bin`, `as int` compares the integer the
+processor's conversion gives, once, where the C version compares the float twice before converting
+it. In `step`, `chi` undoes an optimization of LLVM's that packs a soldier's x and y together, only
+to pick them apart again at the edges of the field; clang keeps it.

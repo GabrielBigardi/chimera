@@ -10,6 +10,8 @@ public sealed record TargetPlatform(string RuntimeIdentifier, string Triple, str
     // How many bytes a pointer takes: 4 in 32-bit WebAssembly, 8 everywhere else.
     public int PointerBytes => ObjectFormat == "Wasm" ? 4 : 8;
 
+    public bool IsX64 => Triple.StartsWith("x86_64-", StringComparison.Ordinal);
+
     public static IReadOnlyList<TargetPlatform> Supported { get; } =
     [
         new("win-x64", "x86_64-pc-windows-msvc", "COFF", 0x8664),
