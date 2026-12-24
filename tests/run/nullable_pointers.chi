@@ -1,0 +1,52 @@
+// A pointer that may be null takes as much room as any other, and null is the null pointer, so C
+// can fill one in through its address (19.6).
+import std.c
+
+@extern("C", "strtol")
+function parse(text: u8*, end: u8*?*, base: i32): c.long
+
+struct Node
+{
+    value: int
+    next: Node*? = null
+}
+
+function sum(first: Node*?): int
+{
+    mut var total := 0
+    mut var at := first
+    unsafe
+    {
+        while (at != null)
+        {
+            total += (*at).value
+            at = (*at).next
+        }
+    }
+    return total
+}
+
+function main()
+{
+    unsafe
+    {
+        var text: u8[] = "123abc".bytes() + [0]
+        mut var end: u8*? = null
+        print("{parse(text.pointer, &end, 10)}, then {c.stringAt(end) ?? "nothing"}")
+
+        var third := Node(value: 3)
+        var second := Node(value: 20, next: &third)
+        print("{sum(&second)} {sum(null)}")
+
+        // Through a pointer, as C walks a list that ends with null.
+        var words: u8*?[] = [text.pointer, text.pointer + 3, null]
+        mut var at := words.pointer
+        while (*at != null)
+        {
+            print(c.stringAt(*at) ?? "")
+            at = at + 1
+        }
+        *(&end) = null
+        print("{end == null}, {sizeOf(Node)} bytes")
+    }
+}

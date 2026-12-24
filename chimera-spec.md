@@ -2218,7 +2218,8 @@ var amdHighPerformance: i32 = 1
 | `size_t`, `ssize_t` | `usize`, `isize` |
 | `float`, `double` | `f32`, `f64` |
 | `bool` | `bool` |
-| `T*` | `T*`, or `T*?` when it may be null, which C receives and returns as a plain pointer, null for `null` |
+| `T*` | `T*`, or `T*?` when it may be null, which is stored as a plain pointer, null for `null`, as in C |
+| `T**` | `T**`, or `T*?*` when the pointer it points at may be null: `&found` of a `mut var found: T*?` lets C fill `found` in |
 | `void` | `void` |
 | a struct | a struct marked `@layout("C")` |
 

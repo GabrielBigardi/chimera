@@ -62,3 +62,14 @@ int32_t raiseLimit(int32_t by) { chimeraLimit += by; return chimeraLimit; }
 unsigned short readVersion(void) { return chimeraVersion; }
 void fillSquares(int32_t *values, int32_t count) { for (int32_t i = 0; i < count; i++) { values[i] = i * i; } }
 int32_t sumOf(const int32_t *values, int32_t count) { int32_t total = 0; for (int32_t i = 0; i < count; i++) { total += values[i]; } return total; }
+
+/* Pointers that may be null: one C fills in, a list that ends with one, and an exported variable. */
+extern int32_t *chimeraChosen;
+bool findAbove(int32_t *values, int32_t count, int32_t limit, int32_t **found)
+{
+    *found = 0;
+    for (int32_t i = 0; i < count && !*found; i++) { if (values[i] > limit) { *found = &values[i]; } }
+    return *found != 0;
+}
+int32_t sumUntilNull(int32_t **values) { int32_t total = 0; while (*values) { total += **values++; } return total; }
+int32_t *choose(int32_t *value) { int32_t *before = chimeraChosen; chimeraChosen = value; return before; }

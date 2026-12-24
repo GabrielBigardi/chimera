@@ -247,6 +247,18 @@ mut var limit: i32 = 10
 @export("chimeraVersion")
 var version: u16 = 3
 
+@extern("C", "findAbove")
+function findAbove(values: i32*, count: i32, limit: i32, found: i32*?*): bool
+
+@extern("C", "sumUntilNull")
+function sumUntilNull(values: i32*?*): i32
+
+@extern("C", "choose")
+function choose(value: i32*?): i32*?
+
+@export("chimeraChosen")
+mut var chosen: i32*? = null
+
 function firstThree(): i32[3] => [4, 5, 6]
 
 struct Grid
@@ -305,5 +317,17 @@ function main()
         mut var grid := Grid(cells: .filled(0))
         fillSquares(grid.cells.pointer, 3)
         print("{squares} {grid.cells} {sumOf(firstThree().pointer, 3)}")
+        // A pointer that may be null is stored as C stores its pointers, so C can fill one in.
+        mut var found: i32*? = null
+        print("{findAbove(numbers.pointer, 5, 6, &found)} {found == null ? 0 : *found}")
+        print("{findAbove(numbers.pointer, 5, 9, &found)} {found == null ? 0 : *found}")
+        var listed: i32*?[] = [numbers.pointer, numbers.pointer + 4, null, numbers.pointer]
+        print(sumUntilNull(listed.pointer))
+        var none := choose(numbers.pointer + 1)
+        var first := chosen
+        print("{none == null} {first == null ? 0 : *first}")
+        chosen = numbers.pointer + 2
+        var before := choose(null)
+        print("{before == null ? 0 : *before} {chosen == null}")
     }
 }

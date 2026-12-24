@@ -228,8 +228,8 @@ public sealed partial class Binder
     // C types (19.6): sized integers, floats, bool, pointers, and structs marked `@layout("C")` or
     // `@packed` whose fields are C types or fixed-size arrays of them. Structs cross by value with the
     // platform's C calling convention.
-    // A C function's parameters and result: also `T*?`, a pointer that may be null, which C sees
-    // as a plain pointer (19.6). A C struct's fields can't be optional.
+    // A C function's parameters and result: also `T*?`, a pointer that may be null, which is a plain
+    // pointer in Chimera too (19.6). A C struct's fields can't be optional.
     internal static bool CCompatible(TypeSymbol type) => CPlain(type) || NullablePointer(type);
     internal static bool NullablePointer(TypeSymbol type) => type.Kind == TypeKind.Optional && type.Element!.Kind == TypeKind.Pointer;
     private static bool CPlain(TypeSymbol type) => type.Kind is TypeKind.Boolean or TypeKind.Integer or TypeKind.Float or TypeKind.Pointer || CStruct(type);

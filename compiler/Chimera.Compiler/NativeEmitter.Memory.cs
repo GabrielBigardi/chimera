@@ -3,8 +3,9 @@ namespace Chimera.Compiler;
 internal sealed partial class NativeEmitter
 {
     // `T?` of a reference type (a string, list, map, set, object, error or task) is a pointer,
-    // null for none, since those are never null; other optionals are a flag and the value.
-    private static bool Nullable(TypeSymbol type) => type.Kind == TypeKind.Optional && type.Element!.Heap;
+    // null for none, since those are never null; other optionals are a flag and the value. `T*?` is a
+    // pointer too, so C can read and write one through its address as it does its own pointers (19.6).
+    private static bool Nullable(TypeSymbol type) => type.Kind == TypeKind.Optional && (type.Element!.Heap || type.Element.Kind == TypeKind.Pointer);
     private string HasValue(string optional, TypeSymbol type) =>
         Nullable(type) ? F.Value($"icmp ne ptr {optional}, null") : F.Value($"extractvalue {T(type)} {optional}, 0");
     private string ValueOf(string optional, TypeSymbol type) =>

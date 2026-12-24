@@ -101,6 +101,8 @@ public sealed class TargetKitTests
     [InlineData("changing_places")]
     [InlineData("held_places")]
     [InlineData("held_place_trap")]
+    // Its pointers are 32 bits.
+    [InlineData("nullable_pointers")]
     public async Task WebAssemblyProgramsRunWithNode(string name)
     {
         var node = TestSupport.FindOnPath("node");

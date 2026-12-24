@@ -27,3 +27,8 @@ Rectangle(x: 1.0, y: 1.0, width: 8.0, height: 4.0)
 10
 15 15 3 3
 [0, 1, 4, 9] [0, 1, 4, 0] 15
+true 7
+false 0
+10
+true 3
+5 true

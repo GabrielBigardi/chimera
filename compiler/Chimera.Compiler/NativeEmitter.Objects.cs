@@ -322,12 +322,8 @@ internal sealed partial class NativeEmitter
         return Global(name);
     }
 
-    // `T*?` crosses into C as a plain pointer, null when it's absent, and back the same way.
+    // `T*?` is a plain pointer to C, null when it's absent, which is how Chimera stores it too.
     private static TypeSymbol CSide(TypeSymbol type) => Binder.NullablePointer(type) ? type.Element! : type;
-    private string ToC(string value, TypeSymbol type) => !Binder.NullablePointer(type) ? value :
-        F.Value($"select i1 {F.Value($"extractvalue {T(type)} {value}, 0")}, ptr {F.Value($"extractvalue {T(type)} {value}, 1")}, ptr null");
-    private string FromC(string value, TypeSymbol type) => !Binder.NullablePointer(type) ? value :
-        F.Value($"insertvalue {T(type)} {F.Value($"insertvalue {T(type)} zeroinitializer, i1 {F.Value($"icmp ne ptr {value}, null")}, 0")}, ptr {value}, 1");
 
     private Value ExternCall(BoundCall call)
     {
@@ -363,7 +359,7 @@ internal sealed partial class NativeEmitter
             {
                 case CPassing.Direct:
                     parameterTypes.Add(CType(CSide(type)));
-                    operands.Add($"{CType(CSide(type))} {ToC(arguments[index]!.Ir, type)}");
+                    operands.Add($"{CType(CSide(type))} {arguments[index]!.Ir}");
                     break;
                 case CPassing.Coerced:
                     var slot = CoercionSlot(type, lowered[index].Parts);
@@ -399,7 +395,7 @@ internal sealed partial class NativeEmitter
             F.Emit($"store {returnType} {F.Value(instruction)}, ptr {slot}");
             value = F.Value($"load {T(target.ReturnType)}, ptr {slot}");
         }
-        else { value = FromC(F.Value(instruction), target.ReturnType); }
+        else { value = F.Value(instruction); }
         foreach (var argument in arguments.OfType<Value>()) { Release(argument); }
         return new(value, call.Type);
     }
@@ -438,7 +434,7 @@ internal sealed partial class NativeEmitter
             var type = function.Parameters[index].Type;
             switch (lowered[index].Kind)
             {
-                case CPassing.Direct: values[index] = FromC($"%c{index}", type); break;
+                case CPassing.Direct: values[index] = $"%c{index}"; break;
                 case CPassing.Coerced:
                     var slot = CoercionSlot(type, lowered[index].Parts);
                     for (var part = 0; part < lowered[index].Parts.Count; part++) { F.Emit($"store {lowered[index].Parts[part]} %c{index}.{part}, ptr {PartAddress(slot, part)}"); }
@@ -458,7 +454,7 @@ internal sealed partial class NativeEmitter
             F.Emit($"store {T(function.ReturnType)} {F.Value(call)}, ptr {slot}");
             F.Emit($"ret {returnType} {F.Value($"load {returnType}, ptr {slot}")}");
         }
-        else { F.Emit($"ret {T(CSide(function.ReturnType))} {ToC(F.Value(call), function.ReturnType)}"); }
+        else { F.Emit($"ret {T(CSide(function.ReturnType))} {F.Value(call)}"); }
         functions.Add(F.ToString());
     }
     private static string Hex(long value) => value.ToString(CultureInfo.InvariantCulture);
