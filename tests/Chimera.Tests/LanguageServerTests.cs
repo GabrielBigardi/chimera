@@ -9,8 +9,8 @@ namespace Chimera.Tests;
 // Chimera passes the same tests (SelfHostLanguageServerTests).
 public class LanguageServerTests
 {
-    private protected virtual Task<Client> Start(string directory) =>
-        Task.FromResult(new Client(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet", [typeof(Chimera.Cli.Program).Assembly.Location, "lsp"], directory));
+    private protected virtual Task<Client> Start(string directory, IReadOnlyDictionary<string, string>? environment = null) =>
+        Task.FromResult(new Client(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet", [typeof(Chimera.Cli.Program).Assembly.Location, "lsp"], directory, environment));
 
     internal sealed class Client : IAsyncDisposable
     {
@@ -67,7 +67,7 @@ public class LanguageServerTests
                 var message = await Receive();
                 if (message["id"] is { } received && (int)received == id)
                 {
-                    Assert.Null(message["error"]);
+                    Assert.True(message["error"] is null, $"{method}: {message["error"]?.ToJsonString()}");
                     return message["result"];
                 }
                 Notifications.Add(message);
@@ -418,6 +418,37 @@ public class LanguageServerTests
         await client.Request("textDocument/documentSymbol", Document(uri));
         Assert.DoesNotContain(client.Notifications, message => ((string?)message["params"]?["uri"])?.EndsWith("fs.chi", StringComparison.Ordinal) == true);
         Assert.Equal(0, await client.Stop());
+    }
+
+    // Each window of an editor has a server, and all of them open the same copies.
+    [Fact]
+    public async Task ServersOpenTheStandardLibraryAtOnce()
+    {
+        using var temp = new TemporaryDirectory();
+        var path = Path.Combine(temp.Path, "main.chi");
+        const string text = "import std.fs\nimport std.http\n\nfunction main()\n{\n    print(fs.exists(\"x\"))\n    http.get(\"x\")\n}\n";
+        await File.WriteAllTextAsync(path, text);
+        var uri = new Uri(path).AbsoluteUri;
+        var copies = Path.Combine(temp.Path, "temporary");
+        Directory.CreateDirectory(copies);
+        var environment = new Dictionary<string, string> { ["TEMP"] = copies, ["TMP"] = copies, ["TMPDIR"] = copies };
+        var clients = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Start(temp.Path, environment)));
+        foreach (var client in clients)
+        {
+            await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
+            await Open(client, uri, text);
+            await client.Diagnostics(uri);
+        }
+        for (var round = 0; round < 10; round++)
+        {
+            if (Directory.Exists(Path.Combine(copies, "chimera-std"))) { Directory.Delete(Path.Combine(copies, "chimera-std"), recursive: true); }
+            foreach (var name in new[] { "exists", "get(" })
+            {
+                var answers = await Task.WhenAll(clients.Select(client => client.Request("textDocument/definition", At(uri, text, name))));
+                Assert.All(answers, answer => Assert.True(File.Exists(new Uri((string)answer!["uri"]!).LocalPath)));
+            }
+        }
+        foreach (var client in clients) { await client.DisposeAsync(); }
     }
 
     [Fact]

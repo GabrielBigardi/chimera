@@ -85,4 +85,4 @@ The current wall-clock time.
 
 ## `export function sleep(milliseconds: int)`
 
-Pauses the current task; other tasks keep running.
+Pauses the current task for at least `milliseconds`; other tasks keep running.

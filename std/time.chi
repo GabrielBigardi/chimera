@@ -398,7 +398,7 @@ export function stopwatch(): Stopwatch => Stopwatch(started: monotonicNanosecond
 /// The current wall-clock time.
 export function now(): Instant => Instant(milliseconds: nowMilliseconds())
 
-/// Pauses the current task; other tasks keep running.
+/// Pauses the current task for at least `milliseconds`; other tasks keep running.
 export function sleep(milliseconds: int)
 {
     sleepMilliseconds(milliseconds)

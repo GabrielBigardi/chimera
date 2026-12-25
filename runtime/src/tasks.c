@@ -3,6 +3,21 @@
 #endif
 #include "chi_runtime.h"
 
+/* std.time's clock, in nanoseconds (stdlib.c). A sleep checks it, since some hosts end one early: Node's
+   timers, which WebAssembly programs sleep with, by up to a millisecond. */
+int64_t chi_time_monotonic(void);
+static int64_t wake_time(int64_t milliseconds)
+{
+    int64_t now = chi_time_monotonic();
+    return milliseconds > (INT64_MAX - now) / 1000000 ? INT64_MAX : now + milliseconds * 1000000;
+}
+/* How many milliseconds are left until then, rounded up. */
+static int64_t time_left(int64_t wake)
+{
+    int64_t left = wake - chi_time_monotonic();
+    return left <= 0 ? 0 : left / 1000000 + (left % 1000000 != 0);
+}
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -179,9 +194,13 @@ void chi_blocking_end(void) { }
 void chi_time_sleep(int64_t milliseconds)
 {
     chi_flush_output();
-    if (milliseconds <= 0) { return; }
-    struct timespec delay = { (time_t)(milliseconds / 1000), (long)(milliseconds % 1000) * 1000000L };
-    while (nanosleep(&delay, &delay) != 0 && errno == EINTR) { }
+    int64_t wake = wake_time(milliseconds);
+    while (milliseconds > 0)
+    {
+        struct timespec delay = { (time_t)(milliseconds / 1000), (long)(milliseconds % 1000) * 1000000L };
+        while (nanosleep(&delay, &delay) != 0 && errno == EINTR) { }
+        milliseconds = time_left(wake);
+    }
 }
 
 /* A task waiting in a loop, such as for a channel: another queued task runs, and when none is
@@ -534,8 +553,10 @@ void chi_blocking_end(void)
 }
 void chi_time_sleep(int64_t milliseconds)
 {
+    int64_t wake = wake_time(milliseconds);
     chi_blocking_begin();
     sleep_milliseconds(milliseconds < 0 ? 0 : milliseconds);
+    while ((milliseconds = time_left(wake)) > 0) { sleep_milliseconds(milliseconds); }
     chi_blocking_end();
 }
 void chi_task_yield(void)

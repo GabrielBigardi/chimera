@@ -9,7 +9,8 @@ namespace Chimera.Tests;
 [Collection(SelfHostCommandTests.Tests)]
 public sealed partial class SelfHostLanguageServerTests(SelfHostCommandTests.Command chi) : LanguageServerTests
 {
-    private protected override async Task<Client> Start(string directory) => new(await chi.Program, ["lsp"], directory, chi.Environment);
+    private protected override async Task<Client> Start(string directory, IReadOnlyDictionary<string, string>? environment = null) =>
+        new(await chi.Program, ["lsp"], directory, chi.Environment.Concat(environment ?? new Dictionary<string, string>()).ToDictionary());
     private Task<Client> StartOther(string directory) => base.Start(directory);
 
     [GeneratedRegex("//[^\n]*|\"(?:\\\\.|[^\"\\\\\n])*\"|'(?:\\\\.|[^'\\\\\n])+'|(?<name>[A-Za-z_][A-Za-z0-9_]*)")]

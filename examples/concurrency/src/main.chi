@@ -87,7 +87,7 @@ function main()
     mut var downloads: Task<int>[] = []
     for (url, i in urls)
     {
-        downloads.push(spawn fetch(url, milliseconds: 200 - i * 50))
+        downloads.push(spawn fetch(url, milliseconds: 800 - i * 200))
     }
     // Awaiting in the order the tasks started keeps the output in that order.
     for (download, i in downloads)
@@ -102,7 +102,7 @@ function main()
         }
     }
     print("fetched {bytesFetched} bytes; the largest page has {largestPage} bytes")
-    print("the downloads overlapped: {time.now().since(start).milliseconds < 450}")
+    print("the downloads overlapped: {time.now().since(start).milliseconds < 1900}")
 
     var numbers: sync.Channel<int> = sync.Channel()
     var squares: sync.Channel<int> = sync.Channel()

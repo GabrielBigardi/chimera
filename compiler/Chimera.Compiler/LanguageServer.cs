@@ -425,8 +425,22 @@ public sealed class LanguageServer
     {
         Directory.CreateDirectory(StandardCopies);
         var file = Path.Combine(StandardCopies, source.Path.Trim('<', '>') + ".chi");
-        if (!File.Exists(file) || File.ReadAllText(file) != source.Text) { File.WriteAllText(file, source.Text); }
+        if (Current()) { return file; }
+        // Several servers can need the same copy at once, so it's written whole before it gets its name.
+        var unfinished = $"{file}.{Guid.NewGuid():N}.tmp";
+        File.WriteAllText(unfinished, source.Text);
+        try { File.Move(unfinished, file, overwrite: true); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            File.Delete(unfinished);
+            if (!File.Exists(file)) { throw; }
+        }
         return file;
+        bool Current()
+        {
+            try { return File.Exists(file) && File.ReadAllText(file) == source.Text; }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
+        }
     }
 
     private JsonNode? Completion(string path, string text, int offset)

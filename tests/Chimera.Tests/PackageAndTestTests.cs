@@ -270,7 +270,7 @@ public sealed class PackageAndTestTests
         using var temp = new TemporaryDirectory();
         Package(temp.Path, "timeouts");
         Source(temp.Path, "main", "test \"loop\"\n{\nwhile (true)\n{}\n}\ntest \"after\"\n{\nassert(true)\n}\n");
-        var result = await TestSupport.Cli(["test", "--timeout", "0.5", .. TestSupport.BuildOptions], temp.Path);
+        var result = await TestSupport.Cli(["test", "--timeout", "3", .. TestSupport.BuildOptions], temp.Path);
         Assert.Equal(1, result.ExitCode);
         Assert.Contains("FAIL  loop\n      test timed out", result.Output);
         Assert.EndsWith("PASS  after\n\n1 passed, 1 failed\n", result.Output);

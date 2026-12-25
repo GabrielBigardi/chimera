@@ -54,6 +54,15 @@ function main()
     var start := time.now()
     time.sleep(milliseconds: 5)
     print(time.now().since(start).milliseconds >= 5)
+    // A sleep never ends early, though some systems' timers do.
+    mut var isShort := false
+    for (_ in 0..<30)
+    {
+        var watch := time.stopwatch()
+        time.sleep(2)
+        isShort = isShort || watch.seconds < 0.002
+    }
+    print("a sleep was short: {isShort}")
 
     var channel: sync.Channel<int> = sync.Channel()
     var producer := spawn produce(channel, 4)
