@@ -153,9 +153,10 @@ public sealed class TaskLambdaTests
     [Fact]
     public void TheErrorIsAtTheReturnedValueAndShowsTheLoop()
     {
-        var text = Whole(Program("var started := names.map(name => Held(name: name, task: spawn size(name)))\nprint(started.length)"));
-        var error = Assert.Single(Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", text)).Parse()).Errors).Diagnostic;
-        Assert.Equal(text.IndexOf("Held(name: name", StringComparison.Ordinal), error.Span.Start);
+        // Where Git checks this file out with Windows line endings, only `source` has the text that the error's place is in.
+        var source = new SourceText("main.chi", Whole(Program("var started := names.map(name => Held(name: name, task: spawn size(name)))\nprint(started.length)")));
+        var error = Assert.Single(Assert.Throws<CompilationException>(() => new Parser(source).Parse()).Errors).Diagnostic;
+        Assert.Equal(source.Text.IndexOf("Held(name: name", StringComparison.Ordinal), error.Span.Start);
         Assert.Equal("spawn the calls in a loop, as in `for (item in items) { tasks.push(spawn work(item)) }`, or `await` the task in the lambda", error.Help);
     }
 }
