@@ -1,0 +1,4 @@
+no entry | no entry
+Hidden(message: "not for others") | Hidden(message: "not for others")
+Plain(code: 1) | Plain(code: 1)
+no entry 7 Refused(code: 7, message: "no entry")

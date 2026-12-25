@@ -1,0 +1,31 @@
+/// Showing errors and warnings.
+import { Diagnostic, Source } from compiler.source
+
+/// How many UTF-16 units a text takes, which columns are counted in, as editors do.
+export function width(text: string): int =>
+    text.chars().map(character => character.code > 0xFFFF ? 2 : 1).sum()
+
+/// A diagnostic with its place and the line it's on.
+export function describe(source: Source, diagnostic: Diagnostic): string
+{
+    var start := diagnostic.span.start.max(0).min(source.bytes.length)
+    var from := source.lineStart(start)
+    var line := source.slice(from, source.lineEnd(start))
+    var column := width(source.slice(from, start)) + 1
+    var length := width(source.slice(
+        start,
+        diagnostic.span.end.max(start).min(source.bytes.length),
+    ))
+    var marked := length.min(width(line) - column + 1).max(1)
+    var severity := diagnostic.code.slice(
+        4,
+        to: 5,
+    ) == "3" ? "warning" : diagnostic.code.slice(4, to: 5) == "4" ? "note" : "error"
+    var number := source.lineNumber(start)
+    return "{source.path}:{number}:{column}: {severity} {diagnostic.code}: {diagnostic.message}\n{"{number}".padStart(5)} | {line}\n      | {" ".repeat(column - 1)}{"^".repeat(marked)}\n  help: {diagnostic.help}"
+}
+
+export function report(source: Source, diagnostic: Diagnostic)
+{
+    printError(describe(source, diagnostic))
+}

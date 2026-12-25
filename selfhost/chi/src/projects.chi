@@ -1,0 +1,274 @@
+/// `chi new`, `chi add`, `chi fmt` and `chi doc`: making, changing and documenting packages.
+import { CommandError, InvalidProgram } from compiling
+import { documentLibrary, documentPackage } from compiler.documentation
+import compiler.formatter
+import { quoted } from compiler.gitpackages
+import { readModule } from compiler.library
+import { PackageError, findManifest, gitSource, isIdentifier, isPackageName, loadPackage, native, readManifest, readSource } from compiler.packages
+import { source } from compiler.source
+import { ModuleSymbol } from compiler.symbols
+import { TomlTable } from compiler.toml
+import { report } from reporting
+import std.env
+import std.fs
+import std.path
+import { findLibrary } from toolchain
+
+export function createPackage(name: string): string
+{
+    if (!isPackageName(name))
+    {
+        throw CommandError(message: "package names must start with a letter or underscore and contain letters, digits, underscores or hyphens")
+    }
+    var folder := native(path.absolute(name))
+    if (fs.isDirectory(folder) || fs.exists(folder))
+    {
+        throw CommandError(message: "{folder} already exists")
+    }
+    fs.createDirectory(path.join(folder, "src"))
+    fs.write(
+        path.join(folder, "chimera.toml"),
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n",
+    )
+    fs.write(path.joinAll([folder, "src", "main.chi"]), """
+        function main()
+        {
+            print("Hello, Chimera!")
+        }
+
+        test "arithmetic"
+        {
+            assertEqual(1 + 1, 2)
+        }
+
+        """)
+    return folder
+}
+
+function nearestManifest(): string =>
+    findManifest(env.currentDirectory) ?? throw CommandError(message: "no chimera.toml was found")
+
+function checkAlias(alias: string)
+{
+    if (!isIdentifier(alias) || alias == "std")
+    {
+        throw CommandError(message: "dependency aliases must be identifiers other than std")
+    }
+}
+
+/// Adds a line to a manifest's dependencies, keeping everything else as it's written.
+function writeDependency(manifest: string, alias: string, written: string)
+{
+    var model := readManifest(manifest)
+    var known := model.entries["dependencies"]
+    if (known != null && !(known is .Table(_)))
+    {
+        throw CommandError(message: "dependencies must be a TOML table")
+    }
+    if (model.table("dependencies")?.entries?.containsKey(alias) ?? false)
+    {
+        throw CommandError(message: "dependency {alias} already exists")
+    }
+    var lines := fs.read(manifest).replace("\r\n", "\n").trimEnd().split("\n")
+    var added := "{alias} = {written}"
+    var header := lines.findIndex(line => line.trim().split("#")[0].replace(
+        " ",
+        "",
+    ).trim() == "[dependencies]")
+    if (header == null)
+    {
+        fs.write(manifest, (lines + ["", "[dependencies]", added]).join("\n") + "\n")
+        return
+    }
+    // After the last dependency that's there, before the next table.
+    var following := lines.slice(header + 1).findIndex(line => line.trim().startsWith("["))
+    mut var end := following == null ? lines.length : header + 1 + following
+    while (end > header + 1 && lines[end - 1].trim().isEmpty)
+    {
+        end -= 1
+    }
+    fs.write(manifest, (lines.slice(0, to: end) + [added] + lines.slice(end)).join("\n") + "\n")
+}
+
+export function addPath(alias: string, place: string)
+{
+    checkAlias(alias)
+    var manifest := nearestManifest()
+    var folder := path.parent(manifest) ?? "."
+    var dependency := path.absolute(place)
+    if (!fs.isDirectory(dependency))
+    {
+        throw CommandError(message: "local dependency directory was not found: {native(dependency)}")
+    }
+    readManifest(native(path.join(dependency, "chimera.toml")))
+    if (dependency == folder)
+    {
+        throw CommandError(message: "a package can't add itself as a dependency")
+    }
+    writeDependency(
+        manifest,
+        alias,
+        "\{ path = \"{path.relative(dependency, folder) ?? dependency}\" \}",
+    )
+}
+
+/// `kind` is `tag`, `branch` or `rev`, with its name.
+export function addGit(alias: string, url: string, kind: string?, name: string?)
+{
+    checkAlias(alias)
+    var manifest := nearestManifest()
+    var dependency := TomlTable()
+    dependency.entries["git"] = .Text(url)
+    if (kind != null)
+    {
+        dependency.entries[kind] = .Text(name ?? "")
+    }
+    gitSource(alias, dependency, native(manifest))
+    var original := fs.read(manifest)
+    var reference := kind == null ? "" : ", {kind} = {quoted(name ?? "")}"
+    writeDependency(manifest, alias, "\{ git = {quoted(url)}{reference} \}")
+    // Fetching it checks the URL and reference; a dependency that can't be fetched isn't added.
+    try
+    {
+        loadPackage(manifest)
+    }
+    catch (error: PackageError)
+    {
+        fs.write(manifest, original)
+        throw error
+    }
+}
+
+/// Rewrites files in the canonical style, or, with `isCheck`, only reports those that would change.
+export function formatSources(place: string?, isCheck: bool): int
+{
+    mut var changed := 0
+    for (file in sourcesOf(place))
+    {
+        var original := readSource(file).text
+        var shown := native(path.relative(file, env.currentDirectory) ?? file)
+        var formatted := format(file, original)
+        if (formatted == original)
+        {
+            continue
+        }
+        changed += 1
+        if (isCheck)
+        {
+            print("would reformat {shown}")
+            continue
+        }
+        fs.write(file, formatted)
+        print("formatted {shown}")
+    }
+    return isCheck && changed > 0 ? 1 : 0
+}
+
+function sourcesOf(place: string?): string[]
+{
+    if (place != null && fs.exists(place))
+    {
+        return [native(path.absolute(place))]
+    }
+    var manifest := findManifest(path.absolute(place ?? env.currentDirectory)) ??
+        throw CommandError(message: "no chimera.toml was found; pass a .chi file or a package directory")
+    return filesIn(path.join(path.parent(manifest) ?? ".", "src"))
+}
+
+function filesIn(folder: string): string[]
+{
+    mut var files: string[] = []
+    for (name in fs.listDirectory(folder))
+    {
+        var full := path.join(folder, name)
+        if (fs.isDirectory(full))
+        {
+            files.append(filesIn(full))
+        }
+        else if (name.endsWith(".chi"))
+        {
+            files.push(native(full))
+        }
+    }
+    return files
+}
+
+function format(file: string, text: string): string
+{
+    try
+    {
+        return formatter.format(text)
+    }
+    catch (error: formatter.FormatError)
+    {
+        if (error is .Invalid(errors))
+        {
+            for (problem in errors)
+            {
+                report(source(file, text.replace("\t", "    ")), problem)
+            }
+            throw InvalidProgram()
+        }
+        throw CommandError(message: error.message)
+    }
+}
+
+/// Writes Markdown documentation for a package's exported declarations, or for the standard library's.
+export function writeDocumentation(arguments: string[])
+{
+    mut var output: string? = null
+    mut var place: string? = null
+    mut var isStandard := false
+    mut var i := 0
+    while (i < arguments.length)
+    {
+        var argument := arguments[i]
+        i += 1
+        if (argument == "-o" && i < arguments.length)
+        {
+            output = arguments[i]
+            i += 1
+        }
+        else if (argument == "--std")
+        {
+            isStandard = true
+        }
+        else if (!argument.startsWith("-") && place == null)
+        {
+            place = argument
+        }
+        else
+        {
+            throw CommandError(message: "usage: chi doc [package] [-o directory], or chi doc --std [-o directory]")
+        }
+    }
+    if (isStandard && place != null)
+    {
+        throw CommandError(message: "chi doc --std documents the standard library, not a package")
+    }
+    var package := isStandard ? null : loadPackage(place)
+    var pages := package == null ? documentLibrary(libraryModules()) : documentPackage(
+        package.name,
+        package.modules,
+    )
+    var usual := package == null ? path.joinAll([
+        "build",
+        "std-doc",
+    ]) : path.joinAll([package.directory, "build", "doc"])
+    var folder := path.absolute(output ?? usual)
+    fs.createDirectory(folder)
+    for (page in pages)
+    {
+        var file := path.join(folder, page.name)
+        fs.write(file, page.text)
+        print("wrote {native(path.relative(file, env.currentDirectory) ?? file)}")
+    }
+}
+
+/// Every module of the standard library.
+function libraryModules(): ModuleSymbol[]
+{
+    var folder := findLibrary().path
+    return fs.listDirectory(folder).filter(name => name.endsWith(".chi"))
+        .map(name => readModule("std.{path.stem(name)}", path.join(folder, name), isStandard: true))
+}

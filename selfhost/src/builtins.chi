@@ -7,6 +7,7 @@ import conversions
 import { made } from conversions
 import expressions
 import names
+import { rangeMembers } from names
 import { Span } from source
 import { BindError, TypeId } from symbols
 import syntax
@@ -19,13 +20,6 @@ struct Shape
     types: TypeId?[] = []
     result: TypeId
     defaults: Bound?[] = []
-}
-
-/// The list methods that a range has too.
-function isRangeMember(name: string): bool => switch (name)
-{
-    "toList" or "map" or "filter" or "reduce" or "contains" or "any" or "all" or "count" or "find" or "sum" or "min" or "max" or "reversed" or "join" => true
-    _ => false
 }
 
 /// The parameters in the order their arguments are written, and those left out after them.
@@ -663,7 +657,7 @@ export extension Binder
                     builtinArguments([], [], arguments, span)
                     return integers
                 }
-                if (isRangeMember(name))
+                if (rangeMembers.contains(name))
                 {
                     return bindMethod(integers, name, arguments, span)
                 }

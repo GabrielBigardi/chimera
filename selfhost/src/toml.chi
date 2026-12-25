@@ -1,0 +1,401 @@
+/// Reads TOML, the language of `chimera.toml` and `chimera.lock`.
+
+export enum TomlValue
+{
+    Text(text: string)
+    Whole(number: int)
+    Real(number: float)
+    Truth(truth: bool)
+    /// A date or a time, as it's written.
+    Moment(text: string)
+    List(items: TomlValue[])
+    Table(table: TomlTable)
+}
+
+export class TomlTable
+{
+    /// The values by their keys, in the order they're written.
+    mut entries: Map<string, TomlValue> = [:]
+    /// Whether it's written out in one place, as `{ ... }` or under a header, so another header can't name it again.
+    mut isClosed: bool = false
+
+    text(key: string): string? => entries[key] is .Text(text) ? text : null
+    table(key: string): TomlTable? => entries[key] is .Table(table) ? table : null
+}
+
+/// Thrown when the text isn't TOML. Places count from 1.
+export struct TomlError impl Error
+{
+    line: int
+    column: int
+    problem: string
+
+    message: string => "({line},{column}) : error : {problem}"
+}
+
+export function parseToml(text: string): TomlTable or TomlError =>
+    TomlReader(characters: text.replace("\r\n", "\n").chars()).document()
+
+class TomlReader
+{
+    characters: char[]
+    mut position: int = 0
+
+    current: char => position < characters.length ? characters[position] : '\0'
+    isAtEnd: bool => position >= characters.length
+
+    fail(problem: string): TomlError
+    {
+        var before := characters.slice(0, to: position.min(characters.length))
+        mut var line := 1
+        mut var column := 1
+        for (character in before)
+        {
+            column += 1
+            if (character == '\n')
+            {
+                line += 1
+                column = 1
+            }
+        }
+        return TomlError(line: line, column: column, problem: problem)
+    }
+
+    document(): TomlTable or TomlError
+    {
+        var root := TomlTable()
+        mut var table := root
+        skipLines()
+        while (!isAtEnd)
+        {
+            if (current == '[')
+            {
+                table = header(root)
+            }
+            else
+            {
+                assignment(table)
+            }
+            endLine()
+            skipLines()
+        }
+        return root
+    }
+
+    /// `[a.b]`, or `[[a.b]]` for one more table in a list.
+    header(root: TomlTable): TomlTable or TomlError
+    {
+        position += 1
+        var isList := current == '['
+        if (isList) { position += 1 }
+        var keys := path()
+        expect(']')
+        if (isList) { expect(']') }
+        mut var table := root
+        for (key in keys.slice(0, to: keys.length - 1)) { table = inside(table, key) }
+        var last := keys[keys.length - 1]
+        var existing := table.entries[last]
+        if (isList)
+        {
+            var added := TomlTable()
+            if (existing == null) { table.entries[last] = .List([.Table(added)]) }
+            else if (existing is .List(items)) { table.entries[last] = .List(items + [.Table(added)]) }
+            else
+            {
+                throw fail("`{last}` is already a value")
+            }
+            return added
+        }
+        if (existing == null)
+        {
+            var added := TomlTable(isClosed: true)
+            table.entries[last] = .Table(added)
+            return added
+        }
+        if (existing is .Table(again) && !again.isClosed)
+        {
+            again.isClosed = true
+            return again
+        }
+        throw fail("the key `{last}` is already defined")
+    }
+
+    /// The table under a key, which is made if it isn't there; in a list of tables, the last one.
+    inside(table: TomlTable, key: string): TomlTable or TomlError
+    {
+        var existing := table.entries[key]
+        if (existing == null)
+        {
+            var added := TomlTable()
+            table.entries[key] = .Table(added)
+            return added
+        }
+        if (existing is .Table(inner))
+        {
+            return inner
+        }
+        if (existing is .List(items) && items.last is .Table(inner))
+        {
+            return inner
+        }
+        throw fail("`{key}` is a value, not a table")
+    }
+
+    assignment(table: TomlTable): void or TomlError
+    {
+        var keys := path()
+        expect('=')
+        mut var target := table
+        for (key in keys.slice(0, to: keys.length - 1)) { target = inside(target, key) }
+        var last := keys[keys.length - 1]
+        if (target.entries.containsKey(last)) { throw fail("the key `{last}` is already defined") }
+        target.entries[last] = value()
+    }
+
+    path(): string[] or TomlError
+    {
+        mut var keys := [key()]
+        skipSpaces()
+        while (current == '.')
+        {
+            position += 1
+            keys.push(key())
+            skipSpaces()
+        }
+        return keys
+    }
+
+    key(): string or TomlError
+    {
+        skipSpaces()
+        if (current == '"' || current == '\'') { return line(current) }
+        var start := position
+        while (current.isAsciiAlphanumeric || current == '_' || current == '-') { position += 1 }
+        if (position == start) { throw fail("expected a key") }
+        return textBetween(start, position)
+    }
+
+    value(): TomlValue or TomlError
+    {
+        skipSpaces()
+        if (current == '"' || current == '\'')
+        {
+            var quote := current
+            var isLong := position + 2 < characters.length && characters[position + 1] == quote &&
+                characters[position + 2] == quote
+            return .Text(isLong ? block(quote) : line(quote))
+        }
+        if (current == '[')
+        {
+            return list()
+        }
+        if (current == '\{')
+        {
+            return inlineTable()
+        }
+        return plain()
+    }
+
+    list(): TomlValue or TomlError
+    {
+        position += 1
+        mut var items: TomlValue[] = []
+        skipLines()
+        while (current != ']')
+        {
+            items.push(value())
+            skipLines()
+            if (current != ',') { break }
+            position += 1
+            skipLines()
+        }
+        expect(']')
+        return .List(items)
+    }
+
+    inlineTable(): TomlValue or TomlError
+    {
+        position += 1
+        var table := TomlTable(isClosed: true)
+        skipSpaces()
+        while (current != '\}')
+        {
+            assignment(table)
+            skipSpaces()
+            if (current != ',')
+            {
+                break
+            }
+            position += 1
+        }
+        expect('\}')
+        return .Table(table)
+    }
+
+    /// Text in quotes, on one line.
+    line(quote: char): string or TomlError
+    {
+        position += 1
+        mut var parts: string[] = []
+        while (current != quote)
+        {
+            if (isAtEnd || current == '\n') { throw fail("the text has no closing quote") }
+            parts.push(quote == '"' && current == '\\' ? escape() : take())
+        }
+        position += 1
+        return parts.join("")
+    }
+
+    /// Text in three quotes, on any number of lines. A line break right after the quotes isn't part of it.
+    block(quote: char): string or TomlError
+    {
+        position += 3
+        if (current == '\n')
+        {
+            position += 1
+        }
+        mut var parts: string[] = []
+        while (!(current == quote && position + 2 < characters.length && characters[position + 1] == quote && characters[position + 2] == quote))
+        {
+            if (isAtEnd)
+            {
+                throw fail("the text has no closing quotes")
+            }
+            if (quote == '"' && current == '\\' && position + 1 < characters.length &&
+                characters[position + 1].isWhitespace)
+            {
+                // A backslash at the end of a line leaves out the break and the spaces after it.
+                position += 1
+                while (!isAtEnd && current.isWhitespace)
+                {
+                    position += 1
+                }
+                continue
+            }
+            parts.push(quote == '"' && current == '\\' ? escape() : take())
+        }
+        position += 3
+        return parts.join("")
+    }
+
+    take(): string
+    {
+        position += 1
+        return "{characters[position - 1]}"
+    }
+
+    escape(): string or TomlError
+    {
+        position += 1
+        var kind := current
+        position += 1
+        switch (kind)
+        {
+            'b' => return "\u{8}"
+            't' => return "\t"
+            'n' => return "\n"
+            'f' => return "\u{C}"
+            'r' => return "\r"
+            '"' => return "\""
+            '\\' => return "\\"
+            'u' => return unicode(4)
+            'U' => return unicode(8)
+            _ => throw fail("`\\{kind}` isn't an escape")
+        }
+    }
+
+    unicode(count: int): string or TomlError
+    {
+        mut var code := 0
+        for (_ in 0..<count)
+        {
+            var digit := "0123456789abcdef".indexOf("{current.toLower()}")
+            if (isAtEnd || digit == null)
+            {
+                throw fail("expected {count} hexadecimal digits")
+            }
+            code = code * 16 + digit
+            position += 1
+        }
+        var character := char.fromCode(code)
+        if (character == null)
+        {
+            throw fail("the escape isn't a character")
+        }
+        return "{character}"
+    }
+
+    /// `true`, a number, a date or a time.
+    plain(): TomlValue or TomlError
+    {
+        var start := position
+        while (current.isAsciiAlphanumeric ||
+            ['+', '-', '.', '_', ':'].contains(current)) { position += 1 }
+        var written := textBetween(start, position)
+        if (written.isEmpty) { throw fail("expected a value") }
+        if (written == "true" || written == "false") { return .Truth(written == "true") }
+        var number := written.replace("_", "")
+        var unsigned := number.startsWith("+") ? number.slice(1) : number
+        var whole := int.parse(unsigned)
+        if (whole != null) { return .Whole(whole) }
+        var real := float.parse(unsigned)
+        if (real != null) { return .Real(real) }
+        if (written.length >= 8 && written.chars()[0].isDigit) { return .Moment(written) }
+        position = start
+        throw fail("`{written}` isn't a value")
+    }
+
+    // Moving on
+
+    textBetween(start: int, end: int): string =>
+        characters.slice(start, to: end).map(character => "{character}").join("")
+
+    expect(character: char): void or TomlError
+    {
+        skipSpaces()
+        if (current != character || isAtEnd)
+        {
+            throw fail("expected `{character}`")
+        }
+        position += 1
+    }
+
+    skipSpaces()
+    {
+        while (current == ' ' || current == '\t') { position += 1 }
+    }
+
+    skipComment()
+    {
+        if (current != '#')
+        {
+            return
+        }
+        while (!isAtEnd && current != '\n')
+        {
+            position += 1
+        }
+    }
+
+    /// Skips spaces, comments and line breaks.
+    skipLines()
+    {
+        while (true)
+        {
+            skipSpaces()
+            skipComment()
+            if (current != '\n') { return }
+            position += 1
+        }
+    }
+
+    endLine(): void or TomlError
+    {
+        skipSpaces()
+        skipComment()
+        if (!isAtEnd && current != '\n')
+        {
+            throw fail("expected the end of the line")
+        }
+    }
+}

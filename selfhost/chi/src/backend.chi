@@ -1,0 +1,415 @@
+/// Turns LLVM code into machine code, with LLVM's C library.
+import { Target } from compiler.target
+import std.c
+import std.path
+
+/// Thrown when LLVM refuses the code or can't make machine code of it, which is a mistake in the compiler, or when the
+/// library lacks the target.
+export struct BackendError impl Error
+{
+    message: string
+}
+
+/// The version of LLVM that generated code is written for.
+export var requiredVersion := 20
+
+// LLVM's functions work on pointers to objects of its own, which are `u8*` here. Those that can fail return an `i32` that
+// isn't 0, and leave a message.
+
+@extern("C", "LLVMGetVersion")
+function getVersion(major: u32*, minor: u32*, patch: u32*)
+
+@extern("C", "LLVMInitializeX86TargetInfo")
+function initializeX86Info()
+
+@extern("C", "LLVMInitializeX86Target")
+function initializeX86()
+
+@extern("C", "LLVMInitializeX86TargetMC")
+function initializeX86Code()
+
+@extern("C", "LLVMInitializeX86AsmPrinter")
+function initializeX86Printer()
+
+@extern("C", "LLVMInitializeAArch64TargetInfo")
+function initializeArmInfo()
+
+@extern("C", "LLVMInitializeAArch64Target")
+function initializeArm()
+
+@extern("C", "LLVMInitializeAArch64TargetMC")
+function initializeArmCode()
+
+@extern("C", "LLVMInitializeAArch64AsmPrinter")
+function initializeArmPrinter()
+
+@extern("C", "LLVMInitializeWebAssemblyTargetInfo")
+function initializeWasmInfo()
+
+@extern("C", "LLVMInitializeWebAssemblyTarget")
+function initializeWasm()
+
+@extern("C", "LLVMInitializeWebAssemblyTargetMC")
+function initializeWasmCode()
+
+@extern("C", "LLVMInitializeWebAssemblyAsmPrinter")
+function initializeWasmPrinter()
+
+@extern("C", "LLVMParseCommandLineOptions")
+function parseOptions(count: i32, arguments: u8**, overview: u8*?)
+
+@extern("C", "LLVMContextCreate")
+function createContext(): u8*
+
+@extern("C", "LLVMContextDispose")
+function disposeContext(context: u8*)
+
+@extern("C", "LLVMCreateMemoryBufferWithMemoryRangeCopy")
+function createBuffer(data: u8*, length: usize, name: u8*): u8*
+
+@extern("C", "LLVMParseIRInContext")
+function parseCode(context: u8*, buffer: u8*, module: u8*?*, message: u8*?*): i32
+
+@extern("C", "LLVMDisposeModule")
+function disposeModule(module: u8*)
+
+@extern("C", "LLVMDisposeMessage")
+function disposeMessage(message: u8*)
+
+@extern("C", "LLVMGetDefaultTargetTriple")
+function defaultTriple(): u8*
+
+@extern("C", "LLVMGetTargetFromTriple")
+function findTarget(triple: u8*, target: u8*?*, message: u8*?*): i32
+
+@extern("C", "LLVMCreateTargetMachine")
+function createMachine(
+    target: u8*,
+    triple: u8*,
+    processor: u8*,
+    features: u8*,
+    level: i32,
+    relocation: i32,
+    model: i32,
+): u8*?
+
+@extern("C", "LLVMDisposeTargetMachine")
+function disposeMachine(machine: u8*)
+
+@extern("C", "LLVMCreateTargetDataLayout")
+function createLayout(machine: u8*): u8*
+
+@extern("C", "LLVMDisposeTargetData")
+function disposeLayout(layout: u8*)
+
+@extern("C", "LLVMSetModuleDataLayout")
+function setLayout(module: u8*, layout: u8*)
+
+@extern("C", "LLVMVerifyModule")
+function verify(module: u8*, action: i32, message: u8*?*): i32
+
+@extern("C", "LLVMCreatePassBuilderOptions")
+function createPassOptions(): u8*
+
+@extern("C", "LLVMDisposePassBuilderOptions")
+function disposePassOptions(options: u8*)
+
+@extern("C", "LLVMRunPasses")
+function runPasses(module: u8*, passes: u8*, machine: u8*, options: u8*): u8*?
+
+@extern("C", "LLVMRunPassesOnFunction")
+function runFunctionPasses(body: u8*, passes: u8*, machine: u8*, options: u8*): u8*?
+
+@extern("C", "LLVMGetErrorMessage")
+function takeErrorMessage(error: u8*): u8*
+
+@extern("C", "LLVMDisposeErrorMessage")
+function disposeErrorMessage(message: u8*)
+
+@extern("C", "LLVMTargetMachineEmitToFile")
+function emitToFile(machine: u8*, module: u8*, path: u8*, kind: i32, message: u8*?*): i32
+
+@extern("C", "LLVMPrintModuleToString")
+function printModule(module: u8*): u8*
+
+@extern("C", "LLVMGetFirstFunction")
+function firstFunction(module: u8*): u8*?
+
+@extern("C", "LLVMGetNextFunction")
+function nextFunction(body: u8*): u8*?
+
+@extern("C", "LLVMGetFirstBasicBlock")
+function firstBlock(body: u8*): u8*?
+
+@extern("C", "LLVMGetNextBasicBlock")
+function nextBlock(block: u8*): u8*?
+
+@extern("C", "LLVMGetFirstInstruction")
+function firstInstruction(block: u8*): u8*?
+
+@extern("C", "LLVMGetNextInstruction")
+function nextInstruction(instruction: u8*): u8*?
+
+@extern("C", "LLVMGetInstructionOpcode")
+function opcodeOf(instruction: u8*): i32
+
+@extern("C", "LLVMGetOperand")
+function operandOf(value: u8*, index: u32): u8*
+
+@extern("C", "LLVMIsAFCmpInst")
+function asFloatComparison(value: u8*): u8*?
+
+@extern("C", "LLVMTypeOf")
+function typeOf(value: u8*): u8*
+
+@extern("C", "LLVMGetTypeKind")
+function kindOf(type: u8*): i32
+
+@extern("C", "LLVMGetVectorSize")
+function lengthOf(vector: u8*): u32
+
+@extern("C", "LLVMGetElementType")
+function elementOf(type: u8*): u8*
+
+@extern("C", "LLVMGetIntTypeWidth")
+function widthOf(integer: u8*): u32
+
+// Values of LLVM's enums
+var noOptimization: i32 = 0
+var aggressiveOptimization: i32 = 3
+var positionIndependent: i32 = 2
+var defaultModel: i32 = 0
+var returnStatus: i32 = 2
+var objectFile: i32 = 1
+var floatKind: i32 = 2
+var integerKind: i32 = 8
+var vectorKind: i32 = 13
+var extractElement: i32 = 50
+
+/// Prepares LLVM once, before anything else here, and returns its version, such as `20.1.8`.
+export function startLlvm(): string or BackendError
+{
+    mut var major: u32 = 0
+    mut var minor: u32 = 0
+    mut var patch: u32 = 0
+    unsafe
+    {
+        getVersion(&major, &minor, &patch)
+        if (major as int != requiredVersion)
+        {
+            throw BackendError(message: "LLVM {requiredVersion} is required; loaded {major}.{minor}.{patch}")
+        }
+        initializeX86Info()
+        initializeX86()
+        initializeX86Code()
+        initializeX86Printer()
+        initializeArmInfo()
+        initializeArm()
+        initializeArmCode()
+        initializeArmPrinter()
+        initializeWasmInfo()
+        initializeWasm()
+        initializeWasmCode()
+        initializeWasmPrinter()
+        // On x86-64, converting an integer to a float writes only part of a register, so it waits for whatever wrote the
+        // register last. LLVM clears the register first when that was up to 64 instructions back, but in a loop longer
+        // than that, each iteration then waits for the one before. Clearing it costs nothing, so look much further back.
+        var name := "chi\0".bytes()
+        var clearance := "-partial-reg-update-clearance=512\0".bytes()
+        mut var arguments := [name.pointer, clearance.pointer]
+        parseOptions(2, arguments.pointer, null)
+    }
+    return "{major}.{minor}.{patch}"
+}
+
+/// The kind of computer this is, as LLVM names it, such as `x86_64-pc-windows-msvc`.
+export function hostTriple(): string
+{
+    unsafe
+    {
+        return takeMessage(defaultTriple())
+    }
+}
+
+/// Compiles LLVM code to an object file.
+export function compile(
+    code: string,
+    target: Target,
+    path: string,
+    isRelease: bool,
+): void or BackendError
+{
+    unsafe
+    {
+        var context := createContext()
+        defer disposeContext(context)
+        var bytes := code.bytes()
+        // Parsing takes the buffer, also when it fails.
+        var buffer := createBuffer(bytes.pointer, bytes.length as usize, "chimera".cString)
+        mut var parsed: u8*? = null
+        mut var message: u8*? = null
+        if (parseCode(context, buffer, &parsed, &message) != 0)
+        {
+            throw BackendError(message: "invalid generated LLVM IR: {takeMessage(message)}")
+        }
+        var module := parsed ?? panic("LLVM gave no module")
+        defer disposeModule(module)
+        var machine := machineFor(target, isRelease)
+        defer disposeMachine(machine)
+        var layout := createLayout(machine)
+        defer disposeLayout(layout)
+        setLayout(module, layout)
+        if (verify(module, returnStatus, &message) != 0)
+        {
+            throw BackendError(message: "invalid LLVM IR: {takeMessage(message)}")
+        }
+        if (isRelease)
+        {
+            optimize(module, machine, target)
+        }
+        if (emitToFile(machine, module, path.cString, objectFile, &message) != 0)
+        {
+            throw BackendError(message: "LLVM couldn't write {path}: {takeMessage(message)}")
+        }
+    }
+}
+
+function machineFor(target: Target, isRelease: bool): u8* or BackendError
+{
+    mut var found: u8*? = null
+    mut var message: u8*? = null
+    unsafe
+    {
+        if (findTarget(target.triple.cString, &found, &message) != 0)
+        {
+            takeMessage(message)
+            throw BackendError(message: "this LLVM library can't generate code for {target.name}, since it was built without that target")
+        }
+        var chosen := found ?? panic("LLVM gave no target")
+        var level := isRelease ? aggressiveOptimization : noOptimization
+        var machine := createMachine(
+            chosen,
+            target.triple.cString,
+            "generic".cString,
+            "".cString,
+            level,
+            positionIndependent,
+            defaultModel,
+        )
+        return machine ??
+            throw BackendError(message: "LLVM could not create a target machine for {target.triple}")
+    }
+}
+
+function optimize(module: u8*, machine: u8*, target: Target): void or BackendError
+{
+    unsafe
+    {
+        var options := createPassOptions()
+        defer disposePassOptions(options)
+        checkPasses(runPasses(module, "default<O2>".cString, machine, options))
+        if (!target.isX64)
+        {
+            return
+        }
+        mut var next := firstFunction(module)
+        while (next != null)
+        {
+            var current := next
+            if (picksPairsApart(current))
+            {
+                checkPasses(runFunctionPasses(
+                    current,
+                    "scalarizer<load-store>,instcombine<no-verify-fixpoint>,early-cse".cString,
+                    machine,
+                    options,
+                ))
+            }
+            next = nextFunction(current)
+        }
+    }
+}
+
+function checkPasses(failure: u8*?): void or BackendError
+{
+    if (failure == null)
+    {
+        return
+    }
+    unsafe
+    {
+        var message := takeErrorMessage(failure)
+        var details := c.stringAtLossy(message)
+        disposeErrorMessage(message)
+        throw BackendError(message: "LLVM optimization failed: {details}")
+    }
+}
+
+/// Whether LLVM packed pairs of f32s, such as an x and a y, only to pick comparisons of them apart again, as in
+/// `if (x < 0.0) { x = 0.0  speed = 0.0 }` for each. x86-64 has no instruction that chooses a float by one bit of a packed
+/// comparison, so it moves the bits out and branches on them, where comparing one number at a time needs no branch. A pair
+/// fills only half a register, so undoing the packing loses little; a function that also fills whole registers is left
+/// alone.
+function picksPairsApart(body: u8*): bool
+{
+    mut var isApart := false
+    unsafe
+    {
+        mut var block := firstBlock(body)
+        while (block != null)
+        {
+            var current := block
+            mut var instruction := firstInstruction(current)
+            while (instruction != null)
+            {
+                if (vectorBits(typeOf(instruction)) >= 128)
+                {
+                    return false
+                }
+                if (opcodeOf(instruction) == extractElement)
+                {
+                    var packed := operandOf(instruction, 0)
+                    if (asFloatComparison(packed) != null &&
+                        vectorBits(typeOf(operandOf(packed, 0))) == 64)
+                    {
+                        isApart = true
+                    }
+                }
+                instruction = nextInstruction(instruction)
+            }
+            block = nextBlock(current)
+        }
+    }
+    return isApart
+}
+
+/// How many bits a vector has, or 0 for any other type.
+function vectorBits(type: u8*): int
+{
+    unsafe
+    {
+        if (kindOf(type) != vectorKind)
+        {
+            return 0
+        }
+        var element := elementOf(type)
+        var kind := kindOf(element)
+        var bits := kind == integerKind ? widthOf(element) as int : kind == floatKind ? 32 : 64
+        return (lengthOf(type) as int) * bits
+    }
+}
+
+/// A message that LLVM leaves its caller to free.
+function takeMessage(message: u8*?): string
+{
+    if (message == null)
+    {
+        return ""
+    }
+    unsafe
+    {
+        var text := c.stringAtLossy(message)
+        disposeMessage(message)
+        return text
+    }
+}

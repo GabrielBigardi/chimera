@@ -1,0 +1,440 @@
+/// Making programs and libraries from objects, with clang, llvm-ar or lld.
+import { requiredVersion } from backend
+import { CommandError, Program, emitObjects } from compiling
+import { NativeOptions, native } from compiler.packages
+import { FunctionId } from compiler.symbols
+import { Target } from compiler.target
+import std.encoding
+import std.env
+import std.fs
+import std.hash
+import std.path
+import std.process
+import std.random
+import { findArchiver, findClang, findKit, findLld, findRuntime, hostTarget, isWindows, runtimeFingerprint, version } from toolchain
+
+/// What to build, and where.
+export struct Build
+{
+    program: Program
+    native: NativeOptions
+    output: string
+    isRelease: bool
+    /// The version of LLVM, which is part of what makes an object.
+    llvm: string
+    isLibrary: bool = false
+    /// Whether to link with the target's kit rather than this computer's own toolchain.
+    usesKit: bool = false
+    tests: FunctionId[]? = null
+    /// Where the objects are kept; by default .chi-cache beside the output.
+    cache: string? = null
+}
+
+/// Builds an executable or a static library. The objects it links are kept, so the next build compiles only the modules that
+/// changed.
+export function build(wanted: Build)
+{
+    var folder := path.parent(wanted.output) ?? "."
+    fs.createDirectory(folder)
+    var kept := path.joinAll([
+        folder,
+        ".chi-cache",
+        path.fileName(wanted.output) + (wanted.isRelease ? ".release" : ".debug"),
+    ])
+    var cache := wanted.cache ?? kept
+    var objects := emitObjects(wanted.program, cache, wanted.llvm, wanted.isRelease, wanted.tests)
+    var stamp := path.join(cache, "link.txt")
+    if (wanted.isLibrary)
+    {
+        archive(objects, wanted.output, stamp)
+    }
+    else if (wanted.usesKit)
+    {
+        linkWithKit(wanted, objects, stamp)
+    }
+    else
+    {
+        linkHere(wanted, objects, stamp)
+    }
+}
+
+function archive(objects: string[], output: string, stamp: string)
+{
+    var tool := findArchiver().path
+    var link := LinkStamp(
+        file: stamp,
+        output: output,
+        inputs: describeInputs(tool, objects, output),
+    )
+    if (link.isCurrent)
+    {
+        return
+    }
+    // A new archive avoids retaining members from a previous build.
+    var unfinished := "{output}.{random.below(1_000_000_000_000)}.tmp"
+    try
+    {
+        var result := run(tool, ["rcs", unfinished] + objects)
+        if (!result.succeeded)
+        {
+            throw CommandError(message: "llvm-ar failed:\n{result.errorOutput}{result.output}")
+        }
+        fs.rename(unfinished, output)
+    }
+    finally
+    {
+        if (fs.exists(unfinished))
+        {
+            fs.delete(unfinished)
+        }
+    }
+    link.save()
+}
+
+/// Links with this computer's own toolchain: clang, and the C library it finds.
+function linkHere(wanted: Build, objects: string[], stamp: string)
+{
+    var options := wanted.native
+    var runtime := findRuntime().path
+    if (!fs.exists(runtime))
+    {
+        throw CommandError(message: "the C runtime library was not found; install chi with scripts/install.ps1, or build the runtime with CMake and set CHIMERA_RUNTIME_LIBRARY")
+    }
+    mut var libraries: string[] = []
+    for (folder in options.libraryPaths)
+    {
+        requireFolder(folder)
+        libraries.push("-L{folder}")
+    }
+    libraries.append(options.libraries.map(name => "-l{name}"))
+    for (framework in options.frameworks)
+    {
+        libraries.append(["-framework", framework])
+    }
+    mut var arguments := ["--target={hostTarget().triple}"] + objects + [runtime] + libraries
+    if (isWindows())
+    {
+        // A Windows program with no console still starts at `main`.
+        arguments.append(["-fuse-ld=lld", "-Xlinker", "/subsystem:{options.subsystem}"])
+        if (options.subsystem == "windows")
+        {
+            arguments.append(["-Xlinker", "/entry:mainCRTStartup"])
+        }
+        // The runtime uses the static C runtime; with the DLL one, its default library is replaced.
+        if (options.hasDynamicRuntime)
+        {
+            arguments.append(["-fms-runtime-lib=dll", "-Xlinker", "/nodefaultlib:libcmt"])
+        }
+        arguments.append(["-Xlinker", "shell32.lib"])
+        if (!wanted.isRelease)
+        {
+            arguments.append(["-Xlinker", "/debug"])
+        }
+    }
+    else
+    {
+        // std.http loads libcurl with dlopen.
+        arguments.append(env.os == "linux" ? ["-lm", "-pthread", "-ldl"] : ["-lm", "-pthread"])
+    }
+    arguments.append(["-o", wanted.output])
+    var clang := findClang().path
+    var link := LinkStamp(
+        file: stamp,
+        output: wanted.output,
+        inputs: describeInputs(clang, arguments, wanted.output),
+    )
+    if (link.isCurrent)
+    {
+        return
+    }
+    var result := run(clang, arguments)
+    if (result.succeeded)
+    {
+        link.save()
+        return
+    }
+    link.forget()
+    throw CommandError(message: "clang failed to link the program:\n{result.errorOutput}{result.output}{linkHint(result.errorOutput, options)}")
+}
+
+/// What to do about a failed link that has a usual reason.
+function linkHint(error: string, options: NativeOptions): string
+{
+    if (!isWindows())
+    {
+        return ""
+    }
+    if (!options.hasDynamicRuntime && error.contains("__declspec(dllimport)"))
+    {
+        return "\nhelp: a library was built for the DLL C runtime (MSVC's /MD); add c-runtime = \"dynamic\" under [native.windows] in chimera.toml"
+    }
+    // lld-link's message when MSVC's C runtime or the Windows SDK's import libraries aren't installed.
+    var isMissing := [
+        "libcmt.lib",
+        "msvcrt.lib",
+        "kernel32.lib",
+        "oldnames.lib",
+        "libucrt.lib",
+        "ucrt.lib",
+    ]
+        .any(name => error.toLower().contains("could not open '{name}"))
+    if (!isMissing)
+    {
+        return ""
+    }
+    return "\nhelp: linking needs Microsoft's C runtime and the Windows SDK, from Visual Studio or its Build Tools with the C++ workload:\n  winget install Microsoft.VisualStudio.2022.BuildTools --override \"--quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended\""
+}
+
+function requireFolder(folder: string)
+{
+    if (!fs.isDirectory(folder))
+    {
+        throw CommandError(message: "the library path {folder} from chimera.toml doesn't exist")
+    }
+}
+
+/// Links a program for `--target` with LLVM's linker and the target's kit: the Chimera runtime built for the target, its entry
+/// point, and stand-ins for the system libraries programs call (scripts/build-target-kit.*). Nothing of the target's own C
+/// library or SDK is needed, so it works the same on every machine.
+function linkWithKit(wanted: Build, objects: string[], stamp: string)
+{
+    var target := wanted.program.binder.target
+    if (target.format == "Mach-O")
+    {
+        throw CommandError(message: "chi can't link for {target.name} yet; build an object with --emit-object and link it on a Mac")
+    }
+    var kit := findKit(target)
+    checkKit(kit.path, kit.source, target)
+    if (!wanted.native.frameworks.isEmpty)
+    {
+        throw CommandError(message: "frameworks from chimera.toml are only for macOS")
+    }
+    for (folder in wanted.native.libraryPaths)
+    {
+        requireFolder(folder)
+    }
+    var flavor := target.format == "Wasm" ? "wasm" : target.format == "ELF" ? "gnu" : "link"
+    var lld := findLld(flavor)
+    if (!lld.isFound)
+    {
+        throw CommandError(message: "lld, LLVM's linker, wasn't found next to clang or on PATH; it comes with chi on Windows, and in the lld-{requiredVersion} package on Linux (sudo apt install lld-{requiredVersion}) or the lld formula on macOS")
+    }
+    var arguments := lld.arguments + switch (flavor)
+    {
+        "wasm" => wasmArguments(wanted, objects, kit.path)
+        "gnu" => elfArguments(wanted, objects, kit.path)
+        _ => coffArguments(wanted, objects, kit.path)
+    }
+    var link := LinkStamp(
+        file: stamp,
+        output: wanted.output,
+        inputs: describeInputs(lld.path, arguments, wanted.output),
+    )
+    if (link.isCurrent)
+    {
+        return
+    }
+    var result := run(lld.path, arguments)
+    if (result.succeeded)
+    {
+        link.save()
+        return
+    }
+    link.forget()
+    throw CommandError(message: "lld failed to link the program for {target.name}:\n{result.errorOutput}{result.output}")
+}
+
+/// A kit's runtime must be the one this chi generates code for.
+function checkKit(kit: string, source: string, target: Target)
+{
+    var description := path.join(kit, "kit.txt")
+    if (!fs.exists(description))
+    {
+        throw CommandError(message: "chi has no kit for {target.name}: {kit} (from {source}) doesn't hold one. Kits come with chi's release packages; from source, scripts/build-target-kit.sh builds Linux kits on Linux and scripts/build-target-kit.ps1 builds Windows kits on Windows, for targets/ next to chi or a folder named in CHIMERA_TARGETS")
+    }
+    var lines := fs.read(description).replace("\r", "").split("\n")
+    if (lines.contains("runtime {runtimeFingerprint}"))
+    {
+        return
+    }
+    var built := lines.find(line => line.startsWith("chi ")) ?? "another chi"
+    throw CommandError(message: built == "chi {version}" ?
+        "the {target.name} kit in {kit} holds an older or newer runtime than this chi's; rebuild the kit from the same sources as chi" :
+        "the {target.name} kit in {kit} is for {built}, and this is chi {version}; use the kit that came with this chi, or rebuild it")
+}
+
+function inKit(kit: string, name: string): string => native(path.join(kit, name))
+
+/// LLVM's helpers for operations the processor lacks, when the kit has them.
+function helpersIn(kit: string, name: string): string[] =>
+    fs.exists(path.join(kit, name)) ? [inKit(kit, name)] : []
+
+function wasmArguments(wanted: Build, objects: string[], kit: string): string[]
+{
+    // A WASI command: its _start (crt1-command.o) runs main and exits. Tasks run on one stack, so it's as large as a native
+    // thread's. The runtime's main is `__main_argc_argv` in WebAssembly, which _start refers to only weakly, so it's named to
+    // bring it in from the runtime's archive.
+    mut var arguments := [
+        "-o",
+        wanted.output,
+        "-z",
+        "stack-size=8388608",
+        "-u",
+        "__main_argc_argv",
+        inKit(kit, "crt1-command.o"),
+    ]
+    arguments.append(objects + [inKit(kit, "libchimera_runtime.a")] + unixLibraries(wanted.native))
+    arguments.append([inKit(kit, "libc.a")] + helpersIn(kit, "libclang_rt.builtins.a"))
+    if (wanted.isRelease)
+    {
+        arguments.push("--strip-debug")
+    }
+    return arguments
+}
+
+function elfArguments(wanted: Build, objects: string[], kit: string): string[]
+{
+    var isArm := !wanted.program.binder.target.isX64
+    var loader := isArm ? "ld-linux-aarch64.so.1" : "ld-linux-x86-64.so.2"
+    mut var arguments := [
+        "--hash-style=gnu",
+        "--build-id",
+        "--eh-frame-hdr",
+        "-z",
+        "relro",
+        "-z",
+        "now",
+        "-pie",
+        "-dynamic-linker",
+    ]
+    arguments.append([
+        (isArm ? "/lib/" : "/lib64/") + loader,
+        "-o",
+        wanted.output,
+        inKit(kit, "start.o"),
+    ])
+    arguments.append(objects + [inKit(kit, "libchimera_runtime.a")] + unixLibraries(wanted.native))
+    arguments.append(helpersIn(
+        kit,
+        "libclang_rt.builtins.a",
+    ) + ["--as-needed", inKit(kit, "libm.so.6"), inKit(kit, "libc.so.6"), inKit(kit, loader)])
+    return arguments
+}
+
+function unixLibraries(options: NativeOptions): string[] =>
+    options.libraryPaths.map(folder => "-L{folder}") + options.libraries.map(name => "-l{name}")
+
+function coffArguments(wanted: Build, objects: string[], kit: string): string[]
+{
+    // The entry point (start.obj) calls the runtime's main; ucrtbase.dll, which comes with Windows 10 and later, is the C
+    // library, and the kit's import libraries name its functions and those of the system DLLs.
+    mut var arguments := [
+        "/nologo",
+        "/out:{wanted.output}",
+        "/machine:{wanted.program.binder.target.isX64 ? "x64" : "arm64"}",
+        "/subsystem:{wanted.native.subsystem}",
+    ]
+    arguments.append([
+        "/entry:mainCRTStartup",
+        "/nodefaultlib",
+        "/libpath:{inKit(kit, "lib")}",
+        inKit(kit, "start.obj"),
+    ])
+    arguments.append(objects + [inKit(kit, "chimera_runtime.lib")])
+    arguments.append(wanted.native.libraryPaths.map(folder => "/libpath:{folder}"))
+    arguments.append(wanted.native.libraries.map(name => name.toLower().endsWith(".lib") ? name : "{name}.lib"))
+    arguments.append(helpersIn(kit, "clang_rt.builtins.lib"))
+    arguments.append([
+        "ucrtbase.lib",
+        "kernel32.lib",
+        "shell32.lib",
+        "advapi32.lib",
+        "ws2_32.lib",
+        "secur32.lib",
+        "winhttp.lib",
+        "bcrypt.lib",
+        "crypt32.lib",
+        "ncrypt.lib",
+    ])
+    if (!wanted.isRelease)
+    {
+        arguments.push("/debug")
+    }
+    return arguments
+}
+
+function run(program: string, arguments: string[]): process.Output
+{
+    try
+    {
+        return process.run(program, arguments)
+    }
+    catch (error: process.ProcessError)
+    {
+        throw CommandError(message: "{program} couldn't be started: {error.message}")
+    }
+}
+
+/// What a link reads and writes: its command, the size and contents of each file it names, and of each library it finds in the
+/// folders it names (-L, /libpath:), and those of its output. A link with the same description as the last one would make the
+/// same file, so it's skipped, and a rebuild with no changes doesn't link. The file keeps the last link's description.
+struct LinkStamp
+{
+    file: string
+    output: string
+    inputs: string
+
+    isCurrent: bool =>
+        fs.exists(file) && fs.exists(output) && fs.read(file) == inputs + stateOf(output)
+    save() { fs.write(file, inputs + stateOf(output)) }
+
+    forget()
+    {
+        if (fs.exists(file)) { fs.delete(file) }
+    }
+}
+
+/// A file's size and a hash of its contents, or nothing when it isn't there.
+function stateOf(file: string): string =>
+    fs.exists(file) ? "{file} {fs.size(file)} {encoding.hex(hash.sha256(fs.readBytes(file)))}\n" : ""
+
+/// The library that an argument has the linker look for, in lower case: `-lname`, `-l:file` or `name.lib`.
+function libraryIn(argument: string): string
+{
+    var text := argument.toLower()
+    if (argument.startsWith("-l"))
+    {
+        return text.slice(text.startsWith("-l:") ? 3 : 2)
+    }
+    return text.endsWith(".lib") && path.fileName(text) == text ? path.stem(text) : ""
+}
+
+function describeInputs(command: string, arguments: string[], output: string): string
+{
+    mut var parts := ["{command} {fs.exists(command) ? fs.size(command) : 0}\n"]
+    var libraries := arguments.map(argument => libraryIn(argument)).filter(name => !name.isEmpty)
+    for (argument in arguments)
+    {
+        parts.push("{argument}\n")
+        if (argument != output)
+        {
+            parts.push(stateOf(argument))
+        }
+        var folder := argument.startsWith("-L") ? argument.slice(2) : argument.toLower()
+            .startsWith("/libpath:") ? argument.slice(9) : ""
+        if (folder.isEmpty || !fs.isDirectory(folder))
+        {
+            continue
+        }
+        for (name in fs.listDirectory(folder))
+        {
+            // A folder like /usr/lib holds far more than this links.
+            var known := name.toLower()
+            if (libraries.any(library => known.startsWith(library) || known.startsWith("lib{library}")))
+            {
+                parts.push(stateOf(path.join(folder, name)))
+            }
+        }
+    }
+    return parts.join("")
+}

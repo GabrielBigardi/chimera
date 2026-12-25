@@ -27,7 +27,7 @@ export extension Emitter
         var bytes := value.bytes()
         var size := bytes.length + 1
         var written := bytes.map(byte => "\\{hex(byte)}").join("") + "\\00"
-        globals.push("{name} = private constant \{ i64, ptr, i64, i64, [{size} x i8] \} \{ i64 -1, ptr null, i64 {bytes.length}, i64 {value.length}, [{size} x i8] c\"{written}\" \}, align 8")
+        addGlobal("{name} = private constant \{ i64, ptr, i64, i64, [{size} x i8] \} \{ i64 -1, ptr null, i64 {bytes.length}, i64 {value.length}, [{size} x i8] c\"{written}\" \}, align 8")
         literals[value] = name
         return name
     }
@@ -58,7 +58,7 @@ export extension Emitter
         if (fields.isEmpty) { return "null" }
         var name := literalName("enum.constant")
         var body := tupleOf(fields.map(field => field.type))
-        globals.push("{name} = private constant \{ i64, ptr, {body} \} \{ i64 -1, ptr null, {body} \{ {fields.map(field => typed(field)).join(", ")} \} \}")
+        addGlobal("{name} = private constant \{ i64, ptr, {body} \} \{ i64 -1, ptr null, {body} \{ {fields.map(field => typed(field)).join(", ")} \} \}")
         return name
     }
 
@@ -81,14 +81,14 @@ export extension Emitter
     {
         var data := arrayConstant("list.data", element, values)
         var name := literalName("list.constant")
-        globals.push("{name} = private constant \{ i64, ptr, i64, i64, i64, ptr, ptr, ptr \} \{ i64 -1, ptr null, i64 {values.length}, i64 {values.length}, i64 {bytesOf(element)}, ptr {retainHelper(element)}, ptr {releaseHelper(element)}, ptr {data} \}")
+        addGlobal("{name} = private constant \{ i64, ptr, i64, i64, i64, ptr, ptr, ptr \} \{ i64 -1, ptr null, i64 {values.length}, i64 {values.length}, i64 {bytesOf(element)}, ptr {retainHelper(element)}, ptr {releaseHelper(element)}, ptr {data} \}")
         return name
     }
 
     arrayConstant(kind: string, element: TypeId, values: Constant[]): string
     {
         var name := literalName(kind)
-        globals.push("{name} = private constant [{values.length} x {llvm(element)}] [{values.map(value => "{llvm(element)} {constant(value)}").join(", ")}]")
+        addGlobal("{name} = private constant [{values.length} x {llvm(element)}] [{values.map(value => "{llvm(element)} {constant(value)}").join(", ")}]")
         return name
     }
 
@@ -124,7 +124,7 @@ export extension Emitter
         var keySize := bytesOf(keyType)
         var valueSize := valueType == null ? "0" : bytesOf(valueType)
         var pointers := "ptr {retainHelper(keyType)}, ptr {releaseHelper(keyType)}, ptr {valueType == null ? "null" : retainHelper(valueType)}, ptr {valueType == null ? "null" : releaseHelper(valueType)}, ptr {hashFunction(keyType)}, ptr {equalFunction(keyType)}"
-        globals.push("{name} = private constant \{ i64, ptr, i64, i64, i64, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, i64 \} \{ i64 -1, ptr null, i64 {keys.length}, i64 {keys.length}, i64 {keySize}, i64 {valueSize}, {pointers}, ptr {keyArray}, ptr {valueArray}, ptr null, i64 0 \}")
+        addGlobal("{name} = private constant \{ i64, ptr, i64, i64, i64, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, i64 \} \{ i64 -1, ptr null, i64 {keys.length}, i64 {keys.length}, i64 {keySize}, i64 {valueSize}, {pointers}, ptr {keyArray}, ptr {valueArray}, ptr null, i64 0 \}")
         return name
     }
 }

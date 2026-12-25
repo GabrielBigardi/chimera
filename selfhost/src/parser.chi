@@ -599,6 +599,29 @@ class Parser
     }
 
     /// A block, or the expression after `=>`, if either is there.
+    /// Whether a `\{` starts an object literal rather than a block: `\{ name: value` or `\{ name, other`, on one line or
+    /// several, and with `alone` also `\{ name \}`, which could be a lambda's block. `name: for` is a loop.
+    isAtObject(alone: bool): bool
+    {
+        if (!at("\{")) { return false }
+        var name := peekPastLines(1)
+        if (peekKind(name) != .Identifier) { return false }
+        var following := peekText(name + 1)
+        return following == "," || alone && peekText(peekPastLines(name + 1)) == "\}" ||
+            following == ":" && !startsLoop(peekText(name + 2))
+    }
+
+    /// The first token at or after an offset that isn't a line break.
+    peekPastLines(offset: int): int
+    {
+        mut var index := offset
+        while (peekKind(index) == .Newline)
+        {
+            index += 1
+        }
+        return index
+    }
+
     parseBody(): Body or SyntaxError
     {
         if (at("=>") || kind == .Newline && textAfterLines() == "=>")
@@ -606,8 +629,7 @@ class Parser
             skipLines()
             take()
             skipLines()
-            if (at("\{") && peekKind(1) == .Identifier &&
-                (peekText(2) == "," || peekText(2) == "\}" || peekText(2) == ":" && !startsLoop(peekText(3))))
+            if (isAtObject(alone: true))
             {
                 throw syntaxError(
                     span,
@@ -2097,8 +2119,7 @@ class Parser
         var result: syntax.TypeSyntax? = match(":") ? parseType(functionReturn: true) : null
         expect("=>")
         skipLines()
-        if (at("\{") && peekKind(1) == .Identifier &&
-            (peekText(2) == "," || peekText(2) == ":" && !startsLoop(peekText(3))))
+        if (isAtObject(alone: false))
         {
             throw syntaxError(
                 span,

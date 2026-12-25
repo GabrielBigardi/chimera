@@ -1,0 +1,199 @@
+/// The messages of the Language Server Protocol: headers, an empty line, and JSON. A place is a line and a column in UTF-16
+/// units there, and a byte in the compiler.
+import { Source, Span } from compiler.source
+import { width } from reporting
+import std.env
+import std.io
+import std.json
+import { JsonValue } from std.json
+import std.path
+
+/// Thrown when a request can't be answered, with one of the protocol's error codes.
+export struct ServerError impl Error
+{
+    message: string
+    code: int = -32603
+}
+
+/// JSON to write. Unlike `JsonValue`, it has whole numbers, which the protocol's places are.
+export enum Json
+{
+    Null
+    Truth(value: bool)
+    Whole(value: int)
+    Text(value: string)
+    List(items: Json[])
+    Object(fields: Map<string, Json>)
+
+    text: string => switch (this)
+    {
+        .Null => "null"
+        .Truth(value) => "{value}"
+        .Whole(value) => "{value}"
+        .Text(value) => json.format(.Text(value))
+        .List(items) => "[{items.map(item => item.text).join(",")}]"
+        .Object(fields) => "\{{fields.keys.map(name => "\"{name}\":{(fields[name] ?? .Null).text}").join(",")}\}"
+    }
+}
+
+/// The next message, or null when the client is gone.
+export function readMessage(): JsonValue?
+{
+    mut var length := -1
+    while (true)
+    {
+        var line := io.readLine()
+        if (line == null) { return null }
+        if (line.isEmpty) { break }
+        if (line.toLower().startsWith("content-length:"))
+        {
+            length = int.parse(line.slice("content-length:".length).trim()) ?? -1
+        }
+    }
+    if (length < 0) { throw ServerError(message: "a message needs a Content-Length header") }
+    var body := io.readBytes(length)
+    return body.length < length ? null : json.parse(string.fromUtf8Lossy(body))
+}
+
+export function writeMessage(message: Map<string, Json>)
+{
+    mut var all: Map<string, Json> = ["jsonrpc": .Text("2.0")]
+    for (name in message.keys)
+    {
+        all[name] = message[name] ?? .Null
+    }
+    var body := Json.Object(all).text
+    // `print` ends it with a line break, which is part of the JSON as far as the client can tell.
+    print("Content-Length: {body.byteLength + 1}\r\n\r\n{body}")
+}
+
+/// What's at the end of a path of members, if it's all there.
+export function find(value: JsonValue?, path: string[]): JsonValue?
+{
+    mut var current := value
+    for (name in path)
+    {
+        switch (current)
+        {
+            .Object(fields) => current = fields[name]
+            _ => return null
+        }
+    }
+    return current
+}
+
+export function textAt(value: JsonValue?, path: string[]): string
+{
+    switch (find(value, path))
+    {
+        .Text(text) => return text
+        _ => throw ServerError(message: "`{path.join(".")}` is missing", code: -32602)
+    }
+}
+
+function wholeAt(value: JsonValue?, path: string[]): int
+{
+    switch (find(value, path))
+    {
+        .Number(number) => return number as int
+        _ => throw ServerError(message: "`{path.join(".")}` is missing", code: -32602)
+    }
+}
+
+/// The byte that a request's `position` is at.
+export function offsetAt(source: Source, parameters: JsonValue?): int
+{
+    var line := wholeAt(parameters, ["position", "line"])
+    var column := wholeAt(parameters, ["position", "character"])
+    mut var start := 0
+    for (_ in 0..<line)
+    {
+        var end := source.lineEnd(start)
+        if (end == source.bytes.length)
+        {
+            return end
+        }
+        start = end + 1
+    }
+    mut var units := 0
+    mut var offset := start
+    for (character in source.slice(start, source.lineEnd(start)).chars())
+    {
+        if (units >= column)
+        {
+            return offset
+        }
+        units += character.code > 0xFFFF ? 2 : 1
+        offset += "{character}".byteLength
+    }
+    return offset
+}
+
+function position(source: Source, offset: int): Json
+{
+    var place := offset.max(0).min(source.bytes.length)
+    return .Object([
+        "line": .Whole(source.lineNumber(place) - 1),
+        "character": .Whole(width(source.slice(source.lineStart(place), place))),
+    ])
+}
+
+export function range(source: Source, span: Span): Json =>
+    .Object(["start": position(source, span.start), "end": position(source, span.end)])
+
+export function markdown(text: string): Json =>
+    .Object(["kind": .Text("markdown"), "value": .Text(text)])
+
+// Files as the protocol names them
+
+/// The path of a `file:` URI, or null for another kind. Editors escape characters as they like: VS Code sends
+/// `file:///c%3A/src/main.chi`.
+export function pathOf(uri: string): string?
+{
+    if (!uri.toLower().startsWith("file://")) { return null }
+    var rest := unescaped(uri.slice("file://".length).split("?")[0].split("#")[0])
+    var slash := rest.indexOf("/")
+    if (slash == null) { return null }
+    var isDrive := env.os == "windows" && rest.length > slash + 2 &&
+        rest.slice(slash + 2, to: slash + 3) == ":"
+    var isShare := env.os == "windows" && slash > 0 && !isDrive
+    return path.absolute(isDrive ? rest.slice(slash + 1) : isShare ? "//{rest}" : rest.slice(slash))
+}
+
+function unescaped(text: string): string
+{
+    var bytes := text.bytes()
+    mut var plain: u8[] = []
+    mut var i := 0
+    while (i < bytes.length)
+    {
+        var high := bytes[i] == 0x25 ? digit(bytes.get(i + 1)) : null
+        var low := bytes[i] == 0x25 ? digit(bytes.get(i + 2)) : null
+        var isEscape := high != null && low != null
+        plain.push(isEscape ? (16 * (high ?? 0) + (low ?? 0)) as u8 : bytes[i])
+        i += isEscape ? 3 : 1
+    }
+    return string.fromUtf8Lossy(plain)
+}
+
+function digit(byte: u8?): int?
+{
+    if (byte == null) { return null }
+    if (byte >= 0x30 && byte <= 0x39) { return byte - 0x30 }
+    if (byte >= 0x41 && byte <= 0x46) { return byte - 0x37 }
+    return byte >= 0x61 && byte <= 0x66 ? byte - 0x57 : null
+}
+
+/// The `file:` URI of a full path.
+export function uriOf(file: string): string
+{
+    var full := path.absolute(file)
+    mut var escaped := ""
+    for (byte in full.bytes())
+    {
+        var character := char.fromCode(byte) ?? ' '
+        var isPlain := character.isAsciiAlphanumeric || "-._~/:!$&'()*+,;=@".contains("{character}")
+        escaped += isPlain ? "{character}" : "%{(byte as int).format(radix: 16).toUpper().padStart(2, "0")}"
+    }
+    return escaped.startsWith("//") ? "file:{escaped}" : escaped.startsWith("/") ? "file://{escaped}" : "file:///{escaped}"
+}

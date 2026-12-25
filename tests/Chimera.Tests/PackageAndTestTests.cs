@@ -37,6 +37,23 @@ public sealed class PackageAndTestTests
         Assert.Equal("Thing(name: \"first\")\nThing(number: 2, names: [\"second\", \"value\"])\n42\n[\"with spaces\", \"😀\"]\n", run.Output);
     }
 
+    // Modules with the same name in two packages have lambdas and local functions of their own.
+    [Fact]
+    public async Task ModulesWithTheSameNameInTwoPackagesDontClash()
+    {
+        using var temp = new TemporaryDirectory();
+        var app = Path.Combine(temp.Path, "app");
+        var library = Path.Combine(temp.Path, "library");
+        Package(app, "app", "library = { path = \"../library\" }\n");
+        Package(library, "library");
+        const string body = "var added := [1, 2].map(n => n + OWN)\nfunction first(): int => added[0]\nreturn first()\n";
+        Source(library, "main", "export function run(): int\n{\n" + body.Replace("OWN", "10", StringComparison.Ordinal) + "}\n");
+        Source(app, "main", "import library\nfunction run(): int\n{\n" + body.Replace("OWN", "20", StringComparison.Ordinal) + "}\nfunction main()\n{\nprint(\"{run()} {library.run()}\")\n}\n");
+        var result = await TestSupport.Cli(["run", .. TestSupport.BuildOptions], app);
+        Assert.True(result.ExitCode == 0, result.Error);
+        Assert.Equal("21 11\n", result.Output);
+    }
+
     [Fact]
     public async Task ImportsEnforceVisibilityAndIdentifyTheFailingModule()
     {

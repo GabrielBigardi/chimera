@@ -1,0 +1,52 @@
+// An error's message can be a field, for its own type and as any `Error` (16.2).
+struct Refused impl Error
+{
+    code: int
+    message: string
+}
+
+struct Hidden impl Error
+{
+    private message: string = "not for others"
+}
+
+struct Plain impl Error
+{
+    code: int
+}
+
+function fail(kind: int)
+{
+    if (kind == 0)
+    {
+        throw Refused(code: 7, message: "no" + " entry")
+    }
+    if (kind == 1)
+    {
+        throw Hidden()
+    }
+    throw Plain(code: 1)
+}
+
+function main()
+{
+    for (kind in 0..<3)
+    {
+        try
+        {
+            fail(kind)
+        }
+        catch (error: Error)
+        {
+            print("{error.message} | {error}")
+        }
+    }
+    try
+    {
+        fail(0)
+    }
+    catch (error: Refused)
+    {
+        print("{error.message} {error.code} {error}")
+    }
+}

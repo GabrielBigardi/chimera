@@ -2,8 +2,9 @@
 /// compare step by step:
 ///
 ///     selfhost tokens|tree|format files.txt
+///     selfhost packages folders.txt [windows|linux|macos]
 ///     selfhost signatures|bodies|checks|copies programs.txt std
-///     selfhost debug|release|tests programs.txt std [target]
+///     selfhost debug|modules|release|tests programs.txt std [target]
 ///
 /// `files.txt` lists source files, one on each line; each gives a line of JSON. `programs.txt` has a program on each
 /// line, as its modules: `main=src/main.chi`, separated by tabs. `std` is the folder of the standard library, and
@@ -19,6 +20,7 @@ import { Emitter } from llvm.emitter
 import llvm.functions
 import outline
 import { Depth } from outline
+import { NativeOptions, PackageError, loadPackage } from packages
 import parser
 import { Diagnostic, Source, source } from source
 import std.fs
@@ -78,7 +80,8 @@ function bound(line: string, library: string, depth: Depth): string
 }
 
 /// The LLVM code of a program, as text in JSON, or its first error, or null when a module can't be parsed. `mode` is
-/// `debug`, `release`, or `tests` for a debug build that runs the program's tests.
+/// `debug`, `modules` for a debug build split into one LLVM module for each of the program's, `release`, or `tests` for a
+/// debug build that runs the program's tests.
 function generated(line: string, library: string, target: Target, mode: string): string
 {
     var modules := outline.programParts(line)
@@ -101,13 +104,46 @@ function generated(line: string, library: string, target: Target, mode: string):
             isRelease: mode == "release",
             tests: isTest ? tests : null,
         )
-        return Generated(code: emitter.emit(), needsLargeNumbers: program.needsLargeNumbers)
-            .toJson()
+        var code := mode == "modules" ? emitter.emitModules()
+            .map(module => "; {module.name}\n{module.text}")
+            .join("") : emitter.emit()
+        return Generated(code: code, needsLargeNumbers: program.needsLargeNumbers).toJson()
     }
     catch (error: BindError)
     {
         return Generated(error: error.message, needsLargeNumbers: program.needsLargeNumbers)
             .toJson()
+    }
+}
+
+/// A package as the compiler would build it, in JSON, or what's wrong with it.
+struct PackageOutline
+{
+    name: string = ""
+    directory: string = ""
+    manifest: string? = null
+    /// Each module's key, name, path and the keys of the modules it imports.
+    modules: string[] = []
+    native: NativeOptions = NativeOptions()
+    error: string? = null
+}
+
+function describePackage(folder: string, system: string?): PackageOutline
+{
+    try
+    {
+        var package := loadPackage(folder, system: system)
+        return {
+            name: package.name,
+            directory: package.directory,
+            manifest: package.manifest,
+            modules: package.modules.map(module => "{module.key} {module.name} {module.source.path} {module.isEntry} {module.syntax.tests.length} {module.syntax.imports.map(written => written.key)}"),
+            native: package.native,
+        }
+    }
+    catch (error: PackageError)
+    {
+        return { error: error.message }
     }
 }
 
@@ -124,8 +160,9 @@ function main(args: string[])
     if (args.length < 2)
     {
         print("usage: selfhost tokens|tree|format files.txt")
+        print("       selfhost packages folders.txt [windows|linux|macos]")
         print("       selfhost signatures|bodies|checks|copies programs.txt std")
-        print("       selfhost debug|release|tests programs.txt std [target]")
+        print("       selfhost debug|modules|release|tests programs.txt std [target]")
         return
     }
     var name := args.get(3) ?? "win-x64"
@@ -145,7 +182,11 @@ function main(args: string[])
         {
             continue
         }
-        if (args[0] == "debug" || args[0] == "release" || args[0] == "tests")
+        if (args[0] == "packages")
+        {
+            print(describePackage(line, args.get(2)).toJson())
+        }
+        else if (["debug", "modules", "release", "tests"].contains(args[0]))
         {
             print(target == null ? "no target `{name}`" : generated(line, args[2], target, args[0]))
         }

@@ -80,6 +80,8 @@ export class ModuleSymbol
     syntax: syntax.ModuleSyntax
     /// Whether it's part of the standard library.
     isStandard: bool = false
+    /// Whether it's in the package being compiled rather than a dependency, so its `main` is the program's.
+    isEntry: bool = true
     mut members: Map<string, Symbol> = [:]
     mut imports: Map<string, Symbol> = [:]
     mut usedImports: Set<string> = []

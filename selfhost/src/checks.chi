@@ -131,7 +131,8 @@ export extension Binder
     {
         var symbol := functionOf(id)
         return symbol.declaration?.name == "main" && symbol.parent == null &&
-            symbol.ownerType == null && !moduleOf(symbol.module).isStandard
+            symbol.ownerType == null && moduleOf(symbol.module).isEntry &&
+            !moduleOf(symbol.module).isStandard
     }
 
     // Warnings

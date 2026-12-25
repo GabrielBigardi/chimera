@@ -1,0 +1,297 @@
+/// The `chi` command (22.1), for the compiler written in Chimera.
+import { BackendError, hostTriple, startLlvm } from backend
+import { CommandError, InvalidProgram, check, compileFiles, emitObject } from compiling
+import { doctor } from doctor
+import { build } from linking
+import { Package, PackageError, loadPackage, native } from compiler.packages
+import { Target, targets } from compiler.target
+import { addGit, addPath, createPackage, formatSources, writeDocumentation } from projects
+import { serve } from server
+import std.path
+import std.process
+import { runTests } from testing
+import { hostTarget, version } from toolchain
+
+var usage := """
+    usage: chi <check|build|run|test> [file.chi|package] [--release]
+           chi build [source] [-o path] [--target RID] [--emit-object]
+             (--target linux-x64|linux-arm64|win-x64|win-arm64 builds for another system,
+              wasi-wasm for WebAssembly; osx-x64|osx-arm64 with --emit-object only)
+           chi run [source] [-o path] [-- arguments...]
+           chi test [source] [--filter text] [--timeout seconds]
+           chi fmt [file.chi|package] [--check]
+           chi doc [package] [-o directory]
+           chi doc --std [-o directory]   (the standard library's reference)
+           chi lsp   (a language server on standard input and output)
+           chi doctor   (shows where chi finds clang, LLVM and the runtime)
+           chi new <name>
+           chi add <alias> --path <local-package>
+           chi add <alias> --git <url> [--tag|--branch|--rev <name>]
+           chi update   (moves git dependencies to their newest commits in chimera.lock)
+           chi --version
+    With no source argument, commands use the nearest chimera.toml.
+    Set CHIMERA_CLANG, CHIMERA_RUNTIME_LIBRARY and CHIMERA_STD for your toolchain.
+    """
+
+/// What `chi check`, `build`, `run` and `test` were asked for.
+struct Options
+{
+    command: string
+    source: string? = null
+    output: string? = null
+    target: Target? = null
+    isRelease: bool = false
+    emitsObject: bool = false
+    filter: string = ""
+    timeout: float = 60
+    arguments: string[] = []
+}
+
+function main(args: string[]): int
+{
+    try
+    {
+        return run(args)
+    }
+    catch (_: InvalidProgram)
+    {
+        return 1
+    }
+    catch (error: Error)
+    {
+        printError("chi: {error.message}")
+        return 1
+    }
+}
+
+function run(args: string[]): int
+{
+    if (args.isEmpty || args[0] == "--help" || args[0] == "-h")
+    {
+        print(usage)
+        return 0
+    }
+    var rest := args.slice(1)
+    switch (args[0])
+    {
+        "check" or "build" or "run" or "test" => return compileCommand(readOptions(args[0], rest))
+        "doctor" => return doctor()
+        "--version" => print("chi {version} ({hostTarget().name}, LLVM {startLlvm()})")
+        "new" =>
+        {
+            if (rest.length != 1)
+            {
+                throw CommandError(message: "usage: chi new <name>")
+            }
+            print("Created {createPackage(rest[0])}")
+        }
+        "fmt" =>
+        {
+            var places := rest.filter(argument => argument != "--check")
+            if (places.length > 1 || places.any(place => place.startsWith("-")))
+            {
+                throw CommandError(message: "usage: chi fmt [file.chi|package] [--check]")
+            }
+            return formatSources(places.first, isCheck: rest.contains("--check"))
+        }
+        "add" =>
+        {
+            add(rest)
+            print("Added {rest[0]}")
+        }
+        "update" =>
+        {
+            if (!rest.isEmpty)
+            {
+                throw CommandError(message: "usage: chi update")
+            }
+            loadPackage(fetching: .All)
+            print("Updated chimera.lock")
+        }
+        // One of the processes that a build starts to compile modules at the same time.
+        "--compile" =>
+        {
+            startLlvm()
+            compileFiles(targetNamed(rest[0]), rest[1] == "release", rest.slice(2))
+        }
+        "doc" => writeDocumentation(rest)
+        "lsp" =>
+        {
+            if (!rest.isEmpty)
+            {
+                throw CommandError(message: "usage: chi lsp")
+            }
+            return serve()
+        }
+        _ => throw CommandError(message: "unknown command {args[0]}; use chi --help")
+    }
+    return 0
+}
+
+function add(rest: string[])
+{
+    if (rest.length == 3 && rest[1] == "--path")
+    {
+        addPath(rest[0], rest[2])
+        return
+    }
+    if (rest.length == 3 && rest[1] == "--git")
+    {
+        addGit(rest[0], rest[2], null, null)
+        return
+    }
+    if (rest.length == 5 && rest[1] == "--git" && ["--tag", "--branch", "--rev"].contains(rest[3]))
+    {
+        addGit(rest[0], rest[2], rest[3].slice(2), rest[4])
+        return
+    }
+    throw CommandError(message: "usage: chi add <alias> --path <local-package>, or chi add <alias> --git <url> [--tag|--branch|--rev <name>]")
+}
+
+function targetNamed(name: string): Target => targets.find(target => target.name == name) ??
+    throw CommandError(message: "unsupported target `{name}`; use {targets.map(target => target.name).join(", ")}")
+
+function readOptions(command: string, given: string[]): Options
+{
+    mut var options := Options(command: command)
+    mut var i := 0
+    while (i < given.length)
+    {
+        var option := given[i]
+        i += 1
+        switch (option)
+        {
+            "--release" => options.isRelease = true
+            "--emit-object" => options.emitsObject = true
+            "-o" => options.output = valueAfter(given, i)
+            "--target" => options.target = targetNamed(valueAfter(given, i))
+            "--filter" when command == "test" => options.filter = valueAfter(given, i)
+            "--timeout" when command == "test" => options.timeout = seconds(valueAfter(given, i))
+            "--" when command == "run" =>
+            {
+                options.arguments = given.slice(i)
+                i = given.length
+            }
+            _ =>
+            {
+                if (option.startsWith("-") || options.source != null)
+                {
+                    throw CommandError(message: "unknown option or extra source {option}")
+                }
+                options.source = option
+            }
+        }
+        if (["-o", "--target", "--filter", "--timeout"].contains(option))
+        {
+            i += 1
+        }
+    }
+    if (command != "build" && (options.emitsObject || options.target != null))
+    {
+        throw CommandError(message: "--emit-object and --target are build options")
+    }
+    if ((command == "check" || command == "test") && options.output != null)
+    {
+        throw CommandError(message: "-o is a build or run option")
+    }
+    return options
+}
+
+/// The value of the option before `index`.
+function valueAfter(given: string[], index: int): string =>
+    given.get(index) ?? throw CommandError(message: "incomplete option {given[index - 1]}")
+
+function seconds(text: string): float
+{
+    var timeout := float.parse(text)
+    if (timeout == null || !(timeout > 0 && timeout <= 86400))
+    {
+        throw CommandError(message: "--timeout must be a number of seconds between 0 and 86400")
+    }
+    return timeout
+}
+
+function compileCommand(options: Options): int
+{
+    var command := options.command
+    var target := options.target ?? hostTarget()
+    var package := loadPackage(options.source, system: systemOf(target))
+    // `check` checks the tests too, as `test` and the editor do; only building leaves them out.
+    var program := check(
+        package,
+        target,
+        requireMain: command == "run",
+        includeTests: command == "test" || command == "check",
+    )
+    if (command == "check")
+    {
+        return 0
+    }
+    var llvm := startLlvm()
+    if (command == "test")
+    {
+        return runTests(package, program, options.filter, options.isRelease, options.timeout, llvm)
+    }
+    var isLibrary := program.main == null
+    var output := native(path.absolute(options.output ?? defaultOutput(
+        options,
+        package,
+        target,
+        isLibrary,
+    )))
+    var isSource := package.modules.any(module => isSame(module.source.path, output)) ||
+        isSame(package.manifest ?? "", output)
+    if (isSource)
+    {
+        throw CommandError(message: "the output path must differ from source files and the manifest")
+    }
+    if (options.emitsObject)
+    {
+        emitObject(program, output, options.isRelease)
+        return 0
+    }
+    build({
+        program: program,
+        native: package.native,
+        output: output,
+        isRelease: options.isRelease,
+        llvm: llvm,
+        isLibrary: isLibrary,
+        usesKit: options.target != null,
+    })
+    return command == "run" ? process.runAttached(output, options.arguments) : 0
+}
+
+/// The name chimera.toml uses for a target's operating system, as in [native.linux].
+function systemOf(target: Target): string => switch (target.format)
+{
+    "COFF" => "windows"
+    "Mach-O" => "macos"
+    "Wasm" => "wasi"
+    _ => "linux"
+}
+
+function defaultOutput(options: Options, package: Package, target: Target, isLibrary: bool): string
+{
+    var ending := switch (target.format)
+    {
+        "COFF" => options.emitsObject ? ".obj" : isLibrary ? ".lib" : ".exe"
+        "Wasm" => options.emitsObject ? ".o" : isLibrary ? ".a" : ".wasm"
+        _ => options.emitsObject ? ".o" : isLibrary ? ".a" : ""
+    }
+    // Builds for a target go in a folder of their own, so they don't replace the native build.
+    var folder := options.target == null ||
+        options.emitsObject ? "build" : path.join("build", target.name)
+    return path.join(
+        folder,
+        (isLibrary && !options.emitsObject && !target.isWindows ? "lib" : "") + package.name + ending,
+    )
+}
+
+function isSame(first: string, second: string): bool
+{
+    var a := path.absolute(first)
+    var b := path.absolute(second)
+    return !first.isEmpty &&
+        (hostTriple().contains("windows") ? a.toLower() == b.toLower() : a == b)
+}

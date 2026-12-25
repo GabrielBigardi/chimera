@@ -16,10 +16,12 @@
 ///   into the language, and `interop` calls to and from C;
 /// - `pending` emits the helpers that all of this turned out to need, and `collecting` keeps their inline
 ///   reference counting within bounds;
-/// - `debugging` and `describing` tell debuggers about the source and its types.
+/// - `debugging` and `describing` tell debuggers about the source and its types;
+/// - `splitting` divides a debug build into one LLVM module for each of the program's.
 import { Binder } from binder
 import { Cleanup, Code, Context } from llvm.code
 import { ClassDestroy, Comparator, Formatter, SpawnThunk, TableToWrite, TypeHelper } from llvm.queues
+import { Piece } from llvm.splitting
 import { FunctionId, FunctionSymbol, ModuleId, TypeId, VariableId, VariableSymbol } from symbols
 import { Target } from target
 import { TypeInfo, TypeKind, Types } from types
@@ -37,8 +39,10 @@ export class Emitter
     )
 
     // The parts of the program so far
-    mut globals: string[] = []
-    mut functions: string[] = []
+    mut globals: Piece[] = []
+    mut functions: Piece[] = []
+    /// The module that functions belong to for now, or null for helpers, which any module may need.
+    mut owner: string? = null
     mut declarations: Map<string, string> = [:]
     /// Numbers the constants that have no name of their own.
     mut literalCount: int = 0
@@ -117,5 +121,8 @@ export class Emitter
     }
 
     /// Adds the function that's being emitted to the program.
-    finish() { functions.push(out.text()) }
+    finish() { functions.push({ text: out.text(), owner: owner }) }
+
+    /// Adds a constant that any module may need.
+    addGlobal(text: string) { globals.push({ text: text }) }
 }

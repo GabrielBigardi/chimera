@@ -1,7 +1,10 @@
 # The compiler in Chimera
 
-Chimera's compiler, being rewritten in Chimera. The one that builds programs is still the C# one in
-[`compiler`](../compiler), and stays the reference until this one can build itself.
+Chimera's compiler, rewritten in Chimera. It builds programs, itself included, into the same machine code
+as the C# one in [`compiler`](../compiler), which stays the reference and the one that's released.
+
+It's two packages. This folder has the compiler up to LLVM's code, which needs nothing but Chimera.
+[`chi`](chi) has the `chi` command, which links LLVM's C library to make machine code.
 
 | Part | C# | Here |
 | --- | --- | --- |
@@ -14,7 +17,13 @@ Chimera's compiler, being rewritten in Chimera. The one that builds programs is 
 | Copies of generic functions for the types they're used with | `Binder.Generics.cs` | [`generics.chi`](src/generics.chi) |
 | What functions and interface values take into tasks, checked on those copies | `Binder.Sending.cs` | [`sending.chi`](src/sending.chi) |
 | LLVM code | `NativeEmitter*.cs`, `CAbi.cs` | [`llvm`](src/llvm), where [`emitter.chi`](src/llvm/emitter.chi) says what each file does |
-| Machine code, linking, packages, the `chi` command | `LlvmBackend.cs`, `Packages.cs`, `Chimera.Cli` | not yet |
+| Packages, their manifests and git dependencies | `Packages.cs`, `GitPackages.cs`, the Tomlyn library | [`packages.chi`](src/packages.chi), [`gitpackages.chi`](src/gitpackages.chi), [`toml.chi`](src/toml.chi) |
+| One piece of LLVM code per module, for debug builds | `IrPartitioner.cs` | [`splitting.chi`](src/llvm/splitting.chi) |
+| Machine code | `LlvmBackend.cs` | [`backend.chi`](chi/src/backend.chi), [`compiling.chi`](chi/src/compiling.chi) |
+| Linking, and finding the tools for it | `Chimera.Cli`, `Toolchain.cs` | [`linking.chi`](chi/src/linking.chi), [`toolchain.chi`](chi/src/toolchain.chi) |
+| The `chi` command | `Chimera.Cli` | [`main.chi`](chi/src/main.chi), [`projects.chi`](chi/src/projects.chi), [`testing.chi`](chi/src/testing.chi), [`doctor.chi`](chi/src/doctor.chi), [`reporting.chi`](chi/src/reporting.chi) |
+| `chi doc` | `Documentation.cs` | [`documentation.chi`](src/documentation.chi) |
+| `chi lsp`: what names refer to, and the server | `SemanticModel.cs`, `LanguageServer.cs` | [`model.chi`](src/model.chi), [`server.chi`](chi/src/server.chi), [`protocol.chi`](chi/src/protocol.chi) |
 
 `SelfHostTests` builds it and gives both compilers the same sources: every `.chi` file in this
 repository, damaged and untidy copies of them and generated programs. Tokens, trees, formatted text
@@ -54,6 +63,37 @@ the calling conventions of Windows, Linux, macOS on ARM64 and WebAssembly:
 ```powershell
 chi run selfhost -- release programs.txt std linux-x64
 ```
+
+`modules` writes the pieces that a debug build compiles on their own, and `packages` what each package
+in a list of folders is made of.
+
+## The `chi` command
+
+Building it needs something to link LLVM's C library with, which a script makes in `chi/llvm`:
+`link-llvm.ps1` on Windows, and `link-llvm.sh` elsewhere, which takes the path of LLVM 20's shared
+library:
+
+```powershell
+./selfhost/chi/link-llvm.ps1
+chi build selfhost/chi --release -o build/selfhost/chi.exe
+```
+
+The program needs that library when it runs as well: next to it or on `PATH` on Windows, and where the
+system looks for libraries elsewhere. It finds clang, the runtime and the standard library as the C#
+one does, so set `CHIMERA_CLANG`, `CHIMERA_RUNTIME_LIBRARY` and `CHIMERA_STD` when it isn't in an
+installed toolchain. `chi doctor` shows what it found.
+
+`SelfHostCommandTests` runs both commands on two copies of the same folder. They must print the same,
+exit with the same code and make the same files: objects, programs for other systems, lock files,
+formatted sources, documentation. `SelfHostLanguageServerTests` gives both language servers the same
+programs, whole, broken and half typed, and asks them the same questions. What's different:
+
+- `chi add` keeps the comments and layout of `chimera.toml`; the C# one writes the file again.
+- "Go to definition" opens the standard library's own files. The C# one, which has the library inside
+  it, opens copies.
+- What tells `chi` that a program doesn't need linking again is the hash of its files, not their times.
+- A whole number above a `u64`'s largest can't be written where a float is expected yet; this one refuses
+  it with a message.
 
 Types and symbols are kept in tables and refer to each other by number, not by reference: they form
 cycles, which reference counting would never free.

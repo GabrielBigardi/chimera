@@ -64,6 +64,10 @@ export struct ImportSyntax
     alias: string?
     names: Token[]
     span: Span
+    /// The key of the module it names, when that isn't the name itself: one in a dependency.
+    resolvedModule: string? = null
+
+    key: string => resolvedModule ?? module
 }
 
 export struct AttributeSyntax

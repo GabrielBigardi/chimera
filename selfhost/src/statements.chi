@@ -235,7 +235,7 @@ export extension Binder
             parent: enclosing,
             declaration: declaration,
             returnType: types.nothing,
-            linkName: "chi.{current.name}.{around}.local.{number}.{declaration.name}",
+            linkName: "chi.{current.key}.{around}.local.{number}.{declaration.name}",
         ))
         bindSignature(id)
         var variable := local(declaration.name, functionType(id), declaration.span)

@@ -1,0 +1,589 @@
+/// Loading a package: its manifest, its modules and those of the packages it depends on (22.2, 22.3).
+import { GitSource, LockFile, readLock, resolveGit, writeLock } from gitpackages
+import parser
+import { Source, source } from source
+import std.env
+import std.fs
+import std.path
+import { ModuleSymbol } from symbols
+import { ImportSyntax, ModuleSyntax } from syntax
+import { TomlError, TomlTable, TomlValue, parseToml } from toml
+
+/// Thrown when a package can't be loaded, with what to show the user.
+export struct PackageError impl Error
+{
+    message: string
+}
+
+export struct Package
+{
+    name: string
+    directory: string
+    /// Null for a single file.
+    manifest: string?
+    modules: ModuleSymbol[]
+    native: NativeOptions
+}
+
+/// What the `[native]` tables of a package and its dependencies ask the linker for, on one operating system: C
+/// libraries, the directories to search for them, macOS frameworks, the Windows subsystem of the program, and whether it
+/// uses the DLL C runtime on Windows.
+export struct NativeOptions
+{
+    libraries: string[] = []
+    libraryPaths: string[] = []
+    frameworks: string[] = []
+    subsystem: string = "console"
+    hasDynamicRuntime: bool = false
+}
+
+/// Which git dependencies may be fetched while loading: missing ones, all again to move to newer commits, or none.
+export enum Fetching
+{
+    None
+    Missing
+    All
+}
+
+/// A file as an editor has it open, which may not be saved yet.
+export struct OpenFile
+{
+    path: string
+    text: string
+}
+
+/// What a file is known by, however its path is written.
+export function placeOf(file: string): string
+{
+    var full := path.absolute(file)
+    return env.os == "windows" ? full.toLower() : full
+}
+
+/// A source file that was read and parsed, before its imports are looked up.
+struct ParsedModule
+{
+    name: string
+    source: Source
+    syntax: ModuleSyntax
+}
+
+class Node
+{
+    directory: string
+    name: string
+    id: int
+    mut dependencies: Map<string, Node> = [:]
+    mut modules: ParsedModule[] = []
+    mut libraries: string[] = []
+    mut libraryPaths: string[] = []
+    mut frameworks: string[] = []
+    mut subsystem: string? = null
+    mut choosesSubsystem: bool = false
+    mut hasDynamicRuntime: bool = false
+
+    /// The key of one of its modules among all the program's.
+    key(module: string): string => id == 0 ? module : "package{id}.{module}"
+}
+
+/// Loads the package or file at `location`, or the package around the current directory. `system` chooses the
+/// `[native.<system>]` tables that apply: "windows", "linux" or "macos", this computer's by default. Files that are `open`,
+/// by their places, have the text the editor holds.
+export function loadPackage(
+    location: string? = null,
+    system: string? = null,
+    fetching: Fetching = .Missing,
+    open: Map<string, OpenFile> = [:],
+): Package
+{
+    var full := path.absolute(location ?? env.currentDirectory)
+    var isFile := full.endsWith(".chi") && fs.exists(full)
+    if (location != null && !isFile && !fs.isDirectory(full) &&
+        path.fileName(full) != "chimera.toml")
+    {
+        throw PackageError(message: "pass a .chi file, a package directory, or chimera.toml")
+    }
+    var manifest := findManifest(isFile || path.fileName(full) == "chimera.toml" ? path.parent(full) ?? full : full)
+    if (manifest == null)
+    {
+        if (!isFile)
+        {
+            throw PackageError(message: "no chimera.toml was found in this directory or its parents")
+        }
+        var text := readOpen(full, open, shown: location ?? native(full))
+        var module := ModuleSymbol(
+            name: path.stem(full),
+            key: path.stem(full),
+            source: text,
+            syntax: parser.parseModule(text),
+        )
+        return { name: path.stem(full), directory: native(path.parent(full) ?? full), manifest: null, modules: [module], native: NativeOptions() }
+    }
+    var loader := Loader(
+        system: system ?? env.os,
+        commits: readLock(path.parent(manifest) ?? ""),
+        fetching: fetching,
+        open: open,
+    )
+    return loader.load(manifest)
+}
+
+class Loader
+{
+    system: string
+    commits: LockFile
+    fetching: Fetching
+    open: Map<string, OpenFile>
+    /// The packages by directory, the first one first.
+    mut graph: Map<string, Node> = [:]
+
+    load(manifest: string): Package
+    {
+        var root := readPackage(path.parent(manifest) ?? "")
+        if (fetching != .None) { writeLock(commits) }
+        var nodes := graph.values
+        mut var modules: ModuleSymbol[] = []
+        for (node in nodes)
+        {
+            for (module in node.modules) { modules.push(symbolFor(node, module)) }
+        }
+        if (root.modules.isEmpty) { throw PackageError(message: "package {root.name} has no .chi source files under src") }
+        for (node in nodes.slice(1))
+        {
+            if (node.choosesSubsystem) { throw PackageError(message: "{native(node.directory)}: only the application package can choose native.windows.subsystem") }
+        }
+        return {
+            name: root.name,
+            directory: native(root.directory),
+            manifest: native(manifest),
+            modules: modules,
+            // Libraries a later package needs come after it, so static linkers find every symbol.
+            native: {
+                libraries: lastOfEach(nodes.map(node => node.libraries).flatten()),
+                libraryPaths: lastOfEach(nodes.map(node => node.libraryPaths).flatten()),
+                frameworks: lastOfEach(nodes.map(node => node.frameworks).flatten()),
+                subsystem: root.subsystem ?? "console",
+                hasDynamicRuntime: nodes.any(node => node.hasDynamicRuntime),
+            },
+        }
+    }
+
+    symbolFor(node: Node, module: ParsedModule): ModuleSymbol
+    {
+        var imports := module.syntax.imports.map(written => written with { resolvedModule: keyFor(
+            node,
+            written.module,
+        ) })
+        return ModuleSymbol(
+            name: module.name,
+            key: node.key(module.name),
+            source: module.source,
+            syntax: module.syntax with { imports: imports, tests: node.id == 0 ? module.syntax.tests : [] },
+            isEntry: node.id == 0,
+        )
+    }
+
+    keyFor(node: Node, imported: string): string
+    {
+        if (imported == "std" || imported.startsWith("std.")) { return imported }
+        // An exact module in this package takes precedence over a dependency prefix.
+        if (node.modules.any(module => module.name == imported)) { return node.key(imported) }
+        var parts := imported.split(".")
+        var dependency := node.dependencies[parts[0]]
+        if (dependency != null) { return dependency.key(parts.length == 1 ? "main" : parts.slice(1).join(".")) }
+        return node.key(imported)
+    }
+
+    readPackage(location: string): Node
+    {
+        if (!fs.isDirectory(location))
+        {
+            throw PackageError(message: "local dependency directory was not found: {native(location)}")
+        }
+        var directory := path.normalize(location)
+        var place := env.os == "windows" ? directory.toLower() : directory
+        var existing := graph[place]
+        if (existing != null)
+        {
+            return existing
+        }
+        var manifest := native(path.join(directory, "chimera.toml"))
+        var model := readManifest(manifest)
+        var node := Node(
+            directory: directory,
+            name: model.table("package")?.text("name") ?? "",
+            id: graph.length,
+        )
+        // It's there before its dependencies are followed, so that cycles are finite.
+        graph[place] = node
+        var folder := path.join(directory, "src")
+        if (!fs.isDirectory(folder))
+        {
+            throw PackageError(message: "package {node.name} has no src directory: {native(folder)}")
+        }
+        for (file in sourcesOf(folder).sorted())
+        {
+            var full := native(path.join(folder, file))
+            var parts := file.slice(0, to: file.length - ".chi".length).split("/")
+            if (parts.any(part => !isIdentifier(part)))
+            {
+                throw PackageError(message: "module paths must contain identifiers: {full}")
+            }
+            var text := readOpen(full, open)
+            node.modules.push(
+                { name: parts.join("."),
+                    source: text,
+                    syntax: parser.parseModule(text) },
+            )
+        }
+        readNative(model, node, manifest)
+        var dependencies := model.entries["dependencies"]
+        if (dependencies == null)
+        {
+            return node
+        }
+        if (dependencies is .Table(table))
+        {
+            readDependencies(node, table, manifest)
+        }
+        else
+        {
+            throw PackageError(message: "{native(directory)}/chimera.toml: dependencies must be a table")
+        }
+        return node
+    }
+
+    /// The source files of a package, from its `src` folder. A new file that an editor hasn't saved yet is one too.
+    sourcesOf(folder: string): string[]
+    {
+        mut var files := sourcesIn(folder, "")
+        var places := files.map(file => placeOf(path.join(folder, file)))
+        var start := placeOf(folder) + "/"
+        for (place in open.keys)
+        {
+            var file := open[place]
+            if (file != null && place.startsWith(start) && place.endsWith(".chi") &&
+                !places.contains(place))
+            {
+                files.push(path.absolute(file.path).slice(start.length))
+            }
+        }
+        return files
+    }
+
+    readDependencies(node: Node, table: TomlTable, manifest: string)
+    {
+        for (alias in table.entries.keys.sorted())
+        {
+            if (!isIdentifier(alias) ||
+                alias == "std")
+            {
+                throw PackageError(message: "invalid dependency alias: {alias}")
+            }
+            var written := table.table(alias)
+            if (written != null && written.entries.containsKey("git"))
+            {
+                var git := gitSource(alias, written, manifest)
+                node.dependencies[alias] = readPackage(resolveGit(alias, git, commits, fetching))
+                continue
+            }
+            var place := written?.text("path")
+            if (written == null || place == null || place.isEmpty || written.entries.length != 1)
+            {
+                throw PackageError(message: "dependency {alias} must use \{ path = \"../package\" \} or \{ git = \"url\", tag = \"v1.0.0\" \}")
+            }
+            node.dependencies[alias] = readPackage(path.normalize(path.join(node.directory, place)))
+        }
+    }
+
+    /// `[native]` lists C libraries for every operating system; `[native.windows]`, `[native.linux]` and `[native.macos]`
+    /// add to it for one of them.
+    readNative(model: TomlTable, node: Node, manifest: string)
+    {
+        var written := model.entries["native"]
+        if (written == null)
+        {
+            return
+        }
+        if (written is .Table(table))
+        {
+            applyNative(table, "native", null, node, manifest)
+            for (each in systems)
+            {
+                var section := table.entries[each]
+                if (section == null)
+                {
+                    continue
+                }
+                if (section is .Table(own))
+                {
+                    applyNative(own, "native.{each}", each, node, manifest)
+                }
+                else
+                {
+                    throw PackageError(message: "{manifest}: native.{each} must be a table")
+                }
+            }
+            return
+        }
+        throw PackageError(message: "{manifest}: native must be a table")
+    }
+
+    applyNative(section: TomlTable, name: string, only: string?, node: Node, manifest: string)
+    {
+        for (key in section.entries.keys)
+        {
+            var isKnown := key == "libraries" || key == "library-paths" || key == "frameworks" &&
+                only == "macos" ||
+                (key == "subsystem" || key == "c-runtime") && only == "windows" || only == null &&
+                systems.contains(key)
+            if (!isKnown)
+            {
+                var more := only == null ? ", or a windows, linux or macos table" : only == "macos" ? ", or frameworks" : only == "windows" ? ", subsystem or c-runtime" : ""
+                throw PackageError(message: "{manifest}: unknown key {name}.{key}; use libraries and library-paths{more}")
+            }
+        }
+        var libraries := strings(section, "libraries", name, manifest)
+        for (library in libraries)
+        {
+            if (!isLibraryName(library)) { throw PackageError(message: "{manifest}: `{library}` isn't a library name; write the name the linker's -l option takes, such as \"raylib\"") }
+        }
+        var paths := strings(section, "library-paths", name, manifest)
+        if (paths.any(each => each.isEmpty)) { throw PackageError(message: "{manifest}: {name}.library-paths can't contain an empty path") }
+        var frameworks := strings(section, "frameworks", name, manifest)
+        for (framework in frameworks)
+        {
+            if (!isFrameworkName(framework)) { throw PackageError(message: "{manifest}: `{framework}` isn't a framework name") }
+        }
+        var subsystem := choice(section, "subsystem", ["console", "windows"], name, manifest)
+        // Libraries built with MSVC's /MD (most prebuilt ones) need the DLL C runtime.
+        var runtime := choice(section, "c-runtime", ["static", "dynamic"], name, manifest)
+        // Checked on every operating system, so a manifest is valid or invalid everywhere.
+        if (subsystem != null) { node.choosesSubsystem = true }
+        if (only != null && only != system) { return }
+        if (runtime == "dynamic") { node.hasDynamicRuntime = true }
+        node.libraries.append(libraries)
+        node.libraryPaths.append(paths.map(each => native(path.normalize(path.join(
+            node.directory,
+            each,
+        )))))
+        node.frameworks.append(frameworks)
+        node.subsystem = subsystem ?? node.subsystem
+    }
+}
+
+var systems := ["windows", "linux", "macos"]
+
+/// A list of strings in a manifest, or none.
+function strings(section: TomlTable, key: string, name: string, manifest: string): string[]
+{
+    var written := section.entries[key]
+    if (written == null)
+    {
+        return []
+    }
+    mut var result: string[] = []
+    if (written is .List(items))
+    {
+        for (item in items)
+        {
+            if (item is .Text(text))
+            {
+                result.push(text)
+            }
+        }
+        if (result.length == items.length)
+        {
+            return result
+        }
+    }
+    throw PackageError(message: "{manifest}: {name}.{key} must be a list of strings")
+}
+
+/// One of two words in a manifest, if it's there.
+function choice(
+    section: TomlTable,
+    key: string,
+    allowed: string[],
+    name: string,
+    manifest: string,
+): string?
+{
+    var written := section.entries[key]
+    if (written == null) { return null }
+    if (written is .Text(text) && allowed.contains(text)) { return text }
+    throw PackageError(message: "{manifest}: {name}.{key} must be \"{allowed[0]}\" or \"{allowed[1]}\"")
+}
+
+/// What a git dependency names: the repository, and at most one of a tag, a branch and a commit.
+export function gitSource(alias: string, dependency: TomlTable, manifest: string): GitSource
+{
+    var url := dependency.text("git") ?? ""
+    if (url.isEmpty || url.startsWith("-"))
+    {
+        throw PackageError(message: "{manifest}: dependency {alias} needs a git URL")
+    }
+    var kinds := ["tag", "branch", "rev"].filter(kind => dependency.entries.containsKey(kind))
+    if (kinds.length > 1)
+    {
+        throw PackageError(message: "{manifest}: dependency {alias} can name only one of tag, branch and rev")
+    }
+    if (dependency.entries.keys.any(key => !["git", "tag", "branch", "rev"].contains(key)))
+    {
+        throw PackageError(message: "{manifest}: dependency {alias} has an unknown key; use git with tag, branch or rev")
+    }
+    if (kinds.isEmpty)
+    {
+        return { url: url, kind: "default" }
+    }
+    var name := dependency.text(kinds[0]) ?? ""
+    if (name.isEmpty || name.startsWith("-") ||
+        name.chars().any(character => character.isWhitespace))
+    {
+        throw PackageError(message: "{manifest}: dependency {alias} needs a {kinds[0]} name")
+    }
+    return { url: url, kind: kinds[0], name: name }
+}
+
+/// The .chi files in a folder and those inside it, relative to it and written with `/`.
+function sourcesIn(folder: string, inside: string): string[]
+{
+    mut var files: string[] = []
+    for (name in fs.listDirectory(path.join(folder, inside)))
+    {
+        var relative := inside.isEmpty ? name : "{inside}/{name}"
+        if (fs.isDirectory(path.join(folder, relative)))
+        {
+            files.append(sourcesIn(folder, relative))
+        }
+        else if (name.endsWith(".chi"))
+        {
+            files.push(relative)
+        }
+    }
+    return files
+}
+
+/// Each item once, where it's last.
+function lastOfEach(items: string[]): string[]
+{
+    mut var kept: string[] = []
+    for (item in items.reversed())
+    {
+        if (!kept.contains(item))
+        {
+            kept.push(item)
+        }
+    }
+    return kept.reversed()
+}
+
+/// The text of a source, from the editor when it's open there.
+function readOpen(file: string, open: Map<string, OpenFile>, shown: string? = null): Source
+{
+    var edited := open[placeOf(file)]
+    return edited == null ? readSource(file, shown: shown) : source(shown ?? file, edited.text)
+}
+
+export function readSource(file: string, shown: string? = null): Source
+{
+    var bytes := fs.readBytes(file)
+    if (bytes.length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+    {
+        throw PackageError(message: "{native(file)}: Chimera source files must be UTF-8 without a byte-order mark")
+    }
+    return source(
+        shown ?? file,
+        string.fromUtf8(bytes) ??
+        throw PackageError(message: "{native(file)}: Chimera source files must be UTF-8"),
+    )
+}
+
+/// The nearest chimera.toml in a directory or one around it.
+export function findManifest(directory: string): string?
+{
+    mut var current: string? = path.normalize(directory)
+    while (current != null)
+    {
+        var place := current
+        var manifest := path.join(place, "chimera.toml")
+        if (fs.exists(manifest)) { return manifest }
+        current = path.parent(place)
+    }
+    return null
+}
+
+export function readManifest(file: string): TomlTable
+{
+    var model := parseManifest(file, fs.read(file))
+    var package := model.table("package")
+    var name := package?.text("name") ?? ""
+    var version := package?.text("version") ?? ""
+    if (!isPackageName(name) || !isVersion(version))
+    {
+        throw PackageError(message: "{file}: [package] needs an identifier name and a semantic version, for example 0.1.0")
+    }
+    if (package?.text("edition") != "2026")
+    {
+        throw PackageError(message: "{file}: this compiler supports edition = \"2026\"")
+    }
+    return model
+}
+
+function parseManifest(file: string, text: string): TomlTable
+{
+    try
+    {
+        return parseToml(text)
+    }
+    catch (error: TomlError)
+    {
+        throw PackageError(message: "invalid package manifest:\n{file}{error.message}")
+    }
+}
+
+/// A path as this computer's system writes it, with `\` on Windows.
+export function native(location: string): string =>
+    env.os == "windows" ? location.replace("/", "\\") : location
+
+// Names
+
+function isWord(character: char): bool => character.isAsciiAlphanumeric || character == '_'
+
+function startsName(name: string): bool =>
+    !name.isEmpty && (name.chars()[0].isAsciiLetter || name.startsWith("_"))
+
+export function isIdentifier(name: string): bool =>
+    startsName(name) && name.chars().all(character => isWord(character))
+
+export function isPackageName(name: string): bool =>
+    startsName(name) && name.chars().all(character => isWord(character) || character == '-')
+
+/// Whether a version is like `1.2.3`, with what may follow: `-beta.1` and `+build.5`.
+function isVersion(version: string): bool
+{
+    var build := version.indexOf("+")
+    var beforeBuild := build == null ? version : version.slice(0, to: build)
+    var dash := beforeBuild.indexOf("-")
+    var numbers := (dash == null ? beforeBuild : beforeBuild.slice(0, to: dash)).split(".")
+    var isLabel := (text: string) => !text.isEmpty &&
+        text.chars()
+        .all(character => character.isAsciiAlphanumeric || character == '.' || character == '-')
+    return numbers.length == 3 &&
+        numbers.all(number => !number.isEmpty && number.chars().all(character => character.isDigit)) &&
+        (dash == null || isLabel(beforeBuild.slice(dash + 1))) &&
+        (build == null || isLabel(version.slice(build + 1)))
+}
+
+function isLibraryName(name: string): bool
+{
+    var characters := name.chars()
+    return !name.isEmpty && (isWord(characters[0]) || characters[0] == '+') &&
+        characters.all(character => isWord(character) || character == '+' || character == '.' || character == '-')
+}
+
+function isFrameworkName(name: string): bool
+{
+    var characters := name.chars()
+    return !name.isEmpty && isWord(characters[0]) &&
+        characters.all(character => isWord(character) || character == ' ' || character == '.' || character == '-')
+}

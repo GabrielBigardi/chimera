@@ -5,6 +5,7 @@ ff -1010 11111111 -8000000000000000 z
 0.5598927040505212 9 false true
 in range: true, shuffled keeps its items: true, picks: only none
 ["a", "zeta.txt"] ["b", "one.txt"] true false
+files: true false false
 3 ["b", "moved.txt", "one.txt"]
 tree/a isn't empty
 deleted: true

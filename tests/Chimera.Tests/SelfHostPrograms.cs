@@ -643,6 +643,62 @@ internal static class SelfHostPrograms
     public static IEnumerable<(string Name, (string Key, string Text)[] Modules)> ForCode() =>
         ForCopies().Concat(Emitted.Select((text, index) => ($"written program {index}", new[] { ("main", text) })));
 
+    // Manifests, right and wrong.
+    public static readonly string[] Manifests =
+    [
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\ntools = { path = \"../tools\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\nz = { path = \"../tools\" }\na.path = \"../chooser/../tools\"\n[dependencies.models]\npath = \"../tools\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[native]\nlibraries = [\"m\", \"raylib\", \"m\"]\nlibrary-paths = [\"a\", \"b/../c\"]\n[native.windows]\nlibraries = [\"gdi32\"]\nsubsystem = \"windows\"\nc-runtime = \"dynamic\"\n[native.macos]\nframeworks = [\"Cocoa\", \"Open GL\"]\n[native.linux]\nlibraries = [\"GL\",\n  \"X11\", # more\n]\n[dependencies]\ntools = { path = \"../tools\" }\n",
+        "# A comment\n\"package\" = { name = 'app', version = \"1.2.3-beta.1+build.5\", \"edition\" = \"20\\u00326\" } # more\n",
+        "package.name = \"a-b_c\"\npackage.version = \"0.0.0\"\npackage.edition = \"2026\"\nother = [1, 2.5, true, 1979-05-27, 0x1F]\ntext = \"\"\"\nmany\nlines\"\"\"\n[[things]]\na = 1\n[[things]]\na = 2\n[things.inner]\nb = 1\n",
+        "",
+        "[package]\nname = \"app\"\n",
+        "[package]\nname = \"app\"\nversion = \"1.0\"\nedition = \"2026\"\n",
+        "[package]\nname = \"app\"\nversion = \"1.0.0-\"\nedition = \"2026\"\n",
+        "[package]\nname = \"1app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        "[package]\nname = 5\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2025\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = 2026\n",
+        "package = 1\n",
+        "[package\n",
+        "a = \n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nname = \"again\"\n",
+        "x = \"open\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\nstd = { path = \"../tools\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\na-b = { path = \"../tools\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\ntools = \"../tools\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\ntools = { path = \"\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\ntools = { path = \"../tools\", tag = \"x\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\ntools = { path = 1 }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\ntools = { path = \"../gone\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\ntools = { path = \"../empty\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\ntools = { path = \"../odd\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\ntools = { path = \"../chooser\" }\n",
+        "dependencies = 1\n[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\nx = { git = \"\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\nx = { git = 1 }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\nx = { git = \"--upload\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\nx = { git = \"u\", tag = \"a\", rev = \"b\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\nx = { git = \"u\", depth = 1 }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\nx = { git = \"u\", branch = \"a b\" }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\nx = { git = \"u\", tag = \"-x\" }\n",
+        "native = 1\n[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[native]\nlibrary = [\"x\"]\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[native]\nframeworks = [\"x\"]\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[native.linux]\nsubsystem = \"console\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[native.macos]\nx = 1\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[native.windows]\nx = 1\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[native]\nlibraries = \"x\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[native]\nlibraries = [1]\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[native]\nlibraries = [\"-lx\"]\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[native]\nlibrary-paths = [\"\"]\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[native.macos]\nframeworks = [\"-x\"]\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[native.windows]\nsubsystem = \"gui\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[native.windows]\nc-runtime = 1\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[native]\nwindows = 1\n",
+    ];
+
     public static IEnumerable<(string Name, (string Key, string Text)[] Modules)> ForCopies()
     {
         (string, string)[] Modules(string added) => [("main", Declarations + added), ("other", Other), ("tools", Tools)];

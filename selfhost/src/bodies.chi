@@ -391,7 +391,7 @@ export extension Binder
             lambda: lambda,
             lambdaSpan: span,
             returnType: types.bottom,
-            linkName: "chi.{current.name}.lambda.{number}",
+            linkName: "chi.{current.key}.lambda.{number}",
         ))
         for (parameter, i in lambda.parameters)
         {

@@ -20,6 +20,7 @@ export function readModule(
         source: read,
         syntax: parser.parseModule(read),
         isStandard: isStandard,
+        isEntry: !isStandard,
     )
 }
 

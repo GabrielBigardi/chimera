@@ -1,0 +1,360 @@
+/// Splits a debug build into one LLVM module for each of the program's, so that they compile in parallel and a rebuild
+/// compiles only those whose code changed. Each gets its own functions and globals, declarations of what it uses from
+/// other modules, and private copies of the helpers, constants, types and debug information it uses. The copies are
+/// numbered in the order the module first uses them, so a module's text, and the object it compiles to, change only
+/// when its own code does, not when another module adds a string or a type.
+
+/// A function or global, with the module it belongs to: the module's key, "" for the entry point and what C calls, or
+/// null for helpers and private constants, which any module may need its own copy of.
+export struct Piece
+{
+    text: string
+    owner: string? = null
+    /// How other modules declare it, when that isn't what its first line says.
+    declaration: string? = null
+}
+
+/// A program's LLVM code in pieces.
+export struct Program
+{
+    triple: string
+    types: string[]
+    globals: Piece[]
+    declarations: string[]
+    functions: Piece[]
+    metadata: string[]
+    namedMetadata: string
+}
+
+export struct ModuleCode
+{
+    name: string
+    text: string
+}
+
+struct Definition
+{
+    piece: Piece
+    isFunction: bool
+}
+
+export function split(program: Program): ModuleCode[]
+{
+    mut var definitions: Map<string, Definition> = [:]
+    mut var declarations: Map<string, string> = [:]
+    mut var types: Map<string, string> = [:]
+    mut var owners: Set<string> = []
+    for (piece in program.globals)
+    {
+        definitions[nameIn(piece.text)] = { piece: piece, isFunction: false }
+    }
+    for (piece in program.functions)
+    {
+        definitions[nameIn(piece.text)] = { piece: piece, isFunction: true }
+    }
+    for (declaration in program.declarations)
+    {
+        declarations[nameIn(declaration)] = declaration
+    }
+    for (type in program.types)
+    {
+        types[typeNameIn(type)] = type
+    }
+    // `!12 = ...` without its number, which is its place in the list.
+    var metadata := program.metadata.map(line => line.slice((line.indexOf(" = ") ?? 0) + 3))
+    for (piece in program.functions + program.globals)
+    {
+        var owner := piece.owner
+        if (owner != null)
+        {
+            owners.add(owner)
+        }
+    }
+    mut var modules: ModuleCode[] = []
+    for (owner in owners)
+    {
+        var assembly := Assembly(
+            program: program,
+            owner: owner,
+            definitions: definitions,
+            declarations: declarations,
+            types: types,
+            metadata: metadata,
+        )
+        modules.push({ name: owner.isEmpty ? "program" : owner, text: assembly.text() })
+    }
+    return modules
+}
+
+/// One module, while what it uses is being gathered.
+class Assembly
+{
+    program: Program
+    owner: string
+    definitions: Map<string, Definition>
+    declarations: Map<string, string>
+    types: Map<string, string>
+    metadata: string[]
+    mut sharedGlobals: Piece[] = []
+    mut sharedFunctions: Piece[] = []
+    /// The names that the module's copies of helpers and constants get.
+    mut renamed: Map<string, string> = [:]
+    mut external: string[] = []
+    mut usedDeclarations: string[] = []
+    mut usedTypes: string[] = []
+    /// The new numbers of the debug information, in the order it's used.
+    mut numbers: Map<int, int> = [:]
+    mut seen: Set<string> = []
+    mut queue: string[] = []
+
+    text(): string
+    {
+        var globals := program.globals.filter(piece => piece.owner == owner)
+        var functions := program.functions.filter(piece => piece.owner == owner)
+        for (piece in globals + functions) { seen.add("@" + nameIn(piece.text)) }
+        queue.push(program.namedMetadata)
+        for (piece in globals + functions) { queue.push(piece.text) }
+        mut var next := 0
+        while (next < queue.length)
+        {
+            next += 1
+            scan(queue[next - 1])
+        }
+        var name := owner.isEmpty ? "program" : owner
+        mut var lines := ["source_filename = \"{name}\"", "target triple = \"{program.triple}\""]
+        lines.append(usedTypes)
+        for (piece in globals + sharedGlobals) { lines.push(piece.text) }
+        lines.append(usedDeclarations)
+        lines.append(external)
+        for (piece in functions) { lines.push(piece.text) }
+        // Each module has its own copy of a helper, so the copies are internal.
+        for (piece in sharedFunctions)
+        {
+            lines.push(piece.text.startsWith("define internal ") ? piece.text : "define internal " + piece.text.slice("define ".length))
+        }
+        mut var text := lines.join("\n") + "\n" + program.namedMetadata
+        if (!program.namedMetadata.isEmpty)
+        {
+            for (id in numbers.keys) { text += "!{id} = {metadata[id]}\n" }
+        }
+        return rewrite(text)
+    }
+
+    /// Notes the names a piece of code uses: globals (`@`), types (`%"..."`) and debug information (`!12`), outside string
+    /// constants. Strings never hold a raw `"`: LLVM writes it as \22.
+    scan(text: string)
+    {
+        var bytes := text.bytes()
+        mut var i := 0
+        while (i < bytes.length)
+        {
+            var byte := bytes[i]
+            var following := i + 1 < bytes.length ? bytes[i + 1] : 0
+            if (byte == 34)
+            {
+                i = quoteAfter(bytes, i + 1)
+            }
+            else if ((byte == 64 || byte == 37) && following == 34)
+            {
+                var end := quoteAfter(bytes, i + 2)
+                use(byte, string.fromUtf8Lossy(bytes[i + 2..<end]))
+                i = end
+            }
+            else if (byte == 64 && isNameByte(following))
+            {
+                var end := nameEnd(bytes, i + 1)
+                use(byte, string.fromUtf8Lossy(bytes[i + 1..<end]))
+                i = end - 1
+            }
+            else if (byte == 33 && isDigit(following))
+            {
+                var end := digitsEnd(bytes, i + 1)
+                useMetadata(numberIn(bytes, i + 1, end))
+                i = end - 1
+            }
+            i += 1
+        }
+    }
+
+    useMetadata(id: int)
+    {
+        if (numbers.containsKey(id)) { return }
+        numbers[id] = numbers.length
+        queue.push(metadata[id])
+    }
+
+    use(kind: u8, name: string)
+    {
+        var key := (kind == 64 ? "@" : "%") + name
+        if (seen.contains(key))
+        {
+            return
+        }
+        seen.add(key)
+        if (kind == 37)
+        {
+            var type := types[name]
+            if (type != null)
+            {
+                usedTypes.push(type)
+                queue.push(type)
+            }
+            return
+        }
+        var definition := definitions[name]
+        if (definition == null)
+        {
+            var declared := declarations[name]
+            if (declared != null)
+            {
+                usedDeclarations.push(declared)
+                queue.push(declared)
+            }
+            return
+        }
+        var piece := definition.piece
+        if (piece.owner == null)
+        {
+            // Numbered names, such as chi.literal.12, are numbered again for this module.
+            renamed[name] = "{stem(name)}.{renamed.length}"
+            if (definition.isFunction)
+            {
+                sharedFunctions.push(piece)
+            }
+            else
+            {
+                sharedGlobals.push(piece)
+            }
+            queue.push(piece.text)
+            return
+        }
+        var declaration := piece.declaration ?? declarationOf(piece.text)
+        external.push(declaration)
+        queue.push(declaration)
+    }
+
+    /// Renames the copied helpers and constants, and numbers debug information from 0 in the order it's used.
+    rewrite(text: string): string
+    {
+        var bytes := text.bytes()
+        mut var result: string[] = []
+        mut var copied := 0
+        mut var i := 0
+        while (i < bytes.length)
+        {
+            var byte := bytes[i]
+            var following := i + 1 < bytes.length ? bytes[i + 1] : 0
+            if (byte == 34) { i = quoteAfter(bytes, i + 1) }
+            else if ((byte == 64 || byte == 37) && following == 34)
+            {
+                var end := quoteAfter(bytes, i + 2)
+                var name := byte == 64 ? renamed[string.fromUtf8Lossy(bytes[i + 2..<end])] : null
+                if (name != null)
+                {
+                    result.push(string.fromUtf8Lossy(bytes[copied..<i]))
+                    result.push("@\"{name}\"")
+                    copied = end + 1
+                }
+                i = end
+            }
+            else if (byte == 33 && isDigit(following))
+            {
+                var end := digitsEnd(bytes, i + 1)
+                result.push(string.fromUtf8Lossy(bytes[copied..<i]))
+                result.push("!{numbers[numberIn(bytes, i + 1, end)] ?? 0}")
+                copied = end
+                i = end - 1
+            }
+            i += 1
+        }
+        result.push(string.fromUtf8Lossy(bytes[copied..<bytes.length]))
+        return result.join("")
+    }
+}
+
+// Reading LLVM code
+
+/// `declare` for a function another module defines, from its definition's first line, such as
+/// `define ptr @"chi.markdown.inline"(ptr %env, ...) !dbg !12 {`.
+function declarationOf(definition: string): string
+{
+    var header := definition.slice(0, to: definition.indexOf("\n") ?? definition.length)
+    var pieces := header.split(")")
+    return "declare " + pieces.slice(0, to: pieces.length - 1)
+        .join(")")
+        .slice("define ".length) + ")"
+}
+
+/// The name after the first `@` of a definition or declaration.
+function nameIn(text: string): string
+{
+    var bytes := text.slice(0, to: text.indexOf("\n") ?? text.length).bytes()
+    mut var at := 0
+    while (at < bytes.length && bytes[at] != 64)
+    {
+        at += 1
+    }
+    if (at + 1 < bytes.length && bytes[at + 1] == 34)
+    {
+        return string.fromUtf8Lossy(bytes[at + 2..<quoteAfter(bytes, at + 2)])
+    }
+    return string.fromUtf8Lossy(bytes[at + 1..<nameEnd(bytes, at + 1)])
+}
+
+/// The name a type definition gives, as in `%"chi.type.Struct:main.Point" = type { i64 }`.
+function typeNameIn(definition: string): string =>
+    definition.startsWith("%\"") ? definition.split("\"")[1] : definition.split(" ")[0].slice(1)
+
+/// chi.vtable.item.3.format becomes chi.vtable.item.format: the name without its numbers.
+function stem(name: string): string =>
+    name.split(".")
+    .filter(part => part.isEmpty || !part.bytes().all(byte => isDigit(byte)))
+    .join(".")
+
+function isDigit(byte: u8): bool => byte >= 48 && byte <= 57
+
+/// Letters, digits, `$`, `.`, `_` and `-`.
+function isNameByte(byte: u8): bool =>
+    isDigit(byte) || byte >= 65 && byte <= 90 || byte >= 97 && byte <= 122 || byte == 36 ||
+    byte == 46 || byte == 95 || byte == 45
+
+/// Where the next `"` is, or the end of the text.
+function quoteAfter(bytes: u8[], start: int): int
+{
+    mut var i := start
+    while (i < bytes.length && bytes[i] != 34)
+    {
+        i += 1
+    }
+    return i
+}
+
+function nameEnd(bytes: u8[], start: int): int
+{
+    mut var i := start
+    while (i < bytes.length && isNameByte(bytes[i]))
+    {
+        i += 1
+    }
+    return i
+}
+
+function digitsEnd(bytes: u8[], start: int): int
+{
+    mut var i := start
+    while (i < bytes.length && isDigit(bytes[i]))
+    {
+        i += 1
+    }
+    return i
+}
+
+function numberIn(bytes: u8[], start: int, end: int): int
+{
+    mut var number := 0
+    for (i in start..<end)
+    {
+        number = number * 10 + (bytes[i] as int) - 48
+    }
+    return number
+}

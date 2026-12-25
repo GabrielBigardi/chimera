@@ -47,6 +47,19 @@ export extension Binder
     /// Replaces the generic functions with the copies that the rest of the program needs.
     copyGenerics(): void or BindError
     {
+        try
+        {
+            makeCopies()
+        }
+        finally
+        {
+            // After an error, copies still to be made would hold this binder, and it them.
+            unfinished = []
+        }
+    }
+
+    makeCopies(): void or BindError
+    {
         var all := declaredFunctions
         for (id in all)
         {

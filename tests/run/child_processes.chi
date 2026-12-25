@@ -23,6 +23,17 @@ function main(arguments: string[]): int
         printError("to errors")
         return 0
     }
+    if (arguments == ["--bytes"])
+    {
+        var count := int.parse(io.readLine() ?? "") ?? 0
+        print("{io.readBytes(count)} {io.readBytes(0)} {io.readLine() ?? "end"} {io.readBytes(100_000).length} {io.readBytes(1)}")
+        return 0
+    }
+    if (arguments == ["--plain"])
+    {
+        print("written by the attached program")
+        return 4
+    }
     if (arguments == ["--sleep"])
     {
         time.sleep(30_000)
@@ -43,6 +54,13 @@ function main(arguments: string[]): int
         print("errors: {upper.readErrorLine() ?? "none"} {upper.readErrorLine() ?? "end"}")
         print("exit code: {upper.wait()} {upper.running()}")
 
+        // Bytes come as they were written, carriage returns too, after the lines read before them.
+        print(process.run(
+            env.programPath,
+            ["--bytes"],
+            input: "5\na\r\nb\u{1a}rest\n" + "x".repeat(70_000),
+        ).output.trim())
+
         var merged := process.start(env.programPath, ["--both"], errorOutput: .Merge)
         mut var lines: string[] = []
         mut var next := merged.readLine()
@@ -55,6 +73,10 @@ function main(arguments: string[]): int
 
         var quiet := process.start(env.programPath, ["--both"], errorOutput: .Discard)
         print("discarded: {string.fromUtf8Lossy(quiet.read()).trim()} {quiet.wait()}")
+
+        // An attached program writes to this one's output, after what this one has written.
+        print("attached:")
+        print("exit code: {process.runAttached(env.programPath, ["--plain"])}")
 
         var sleeper := process.start(env.programPath, ["--sleep"])
         print("sleeping: {sleeper.running()}")

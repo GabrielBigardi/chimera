@@ -68,6 +68,27 @@ export function run(
     return Output(exitCode: exitCode, output: output, errorOutput: errorOutput)
 }
 
+/// Runs `program` with `arguments` as a shell does: with this program's own input, output and error
+/// streams, so it can talk to the user. Waits for it to end and returns its exit code. It's found
+/// the way a shell finds commands, and runs in `directory` when one is given. Other tasks keep
+/// running in the meantime.
+export function runAttached(
+    program: string,
+    arguments: string[] = [],
+    directory: string? = null,
+): int or ProcessError
+{
+    var handle := startChild(program, arguments, directory ?? "", 4)
+    if (handle == 0)
+    {
+        throw status() == 1 ? ProcessError.NotFound(program) : ProcessError.Failed(
+            program,
+            reason(),
+        )
+    }
+    return Child(program: program, id: childId(handle), child: ChildHandle(handle: handle)).wait()
+}
+
 /// Ends the program at once with `code`, without waiting for tasks or running destructors.
 @intrinsic("chi_process_exit")
 export function exit(code: int): never

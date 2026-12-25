@@ -1,0 +1,242 @@
+/// Where chi finds clang (to link programs), llvm-ar, lld, the Chimera runtime, the standard library and target kits. Each is
+/// looked for in order: its CHIMERA_* environment variable, the `toolchain.json` that the installer writes next to chi,
+/// files next to chi, and the usual LLVM 20 install locations and PATH.
+import { hostTriple, requiredVersion } from backend
+import { native } from compiler.packages
+import { Target, targets } from compiler.target
+import std.env
+import std.fs
+import std.json
+import std.path
+
+export var version := "0.6.0"
+
+/// A short hash of the runtime's interface (runtime/include/chi_runtime.h) that chi generates code for. Target kits record
+/// that of the runtime they hold, so a kit from other sources isn't linked. The tests check that it's up to date.
+export var runtimeFingerprint := "acaadb0cf5e7d63a"
+
+/// A part of the toolchain, and how it was found.
+export struct Tool
+{
+    path: string
+    source: string
+    /// What a tool that is several in one is told first, to be the one that's wanted.
+    arguments: string[] = []
+
+    isFound: bool => source != "not found"
+}
+
+/// What the installer recorded.
+struct Installed
+{
+    clang: string? = null
+}
+
+export function isWindows(): bool => env.os == "windows"
+
+export function hostTarget(): Target
+{
+    var isArm := hostTriple().startsWith("aarch64") || hostTriple().startsWith("arm64")
+    var system := isWindows() ? "win" : env.os == "macos" ? "osx" : "linux"
+    return targets.find(target => target.name == "{system}-{isArm ? "arm64" : "x64"}") ?? targets[0]
+}
+
+/// The folder that chi is in.
+export function homeFolder(): string => path.parent(path.normalize(env.programPath)) ?? "."
+
+function executable(name: string): string => isWindows() ? "{name}.exe" : name
+
+/// An environment variable that isn't empty.
+function variable(name: string): string?
+{
+    var value := env.get(name)
+    return value == null || value.isEmpty ? null : value
+}
+
+/// A file's full path if it's there.
+function existing(file: string?): string? =>
+    file != null && fs.exists(file) ? native(path.absolute(file)) : null
+
+function recorded(): Installed
+{
+    var file := path.join(homeFolder(), "toolchain.json")
+    if (!fs.exists(file))
+    {
+        return Installed()
+    }
+    try
+    {
+        return Installed.fromJson(fs.read(file))
+    }
+    catch (_: json.JsonError)
+    {
+        return Installed()
+    }
+}
+
+/// The first of some programs that's in a folder on PATH.
+function onPath(names: string[]): string?
+{
+    for (folder in (env.get("PATH") ?? "").split(isWindows() ? ";" : ":"))
+    {
+        if (folder.isEmpty) { continue }
+        for (name in names)
+        {
+            var found := existing(path.join(folder.replace("\"", ""), executable(name)))
+            if (found != null) { return found }
+        }
+    }
+    return null
+}
+
+/// Clang's usual homes, newest LLVM 20 first.
+function knownClangs(): string[]
+{
+    if (isWindows())
+    {
+        return [env.get("ProgramFiles"), env.get("ProgramW6432")]
+            .filter(folder => folder != null)
+            .map(folder => path.joinAll([folder ?? "", "LLVM", "bin", "clang.exe"]))
+    }
+    if (env.os == "macos")
+    {
+        return [
+            "/opt/homebrew/opt/llvm@20",
+            "/usr/local/opt/llvm@20",
+            "/opt/homebrew/opt/llvm",
+            "/usr/local/opt/llvm",
+        ]
+            .map(folder => "{folder}/bin/clang")
+    }
+    return ["/usr/lib/llvm-20/bin/clang", "/usr/bin/clang-20"]
+}
+
+export function findClang(): Tool
+{
+    var configured := variable("CHIMERA_CLANG")
+    if (configured != null)
+    {
+        return { path: configured, source: "CHIMERA_CLANG" }
+    }
+    var installed := existing(recorded().clang)
+    if (installed != null)
+    {
+        return { path: installed, source: "toolchain.json" }
+    }
+    var beside := existing(path.join(homeFolder(), executable("clang")))
+    if (beside != null)
+    {
+        return { path: beside, source: "next to chi" }
+    }
+    for (known in knownClangs())
+    {
+        var found := existing(known)
+        if (found != null)
+        {
+            return { path: found, source: "a standard LLVM location" }
+        }
+    }
+    var found := onPath(["clang-20", "clang"])
+    return found == null ? { path: "clang", source: "not found" } : { path: found, source: "PATH" }
+}
+
+/// An LLVM tool next to clang, with clang's version suffix when it has one, or on PATH.
+function findLlvmTool(name: string): Tool
+{
+    var clang := findClang().path
+    var folder := path.parent(clang) ?? ""
+    var stem := path.stem(clang)
+    if (stem.startsWith("clang-"))
+    {
+        var versioned := existing(path.join(folder, executable("{name}-{stem.slice(6)}")))
+        if (versioned != null)
+        {
+            return { path: versioned, source: "next to clang" }
+        }
+    }
+    var sibling := existing(path.join(folder, executable(name)))
+    if (sibling != null)
+    {
+        return { path: sibling, source: "next to clang" }
+    }
+    var packaged := isWindows() ? null : existing("/usr/lib/llvm-{requiredVersion}/bin/{name}")
+    if (packaged != null)
+    {
+        return { path: packaged, source: "a standard LLVM location" }
+    }
+    var found := onPath(["{name}-{requiredVersion}", name])
+    return found == null ? { path: name, source: "not found" } : { path: found, source: "PATH" }
+}
+
+export function findArchiver(): Tool
+{
+    var configured := variable("CHIMERA_AR")
+    if (configured != null)
+    {
+        return { path: configured, source: "CHIMERA_AR" }
+    }
+    var tool := findLlvmTool("llvm-ar")
+    // The system's ar writes the same archives on Linux and macOS.
+    var system := tool.isFound || isWindows() ? null : onPath(["ar"])
+    return system == null ? tool : { path: system, source: "PATH" }
+}
+
+/// LLVM's linker, for linking with a target kit: `flavor` is "gnu" for ELF, "link" for COFF or "wasm" for WebAssembly. ld.lld,
+/// lld-link, wasm-ld and lld are one program, which `-flavor` points at a kind of executable whatever its name, so any of
+/// them will do; chi's Windows packages carry only lld-link.
+export function findLld(flavor: string): Tool
+{
+    var preferred := flavor == "gnu" ? "ld.lld" : flavor == "wasm" ? "wasm-ld" : "lld-link"
+    for (name in [preferred, "lld", "lld-link", "ld.lld"])
+    {
+        var tool := findLlvmTool(name)
+        if (tool.isFound)
+        {
+            return name == preferred ? tool : tool with { arguments: ["-flavor", flavor] }
+        }
+    }
+    return { path: preferred, source: "not found" }
+}
+
+export function findRuntime(): Tool
+{
+    var configured := variable("CHIMERA_RUNTIME_LIBRARY")
+    if (configured != null)
+    {
+        return { path: native(path.absolute(configured)), source: "CHIMERA_RUNTIME_LIBRARY" }
+    }
+    return { path: native(path.join(
+        homeFolder(),
+        isWindows() ? "chimera_runtime.lib" : "libchimera_runtime.a",
+    )), source: "next to chi" }
+}
+
+/// A target kit holds what linking for one target needs (scripts/build-target-kit.*): a folder named after the target in
+/// CHIMERA_TARGETS, or in `targets` next to chi.
+export function findKit(target: Target): Tool
+{
+    var configured := variable("CHIMERA_TARGETS")
+    if (configured != null)
+    {
+        return { path: native(path.absolute(path.join(
+            configured,
+            target.name,
+        ))), source: "CHIMERA_TARGETS" }
+    }
+    return { path: native(path.joinAll([
+        homeFolder(),
+        "targets",
+        target.name,
+    ])), source: "next to chi" }
+}
+
+/// The folder with the standard library's sources: CHIMERA_STD, or `std` next to chi.
+export function findLibrary(): Tool
+{
+    var configured := variable("CHIMERA_STD")
+    if (configured != null)
+    {
+        return { path: path.absolute(configured), source: "CHIMERA_STD" }
+    }
+    return { path: path.join(homeFolder(), "std"), source: "next to chi" }
+}

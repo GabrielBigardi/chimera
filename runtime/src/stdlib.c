@@ -18,6 +18,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <fcntl.h>
 #include <io.h>
 #else
 #include <dirent.h>
@@ -197,11 +198,14 @@ int64_t chi_fs_append(chi_string *path, chi_string *text) { return write_file(pa
 int64_t chi_fs_write_bytes(chi_string *path, chi_list *bytes) { return write_file(path, chi_list_data(bytes), chi_list_length(bytes), "wb"); }
 int64_t chi_fs_append_bytes(chi_string *path, chi_list *bytes) { return write_file(path, chi_list_data(bytes), chi_list_length(bytes), "ab"); }
 
+static int is_directory(const char *path);
+
+/* A directory isn't a file, though Linux and macOS open one for reading. */
 int32_t chi_fs_exists(chi_string *path)
 {
     char *name = copy_path(path);
     if (!name) { return 0; }
-    FILE *file = open_file(name, "rb");
+    FILE *file = is_directory(name) ? NULL : open_file(name, "rb");
     free(name);
     if (!file) { return 0; }
     (void)fclose(file);
@@ -299,10 +303,45 @@ void chi_file_close(int64_t handle)
 }
 
 /* std.io */
+/* Input that isn't typed at a console arrives as it is on Windows too: text mode would drop the
+   carriage returns that a count of bytes includes. */
+static void prepare_input(void)
+{
+#ifdef _WIN32
+    if (!_isatty(_fileno(stdin))) { (void)_setmode(_fileno(stdin), _O_BINARY); }
+#endif
+    (void)fflush(stdout);
+}
 chi_string *chi_io_read_line(void)
 {
-    (void)fflush(stdout);
+    prepare_input();
     return chi_file_read_line((int64_t)(intptr_t)stdin);
+}
+chi_list *chi_io_read_bytes(int64_t count)
+{
+    prepare_input();
+    /* It grows as bytes arrive, so a large count alone doesn't take memory. */
+    size_t wanted = count < 0 ? 0 : (size_t)count, length = 0, capacity = wanted < 65536 ? wanted : 65536;
+    char *buffer = malloc(capacity + 1);
+    if (!buffer) { chi_trap("out of memory", 13); }
+    chi_blocking_begin();
+    while (length < wanted)
+    {
+        if (length == capacity)
+        {
+            capacity = wanted - capacity < capacity ? wanted : capacity * 2;
+            char *grown = realloc(buffer, capacity + 1);
+            if (!grown) { break; }
+            buffer = grown;
+        }
+        size_t read = fread(buffer + length, 1, capacity - length, stdin);
+        if (read == 0) { break; }
+        length += read;
+    }
+    chi_blocking_end();
+    chi_list *bytes = chi_bytes_new(buffer, (int64_t)length);
+    free(buffer);
+    return bytes;
 }
 
 /* std.time */
@@ -1119,8 +1158,20 @@ chi_string *chi_process_error_output(void) { return take_captured(1); }
 
 /* std.process.start: a program running alongside this one, with pipes to its input and output.
    Reading and writing wait without the task baton; its error output can go to this program's,
-   be merged into its output, be kept for reading, or be thrown away. */
-enum { errors_inherit = 0, errors_merge = 1, errors_capture = 2, errors_discard = 3 };
+   be merged into its output, be kept for reading, or be thrown away. An attached one, for
+   runAttached, has this program's own input and output instead of pipes. */
+enum { errors_inherit = 0, errors_merge = 1, errors_capture = 2, errors_discard = 3, attached = 4 };
+
+#ifdef _WIN32
+/* One of this program's standard streams, as an inheritable copy (it may be a pipe that isn't), or
+   NULL when there is none. */
+static HANDLE inheritable_stream(DWORD stream)
+{
+    HANDLE own = GetStdHandle(stream), copy = NULL;
+    if (own && own != INVALID_HANDLE_VALUE && !DuplicateHandle(GetCurrentProcess(), own, GetCurrentProcess(), &copy, 0, TRUE, DUPLICATE_SAME_ACCESS)) { return NULL; }
+    return copy;
+}
+#endif
 
 typedef struct
 {
@@ -1165,6 +1216,8 @@ int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *di
     {
         child = calloc(1, sizeof *child);
         if (!child) { chi_trap("out of memory", 13); }
+        /* What this program has written comes before what an attached one writes. */
+        if (errors == attached) { chi_flush_output(); }
 #ifdef _WIN32
         size_t length = 0, capacity = 256;
         wchar_t *line = malloc(capacity * sizeof(wchar_t));
@@ -1181,8 +1234,18 @@ int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *di
         wchar_t *wide_folder = folder ? wide_text(folder) : NULL;
         SECURITY_ATTRIBUTES inherit = { sizeof inherit, NULL, TRUE };
         HANDLE input_read = NULL, input_write = NULL, output_read = NULL, output_write = NULL, error_read = NULL, error_write = NULL;
-        BOOL ready = converted && CreatePipe(&input_read, &input_write, &inherit, 0) && SetHandleInformation(input_write, HANDLE_FLAG_INHERIT, 0) &&
-            CreatePipe(&output_read, &output_write, &inherit, 0) && SetHandleInformation(output_read, HANDLE_FLAG_INHERIT, 0);
+        BOOL ready = converted;
+        if (ready && errors == attached)
+        {
+            input_read = inheritable_stream(STD_INPUT_HANDLE);
+            output_write = inheritable_stream(STD_OUTPUT_HANDLE);
+            error_write = inheritable_stream(STD_ERROR_HANDLE);
+        }
+        else if (ready)
+        {
+            ready = CreatePipe(&input_read, &input_write, &inherit, 0) && SetHandleInformation(input_write, HANDLE_FLAG_INHERIT, 0) &&
+                CreatePipe(&output_read, &output_write, &inherit, 0) && SetHandleInformation(output_read, HANDLE_FLAG_INHERIT, 0);
+        }
         if (ready && errors == errors_capture) { ready = CreatePipe(&error_read, &error_write, &inherit, 0) && SetHandleInformation(error_read, HANDLE_FLAG_INHERIT, 0); }
         else if (ready && errors == errors_discard)
         {
@@ -1190,12 +1253,7 @@ int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *di
             ready = error_write != INVALID_HANDLE_VALUE;
             if (!ready) { error_write = NULL; }
         }
-        else if (ready && errors == errors_inherit)
-        {
-            /* This program's own error stream, as an inheritable copy (it may be a pipe that isn't). */
-            HANDLE own = GetStdHandle(STD_ERROR_HANDLE);
-            if (own && own != INVALID_HANDLE_VALUE) { ready = DuplicateHandle(GetCurrentProcess(), own, GetCurrentProcess(), &error_write, 0, TRUE, DUPLICATE_SAME_ACCESS); }
-        }
+        else if (ready && errors == errors_inherit) { error_write = inheritable_stream(STD_ERROR_HANDLE); }
         PROCESS_INFORMATION process = { 0 };
         BOOL started = FALSE;
         if (ready)
@@ -1206,7 +1264,8 @@ int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *di
             startup.hStdInput = input_read;
             startup.hStdOutput = output_write;
             startup.hStdError = errors == errors_merge ? output_write : error_write;
-            started = CreateProcessW(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, wide_folder, &startup, &process);
+            /* An attached program has the console of this one, if there is one. */
+            started = CreateProcessW(NULL, line, NULL, NULL, TRUE, errors == attached ? 0 : CREATE_NO_WINDOW, NULL, wide_folder, &startup, &process);
         }
         DWORD failure = started ? 0 : GetLastError();
         if (input_read) { CloseHandle(input_read); }
@@ -1235,8 +1294,8 @@ int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *di
 #else
         int input_pipe[2] = { -1, -1 }, output_pipe[2] = { -1, -1 }, error_pipe[2] = { -1, -1 };
         int error = 0;
-        if (pipe(input_pipe) != 0 || pipe(output_pipe) != 0 || (errors == errors_capture && pipe(error_pipe) != 0)) { error = errno; }
-        for (int i = 0; i < 2 && !error; i++)
+        if (errors != attached && (pipe(input_pipe) != 0 || pipe(output_pipe) != 0 || (errors == errors_capture && pipe(error_pipe) != 0))) { error = errno; }
+        for (int i = 0; i < 2 && !error && errors != attached; i++)
         {
             (void)fcntl(input_pipe[i], F_SETFD, FD_CLOEXEC);
             (void)fcntl(output_pipe[i], F_SETFD, FD_CLOEXEC);
@@ -1250,8 +1309,11 @@ int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *di
         {
             posix_spawn_file_actions_t actions;
             (void)posix_spawn_file_actions_init(&actions);
-            (void)posix_spawn_file_actions_adddup2(&actions, input_pipe[0], 0);
-            (void)posix_spawn_file_actions_adddup2(&actions, output_pipe[1], 1);
+            if (errors != attached)
+            {
+                (void)posix_spawn_file_actions_adddup2(&actions, input_pipe[0], 0);
+                (void)posix_spawn_file_actions_adddup2(&actions, output_pipe[1], 1);
+            }
             if (errors == errors_merge) { (void)posix_spawn_file_actions_adddup2(&actions, output_pipe[1], 2); }
             else if (errors == errors_capture) { (void)posix_spawn_file_actions_adddup2(&actions, error_pipe[1], 2); }
             else if (errors == errors_discard) { (void)posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0); }

@@ -1,0 +1,12 @@
+[package]
+name = "chi"
+version = "0.6.0"
+edition = "2026"
+
+[dependencies]
+compiler = { path = ".." }
+
+# LLVM's C library, for the machine code. link-llvm.ps1 or link-llvm.sh puts what linking needs in this folder.
+[native]
+libraries = ["LLVM-C"]
+library-paths = ["llvm"]

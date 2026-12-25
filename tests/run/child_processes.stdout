@@ -5,8 +5,12 @@ child said CHIMERA
 after input closed: end
 errors: done end
 exit code: 3 false
+[97, 13, 10, 98, 26] [] rest 70000 []
 merged: ["to errors", "to output"] 0
 discarded: to output 0
+attached:
+written by the attached program
+exit code: 4
 sleeping: true
 killed: true false
 not captured: the program's error output isn't captured

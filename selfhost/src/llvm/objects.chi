@@ -209,7 +209,7 @@ export extension Emitter
             names.push(quoted(name))
             emitTableEntry(name, table.type, item.name, entry)
         }
-        globals.push("{item.name} = private constant [{names.length} x ptr] [{names.map(name => "ptr {name}").join(", ")}]")
+        addGlobal("{item.name} = private constant [{names.length} x ptr] [{names.map(name => "ptr {name}").join(", ")}]")
     }
 
     emitTableEntry(name: string, type: TypeId, table: string, entry: TableEntry)

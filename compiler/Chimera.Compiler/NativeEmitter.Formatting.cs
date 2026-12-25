@@ -7,6 +7,13 @@ internal sealed partial class NativeEmitter
     {
         if (errorName && Override(value.Type, "message", 0) is { Kind: FunctionKind.Property } message && message.ReturnType == Types.String)
         { return CallMember(message, value); }
+        if (errorName && MessageField(value.Type) is { } own)
+        {
+            if (value.Type.Kind == TypeKind.Class) { return Read(new(ClassFieldAddress(value.Ir, value.Type, own.Index), own.Type)); }
+            var text = F.Value($"extractvalue {T(value.Type)} {value.Ir}, {own.Index}");
+            RetainRaw(text, own.Type);
+            return Own(text, own.Type);
+        }
         if (Override(value.Type, "toString", 0) is { } custom && custom.ReturnType == Types.String && !errorName)
         { return CallMember(custom, value); }
         if (value.Type.Kind == TypeKind.Interface)
@@ -26,6 +33,9 @@ internal sealed partial class NativeEmitter
         }
         return Own(F.Value($"call ptr {Global(formatter.Name)}({T(value.Type)} {value.Ir})"), Types.String);
     }
+    // An error's own message can be a field as well as a property, as for any interface (13.2).
+    private static FieldSymbol? MessageField(TypeSymbol type) => type.IsError && type.Kind is TypeKind.Struct or TypeKind.Class ?
+        type.Fields.FirstOrDefault(field => field.Name == "message" && field.Type == Types.String && field.Syntax?.Private != true) : null;
     private void EmitFormatter((TypeSymbol Type, bool Nested, bool ErrorName, string Name) formatter)
     {
         current = new(null, new(formatter.Name, "ptr", T(formatter.Type) + " %value"), "null");

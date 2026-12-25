@@ -1,0 +1,286 @@
+/// `chi doc` (22.1): Markdown pages for every module's exported declarations, from their `///` comments (3.3). A signature is
+/// a declaration's own source line. The language server shows signatures and comments the same way.
+import { Source, Span } from source
+import { ModuleSymbol } from symbols
+import syntax
+import { Declaration } from syntax
+
+export struct Page
+{
+    name: string
+    text: string
+}
+
+/// The pages of a package: an index, and one for each module.
+export function documentPackage(name: string, modules: ModuleSymbol[]): Page[] =>
+    pages("# {name}\n\n", modules.filter(module => module.isEntry && !module.isStandard))
+
+/// The standard library's reference. Its index also links the built-in types' page, which is written by hand because those
+/// types are in the compiler.
+export function documentLibrary(modules: ModuleSymbol[]): Page[] =>
+    pages(
+        "# The standard library\n\nModules are imported by name, as in `import std.fs`, and used through it: `fs.read(path)`. `std.prelude` is always available. Strings, numbers, lists, maps and the other built-in types are described in [Built-in types and functions](builtins.md).\n\n",
+        modules,
+    )
+
+function pages(heading: string, modules: ModuleSymbol[]): Page[]
+{
+    mut var index := heading
+    mut var made: Page[] = []
+    for (module in modules.sortBy(module => module.name))
+    {
+        mut var text := "# Module `{module.name}`\n"
+        var summary := moduleSummary(module.source)
+        if (!summary.isEmpty)
+        {
+            text += "\n{summary}\n"
+        }
+        var exported := module.syntax.declarations.filter(declaration => isExported(declaration))
+        for (declaration in exported)
+        {
+            text += describe(module.source, declaration)
+        }
+        if (exported.isEmpty)
+        {
+            text += "\nThis module exports nothing.\n"
+        }
+        made.push({ name: module.name + ".md", text: text })
+        var first := firstSentence(summary)
+        index += "- [`{module.name}`]({module.name}.md){first.isEmpty ? "" : " — {first}"}\n"
+    }
+    return [Page(name: "index.md", text: index)] + made
+}
+
+/// A summary's first sentence, on one line, for an index.
+function firstSentence(summary: string): string
+{
+    var text := summary.replace("\n", " ")
+    var end := text.indexOf(". ")
+    return end == null ? text : text.slice(0, to: end + 1)
+}
+
+export function isExported(declaration: Declaration): bool => switch (declaration)
+{
+    .Variable(variable) => variable.exported
+    .Function(callable) => callable.exported
+    .Struct(structure) => structure.exported
+    .Enum(enumeration) => enumeration.exported
+    .Interface(contract) => contract.exported
+    .Extension(extended) => extended.exported
+}
+
+export function spanOf(declaration: Declaration): Span => switch (declaration)
+{
+    .Variable(variable) => variable.span
+    .Function(callable) => callable.span
+    .Struct(structure) => structure.span
+    .Enum(enumeration) => enumeration.span
+    .Interface(contract) => contract.span
+    .Extension(extended) => extended.span
+}
+
+export function nameOf(declaration: Declaration): string => switch (declaration)
+{
+    .Variable(variable) => variable.name
+    .Function(callable) => callable.name
+    .Struct(structure) => structure.name
+    .Enum(enumeration) => enumeration.name
+    .Interface(contract) => contract.name
+    .Extension(extended) => extended.name
+}
+
+/// A declaration's section: its signature and comment, then a line for each member that isn't private.
+function describe(source: Source, declaration: Declaration): string
+{
+    mut var text := "\n## `{signature(source, spanOf(declaration))}`\n"
+    var above := comment(source, spanOf(declaration))
+    if (!above.isEmpty)
+    {
+        text += "\n{above}\n"
+    }
+    var members := visibleMembers(declaration)
+    if (members.isEmpty)
+    {
+        return text
+    }
+    text += "\n"
+    for (span in members.sortBy(span => span.start))
+    {
+        var about := comment(source, span)
+        text += "- `{signature(source, span)}`{about.isEmpty ? "" : ": " + about.replace("\n", " ")}\n"
+    }
+    return text
+}
+
+function visibleMembers(declaration: Declaration): Span[]
+{
+    var functions := (members: syntax.FunctionDeclaration[]) =>
+        members.filter(member => !member.isPrivate).map(member => member.span)
+    var variables := (statics: syntax.VariableDeclaration[]) =>
+        statics.filter(variable => !variable.isPrivate).map(variable => variable.span)
+    return switch (declaration)
+    {
+        .Struct(structure) => structure.fields.filter(field => !field.isPrivate)
+            .map(field => field.span) +
+            functions(structure.members) + variables(structure.statics)
+        .Enum(enumeration) => enumeration.cases.map(item => item.span) + functions(enumeration.members) + variables(enumeration.statics)
+        .Interface(contract) => contract.members.map(member => member.span) + contract.properties.map(property => property.span)
+        .Extension(extended) => functions(extended.members)
+        _ => []
+    }
+}
+
+/// A declaration's head, from its source: parameters written over several lines are joined, and a function marked `@property`
+/// reads as the property it is, such as `os: string`.
+export function signature(source: Source, span: Span): string
+{
+    mut var end := source.lineEnd(span.start)
+    mut var text := source.slice(source.lineStart(span.start), end).trim()
+    mut var depth := openParentheses(text)
+    while (depth > 0 && end < source.bytes.length)
+    {
+        var start := end + 1
+        end = source.lineEnd(start)
+        var next := source.slice(start, end).trim()
+        text += (text.endsWith("(") || next.startsWith(")") ? "" : " ") + next
+        depth += openParentheses(next)
+    }
+    text = text.replace(", )", ")").replace(",)", ")")
+    var body := bodyStart(text)
+    if (body != null && body > 0 && !text.startsWith("export var"))
+    {
+        text = string.fromUtf8Lossy(text.bytes().slice(0, to: body)).trimEnd()
+    }
+    if (isProperty(source, span))
+    {
+        text = asProperty(text)
+    }
+    return text.replace("`", "\\`")
+}
+
+function openParentheses(text: string): int
+{
+    var characters := text.chars()
+    return characters.count(character => character == '(') - characters.count(character => character == ')')
+}
+
+/// `name: T` for `export function name(): T`.
+function asProperty(text: string): string
+{
+    var keyword := text.indexOf("function ")
+    var open := text.indexOf("(): ")
+    if (keyword == null || open == null || open < keyword)
+    {
+        return text
+    }
+    return "{text.slice(keyword + "function ".length, to: open)}: {text.slice(open + "(): ".length)}"
+}
+
+/// Where a declaration's body starts on its line, in bytes: a `=>` or a `\{` outside parentheses, brackets and strings, so a
+/// function type's own `=>` and an object literal that's a default stay in.
+function bodyStart(text: string): int?
+{
+    var bytes := text.bytes()
+    mut var depth := 0
+    mut var isQuoted := false
+    mut var i := 0
+    while (i < bytes.length)
+    {
+        var byte := bytes[i]
+        if (isQuoted)
+        {
+            if (byte == 0x5C) { i += 1 }
+            else if (byte == 0x22) { isQuoted = false }
+        }
+        else if (byte == 0x22) { isQuoted = true }
+        else if (byte == 0x28 || byte == 0x5B) { depth += 1 }
+        else if (byte == 0x29 || byte == 0x5D) { depth -= 1 }
+        else if (depth == 0 && i > 0 && bytes[i - 1] == 0x20)
+        {
+            if (byte == 0x3D && bytes.get(i + 1) == 0x3E) { return i }
+            if (byte == 0x7B &&
+                !string.fromUtf8Lossy(bytes.slice(0, to: i)).trimEnd().endsWith("=")) { return i }
+        }
+        i += 1
+    }
+    return null
+}
+
+struct Line
+{
+    start: int
+    text: string
+}
+
+/// The line before the one that starts at `start`, without the spaces it starts with.
+function lineAbove(source: Source, start: int): Line?
+{
+    if (start == 0) { return null }
+    var from := source.lineStart(start - 1)
+    return { start: from, text: source.slice(from, start - 1).trimStart() }
+}
+
+function isProperty(source: Source, span: Span): bool
+{
+    mut var line := lineAbove(source, source.lineStart(span.start))
+    while (true)
+    {
+        var current := line
+        if (current == null || !current.text.startsWith("@"))
+        {
+            return false
+        }
+        if (current.text.trimEnd() == "@property")
+        {
+            return true
+        }
+        line = lineAbove(source, current.start)
+    }
+    return false
+}
+
+/// The `///` lines right above a declaration, past its attributes.
+export function comment(source: Source, span: Span): string
+{
+    mut var lines: string[] = []
+    mut var line := lineAbove(source, source.lineStart(span.start))
+    while (true)
+    {
+        var current := line
+        if (current == null)
+        {
+            break
+        }
+        if (current.text.startsWith("///"))
+        {
+            lines.push(withoutMarker(current.text))
+        }
+        else if (!current.text.startsWith("@") || !lines.isEmpty)
+        {
+            break
+        }
+        line = lineAbove(source, current.start)
+    }
+    return lines.reversed().join("\n").trim()
+}
+
+/// A `///` block at the very start of a file, with an empty line after it, describes the module.
+export function moduleSummary(source: Source): string
+{
+    mut var lines: string[] = []
+    mut var start := 0
+    while (start <= source.bytes.length)
+    {
+        var end := source.lineEnd(start)
+        var line := source.slice(start, end)
+        if (!line.startsWith("///"))
+        {
+            return line.trim().isEmpty ? lines.join("\n").trim() : ""
+        }
+        lines.push(withoutMarker(line))
+        start = end + 1
+    }
+    return ""
+}
+
+function withoutMarker(line: string): string => line.slice(line.startsWith("/// ") ? 4 : 3)

@@ -1,0 +1,667 @@
+/// `chi lsp` (22.3): a Language Server Protocol server on standard input and output. It checks a package whenever one of its
+/// files changes and reports what's wrong, and answers questions about the names in it. While code is being typed it often
+/// doesn't compile, so the server answers from the last version that did for the parts of a file that haven't changed since,
+/// and compiles a repaired copy for completion.
+import { CommandError, Problem, Program, ProgramError, bind } from compiling
+import compiler.documentation
+import compiler.formatter
+import {
+    CompletionItem, Model, Resolved, Target, Use, enclosingCall, keywords, receiverStart, wordAt, wordStart,
+} from compiler.model
+
+import { reservedWords } from compiler.names
+import { OpenFile, PackageError, findManifest, loadPackage, native, placeOf } from compiler.packages
+import compiler.parser
+import { Diagnostic, Source, Span, source } from compiler.source
+import { ModuleId } from compiler.symbols
+import compiler.syntax
+import { types } from compiler.types
+import {
+    Json, ServerError, find, markdown, offsetAt, pathOf, range, readMessage, textAt, uriOf, writeMessage,
+} from protocol
+
+import std.fs
+import { JsonValue } from std.json
+import std.path
+import { findLibrary, hostTarget, version } from toolchain
+
+/// The names of the types that are always there.
+function builtinTypes(): string[] => types().named.keys
+
+/// A file that's open in the editor, with its unsaved text.
+struct Document
+{
+    uri: string
+    path: string
+    source: Source
+}
+
+/// What's known about a package, or a file outside one.
+class Analysis
+{
+    /// Null while it doesn't compile.
+    mut current: Model? = null
+    mut lastGood: Model? = null
+    /// The files with diagnostics in the editor, which it keeps until they're replaced.
+    mut published: Map<string, string> = [:]
+}
+
+class Findings
+{
+    path: string
+    mut items: Json[] = []
+}
+
+enum Compiled
+{
+    Good(program: Program)
+    Wrong(problems: Problem[])
+    /// The package can't be loaded: its manifest is broken, for example.
+    Unloaded(message: string)
+}
+
+/// A name in a file, with the model that knows it.
+struct Found
+{
+    model: Model
+    target: Target
+    word: Span
+}
+
+/// The changes a new name makes in a file.
+class Edits
+{
+    path: string
+    source: Source
+    mut uses: Use[] = []
+
+    text(name: string): string
+    {
+        mut var text := ""
+        mut var at := 0
+        for (place in uses.sortBy(place => place.span.start))
+        {
+            text += source.slice(at, place.span.start) + place.written.replace("$", name)
+            at = place.span.end
+        }
+        return text + source.slice(at, source.bytes.length)
+    }
+}
+
+function isName(text: string): bool
+{
+    var characters := text.chars()
+    return !characters.isEmpty && !characters[0].isDigit &&
+        characters.all(character => character.isAsciiAlphanumeric || character == '_')
+}
+
+/// The package a file is in, by its manifest, or the file itself.
+function rootOf(file: string): string => findManifest(path.parent(file) ?? ".") ?? file
+
+/// Whether a file is part of the standard library. Only it can use what's in it, so it isn't checked on its own.
+function isInLibrary(file: string): bool => placeOf(path.parent(file) ?? ".") == placeOf(findLibrary().path)
+
+class Server
+{
+    mut documents: Map<string, Document> = [:]
+    mut analyses: Map<string, Analysis> = [:]
+    /// Notifications to send after the answer that's being worked out.
+    mut outbox: Map<string, Json>[] = []
+    mut isShuttingDown: bool = false
+
+    /// Answers messages until the client is done, and returns the exit code.
+    run(): int
+    {
+        while (true)
+        {
+            var message := readMessage()
+            if (message == null) { break }
+            var method := find(message, ["method"]) is .Text(name) ? name : ""
+            if (method == "exit") { break }
+            var id: Json? = switch (find(message, ["id"]))
+            {
+                .Number(number) => .Whole(number as int)
+                .Text(text) => .Text(text)
+                _ => null
+            }
+            try
+            {
+                var result := handle(method, find(message, ["params"]), isRequest: id != null)
+                if (id != null)
+                {
+                    writeMessage(["id": id, "result": result])
+                }
+            }
+            catch (error: ServerError) { refuse(id, method, error) }
+            catch (error: Error) { refuse(id, method, ServerError(message: error.message)) }
+            for (notification in outbox) { writeMessage(notification) }
+            outbox = []
+        }
+        return isShuttingDown ? 0 : 1
+    }
+
+    refuse(id: Json?, method: string, error: ServerError)
+    {
+        printError("chi lsp: {method}: {error.message}")
+        if (id != null)
+        {
+            writeMessage(["id": id, "error": .Object(["code": .Whole(error.code), "message": .Text(error.message)])])
+        }
+    }
+
+    handle(method: string, parameters: JsonValue?, isRequest: bool): Json
+    {
+        switch (method)
+        {
+            "initialize" => return capabilities
+            "shutdown" => isShuttingDown = true
+            "textDocument/didOpen" => open(textAt(parameters, ["textDocument", "uri"]), textAt(parameters, ["textDocument", "text"]))
+            "textDocument/didChange" =>
+            {
+                if (find(parameters, ["contentChanges"]) is .Array(changes) && !changes.isEmpty)
+                {
+                    open(textAt(parameters, ["textDocument", "uri"]), textAt(changes.last, ["text"]))
+                }
+            }
+            "textDocument/didClose" =>
+            {
+                var file := pathOf(textAt(parameters, ["textDocument", "uri"]))
+                if (file != null && documents.containsKey(placeOf(file)))
+                {
+                    documents.remove(placeOf(file))
+                    analyze(rootOf(file))
+                }
+            }
+            "textDocument/formatting" => return format(parameters)
+            "textDocument/documentSymbol" => return outline(parameters)
+            "textDocument/hover" or "textDocument/definition" or "textDocument/completion" or "textDocument/references" or "textDocument/prepareRename" or "textDocument/rename" or "textDocument/signatureHelp" =>
+            {
+                var file := pathOf(textAt(parameters, ["textDocument", "uri"]))
+                if (file == null)
+                {
+                    return .Null
+                }
+                var text := sourceOf(file)
+                var offset := offsetAt(text, parameters)
+                return switch (method)
+                {
+                    "textDocument/hover" => hover(file, text, offset)
+                    "textDocument/definition" => definition(file, text, offset)
+                    "textDocument/completion" => completion(file, text, offset)
+                    "textDocument/references" => references(file, text, offset)
+                    "textDocument/prepareRename" => prepareRename(file, text, offset)
+                    "textDocument/rename" => rename(file, text, offset, textAt(parameters, ["newName"]))
+                    _ => signatureHelp(file, text, offset)
+                }
+            }
+            _ =>
+            {
+                if (isRequest && !method.startsWith("$/"))
+                {
+                    throw ServerError(message: "unsupported request {method}", code: -32601)
+                }
+            }
+        }
+        return .Null
+    }
+
+    capabilities: Json => .Object([
+        "capabilities": .Object([
+            "textDocumentSync": .Object(["openClose": .Truth(true), "change": .Whole(1)]),
+            "hoverProvider": .Truth(true),
+            "definitionProvider": .Truth(true),
+            "completionProvider": .Object(["triggerCharacters": .List([.Text(".")])]),
+            "documentFormattingProvider": .Truth(true),
+            "documentSymbolProvider": .Truth(true),
+            "referencesProvider": .Truth(true),
+            "renameProvider": .Object(["prepareProvider": .Truth(true)]),
+            "signatureHelpProvider": .Object(["triggerCharacters": .List([.Text("("), .Text(",")]), "retriggerCharacters": .List([.Text(",")])]),
+        ]),
+        "serverInfo": .Object(["name": .Text("chi"), "version": .Text(version)]),
+    ])
+
+    // Files
+
+    open(uri: string, text: string)
+    {
+        var file := pathOf(uri)
+        if (file == null) { return }
+        documents[placeOf(file)] = { uri: uri, path: file, source: source(native(file), text) }
+        analyze(rootOf(file))
+    }
+
+    /// A file's text, from the editor when it's open there.
+    sourceOf(file: string): Source
+    {
+        var document := documents[placeOf(file)]
+        if (document != null)
+        {
+            return document.source
+        }
+        return source(native(file), fs.exists(file) ? fs.read(file) : "")
+    }
+
+    uriFor(file: string): string => documents[placeOf(file)]?.uri ?? uriOf(file)
+
+    /// Compiles a package, or a single file, with the text of the open documents. `replaced` files have other text.
+    compile(root: string, replaced: Map<string, OpenFile>): Compiled
+    {
+        mut var open: Map<string, OpenFile> = [:]
+        for (place in documents.keys)
+        {
+            var document := documents[place]
+            if (document != null) { open[place] = { path: document.path, text: document.source.text } }
+        }
+        for (place in replaced.keys)
+        {
+            var file := replaced[place]
+            if (file != null) { open[place] = file }
+        }
+        try
+        {
+            var package := loadPackage(native(root), fetching: .None, open: open)
+            return .Good(bind(package.modules, hostTarget(), requireMain: false, includeTests: true))
+        }
+        catch (error: ProgramError) { return .Wrong(error.problems) }
+        catch (error: Error) { return .Unloaded(error.message) }
+    }
+
+    modelOf(compiled: Compiled): Model? => switch (compiled)
+    {
+        .Good(program) => Model(binder: program.binder, functions: program.functions)
+        _ => null
+    }
+
+    /// Compiles a package and tells the editor what's wrong with its files.
+    analyze(root: string)
+    {
+        if (isInLibrary(root)) { return }
+        var analysis := analyses[placeOf(root)] ?? Analysis()
+        analyses[placeOf(root)] = analysis
+        mut var found: Map<string, Findings> = [:]
+        var compiled := compile(root, [:])
+        analysis.current = modelOf(compiled)
+        switch (compiled)
+        {
+            .Good(program) =>
+            {
+                analysis.lastGood = analysis.current
+                for (module in program.binder.modules)
+                {
+                    if (!module.isStandard)
+                    {
+                        found[placeOf(module.source.path)] = Findings(path: module.source.path)
+                    }
+                }
+                for (warning in program.warnings)
+                {
+                    note(warning, mut found)
+                }
+            }
+            .Wrong(problems) =>
+            {
+                for (problem in problems)
+                {
+                    note(problem, mut found)
+                }
+            }
+            .Unloaded(message) =>
+            {
+                // It's shown on the open files of the package.
+                for (document in documents.values)
+                {
+                    if (placeOf(rootOf(document.path)) != placeOf(root))
+                    {
+                        continue
+                    }
+                    var diagnostic := Diagnostic(code: "CHI0099", span: Span(start: 0, length: 0), message: message, help: "fix chimera.toml or the package layout")
+                    note({ source: document.source, diagnostic: diagnostic }, mut found)
+                }
+            }
+        }
+        for (place in analysis.published.keys)
+        {
+            var file := analysis.published[place]
+            if (file != null && !found.containsKey(place)) { publish(file, []) }
+        }
+        analysis.published = [:]
+        for (place in found.keys)
+        {
+            var findings := found[place]
+            if (findings == null) { continue }
+            publish(findings.path, findings.items)
+            analysis.published[place] = findings.path
+        }
+    }
+
+    note(problem: Problem, mut found: Map<string, Findings>)
+    {
+        var text := problem.source
+        var diagnostic := problem.diagnostic
+        if (text.path.startsWith("<"))
+        {
+            return
+        }
+        var findings := found[placeOf(text.path)] ?? Findings(path: text.path)
+        found[placeOf(text.path)] = findings
+        var kind := diagnostic.code.slice(4, to: 5)
+        findings.items.push(.Object([
+            "range": range(text, Span(start: diagnostic.span.start, length: diagnostic.span.length.max(1))),
+            "severity": .Whole(kind == "3" ? 2 : kind == "4" ? 3 : 1),
+            "code": .Text(diagnostic.code),
+            "source": .Text("chi"),
+            "message": .Text("{diagnostic.message}\nhelp: {diagnostic.help}"),
+        ]))
+    }
+
+    publish(file: string, items: Json[])
+    {
+        outbox.push([
+            "method": .Text("textDocument/publishDiagnostics"),
+            "params": .Object(["uri": .Text(uriFor(file)), "diagnostics": .List(items)]),
+        ])
+    }
+
+    // Names
+
+    moduleIn(model: Model, file: string): ModuleId?
+    {
+        var place := placeOf(file)
+        return model.moduleOf(shown => placeOf(shown) == place)
+    }
+
+    /// The model of a file as it is now, or the last good one if the text before `end` is still the same.
+    modelFor(file: string, text: Source, end: int): Model?
+    {
+        var analysis := analyses[placeOf(rootOf(file))]
+        if (analysis == null) { return null }
+        var current := analysis.current
+        if (current != null) { return current }
+        var last := analysis.lastGood
+        var module := last == null ? null : moduleIn(last, file)
+        if (last == null || module == null) { return null }
+        var before := last.binder.moduleOf(module).source.bytes
+        var isSame := before.length >= end && before.slice(0, to: end) == text.bytes.slice(0, to: end)
+        return isSame ? last : null
+    }
+
+    /// What the name at `offset` is, in a model of the current text if `isCurrent`.
+    resolve(file: string, text: Source, offset: int, isCurrent: bool = false): Found?
+    {
+        var word := wordAt(text, offset)
+        if (word == null) { return null }
+        var model := isCurrent ? analyses[placeOf(rootOf(file))]?.current : modelFor(file, text, word.end)
+        var module := model == null ? null : moduleIn(model, file)
+        if (model == null || module == null) { return null }
+        var target := model.resolve(module, offset)?.target
+        return target == null ? null : Found(model: model, target: target, word: word)
+    }
+
+    hover(file: string, text: Source, offset: int): Json
+    {
+        var word := wordAt(text, offset)
+        var model := word == null ? null : modelFor(file, text, word.end)
+        var module := model == null ? null : moduleIn(model, file)
+        if (word == null || model == null || module == null)
+        {
+            return .Null
+        }
+        var resolved := model.resolve(module, offset)
+        var about := resolved == null ? "" : model.describe(resolved.target, resolved.type)
+        return about.isEmpty ? .Null : .Object(["contents": markdown(about), "range": range(text, word)])
+    }
+
+    definition(file: string, text: Source, offset: int): Json
+    {
+        var found := resolve(file, text, offset)
+        var place := found == null ? null : found.model.locationOf(found.target)
+        if (place == null) { return .Null }
+        return .Object(["uri": .Text(uriFor(fileOf(place.source))), "range": range(place.source, place.span)])
+    }
+
+    /// The file a source is from. Those of the standard library are known by their modules, such as `<std.fs>`.
+    fileOf(text: Source): string
+    {
+        if (!text.path.startsWith("<"))
+        {
+            return text.path
+        }
+        return path.join(findLibrary().path, text.path.slice("<std.".length, to: text.path.length - 1) + ".chi")
+    }
+
+    references(file: string, text: Source, offset: int): Json
+    {
+        var found := resolve(file, text, offset)
+        if (found == null) { return .Null }
+        return .List(found.model.references(found.target)
+            .map(place => Json.Object(["uri": .Text(uriFor(place.source.path)), "range": range(place.source, place.span)])))
+    }
+
+    /// Whether a name is declared in the package's own source. A module has its file's name.
+    isRenamable(found: Found): bool
+    {
+        if (found.target is .Module(_))
+        {
+            return false
+        }
+        var place := found.model.locationOf(found.target)
+        return place != null && !place.source.path.startsWith("<")
+    }
+
+    prepareRename(file: string, text: Source, offset: int): Json
+    {
+        var found := resolve(file, text, offset, isCurrent: true)
+        if (found == null || !isRenamable(found)) { return .Null }
+        return .Object(["range": range(text, found.word), "placeholder": .Text(text.slice(found.word.start, found.word.end))])
+    }
+
+    rename(file: string, text: Source, offset: int, name: string): Json
+    {
+        var found := resolve(file, text, offset, isCurrent: true)
+        var isTaken := reservedWords.contains(name) || builtinTypes().contains(name)
+        if (!isName(name) || isTaken)
+        {
+            throw ServerError(message: "`{name}` can't be a name: use letters, digits and `_`, and not a keyword or built-in type")
+        }
+        if (found == null)
+        {
+            throw ServerError(message: "there's nothing to rename here, or the package doesn't compile yet")
+        }
+        if (!isRenamable(found))
+        {
+            throw ServerError(message: found.target is .Module(_) ? "a module is named after its file; rename the file" : "only names declared in this package can be renamed")
+        }
+        mut var edits: Map<string, Edits> = [:]
+        for (place in found.model.references(found.target))
+        {
+            var known := edits[placeOf(place.source.path)] ?? Edits(path: place.source.path, source: place.source)
+            edits[placeOf(place.source.path)] = known
+            known.uses.push(place)
+        }
+        // The renamed package must still compile: a new name can't collide with another.
+        mut var renamed: Map<string, OpenFile> = [:]
+        mut var changes: Map<string, Json> = [:]
+        for (edit in edits.values)
+        {
+            renamed[placeOf(edit.path)] = { path: edit.path, text: edit.text(name) }
+            changes[uriFor(edit.path)] = .List(edit.uses
+                .map(place => Json.Object(["range": range(edit.source, place.span), "newText": .Text(place.written.replace("$", name))])))
+        }
+        var reason := switch (compile(rootOf(file), renamed))
+        {
+            .Good(_) => null
+            .Wrong(problems) => problems.first?.diagnostic?.message ?? "it no longer compiles"
+            .Unloaded(message) => message
+        }
+        if (reason != null)
+        {
+            throw ServerError(message: "renaming to `{name}` would break the package: {reason}")
+        }
+        return .Object(["changes": .Object(changes)])
+    }
+
+    signatureHelp(file: string, text: Source, offset: int): Json
+    {
+        var call := enclosingCall(text, offset)
+        var found := call == null ? null : resolve(file, text, call.open)
+        var signature := found == null ? null : found.model.callSignature(found.target)
+        if (call == null || signature == null) { return .Null }
+        // A named argument selects its parameter; otherwise the commas count.
+        var label := labelBefore(text, offset)
+        var active := label == null ? call.commas : signature.parameters.findIndex(parameter => parameter.name == label) ?? 0
+        mut var fields: Map<string, Json> = [
+            "label": .Text(signature.label),
+            "parameters": .List(signature.parameters.map(parameter => Json.Object(["label": .List([.Whole(parameter.start), .Whole(parameter.end)])]))),
+        ]
+        if (!signature.documentation.isEmpty) { fields["documentation"] = markdown(signature.documentation) }
+        return .Object(["signatures": .List([.Object(fields)]), "activeSignature": .Whole(0), "activeParameter": .Whole(active)])
+    }
+
+    /// The name of the argument being written before `offset`, as in `name: `.
+    labelBefore(text: Source, offset: int): string?
+    {
+        mut var start := offset
+        while (start > 0 && text.at(start - 1) != 0x28 && text.at(start - 1) != 0x2C) { start -= 1 }
+        var written := text.slice(start, offset)
+        var colon := written.indexOf(":")
+        if (colon == null) { return null }
+        var name := written.slice(0, to: colon).trim()
+        var following := written.slice(colon + 1)
+        return isName(name) && !following.startsWith(":") && !following.startsWith("=") ? name : null
+    }
+
+    completion(file: string, text: Source, offset: int): Json
+    {
+        var start := wordStart(text, offset)
+        var isMember := start > 0 && text.at(start - 1) == 0x2E
+        var from := isMember ? start - 1 : start
+        // Without the half-typed word the rest of the file usually compiles.
+        var without := text.slice(0, from) + text.slice(offset, text.bytes.length)
+        var model := modelOf(compile(rootOf(file), [placeOf(file): OpenFile(path: file, text: without)])) ?? modelFor(file, text, from)
+        mut var items := isMember ? membersAt(file, text, from, model) : namesAt(file, from, model)
+        mut var seen: Set<string> = []
+        mut var listed: Json[] = []
+        for (item in items)
+        {
+            if (seen.contains(item.label))
+            {
+                continue
+            }
+            seen.add(item.label)
+            mut var fields: Map<string, Json> = ["label": .Text(item.label), "kind": .Whole(item.kind.rawValue), "detail": .Text(item.detail)]
+            if (!item.documentation.isEmpty)
+            {
+                fields["documentation"] = markdown(item.documentation)
+            }
+            listed.push(.Object(fields))
+        }
+        return .Object(["isIncomplete": .Truth(false), "items": .List(listed)])
+    }
+
+    namesAt(file: string, offset: int, model: Model?): CompletionItem[]
+    {
+        var module := model == null ? null : moduleIn(model, file)
+        var always := keywords(builtinTypes())
+        return model == null || module == null ? always : model.names(module, offset) + always
+    }
+
+    /// What can follow the `.` at `dot`.
+    membersAt(file: string, text: Source, dot: int, model: Model?): CompletionItem[]
+    {
+        var receiver := text.slice(receiverStart(text, dot), dot)
+        // Imports and type names sit at the top of a file and rarely change while typing.
+        var analysis := analyses[placeOf(rootOf(file))]
+        var names := model ?? analysis?.current ?? analysis?.lastGood
+        var module := names == null ? null : moduleIn(names, file)
+        if (names == null || module == null) { return [] }
+        var isVariable := model != null && model.isVisible(module, dot, receiver)
+        if (!isVariable)
+        {
+            if (names.binder.moduleOf(module).imports[receiver] is .Module(imported, _)) { return names.moduleMembers(imported) }
+            var type := names.typeNamed(module, receiver)
+            if (type != null) { return names.staticMembers(type) }
+        }
+        var type := model == null ? null : model.receiverType(module, dot)
+        return model == null || type == null ? [] : model.members(type)
+    }
+
+    // What the parser alone can answer
+
+    format(parameters: JsonValue?): Json
+    {
+        var file := pathOf(textAt(parameters, ["textDocument", "uri"]))
+        var document := file == null ? null : documents[placeOf(file)]
+        if (document == null)
+        {
+            return .List([])
+        }
+        var text := document.source
+        try
+        {
+            var formatted := formatter.format(text.text)
+            if (formatted == text.text)
+            {
+                return .List([])
+            }
+            return .List([.Object(["range": range(text, Span(start: 0, length: text.bytes.length)), "newText": .Text(formatted)])])
+        }
+        catch (_: formatter.FormatError)
+        {
+            return .List([])
+        }
+    }
+
+    /// The declarations in a file, and their members.
+    outline(parameters: JsonValue?): Json
+    {
+        var file := pathOf(textAt(parameters, ["textDocument", "uri"]))
+        if (file == null) { return .List([]) }
+        var text := sourceOf(file)
+        return .List(parser.parseModule(text).declarations.map(declaration => describe(text, declaration)))
+    }
+
+    describe(text: Source, declaration: syntax.Declaration): Json
+    {
+        var name := documentation.nameOf(declaration)
+        var span := documentation.spanOf(declaration)
+        var signature := documentation.signature(text, span)
+        return switch (declaration)
+        {
+            .Function(_) => symbol(text, name, 12, span, signature)
+            .Struct(structure) => symbol(text, name, structure.isClass ? 5 : 23, span, signature, structure.fields.map(field => symbol(text, field.name, 8, field.span)) + members(text, structure.members))
+            .Enum(enumeration) => symbol(text, name, 10, span, signature, enumeration.cases.map(item => symbol(text, item.name, 22, item.span)) + members(text, enumeration.members))
+            .Interface(contract) => symbol(text, name, 11, span, signature, members(text, contract.members))
+            .Extension(extended) => symbol(text, signature.replace("export ", "").split(" impl ")[0], 3, span, signature, members(text, extended.members))
+            _ => symbol(text, name, 13, span, signature)
+        }
+    }
+
+    members(text: Source, functions: syntax.FunctionDeclaration[]): Json[] =>
+        functions.map(member => symbol(text, member.name, switch (member.kind)
+    {
+        .Property => 7
+        .Constructor => 9
+        _ => 6
+    }, member.span, documentation.signature(text, member.span)))
+
+    symbol(text: Source, name: string, kind: int, span: Span, detail: string = "", children: Json[] = []): Json
+    {
+        var written := text.slice(span.start, span.end)
+        var at := written.indexOf(name)
+        var start := span.start + (at == null ? 0 : written.slice(0, to: at).byteLength)
+        mut var fields: Map<string, Json> = [
+            "name": .Text(name),
+            "kind": .Whole(kind),
+            "detail": .Text(detail),
+            "range": range(text, span),
+            "selectionRange": range(text, Span(start: start, length: at == null ? 0 : name.byteLength)),
+        ]
+        if (!children.isEmpty)
+        {
+            fields["children"] = .List(children)
+        }
+        return .Object(fields)
+    }
+}
+
+export function serve(): int => Server().run()

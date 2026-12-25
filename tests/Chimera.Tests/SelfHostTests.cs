@@ -130,6 +130,7 @@ public sealed class SelfHostTests(SelfHostTests.Compiler compiler) : IClassFixtu
     [InlineData("debug", "win-x64")]
     [InlineData("release", "win-x64")]
     [InlineData("tests", "win-x64")]
+    [InlineData("modules", "win-x64")]
     [InlineData("debug", "linux-x64")]
     [InlineData("release", "osx-arm64")]
     [InlineData("release", "wasi-wasm")]
@@ -137,6 +138,15 @@ public sealed class SelfHostTests(SelfHostTests.Compiler compiler) : IClassFixtu
     {
         foreach (var (name, modules) in SelfHostPrograms.ForCode()) { add(name, modules); }
     }, vary: true, platform);
+
+    // The LLVM modules that a debug build is split into, one after another.
+    private static string Modules(object program)
+    {
+        var split = typeof(Binder).Assembly.GetType("Chimera.Compiler.IrPartitioner")!.GetMethod("Split")!;
+        var parts = ((System.Collections.IEnumerable)split.Invoke(null, BindingFlags.DoNotWrapExceptions, null, [program], null)!).Cast<object>();
+        string Read(object part, string name) => (string)part.GetType().GetProperty(name)!.GetValue(part)!;
+        return string.Concat(parts.Select(part => $"; {Read(part, "Name")}\n{Read(part, "Text")}"));
+    }
 
     // Compares what the C# compiler generates for a program, or its first error.
     private static string? CodeDifference(ModuleSyntax[] modules, string mode, TargetPlatform target, JsonElement actual, ref int clean)
@@ -147,7 +157,8 @@ public sealed class SelfHostTests(SelfHostTests.Compiler compiler) : IClassFixtu
             var unit = new CompilationUnit(modules, modules[0].Key == "main" && mode != "tests", mode == "tests", target);
             var type = typeof(Binder).Assembly.GetType("Chimera.Compiler.NativeEmitter")!;
             var emitter = Activator.CreateInstance(type, unit, target, mode == "release", mode == "tests" ? unit.Tests : null);
-            code = ((string)type.GetMethod("Generate")!.Invoke(emitter, BindingFlags.DoNotWrapExceptions, null, null, null)!).Replace("\r\n", "\n", StringComparison.Ordinal);
+            var made = type.GetMethod(mode == "modules" ? "GenerateProgram" : "Generate")!.Invoke(emitter, BindingFlags.DoNotWrapExceptions, null, null, null)!;
+            code = (mode == "modules" ? Modules(made) : (string)made).Replace("\r\n", "\n", StringComparison.Ordinal);
             Interlocked.Increment(ref clean);
         }
         catch (CompilationException problem) { error = problem.Errors[0].Diagnostic.Message; }
@@ -161,7 +172,7 @@ public sealed class SelfHostTests(SelfHostTests.Compiler compiler) : IClassFixtu
     private async Task CompareBinding(string command, Func<string, Random, string> disturb, Action<Action<string, (string Key, string Text)[]>> generate, bool vary = false, string? platform = null)
     {
         // Copies with changes are for this computer's kind of program; for others the programs as they are do.
-        var copies = platform is "win-x64" or null && command != "tests" ? vary ? 4 : 8 : 0;
+        var copies = platform is "win-x64" or null && command is not ("tests" or "modules") ? vary ? 4 : 8 : 0;
         using var temporary = new TemporaryDirectory();
         var program = await compiler.Program;
         var programs = new List<(string Name, (string Key, string Path, string Text)[] Modules)>();
@@ -285,6 +296,83 @@ public sealed class SelfHostTests(SelfHostTests.Compiler compiler) : IClassFixtu
             return null;
         });
         Assert.True(differences.IsEmpty, $"{differences.Count} of {sources.Count} sources differ:\n{string.Join("\n", differences.Order(StringComparer.Ordinal).Take(8))}");
+    }
+
+    // Loading packages: their modules, what each import means, what to link, and what's wrong with a manifest.
+    [Theory]
+    [InlineData("windows")]
+    [InlineData("linux")]
+    [InlineData("macos")]
+    public async Task LoadsTheSamePackages(string system)
+    {
+        using var temporary = new TemporaryDirectory();
+        var folders = new List<string>();
+        string Folder(string name, string manifest, params (string Path, string Text)[] files)
+        {
+            var folder = Directory.CreateDirectory(Path.Combine(temporary.Path, name)).FullName;
+            File.WriteAllText(Path.Combine(folder, "chimera.toml"), manifest);
+            foreach (var (path, text) in files)
+            {
+                var file = Path.Combine(folder, path.Replace('/', Path.DirectorySeparatorChar));
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                File.WriteAllText(file, text);
+            }
+            return folder;
+        }
+        foreach (var manifest in new[] { "examples", "interop", "selfhost" }.SelectMany(folder => Directory.EnumerateFiles(Path.Combine(AppContext.BaseDirectory, folder), "chimera.toml", SearchOption.AllDirectories)))
+        { folders.Add(Path.GetDirectoryName(manifest)!); }
+        folders.Add(Path.Combine(AppContext.BaseDirectory, "run", "hello.chi"));
+        folders.Add(Path.Combine(temporary.Path, "nowhere"));
+        var number = 0;
+        foreach (var text in SelfHostPrograms.Manifests)
+        {
+            var folder = Folder($"{number++}/app", text, ("src/main.chi", "import tools\nimport tools.deep.inner\nimport models\nimport std.fs\nfunction main() { }\ntest \"own\" { }\n"), ("src/models.chi", ""), ("src/b/c.chi", ""), ("src/b.chi", ""));
+            Folder($"{number - 1}/tools", "[package]\nname = \"tools\"\nversion = \"1.0.0\"\nedition = \"2026\"\n[dependencies]\nback = { path = \"../app\" }\n[native]\nlibraries = [\"z\", \"m\"]\nlibrary-paths = [\"libs/../lib\"]\n",
+                ("src/main.chi", "import back.models\nimport deep.inner\n"), ("src/deep/inner.chi", ""), ("src/notes.txt", "x"));
+            Folder($"{number - 1}/chooser", "[package]\nname = \"chooser\"\nversion = \"1.0.0\"\nedition = \"2026\"\n[native.windows]\nsubsystem = \"windows\"\n", ("src/main.chi", ""));
+            Folder($"{number - 1}/empty", "[package]\nname = \"empty\"\nversion = \"1.0.0\"\nedition = \"2026\"\n");
+            Folder($"{number - 1}/odd", "[package]\nname = \"odd\"\nversion = \"1.0.0\"\nedition = \"2026\"\n", ("src/not-a-name.chi", ""));
+            Folder($"{number - 1}/none", "[package]\nname = \"none\"\nversion = \"1.0.0\"\nedition = \"2026\"\n", ("src/notes.txt", ""));
+            folders.Add(folder);
+        }
+        folders.Add(Path.Combine(temporary.Path, "0", "none"));
+        folders.Add(Path.Combine(temporary.Path, "0", "app", "src"));
+        folders.Add(Path.Combine(temporary.Path, "0", "app", "chimera.toml"));
+        folders.Add(Path.Combine(temporary.Path, "0", "app", "src", "main.chi"));
+        var list = Path.Combine(temporary.Path, "folders.txt");
+        await File.WriteAllLinesAsync(list, folders);
+        var differences = await Differences(await compiler.Program, ["packages", list, system], folders.Count, (index, line) =>
+        {
+            object expected;
+            try
+            {
+                var package = Packages.Load(folders[index], system: system);
+                expected = new
+                {
+                    name = package.Name, directory = package.Directory, manifest = package.ManifestPath,
+                    modules = package.Modules.Select(module => $"{module.Key} {module.Name} {module.Source.Path} {(module.EntryPackage ? "true" : "false")} {module.Tests.Count} " +
+                        $"[{string.Join(", ", module.Imports.Select(import => $"\"{import.ResolvedModule ?? import.Module}\""))}]"),
+                    native = new
+                    {
+                        libraries = package.Native.Libraries, libraryPaths = package.Native.LibraryPaths, frameworks = package.Native.Frameworks,
+                        subsystem = package.Native.Subsystem, hasDynamicRuntime = package.Native.DynamicCRuntime
+                    },
+                    error = (string?)null
+                };
+            }
+            // Where TOML itself is wrong, only that is said the same way.
+            catch (Exception error) when (error is ArgumentException or IOException)
+            {
+                expected = new { name = "", directory = "", manifest = (string?)null, modules = Array.Empty<string>(), native = new { libraries = Array.Empty<string>(), libraryPaths = Array.Empty<string>(),
+                    frameworks = Array.Empty<string>(), subsystem = "console", hasDynamicRuntime = false }, error = error.Message.Split('\n')[0] };
+            }
+            using var actual = JsonDocument.Parse(line);
+            var shown = JsonSerializer.Deserialize<Dictionary<string, object?>>(line)!;
+            if (actual.RootElement.GetProperty("error").GetString() is { } message) { shown["error"] = message.Split('\n')[0]; }
+            var (mine, theirs) = (JsonSerializer.Serialize(shown), JsonSerializer.Serialize(expected));
+            return mine == theirs ? null : $"{Path.GetRelativePath(temporary.Path, folders[index])}\n   {mine}\n   {theirs}";
+        });
+        Assert.True(differences.IsEmpty, $"{differences.Count} of {folders.Count} differ:\n{string.Join("\n", differences.Order(StringComparer.Ordinal).Take(8))}");
     }
 
     // Runs the program, which writes a line for each of `count` inputs, too much to hold together, and
@@ -782,7 +870,6 @@ public sealed class SelfHostTests(SelfHostTests.Compiler compiler) : IClassFixtu
         {
             var type = expected.GetType();
             var fields = type.GetProperties(BindingFlags.Public | BindingFlags.Instance)
-                .Where(property => property.Name != nameof(ImportSyntax.ResolvedModule))
                 .ToDictionary(property => Renamed.GetValueOrDefault(property.Name) ?? char.ToLowerInvariant(property.Name[0]) + property.Name[1..], property => (property.GetValue(expected), property.PropertyType));
             // An extension is named after its place.
             if (expected is ExtensionDeclaration extension) { fields["name"] = ($"extension@{bytes[extension.Span.Start]}", typeof(string)); }

@@ -1,0 +1,97 @@
+/// `chi doctor` shows where each part of the toolchain comes from, and whether it works.
+import { BackendError, startLlvm } from backend
+import { native } from compiler.packages
+import { targets } from compiler.target
+import std.env
+import std.fs
+import std.path
+import std.process
+import std.random
+import std.regex
+import { Tool, findArchiver, findClang, findKit, findLibrary, findLld, findRuntime, homeFolder, hostTarget, isWindows, version } from toolchain
+
+/// Shows a part, and returns whether it was found.
+function show(part: string, place: string, source: string, isFound: bool, note: string = ""): bool
+{
+    print("{isFound ? "ok     " : "missing"} {part.padEnd(8)} {place} ({source}){note}")
+    return isFound
+}
+
+export function doctor(): int
+{
+    print("chi {version} for {hostTarget().name}, in {native(homeFolder())}")
+    var clang := findClang()
+    mut var isHealthy := show("clang", clang.path, clang.source, clang.isFound)
+    if (isWindows() && clang.isFound)
+    {
+        // Linking needs MSVC's C runtime and the Windows SDK's import libraries, which clang finds in Visual Studio.
+        var folders := linkerFolders(clang.path)
+        var runtime := folders.find(folder => fs.exists(path.join(folder, "libcmt.lib")))
+        var isComplete := runtime != null &&
+            folders.any(folder => fs.exists(path.join(folder, "kernel32.lib")))
+        var advice := "\n        install Visual Studio Build Tools with the C++ workload:\n        winget install Microsoft.VisualStudio.2022.BuildTools --override \"--quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended\""
+        var found := show(
+            "msvc",
+            runtime ?? "Microsoft's C runtime and the Windows SDK",
+            isComplete ? "found by clang" : "not found by clang",
+            isComplete,
+            isComplete ? "" : advice,
+        )
+        isHealthy = isHealthy && found
+    }
+    var archiver := findArchiver()
+    var hasArchiver := show("llvm-ar", archiver.path, archiver.source, archiver.isFound)
+    var hasLlvm := showLlvm()
+    var runtime := findRuntime()
+    var hasRuntime := show("runtime", runtime.path, runtime.source, fs.exists(runtime.path))
+    var library := findLibrary()
+    var hasLibrary := show(
+        "std",
+        native(library.path),
+        library.source,
+        fs.isDirectory(library.path),
+    )
+    // Building for other targets (`--target`) needs lld and the target's kit; neither is a problem when missing.
+    var lld := findLld("link")
+    print(lld.isFound ? "ok      lld      {lld.path} ({lld.source})" : "-       lld      not found, so chi build --target can't link")
+    var kits := targets.filter(target => fs.exists(path.join(findKit(target).path, "kit.txt")))
+        .map(target => target.name)
+    var folder := native(path.parent(findKit(hostTarget()).path) ?? "")
+    print(kits.isEmpty ? "-       targets  no kits in {folder}, so chi build --target can't link" : "ok      targets  {kits.join(", ")} (kits in {folder})")
+    return isHealthy && hasArchiver && hasLlvm && hasRuntime && hasLibrary ? 0 : 1
+}
+
+function showLlvm(): bool
+{
+    try
+    {
+        return show("LLVM", "", "linked", true, ", version {startLlvm()}")
+    }
+    catch (error: BackendError)
+    {
+        return show("LLVM", "", error.message, false)
+    }
+}
+
+/// The library directories clang would give the linker, from a dry run (`-###`) of a link.
+function linkerFolders(clang: string): string[]
+{
+    var probe := path.join(
+        env.get("TEMP") ?? ".",
+        "chi-probe-{random.below(1_000_000_000_000)}.obj",
+    )
+    try
+    {
+        fs.write(probe, "")
+        var result := process.run(
+            clang,
+            ["--target={hostTarget().triple}", "-fuse-ld=lld", "-###", probe, "-o", "{probe}.exe"],
+        )
+        fs.delete(probe)
+        return regex.compile(""""\"-libpath:([^"]*)"""").findAll(result.errorOutput).map(found => (found.group(1) ?? "").replace("\\\\", "\\"))
+    }
+    catch (_: Error)
+    {
+        return []
+    }
+}

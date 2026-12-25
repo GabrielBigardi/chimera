@@ -1,0 +1,1469 @@
+/// What every name in a program's own modules refers to, by its place in the source, with the questions a language server asks:
+/// what a name is, where it's declared and used, and what could be written somewhere (22.3).
+import { Binder } from binder
+import { Bound, BoundArm, BoundBlock, BoundCall, BoundPattern, BoundStatement } from bound
+import builtins
+import { comment, isExported, moduleSummary, nameOf, signature, spanOf } from documentation
+import { Lexer, Token, TokenKind } from lexer
+import { charMembers, coreFunctions, listMembers, numberMembers, rangeMembers, reservedWords, stringMembers } from names
+import patterns
+import { Source, Span } from source
+import stored
+import { EnumCaseSymbol, FieldSymbol, FunctionId, ModuleId, ModuleSymbol, Symbol, TypeId, VariableId } from symbols
+import syntax
+
+/// What a name refers to.
+export enum Target
+{
+    Variable(variable: VariableId)
+    Function(id: FunctionId)
+    Field(field: FieldSymbol, owner: TypeId)
+    Case(choice: EnumCaseSymbol, owner: TypeId)
+    Type(type: TypeId)
+    Module(module: ModuleId)
+    /// A function or member that's part of the language.
+    Builtin(name: string, type: TypeId)
+}
+
+/// A name's target, and the type of the value it gives: for a function that's called, its result's.
+struct Mention
+{
+    target: Target
+    type: TypeId?
+}
+
+/// Variables that are visible in the block that opens at `open`. Those of a block itself are visible after they're declared.
+struct Visible
+{
+    open: int
+    variables: VariableId[]
+    isBlock: bool
+}
+
+/// The name at a place, what it refers to and its type, when they're known.
+export struct Resolved
+{
+    target: Target?
+    word: Span
+    type: TypeId?
+}
+
+export struct Place
+{
+    source: Source
+    span: Span
+}
+
+/// A use of a name. `written` is what to write for a new name, `$`: in `\{ name \}`, which is a field and a variable, only one
+/// of the two changes.
+export struct Use
+{
+    source: Source
+    span: Span
+    written: string
+}
+
+/// Kinds of completion items, as the protocol numbers them.
+export enum ItemKind: int
+{
+    Method = 2
+    Function = 3
+    Field = 5
+    Variable = 6
+    Class = 7
+    Interface = 8
+    Module = 9
+    Property = 10
+    Enum = 13
+    Keyword = 14
+    EnumMember = 20
+    Struct = 22
+}
+
+export struct CompletionItem
+{
+    label: string
+    kind: ItemKind
+    detail: string
+    documentation: string = ""
+}
+
+/// A call's signature, and the place of each parameter in it, in characters.
+export struct CallSignature
+{
+    label: string
+    parameters: ParameterPlace[]
+    documentation: string
+}
+
+export struct ParameterPlace
+{
+    name: string
+    start: int
+    end: int
+}
+
+function isWordPart(byte: u8): bool =>
+    byte >= 0x30 && byte <= 0x39 || byte >= 0x41 && byte <= 0x5A || byte >= 0x61 && byte <= 0x7A || byte == 0x5F
+
+/// Where the word that `offset` is in, or right after, starts.
+export function wordStart(source: Source, offset: int): int
+{
+    mut var start := offset
+    while (start > 0 && isWordPart(source.at(start - 1)))
+    {
+        start -= 1
+    }
+    return start
+}
+
+/// The identifier at or just before `offset`.
+export function wordAt(source: Source, offset: int): Span?
+{
+    mut var inside := offset.max(0).min(source.bytes.length)
+    if (!isWordPart(source.at(inside)) && inside > 0 && isWordPart(source.at(inside - 1))) { inside -= 1 }
+    if (!isWordPart(source.at(inside))) { return null }
+    var start := wordStart(source, inside)
+    mut var end := inside
+    while (isWordPart(source.at(end))) { end += 1 }
+    return source.at(start) <= 0x39 ? null : Span(start: start, length: end - start)
+}
+
+/// The `(` of a call, and how many of its commas come before a place in it.
+export struct EnclosingCall
+{
+    open: int
+    commas: int
+}
+
+/// The call whose argument list holds `offset`.
+export function enclosingCall(source: Source, offset: int): EnclosingCall?
+{
+    mut var depth := 0
+    mut var commas := 0
+    mut var i := offset.min(source.bytes.length) - 1
+    while (i >= 0)
+    {
+        var byte := source.at(i)
+        switch (byte)
+        {
+            // Back over a text.
+            0x22 =>
+            {
+                i -= 1
+                while (i >= 0 && !(source.at(i) == 0x22 && (i == 0 || source.at(i - 1) != 0x5C)))
+                {
+                    i -= 1
+                }
+            }
+            0x29 or 0x5D or 0x7D => depth += 1
+            0x28 or 0x5B or 0x7B =>
+            {
+                if (depth == 0)
+                {
+                    return byte == 0x28 ? EnclosingCall(open: i, commas: commas) : null
+                }
+                depth -= 1
+            }
+            0x2C => commas += depth == 0 ? 1 : 0
+            0x3B => return null
+            _ => { }
+        }
+        i -= 1
+    }
+    return null
+}
+
+/// A source as tokens, and the names in it. A text's expressions are lists of their own after the one the text is in, and every
+/// list ends with an `End`. Places are indexes of tokens, or -1.
+class Listing
+{
+    source: Source
+    mut tokens: Token[] = []
+    mut places: Map<int, int> = [:]
+    mut mentions: Map<int, Mention> = [:]
+    /// `\{ name \}` for `\{ name: name \}`: the field, where the variable is mentioned.
+    mut shorthands: Map<int, Target> = [:]
+    /// The names of the modules it imports.
+    mut aliases: Set<string> = []
+    mut scopes: Visible[] = []
+
+    add(list: Token[])
+    {
+        for (token in list)
+        {
+            if (!places.containsKey(token.span.start)) { places[token.span.start] = tokens.length }
+            tokens.push(token)
+        }
+        if (list.last?.kind != .End) { tokens.push(Token(kind: .End, text: "", span: Span(start: 0, length: 0))) }
+        for (token in list)
+        {
+            for (piece in token.pieces ?? []) { add(piece.tokens ?? []) }
+        }
+    }
+
+    placeAt(start: int): int => places[start] ?? -1
+    text(index: int): string => index < 0 ? "" : tokens[index].text
+    kind(index: int): TokenKind => tokens[index].kind
+
+    /// The next token that isn't a line break.
+    next(index: int): int
+    {
+        mut var following := index + 1
+        while (kind(following) == .Newline)
+        {
+            following += 1
+        }
+        return following
+    }
+
+    /// The bracket that closes the one at `open`, or the list's end.
+    close(open: int): int
+    {
+        mut var depth := 0
+        mut var index := open
+        while (kind(index) != .End)
+        {
+            switch (text(index))
+            {
+                "(" or "[" or "\{" => depth += 1
+                ")" or "]" or "\}" =>
+                {
+                    depth -= 1
+                    if (depth == 0)
+                    {
+                        return index
+                    }
+                }
+                _ => { }
+            }
+            index += 1
+        }
+        return index
+    }
+
+    /// The `>` that closes the type arguments at `open`, or -1 if it's a comparison.
+    closeTypes(open: int): int
+    {
+        mut var depth := 0
+        mut var index := open
+        while (true)
+        {
+            switch (text(index))
+            {
+                "<" => depth += 1
+                ">" => depth -= 1
+                ">>" => depth -= 2
+                "," or "." or "?" or "*" or "[" or "]" or "(" or ")" or ":" or "=>" => { }
+                _ =>
+                {
+                    if (kind(index) != .Identifier && kind(index) != .Integer && kind(index) != .Newline)
+                    {
+                        return -1
+                    }
+                }
+            }
+            if (depth <= 0) { return index }
+            index += 1
+        }
+        return -1
+    }
+
+    /// The name after the next `.`, past the arguments, indexes and closing brackets before it.
+    nextMember(from: int): int
+    {
+        mut var index := from
+        while (index >= 0)
+        {
+            index = next(index)
+            switch (text(index))
+            {
+                "(" or "[" or "\{" =>
+                {
+                    index = close(index)
+                    if (kind(index) == .End)
+                    {
+                        return -1
+                    }
+                }
+                ")" or "]" or "\}" or "?" or "!" => { }
+                "<" => index = closeTypes(index)
+                "." or "?." =>
+                {
+                    index = next(index)
+                    return kind(index) == .Identifier ? index : -1
+                }
+                _ => return -1
+            }
+        }
+        return -1
+    }
+
+    /// The place that's called `name`: `from`, or one of the members that follow it, as in `module.Type.name`.
+    along(from: int, name: string): int
+    {
+        mut var index := from
+        if (text(index) == ".") { index = next(index) }
+        else if (index >= 0 && text(index) == name && aliases.contains(name) && text(next(index)) == ".") { index = nextMember(index) }
+        while (index >= 0 && text(index) != name) { index = nextMember(index) }
+        return index
+    }
+
+    member(receiver: int, name: string): int => receiver < 0 ? -1 : along(nextMember(receiver), name)
+
+    /// The first place called `name` at or after a declaration's start, such as `for (name in list)`.
+    declared(start: int, name: string): int
+    {
+        mut var index := placeAt(start)
+        while (index >= 0 && text(index) != name)
+        {
+            index = kind(index) == .End ? -1 : index + 1
+        }
+        return index
+    }
+
+    /// The names with a `:` in the brackets at or right after `from`, `(name: value)` or `\{ name: value \}`, and those
+    /// without one in `\{ name \}`.
+    labels(from: int): int[]
+    {
+        mut var found: int[] = []
+        if (from < 0) { return found }
+        mut var index := text(from) == "(" || text(from) == "\{" ? from : next(from)
+        if (text(index) == "<")
+        {
+            index = closeTypes(index)
+            if (index >= 0) { index = next(index) }
+        }
+        if (text(index) != "(" && text(index) != "\{") { return found }
+        var end := close(index)
+        var isObject := text(end) == "\}"
+        index = next(index)
+        while (index < end)
+        {
+            var following := text(next(index))
+            if (kind(index) == .Identifier && (following == ":" || isObject && (following == "," || following == "\}"))) { found.push(index) }
+            while (index < end && text(index) != ",")
+            {
+                var isOpen := text(index) == "(" || text(index) == "[" || text(index) == "\{"
+                index = (isOpen ? close(index) : index) + 1
+            }
+            if (index < end) { index = next(index) }
+        }
+        return found
+    }
+
+    isShorthand(label: int): bool => text(next(label)) != ":"
+
+    /// Notes what the name at `index` refers to, and returns its place, or `otherwise` if it isn't written.
+    refer(index: int, target: Target, type: TypeId?, otherwise: int = -1): int
+    {
+        if (index < 0)
+        {
+            return otherwise
+        }
+        var start := tokens[index].span.start
+        if (!mentions.containsKey(start))
+        {
+            mentions[start] = { target: target, type: type }
+        }
+        return index
+    }
+
+    /// Where the block that opens at `start` ends. One without braces, as after `=>`, ends with its line.
+    blockEnd(start: int): int
+    {
+        var index := placeAt(start)
+        return text(index) == "\{" ? tokens[close(index)].span.end : source.lineEnd(start)
+    }
+}
+
+export class Model
+{
+    binder: Binder
+    /// The functions as they're written: generic ones, and no copies of them.
+    functions: FunctionId[]
+    /// Each module's listing, made when it's first needed.
+    mut listings: Map<ModuleId, Listing> = [:]
+    /// Whether the names of the program's own modules are in their listings.
+    mut isReady: bool = false
+    /// The local functions, by where the variable that holds each is declared.
+    mut closures: Map<string, FunctionId> = [:]
+
+    listing(module: ModuleId): Listing
+    {
+        var known := listings[module]
+        if (known != null) { return known }
+        var source := binder.moduleOf(module).source
+        var made := Listing(source: source)
+        made.add(Lexer(source: source).lex())
+        listings[module] = made
+        return made
+    }
+
+    /// The program's own modules, whose names are listed.
+    modules: ModuleId[] => binder.moduleIds.filter(id => !binder.moduleOf(id).isStandard)
+
+    /// The module that's read from a file. `isFile` says whether a source's path is that file's.
+    moduleOf(isFile: (string) => bool): ModuleId? => modules.find(id => isFile(binder.moduleOf(id).source.path))
+
+    prepare()
+    {
+        if (isReady)
+        {
+            return
+        }
+        isReady = true
+        for (id in functions)
+        {
+            var held := binder.functionOf(id).localVariable
+            if (held != null)
+            {
+                closures[closureKey(held)] = id
+            }
+        }
+        listDeclarations()
+        for (id in functions)
+        {
+            var symbol := binder.functionOf(id)
+            if (binder.moduleOf(symbol.module).isStandard)
+            {
+                continue
+            }
+            var file := listing(symbol.module)
+            var declaration := symbol.declaration
+            if (declaration != null)
+            {
+                file.refer(file.declared(declaration.span.start, declaration.name), .Function(id), symbol.returnType)
+            }
+            for (parameter in symbol.parameters)
+            {
+                declare(file, parameter)
+            }
+            for (value in symbol.defaults)
+            {
+                if (value != null)
+                {
+                    place(file, value)
+                }
+            }
+            var body := symbol.body
+            if (body != null)
+            {
+                block(file, body)
+            }
+        }
+        for (id in binder.globals)
+        {
+            var variable := binder.variableOf(id)
+            if (binder.moduleOf(variable.module).isStandard)
+            {
+                continue
+            }
+            var file := listing(variable.module)
+            declare(file, id)
+            var value := variable.initializer
+            if (value != null)
+            {
+                place(file, value)
+            }
+        }
+    }
+
+    /// The names of types, fields and cases where they're declared, those imported by name, and those in `lock (name)`, which
+    /// isn't in the typed tree with its names.
+    listDeclarations()
+    {
+        for (type in binder.declaredTypes)
+        {
+            var item := binder.info(type)
+            var module := item.module
+            var declaration := item.declaration
+            if (module == null || declaration == null || binder.moduleOf(module).isStandard) { continue }
+            var file := listing(module)
+            file.refer(file.declared(spanOf(declaration).start, nameOf(declaration)), .Type(type), null)
+            listFields(file, item.fields, type)
+            for (choice in item.cases)
+            {
+                var written := caseSyntax(type, choice.name)
+                if (written != null) { file.refer(file.declared(written.span.start, choice.name), .Case(choice, type), null) }
+                listFields(file, choice.fields, type)
+            }
+        }
+        for (id in modules)
+        {
+            var module := binder.moduleOf(id)
+            var file := listing(id)
+            for (name in module.imports.keys)
+            {
+                if (module.imports[name] is .Module(_, _)) { file.aliases.add(name) }
+            }
+            listLocks(file, module)
+            for (written in module.syntax.imports)
+            {
+                for (name in written.names)
+                {
+                    var target := targetOf(module.imports[name.text])
+                    if (target != null) { file.refer(file.placeAt(name.span.start), target, null) }
+                }
+            }
+        }
+    }
+
+    listFields(file: Listing, fields: FieldSymbol[], owner: TypeId)
+    {
+        for (field in fields)
+        {
+            var written := field.syntax
+            if (written != null)
+            {
+                file.refer(file.declared(written.span.start, field.name), .Field(field, owner), field.type)
+            }
+        }
+    }
+
+    listLocks(file: Listing, module: ModuleSymbol)
+    {
+        for (index in 0..<file.tokens.length - 1)
+        {
+            if (file.text(index) != "lock" || file.text(index + 1) != "(") { continue }
+            mut var name := index + 2
+            while (file.kind(name) == .Identifier || file.text(name) == ",")
+            {
+                if (module.members[file.text(name)] is .Variable(id)) { file.refer(name, .Variable(id), binder.variableOf(id).type) }
+                name += 1
+            }
+        }
+    }
+
+    targetOf(symbol: Symbol?): Target? => switch (symbol)
+    {
+        .Function(id) => .Function(id)
+        .Variable(id) => .Variable(id)
+        .Type(type, _) => .Type(binder.rootOf(type))
+        _ => null
+    }
+
+    caseSyntax(owner: TypeId, name: string): syntax.EnumCaseSyntax?
+    {
+        switch (binder.info(binder.rootOf(owner)).declaration)
+        {
+            .Enum(enumeration) => return enumeration.cases.find(item => item.name == name)
+            _ => return null
+        }
+    }
+
+    /// Variables the binder adds, such as a loop's `(tuple)`, have names that can't be written.
+    isHidden(id: VariableId): bool
+    {
+        var variable := binder.variableOf(id)
+        return variable.isThis || variable.name.startsWith("(") || variable.name.startsWith("$")
+    }
+
+    declare(file: Listing, id: VariableId?)
+    {
+        if (id == null || isHidden(id)) { return }
+        var variable := binder.variableOf(id)
+        file.refer(file.declared(variable.span.start, variable.name), .Variable(id), variable.type)
+    }
+
+    // The typed tree
+
+    block(file: Listing, body: BoundBlock)
+    {
+        file.scopes.push({ open: body.span.start, variables: body.locals, isBlock: true })
+        for (step in body.statements)
+        {
+            statement(file, step)
+        }
+    }
+
+    statement(file: Listing, step: BoundStatement)
+    {
+        switch (step.form)
+        {
+            .Block(body) => block(file, body)
+            .Variable(id, initializer) =>
+            {
+                declare(file, id)
+                place(file, initializer)
+            }
+            .Destructure(variables, initializer) =>
+            {
+                for (id in variables)
+                {
+                    declare(file, id)
+                }
+                place(file, initializer)
+            }
+            .Function(variable, id) =>
+            {
+                file.refer(file.declared(step.span.start, binder.variableOf(variable).name), .Function(id), binder.functionOf(id).returnType)
+            }
+            .Expression(expression) => place(file, expression)
+            .Assignment(target, _, value) =>
+            {
+                place(file, target)
+                place(file, value)
+            }
+            .Return(value) => place(file, value)
+            .If(branch) =>
+            {
+                place(file, branch.condition)
+                block(file, branch.then)
+                var otherwise := branch.otherwise
+                if (otherwise != null)
+                {
+                    statement(file, otherwise)
+                }
+            }
+            .While(loop) =>
+            {
+                place(file, loop.condition)
+                block(file, loop.body)
+            }
+            .For(loop) =>
+            {
+                var index := loop.index
+                file.scopes.push({ open: loop.body.span.start, variables: [loop.variable] + (index == null ? [] : [index]), isBlock: false })
+                declare(file, loop.variable)
+                declare(file, index)
+                for (part in loop.parts ?? [])
+                {
+                    declare(file, part)
+                }
+                place(file, loop.collection)
+                block(file, loop.body)
+            }
+            .Lock(body) => block(file, body)
+            .Jump(_) => { }
+            .Try(guarded) =>
+            {
+                block(file, guarded.body)
+                for (handler in guarded.catches)
+                {
+                    var variable := handler.variable
+                    if (variable != null)
+                    {
+                        file.scopes.push({ open: handler.body.span.start, variables: [variable], isBlock: false })
+                    }
+                    declare(file, variable)
+                    block(file, handler.body)
+                }
+                var cleanup := guarded.cleanup
+                if (cleanup != null)
+                {
+                    block(file, cleanup)
+                }
+            }
+            .Switch(subject, branches) =>
+            {
+                place(file, subject)
+                arms(file, branches)
+            }
+            _ => { }
+        }
+    }
+
+    arms(file: Listing, branches: BoundArm[])
+    {
+        for (arm in branches)
+        {
+            for (written in arm.patterns) { pattern(file, written) }
+            var guard := arm.guard
+            var value := arm.value
+            var body := arm.body
+            if (guard != null) { place(file, guard) }
+            if (value != null) { place(file, value) }
+            if (body != null) { statement(file, body) }
+        }
+    }
+
+    pattern(file: Listing, written: BoundPattern)
+    {
+        switch (written.form)
+        {
+            .Binding(id) =>
+            {
+                if (id == null)
+                {
+                    return
+                }
+                var variable := binder.variableOf(id)
+                file.refer(file.declared(written.span.start, variable.name), .Variable(id), variable.type)
+            }
+            .Case(choice, fields) =>
+            {
+                var owner := unwrapped(written.type)
+                var name := file.refer(file.along(file.placeAt(written.span.start), choice.name), .Case(choice, owner), null)
+                labelFields(file, name, choice.fields, owner)
+                for (field in fields)
+                {
+                    pattern(file, field)
+                }
+            }
+            .Tuple(elements) =>
+            {
+                for (element in elements)
+                {
+                    pattern(file, element)
+                }
+            }
+            _ => { }
+        }
+    }
+
+    unwrapped(type: TypeId): TypeId => binder.kindOf(type) == .Optional ? binder.info(type).element ?? type : type
+
+    /// A type's name as its declaration writes it.
+    shortName(type: TypeId): string => binder.types.declaredName(binder.rootOf(type))
+
+    /// Notes the names in an expression, and returns the place it ends with, before its arguments or index: a member's name
+    /// comes after that of its receiver.
+    place(file: Listing, expression: Bound): int
+    {
+        var start := file.placeAt(expression.span.start)
+        switch (expression.form)
+        {
+            .Constant(_) => return file.text(start) == "-" ? start + 1 : start
+            .Variable(id) =>
+            {
+                var variable := binder.variableOf(id)
+                var name := variable.isGlobal ? file.along(start, variable.name) : file.text(start) == variable.name ? start : -1
+                return file.refer(name, .Variable(id), variable.type, start)
+            }
+            .Function(id, _) =>
+            {
+                var declaration := binder.functionOf(id).declaration
+                if (declaration == null)
+                {
+                    return start
+                }
+                return file.refer(file.along(start, declaration.name), .Function(definitionOf(id)), expression.type, start)
+            }
+            .Field(receiver, field) =>
+            {
+                return member(file, receiver, start, field.name, .Field(field, unwrapped(receiver.type)), field.type)
+            }
+            .Builtin(call) =>
+            {
+                var name := call.name.split(".").last ?? call.name
+                var target: Target = .Builtin(name, expression.type)
+                var receiver := call.receiver
+                var end := receiver == null ? file.refer(file.along(start, name), target, expression.type, start) :
+                    member(file, receiver, start, name, target, expression.type)
+                placeAll(file, call.arguments)
+                return end
+            }
+            .Call(call) => return callPlace(file, call, start, expression.type)
+            .Enum(choice, values, _) =>
+            {
+                var owner := unwrapped(expression.type)
+                var end := file.refer(file.along(start, choice.name), .Case(choice, owner), expression.type, start)
+                labelFields(file, end, choice.fields, owner)
+                placeAll(file, values)
+                return end
+            }
+            .New(values, _) => return builtPlace(file, expression.type, values, start)
+            .Aggregate(values, _) =>
+            {
+                if (binder.kindOf(expression.type) == .Struct)
+                {
+                    return builtPlace(file, expression.type, values, start)
+                }
+                placeAll(file, values)
+                return closing(file, start)
+            }
+            .Interpolation(parts) =>
+            {
+                placeAll(file, parts)
+                return start
+            }
+            .With(value, changes) =>
+            {
+                var type := unwrapped(value.type)
+                var end := file.declared(file.tokens[place(file, value).max(0)].span.start, "with")
+                labelFields(file, end, binder.info(type).fields, type)
+                for (change in changes)
+                {
+                    place(file, change.value)
+                }
+                return end
+            }
+            .Index(receiver, index) =>
+            {
+                place(file, index)
+                return place(file, receiver)
+            }
+            .MapEntry(receiver, key) =>
+            {
+                place(file, key)
+                return place(file, receiver)
+            }
+            // The access has the receiver in it.
+            .OptionalAccess(_, access) => return place(file, access)
+            .Switch(subject, branches) =>
+            {
+                place(file, subject)
+                arms(file, branches)
+                return start
+            }
+            _ => { }
+        }
+        if (expression.form is .Is(_, written)) { pattern(file, written) }
+        mut var end := start
+        for (part in binder.partsOfNode(expression)) { end = end.max(place(file, part)) }
+        return end
+    }
+
+    placeAll(file: Listing, values: Bound[])
+    {
+        for (value in values)
+        {
+            place(file, value)
+        }
+    }
+
+    /// The closing bracket when a value starts with one.
+    closing(file: Listing, start: int): int =>
+        file.text(start) == "(" || file.text(start) == "[" || file.text(start) == "\{" ? file.close(start) : start
+
+    /// A struct or class that's built, by its name or as `\{ name: value \}`.
+    builtPlace(file: Listing, type: TypeId, values: Bound[], start: int): int
+    {
+        var isObject := file.text(start) == "\{"
+        var name := isObject ? start : file.refer(file.along(start, shortName(type)), .Type(binder.rootOf(type)), type, start)
+        labelFields(file, name, binder.info(type).fields, type)
+        placeAll(file, values)
+        return isObject ? file.close(start) : name
+    }
+
+    member(file: Listing, receiver: Bound, start: int, name: string, target: Target, type: TypeId): int
+    {
+        // Without `this.`, the name is where the expression starts.
+        if (isThis(receiver) && file.text(start) == name) { return file.refer(start, target, type) }
+        var end := place(file, receiver)
+        return file.refer(file.member(end, name), target, type, end)
+    }
+
+    isThis(value: Bound): bool => switch (value.form)
+    {
+        .Variable(id) => binder.variableOf(id).isThis
+        .Conversion(inner, _) => isThis(inner)
+        .Unwrap(inner) => isThis(inner)
+        _ => false
+    }
+
+    definitionOf(id: FunctionId): FunctionId => binder.functionOf(id).definition ?? id
+
+    callPlace(file: Listing, call: BoundCall, start: int, type: TypeId): int
+    {
+        var direct := call.direct
+        var id := direct == null ? null : definitionOf(direct)
+        var declaration := id == null ? null : binder.functionOf(id).declaration
+        if (id == null || declaration == null)
+        {
+            var end := place(file, call.callee)
+            var own := calledFunction(call.callee)
+            if (own != null) { labelParameters(file, end, own) }
+            for (argument in call.arguments)
+            {
+                if (argument != null) { place(file, argument) }
+            }
+            return end
+        }
+        var symbol := binder.functionOf(id)
+        var built := symbol.ownerType
+        var receiver: Bound? = symbol.hasThis && !call.arguments.isEmpty ? call.arguments[0] : null
+        mut var end := -1
+        if (symbol.kind == .Constructor && built != null)
+        {
+            end = file.refer(file.along(start, shortName(built)), .Type(binder.rootOf(built)), type, start)
+        }
+        else if (receiver != null) { end = member(file, receiver, start, declaration.name, .Function(id), type) }
+        else
+        {
+            end = file.refer(file.along(start, declaration.name), .Function(id), type, start)
+        }
+        labelParameters(file, end, id)
+        for (argument, i in call.arguments)
+        {
+            if (argument != null && (i > 0 || receiver == null)) { place(file, argument) }
+        }
+        return end
+    }
+
+    /// The local function that's called through the variable that holds it.
+    calledFunction(callee: Bound): FunctionId?
+    {
+        switch (callee.form)
+        {
+            .Variable(id) => return closures[closureKey(id)]
+            .Function(id, _) => return definitionOf(id)
+            _ => return null
+        }
+    }
+
+    /// Copies of a variable are declared where it is.
+    closureKey(id: VariableId): string
+    {
+        var variable := binder.variableOf(id)
+        return "{variable.module.index} {variable.span.start} {variable.name}"
+    }
+
+    /// `name:` in a call names a parameter.
+    labelParameters(file: Listing, end: int, id: FunctionId)
+    {
+        var parameters := binder.functionOf(id).parameters
+        for (label in file.labels(end))
+        {
+            var found := parameters.find(parameter => !binder.variableOf(parameter).isThis && binder.variableOf(parameter).name == file.text(label))
+            if (found != null) { file.refer(label, .Variable(found), binder.variableOf(found).type) }
+        }
+    }
+
+    /// `name:` where a struct, class or enum case is built or matched names one of its fields.
+    labelFields(file: Listing, end: int, fields: FieldSymbol[], owner: TypeId)
+    {
+        for (label in file.labels(end))
+        {
+            var field := fields.find(field => field.name == file.text(label))
+            if (field == null)
+            {
+                continue
+            }
+            if (file.isShorthand(label))
+            {
+                file.shorthands[file.tokens[label].span.start] = .Field(field, owner)
+            }
+            else
+            {
+                file.refer(label, .Field(field, owner), field.type)
+            }
+        }
+    }
+
+    // Questions
+
+    /// What the identifier at `offset` refers to.
+    resolve(module: ModuleId, offset: int): Resolved?
+    {
+        prepare()
+        var file := listing(module)
+        var word := wordAt(file.source, offset)
+        if (word == null) { return null }
+        var mention := file.mentions[word.start]
+        return { target: targetAt(file, module, word), word: word, type: mention == null ? null : mention.type }
+    }
+
+    targetAt(file: Listing, module: ModuleId, word: Span): Target?
+    {
+        var mention := file.mentions[word.start]
+        return mention == null ? named(file, module, word) : mention.target
+    }
+
+    /// Names the typed tree doesn't record: types in annotations, and modules.
+    named(file: Listing, module: ModuleId, word: Span): Target?
+    {
+        var name := file.source.slice(word.start, word.end)
+        var symbol := binder.moduleOf(module)
+        var index := file.placeAt(word.start)
+        if (index > 0 && file.text(index - 1) == ".")
+        {
+            if (index > 1 && symbol.imports[file.text(index - 2)] is .Module(owner, _) && binder.moduleOf(owner).members[name] is .Type(type, _))
+            {
+                return .Type(binder.rootOf(type))
+            }
+            return null
+        }
+        if (symbol.imports[name] is .Module(imported, _)) { return .Module(imported) }
+        var type := typeNamed(module, name)
+        return type == null ? null : .Type(type)
+    }
+
+    /// The type a name refers to in `module`, if it names one.
+    typeNamed(module: ModuleId, name: string): TypeId?
+    {
+        var symbol := binder.moduleOf(module)
+        var always := prelude
+        var known := symbol.members[name] ?? symbol.imports[name] ?? (always == null ? null : always.members[name])
+        if (known != null) { return known is .Type(type, _) ? binder.rootOf(type) : null }
+        return binder.types.named[name]
+    }
+
+    prelude: ModuleSymbol? => binder.modules.find(module => module.key == "std.prelude")
+
+    /// Where a target is declared: the source and the place of its name.
+    locationOf(target: Target): Place?
+    {
+        switch (target)
+        {
+            .Variable(id) =>
+            {
+                var variable := binder.variableOf(id)
+                return variable.isThis ? null : declaredAt(variable.module, variable.span, variable.name)
+            }
+            .Function(id) =>
+            {
+                var symbol := binder.functionOf(id)
+                var declaration := symbol.declaration
+                return declaration == null ? null : declaredAt(symbol.module, declaration.span, declaration.name)
+            }
+            .Field(field, owner) => return declaredAt(binder.info(binder.rootOf(owner)).module, field.syntax?.span, field.name)
+            .Case(choice, owner) => return declaredAt(binder.info(binder.rootOf(owner)).module, caseSyntax(owner, choice.name)?.span, choice.name)
+            .Type(type) =>
+            {
+                var declaration := binder.info(type).declaration
+                return declaration == null ? null : declaredAt(binder.info(type).module, spanOf(declaration), nameOf(declaration))
+            }
+            .Module(id) => return Place(source: binder.moduleOf(id).source, span: Span(start: 0, length: 0))
+            .Builtin(_, _) => return null
+        }
+    }
+
+    declaredAt(module: ModuleId?, span: Span?, name: string): Place?
+    {
+        if (module == null || span == null) { return null }
+        var file := listing(module)
+        var index := file.declared(span.start, name)
+        return index < 0 ? null : Place(source: file.source, span: file.tokens[index].span)
+    }
+
+    /// Every place in the program's own source that names `target`: its declaration, its uses, and labels for it, including
+    /// names inside texts. Two names are of the same thing if it's declared in one place, whatever generic copy or closure
+    /// they go through.
+    references(target: Target): Use[]
+    {
+        prepare()
+        mut var found: Use[] = []
+        var declared := locationOf(target)
+        if (declared == null)
+        {
+            return found
+        }
+        mut var name := declared.source.slice(declared.span.start, declared.span.end)
+        if (target is .Module(id))
+        {
+            name = binder.moduleOf(id).name.split(".").last ?? ""
+        }
+        for (module in modules)
+        {
+            var file := listing(module)
+            for (token in file.tokens.filter(token => token.kind == .Identifier && token.text == name).sortBy(token => token.span.start))
+            {
+                var field := file.shorthands[token.span.start]
+                if (isSame(targetAt(file, module, token.span), target, declared))
+                {
+                    found.push({ source: file.source, span: token.span, written: field == null ? "$" : "{name}: $" })
+                }
+                else if (isSame(field, target, declared))
+                {
+                    found.push({ source: file.source, span: token.span, written: "$: {name}" })
+                }
+            }
+        }
+        return found
+    }
+
+    isSame(other: Target?, target: Target, declared: Place): bool
+    {
+        if (other == null || isModule(other) != isModule(target)) { return false }
+        var place := locationOf(other)
+        return place != null && place.span == declared.span && place.source.path == declared.source.path
+    }
+
+    isModule(target: Target): bool => target is .Module(_)
+
+    /// The type of the expression right before the `.` at `dot`: a name, a call `f(...)` or an element `a[i]`, possibly
+    /// followed by `?` or `!`.
+    receiverType(module: ModuleId, dot: int): TypeId?
+    {
+        prepare()
+        var file := listing(module)
+        var source := file.source
+        mut var end := dot
+        while (end > 0 && (source.at(end - 1) == 0x3F || source.at(end - 1) == 0x21)) { end -= 1 }
+        if (end == 0) { return null }
+        var isElement := source.at(end - 1) == 0x5D
+        if (isElement || source.at(end - 1) == 0x29)
+        {
+            var open := openBefore(source, end)
+            if (open == null || open == 0) { return null }
+            end = open
+        }
+        var word := wordAt(source, end - 1)
+        if (word == null || word.end != end) { return null }
+        var found := file.mentions[word.start]
+        var whole := found == null ? null : found.type
+        if (whole == null || !isElement) { return whole }
+        var type := unwrapped(whole)
+        return switch (binder.kindOf(type))
+        {
+            .List or .Array => binder.info(type).element
+            .Map => binder.info(type).elements[1]
+            .String => binder.types.character
+            _ => null
+        }
+    }
+
+    /// The variables visible at `offset`.
+    visibleVariables(module: ModuleId, offset: int): VariableId[]
+    {
+        prepare()
+        var file := listing(module)
+        mut var seen: Set<string> = []
+        mut var found: VariableId[] = []
+        mut var scopes := file.scopes
+        for (id in functions)
+        {
+            var symbol := binder.functionOf(id)
+            var body := symbol.body
+            if (symbol.module == module && body != null)
+            {
+                scopes.push({ open: body.span.start, variables: symbol.parameters, isBlock: false })
+            }
+        }
+        for (scope in scopes)
+        {
+            if (offset <= scope.open || offset >= file.blockEnd(scope.open))
+            {
+                continue
+            }
+            for (id in scope.variables)
+            {
+                var variable := binder.variableOf(id)
+                if (isHidden(id) || scope.isBlock && variable.span.start >= offset || seen.contains(variable.name))
+                {
+                    continue
+                }
+                seen.add(variable.name)
+                found.push(id)
+            }
+        }
+        return found
+    }
+
+    isVisible(module: ModuleId, offset: int, name: string): bool =>
+        visibleVariables(module, offset).any(id => binder.variableOf(id).name == name)
+
+    // Completion
+
+    displayField(field: FieldSymbol): string => "{field.name}: {binder.display(field.type)}"
+
+    displayFields(fields: FieldSymbol[]): string => fields.isEmpty ? "" : "({fields.map(field => displayField(field)).join(", ")})"
+
+    /// The comment on a declaration of `owner`'s module.
+    commentOn(module: ModuleId?, span: Span?): string => module == null || span == null ? "" : comment(binder.moduleOf(module).source, span)
+
+    functionComment(id: FunctionId): string => commentOn(binder.functionOf(id).module, binder.functionOf(id).declaration?.span)
+
+    functionSignature(id: FunctionId): string
+    {
+        var symbol := binder.functionOf(id)
+        var declaration := symbol.declaration
+        if (declaration != null) { return signature(binder.moduleOf(symbol.module).source, declaration.span) }
+        var parameters := symbol.parameters.map(parameter => "{binder.variableOf(parameter).name}: {binder.display(binder.variableOf(parameter).type)}")
+        return "{binder.displayNameOf(id)}({parameters.join(", ")}): {binder.display(symbol.returnType)}"
+    }
+
+    /// Members reachable with `.` on a value of a type.
+    members(of: TypeId): CompletionItem[]
+    {
+        var type := unwrapped(of)
+        var root := binder.info(binder.rootOf(type))
+        mut var found: CompletionItem[] = []
+        for (field in binder.info(type).fields)
+        {
+            if (!field.isPrivate)
+            {
+                found.push({ label: field.name, kind: .Field, detail: displayField(field), documentation: commentOn(root.module, field.syntax?.span) })
+            }
+        }
+        for (name in root.methods.keys.sorted())
+        {
+            var id := root.methods[name]
+            if (id == null || binder.functionOf(id).isPrivate || binder.functionOf(id).isStatic)
+            {
+                continue
+            }
+            found.push({
+                label: name,
+                kind: binder.functionOf(id).kind == .Property ? .Property : .Method,
+                detail: functionSignature(id),
+                documentation: functionComment(id),
+            })
+        }
+        for (name in builtinMembers(type).sorted())
+        {
+            if (!root.methods.containsKey(name))
+            {
+                found.push({ label: name, kind: .Method, detail: "{binder.display(type)}.{name}" })
+            }
+        }
+        if (binder.info(type).isNominal)
+        {
+            found.push({ label: "toString", kind: .Method, detail: "toString(): string" })
+        }
+        return found
+    }
+
+    builtinMembers(type: TypeId): string[] => switch (binder.kindOf(type))
+    {
+        .String => stringMembers
+        .List => listMembers
+        .Integer or .Float => numberMembers
+        .Character => charMembers
+        .Range => rangeMembers
+        .Map => ["length", "isEmpty", "keys", "values", "get", "containsKey", "remove", "clear"]
+        .Set => ["length", "isEmpty", "contains", "union", "intersection", "difference", "add", "remove", "clear"]
+        _ => []
+    }
+
+    /// What `TypeName.` can reach: enum cases and static members.
+    staticMembers(type: TypeId): CompletionItem[]
+    {
+        var root := binder.info(binder.rootOf(type))
+        mut var found: CompletionItem[] = []
+        for (choice in root.cases)
+        {
+            found.push({ label: choice.name, kind: .EnumMember, detail: "{shortName(type)}.{choice.name}{displayFields(choice.fields)}" })
+        }
+        for (name in root.statics.keys.sorted())
+        {
+            switch (root.statics[name])
+            {
+                .Function(id) => found.push({ label: name, kind: .Method, detail: functionSignature(id), documentation: functionComment(id) })
+                .Variable(id) => found.push({ label: name, kind: .Field, detail: "{name}: {binder.display(binder.variableOf(id).type)}" })
+                _ => found.push({ label: name, kind: .Field, detail: name })
+            }
+        }
+        for (name in root.methods.keys)
+        {
+            var id := root.methods[name]
+            if (id == null || !binder.functionOf(id).isStatic || binder.functionOf(id).isPrivate || root.statics.containsKey(name)) { continue }
+            found.push({ label: name, kind: .Method, detail: functionSignature(id), documentation: functionComment(id) })
+        }
+        return found
+    }
+
+    declarationItem(source: Source, declaration: syntax.Declaration): CompletionItem => ({
+        label: nameOf(declaration),
+        kind: switch (declaration)
+        {
+            .Function(_) => .Function
+            .Struct(structure) => structure.isClass ? .Class : .Struct
+            .Enum(_) => .Enum
+            .Interface(_) => .Interface
+            _ => .Variable
+        },
+        detail: signature(source, spanOf(declaration)),
+        documentation: comment(source, spanOf(declaration)),
+    })
+
+    /// The exported declarations of a module, as `alias.` completes them.
+    moduleMembers(module: ModuleId): CompletionItem[]
+    {
+        var symbol := binder.moduleOf(module)
+        return symbol.syntax.declarations.filter(declaration => isExported(declaration) && !isExtension(declaration))
+            .sortBy(declaration => nameOf(declaration)).map(declaration => declarationItem(symbol.source, declaration))
+    }
+
+    isExtension(declaration: syntax.Declaration): bool => declaration is .Extension(_)
+
+    /// The names visible without a `.`: locals, the module's declarations, those of the prelude, and imports.
+    names(module: ModuleId, offset: int): CompletionItem[]
+    {
+        mut var seen: Set<string> = []
+        mut var found: CompletionItem[] = []
+        for (id in visibleVariables(module, offset))
+        {
+            var variable := binder.variableOf(id)
+            seen.add(variable.name)
+            found.push({ label: variable.name, kind: .Variable, detail: "{variable.mutable ? "mut var" : "var"} {variable.name}: {binder.display(variable.type)}" })
+        }
+        var own := binder.moduleOf(module)
+        var always := prelude
+        for (symbol in always == null ? [own] : [own, always])
+        {
+            for (declaration in symbol.syntax.declarations)
+            {
+                var name := nameOf(declaration)
+                if (isExtension(declaration) || symbol.key != own.key && !isExported(declaration) || seen.contains(name)) { continue }
+                seen.add(name)
+                found.push(declarationItem(symbol.source, declaration))
+            }
+        }
+        for (name in own.imports.keys)
+        {
+            if (seen.contains(name)) { continue }
+            if (own.imports[name] is .Module(imported, _)) { found.push({ label: name, kind: .Module, detail: "module {binder.moduleOf(imported).name}" }) }
+            else
+            {
+                found.push({ label: name, kind: .Variable, detail: name })
+            }
+        }
+        return found
+    }
+
+    /// A call's signature, for hints about its parameters.
+    callSignature(callee: Target?): CallSignature?
+    {
+        switch (callee)
+        {
+            .Function(id) => return parameterSignature(id)
+            .Variable(variable) =>
+            {
+                var local := closures[closureKey(variable)]
+                return local == null ? null : parameterSignature(local)
+            }
+            .Type(type) =>
+            {
+                var item := binder.info(type)
+                if (item.kind != .Struct && item.kind != .Class)
+                {
+                    return null
+                }
+                var fields := item.fields.map(field => (field.name, displayField(field) + (field.syntax?.default == null ? "" : " = …")))
+                var declaration := item.declaration
+                return builtSignature(shortName(type), fields, "", declaration == null ? "" : commentOn(item.module, spanOf(declaration)))
+            }
+            .Case(choice, owner) =>
+            {
+                if (choice.fields.isEmpty)
+                {
+                    return null
+                }
+                return builtSignature("{shortName(owner)}.{choice.name}", choice.fields.map(field => (field.name, displayField(field))), "", caseComment(choice, owner))
+            }
+            _ => return null
+        }
+    }
+
+    parameterSignature(id: FunctionId): CallSignature
+    {
+        var symbol := binder.functionOf(id)
+        mut var parts: (string, string)[] = []
+        for (parameter, i in symbol.parameters)
+        {
+            var variable := binder.variableOf(parameter)
+            if (variable.isThis) { continue }
+            var hasDefault := symbol.defaults.length > i && symbol.defaults[i] != null
+            parts.push((variable.name, "{variable.mutable ? "mut " : ""}{variable.name}: {binder.display(variable.type)}{hasDefault ? " = …" : ""}"))
+        }
+        var result := symbol.returnType == binder.types.nothing ? "" : ": {binder.display(symbol.returnType)}"
+        return builtSignature(symbol.declaration?.name ?? symbol.name, parts, result, functionComment(id))
+    }
+
+    builtSignature(name: string, parts: (string, string)[], result: string, documentation: string): CallSignature
+    {
+        mut var label := name + "("
+        mut var parameters: ParameterPlace[] = []
+        for ((parameter, text) in parts)
+        {
+            if (!parameters.isEmpty)
+            {
+                label += ", "
+            }
+            parameters.push({ name: parameter, start: label.length, end: label.length + text.length })
+            label += text
+        }
+        return { label: "{label}){result}", parameters: parameters, documentation: documentation }
+    }
+
+    caseComment(choice: EnumCaseSymbol, owner: TypeId): string =>
+        commentOn(binder.info(binder.rootOf(owner)).module, caseSyntax(owner, choice.name)?.span)
+
+    /// Markdown about a name, or about a value of a type when there's no name.
+    describe(target: Target?, type: TypeId?): string
+    {
+        switch (target)
+        {
+            .Variable(id) =>
+            {
+                var local := closures[closureKey(id)]
+                if (local != null)
+                {
+                    return described(functionSignature(local), functionComment(local))
+                }
+                var variable := binder.variableOf(id)
+                var prefix := variable.isParameter ? (variable.mutable ? "mut " : "") : variable.mutable ? "mut var " : "var "
+                return described("{prefix}{variable.name}: {binder.display(variable.type)}", commentOn(variable.module, variable.declaration?.span))
+            }
+            .Function(id) => return described(functionSignature(id), functionComment(id))
+            .Field(field, owner) =>
+            {
+                var root := binder.rootOf(owner)
+                return described("{binder.display(root)}.{displayField(field)}", commentOn(binder.info(root).module, field.syntax?.span))
+            }
+            .Case(choice, owner) => return described("{binder.display(binder.rootOf(owner))}.{choice.name}{displayFields(choice.fields)}", caseComment(choice, owner))
+            .Type(declared) =>
+            {
+                var item := binder.info(declared)
+                var declaration := item.declaration
+                var module := item.module
+                if (declaration == null || module == null)
+                {
+                    return described(binder.display(declared), "")
+                }
+                return described(signature(binder.moduleOf(module).source, spanOf(declaration)), commentOn(module, spanOf(declaration)))
+            }
+            .Module(id) => return described("module {binder.moduleOf(id).name}", moduleSummary(binder.moduleOf(id).source))
+            .Builtin(name, own) => return described("{name}: {binder.display(type ?? own)}", "")
+            _ => return type == null ? "" : described(binder.display(type), "")
+        }
+    }
+}
+
+function described(code: string, about: string): string => "```chimera\n{code}\n```" + (about.isEmpty ? "" : "\n\n{about}")
+
+/// The bracket that opens the group that ends right before `end`.
+function openBefore(source: Source, end: int): int?
+{
+    mut var depth := 0
+    mut var i := end - 1
+    while (i >= 0)
+    {
+        switch (source.at(i))
+        {
+            0x29 or 0x5D => depth += 1
+            0x28 or 0x5B =>
+            {
+                depth -= 1
+                if (depth == 0)
+                {
+                    return i
+                }
+            }
+            _ => { }
+        }
+        i -= 1
+    }
+    return null
+}
+
+/// Where the expression before a `.` starts: names, dots, and balanced brackets.
+export function receiverStart(source: Source, dot: int): int
+{
+    mut var start := dot
+    while (start > 0)
+    {
+        var byte := source.at(start - 1)
+        if (isWordPart(byte) || byte == 0x2E || byte == 0x3F || byte == 0x21)
+        {
+            start -= 1
+            continue
+        }
+        var open := byte == 0x29 || byte == 0x5D ? openBefore(source, start) : null
+        if (open == null)
+        {
+            return start
+        }
+        start = open
+    }
+    return start
+}
+
+/// What can be written anywhere: keywords, and the functions and types that are always there.
+export function keywords(types: string[]): CompletionItem[] =>
+    reservedWords.sorted().map(word => CompletionItem(label: word, kind: .Keyword, detail: "keyword")) +
+    coreFunctions.sorted().map(name => CompletionItem(label: name, kind: .Function, detail: "built-in function")) +
+    types.sorted().map(name => CompletionItem(label: name, kind: .Struct, detail: "built-in type"))

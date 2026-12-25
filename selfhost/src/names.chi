@@ -10,37 +10,36 @@ import { BindError, ExtensionId, FunctionSymbol, Located, ModuleId, ModuleSymbol
 import syntax
 import tasks
 
-function isReserved(name: string): bool => switch (name)
-{
-    "as" or "await" or "break" or "catch" or "class" or "constructor" or "continue" or "defer" or "destructor" or "do" or "else" => true
-    "enum" or "export" or "extension" or "false" or "finally" or "for" or "function" or "if" or "impl" or "import" or "in" => true
-    "interface" or "is" or "lock" or "mut" or "null" or "or" or "private" or "return" or "shared" or "spawn" or "static" => true
-    "struct" or "switch" or "this" or "throw" or "true" or "try" or "unsafe" or "var" or "void" or "weak" or "when" or "while" or "with" => true
-    _ => false
-}
+export var reservedWords := [
+    "as", "await", "break", "catch", "class", "constructor", "continue", "defer", "destructor", "do", "else",
+    "enum", "export", "extension", "false", "finally", "for", "function", "if", "impl", "import", "in",
+    "interface", "is", "lock", "mut", "null", "or", "private", "return", "shared", "spawn", "static", "struct",
+    "switch", "this", "throw", "true", "try", "unsafe", "var", "void", "weak", "when", "while", "with",
+]
 
-function isStringMember(name: string): bool => switch (name)
-{
-    "length" or "byteLength" or "isEmpty" or "chars" or "bytes" or "contains" or "startsWith" or "endsWith" or "indexOf" or "slice" => true
-    "split" or "replace" or "trim" or "trimStart" or "trimEnd" or "toLower" or "toUpper" or "repeat" or "padStart" or "padEnd" => true
-    "toString" or "cString" => true
-    _ => false
-}
+export var stringMembers := [
+    "length", "byteLength", "isEmpty", "chars", "bytes", "contains", "startsWith", "endsWith", "indexOf",
+    "slice", "split", "replace", "trim", "trimStart", "trimEnd", "toLower", "toUpper", "repeat", "padStart",
+    "padEnd", "toString", "cString",
+]
 
-function isListMember(name: string): bool => switch (name)
-{
-    "length" or "isEmpty" or "first" or "last" or "get" or "slice" or "contains" or "indexOf" or "find" or "any" or "all" or "count" => true
-    "filter" or "map" or "reduce" or "sortBy" or "sorted" or "reversed" or "join" or "sum" or "min" or "max" or "push" or "append" => true
-    "pop" or "insert" or "removeAt" or "clear" or "toString" or "findIndex" or "flatten" => true
-    _ => false
-}
+export var listMembers := [
+    "length", "isEmpty", "first", "last", "get", "slice", "contains", "indexOf", "find", "any", "all", "count",
+    "filter", "map", "reduce", "sortBy", "sorted", "reversed", "join", "sum", "min", "max", "push", "append",
+    "pop", "insert", "removeAt", "clear", "toString", "findIndex", "flatten",
+]
+
+/// `toList`, and the list methods that a range has too.
+export var rangeMembers := ["toList", "map", "filter", "reduce", "contains", "any", "all", "count", "find", "sum", "min", "max", "reversed", "join"]
+
+export var numberMembers := ["abs", "min", "max", "format", "toString"]
+
+export var charMembers := ["code", "isDigit", "isAsciiLetter", "isAsciiAlphanumeric", "isWhitespace", "isUpper", "isLower", "toUpper", "toLower", "toString"]
 
 /// Functions that are always there.
-function isCoreFunction(name: string): bool => switch (name)
-{
-    "print" or "printError" or "panic" or "assert" or "assertEqual" or "assertThrows" or "sizeOf" or "alignOf" or "capture" => true
-    _ => false
-}
+export var coreFunctions := [
+    "print", "printError", "panic", "assert", "assertEqual", "assertThrows", "sizeOf", "alignOf", "capture",
+]
 
 export function plural(count: int): string => count == 1 ? "" : "s"
 
@@ -60,7 +59,7 @@ export extension Binder
 
     validateName(name: string, span: Span): void or BindError
     {
-        if (types.named.containsKey(name) || isReserved(name))
+        if (types.named.containsKey(name) || reservedWords.contains(name))
         {
             throw error(span, "`{name}` is reserved and can't be redeclared", "choose a different name", "CHI0032")
         }
@@ -72,7 +71,7 @@ export extension Binder
 
     bindImport(syntax: syntax.ImportSyntax): void or BindError
     {
-        var found := moduleIds.find(id => moduleOf(id).key == syntax.module)
+        var found := moduleIds.find(id => moduleOf(id).key == syntax.key)
         if (found == null) { throw error(syntax.span, "module `{syntax.module}` was not found", "check the module path and package dependencies") }
         if (syntax.names.isEmpty)
         {
@@ -182,7 +181,7 @@ export extension Binder
         var type := types.named[name]
         if (type != null) { return .Type(type, name) }
         if (name == "Comparable" || name == "Equatable" || name == "Hashable") { return .Type(builtinInterface(name), name) }
-        if (isCoreFunction(name)) { return .Builtin(name) }
+        if (coreFunctions.contains(name)) { return .Builtin(name) }
         var prelude := modules.find(module => module.key == "std.prelude")
         var always := prelude == null ? null : prelude.members[name]
         if (always != null) { return always }
@@ -213,9 +212,9 @@ export extension Binder
     {
         if (type == types.text)
         {
-            return isStringMember(name)
+            return stringMembers.contains(name)
         }
-        return kindOf(type) == .List && isListMember(name) || info(type).isNumeric && ["abs", "min", "max", "format", "toString"].contains(name)
+        return kindOf(type) == .List && listMembers.contains(name) || info(type).isNumeric && numberMembers.contains(name)
     }
 
     /// The type whose members the function being bound is in, or null.
@@ -387,7 +386,7 @@ export extension Binder
     {
         for (syntax in current.syntax.imports)
         {
-            if (syntax.module == moduleOf(owner).key)
+            if (syntax.key == moduleOf(owner).key)
             {
                 current.usedImports.add(syntax.names.isEmpty ? importedName(syntax) : syntax.names[0].text)
             }
@@ -401,7 +400,7 @@ export extension Binder
         mut var result := current.extensions
         for (syntax in current.syntax.imports)
         {
-            var target := moduleIds.find(id => moduleOf(id).key == syntax.module)
+            var target := moduleIds.find(id => moduleOf(id).key == syntax.key)
             if (target != null && target != module) { result += exportedExtensions(target) }
         }
         for (id in moduleIds)

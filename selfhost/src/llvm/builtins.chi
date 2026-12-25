@@ -143,7 +143,7 @@ export extension Emitter
         var type := item.rawType ?? types.integer
         var table := literalName("raw")
         var values := item.cases.map(choice => "{llvm(type)} {choice.rawValue.digits}").join(", ")
-        globals.push("{table} = private constant [{item.cases.length} x {llvm(type)}] [{values}]")
+        addGlobal("{table} = private constant [{item.cases.length} x {llvm(type)}] [{values}]")
         var tag := out.value("extractvalue {llvm(value.type)} {value.code}, 0")
         var address := out.value("getelementptr {llvm(type)}, ptr {table}, i32 {tag}")
         var loaded := out.value("load {llvm(type)}, ptr {address}")

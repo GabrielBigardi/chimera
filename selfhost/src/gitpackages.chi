@@ -1,0 +1,249 @@
+/// Git dependencies (22.3): `name = { git = "url", tag = "v1.0.0" }`, or `branch` or `rev`, or none for the repository's
+/// default branch. The application's chimera.lock records the commit each one resolved to, so later builds use the same
+/// code until `chi update`. Checkouts are kept by commit in ~/.chimera/packages (or $CHIMERA_PACKAGES) and fetched with
+/// the git program.
+import { Fetching, PackageError, native } from packages
+import std.env
+import std.fs
+import std.hash
+import std.path
+import std.process
+import std.random
+import std.encoding
+import { TomlError, TomlTable, TomlValue, parseToml } from toml
+
+export struct GitSource
+{
+    url: string
+    /// `tag`, `branch`, `rev`, or `default` without a name.
+    kind: string
+    name: string? = null
+
+    /// How chimera.lock names the requested version: "tag:v1.0.0", "branch:main", "rev:abc", "default".
+    reference: string => name == null ? kind : "{kind}:{name}"
+    described: string => name == null ? "{url} (default branch)" : "{url} ({kind} {name})"
+}
+
+/// A repository and the version that's asked of it.
+export struct Requested
+{
+    url: string
+    reference: string
+}
+
+export class LockFile
+{
+    path: string
+    /// The commits the file names, and those this build uses.
+    commits: Map<Requested, string>
+    mut used: Map<Requested, string> = [:]
+}
+
+var lockHeader := "# chimera.lock: the commit each git dependency resolved to. chi writes this file; commit it so\n# every build uses the same code, and run `chi update` to move to newer commits.\n\n"
+
+export function readLock(directory: string): LockFile
+{
+    var file := path.join(directory, "chimera.lock")
+    mut var commits: Map<Requested, string> = [:]
+    if (!fs.exists(file))
+    {
+        return LockFile(path: file, commits: commits)
+    }
+    try
+    {
+        if (parseToml(fs.read(file)).entries["git"] is .List(items))
+        {
+            for (item in items)
+            {
+                if (item is .Table(entry))
+                {
+                    var url := entry.text("url")
+                    var reference := entry.text("reference")
+                    var commit := entry.text("commit")
+                    if (url != null && reference != null && commit != null && isCommit(commit))
+                    {
+                        commits[Requested(url: url, reference: reference)] = commit
+                    }
+                }
+            }
+        }
+    }
+    catch (_: TomlError)
+    {
+        throw PackageError(message: "{native(file)}: invalid lock file; delete it and build again to recreate it")
+    }
+    return LockFile(path: file, commits: commits)
+}
+
+/// Writes the commits this build used, when they differ from the file's.
+export function writeLock(locked: LockFile)
+{
+    if (locked.used == locked.commits && (locked.used.isEmpty || fs.exists(locked.path)))
+    {
+        return
+    }
+    if (locked.used.isEmpty && !fs.exists(locked.path))
+    {
+        return
+    }
+    mut var text := lockHeader
+    for (key in locked.used.keys.sortBy(key => "{key.url}\n{key.reference}"))
+    {
+        text += "[[git]]\nurl = {quoted(key.url)}\nreference = {quoted(key.reference)}\ncommit = \"{locked.used[key] ?? ""}\"\n"
+    }
+    fs.write(locked.path, text)
+}
+
+/// Text as TOML writes it.
+export function quoted(text: string): string =>
+    "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+function isCommit(text: string): bool =>
+    (text.length == 40 || text.length == 64) &&
+    text.chars().all(character => character.isDigit || character >= 'a' && character <= 'f')
+
+function packageCache(): string
+{
+    var configured := env.get("CHIMERA_PACKAGES")
+    if (configured != null && !configured.isEmpty)
+    {
+        return configured
+    }
+    return path.joinAll([env.get("USERPROFILE") ?? env.get("HOME") ?? ".", ".chimera", "packages"])
+}
+
+/// A readable folder name for a repository, made unique by a hash of its full URL.
+function repositoryFolder(url: string): string
+{
+    mut var trimmed := url
+    while (trimmed.endsWith("/"))
+    {
+        trimmed = trimmed.slice(0, to: trimmed.length - 1)
+    }
+    if (trimmed.endsWith(".git"))
+    {
+        trimmed = trimmed.slice(0, to: trimmed.length - 4)
+    }
+    var last := trimmed.replace("\\", "/")
+        .replace(":", "/")
+        .split("/")
+        .filter(part => !part.isEmpty)
+        .last ??
+        "repository"
+    var name := last.chars()
+        .map(character => character.isAsciiAlphanumeric || character == '-' || character == '_' || character == '.' ? "{character}" : "_")
+        .join("")
+    return "{name}-{encoding.hex(hash.sha256(url.bytes())).slice(0, to: 12)}"
+}
+
+/// The directory holding a git dependency's files at the commit the lock file names, or for a new or updated dependency,
+/// at the commit its reference names now.
+export function resolveGit(
+    alias: string,
+    wanted: GitSource,
+    locked: LockFile,
+    fetching: Fetching,
+): string
+{
+    var folder := path.join(packageCache(), repositoryFolder(wanted.url))
+    var key := Requested(url: wanted.url, reference: wanted.reference)
+    var commit := locked.used[key] ?? (fetching == .All ? null : locked.commits[key])
+    if (commit != null && fs.isDirectory(path.join(folder, commit)))
+    {
+        locked.used[key] = commit
+        return path.join(folder, commit)
+    }
+    if (fetching == .None)
+    {
+        throw PackageError(message: "dependency {alias} from {wanted.described} hasn't been fetched yet; run `chi build` to fetch it")
+    }
+    var directory := fetch(wanted, commit, folder)
+    locked.used[key] = path.fileName(directory)
+    return directory
+}
+
+function fetch(wanted: GitSource, commit: string?, folder: string): string
+{
+    fs.createDirectory(folder)
+    var temporary := path.join(folder, "fetching-{random.below(1_000_000_000_000_000)}")
+    try
+    {
+        git(null, ["clone", "--quiet", "--no-checkout", "--", wanted.url, temporary])
+        var target := commit ?? switch (wanted.kind)
+        {
+            "tag" => "refs/tags/{wanted.name ?? ""}"
+            "branch" => "refs/remotes/origin/{wanted.name ?? ""}"
+            "rev" => wanted.name ?? ""
+            _ => "HEAD"
+        }
+        var resolved := resolve(wanted, commit, temporary, target)
+        git(
+            temporary,
+            ["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", resolved],
+        )
+        fs.deleteDirectory(path.join(temporary, ".git"), recursive: true)
+        var final := path.join(folder, resolved)
+        if (!fs.isDirectory(final))
+        {
+            fs.rename(temporary, final)
+        }
+        if (!fs.exists(path.join(final, "chimera.toml")))
+        {
+            throw PackageError(message: "{wanted.described} has no chimera.toml at its root, so it isn't a Chimera package")
+        }
+        return final
+    }
+    finally
+    {
+        if (fs.isDirectory(temporary))
+        {
+            fs.deleteDirectory(temporary, recursive: true)
+        }
+    }
+}
+
+/// The commit that a tag, a branch or part of a commit's number stands for.
+function resolve(wanted: GitSource, commit: string?, directory: string, target: string): string
+{
+    try
+    {
+        return git(directory, ["rev-parse", "--verify", "--quiet", target + "^\{commit\}"])
+    }
+    catch (_: PackageError)
+    {
+        throw PackageError(message: commit == null ? "{wanted.described}: no such {wanted.kind}" : "{wanted.described}: the locked commit {commit} is gone; run `chi update`")
+    }
+}
+
+function git(directory: string?, arguments: string[]): string
+{
+    // Files arrive exactly as committed, whatever the user's line ending settings. A missing credential fails instead of
+    // waiting for someone to type it: git asks a program that answers with nothing.
+    var settings := [
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "core.askPass=echo",
+        "-c",
+        "credential.interactive=false",
+    ]
+    var result := run(settings + arguments, directory)
+    if (!result.succeeded)
+    {
+        var reason := result.errorOutput.trim()
+        throw PackageError(message: "git {arguments[0]} failed" + (reason.isEmpty ? "" : ": {reason}"))
+    }
+    return result.output.trim()
+}
+
+function run(arguments: string[], directory: string?): process.Output
+{
+    try
+    {
+        return process.run("git", arguments, directory: directory)
+    }
+    catch (_: process.ProcessError)
+    {
+        throw PackageError(message: "git dependencies need the git program; install git and put it on PATH")
+    }
+}

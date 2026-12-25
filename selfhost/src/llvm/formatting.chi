@@ -14,7 +14,7 @@ import llvm.objects
 import { Formatter } from llvm.queues
 import llvm.runtime
 import { Span } from source
-import { EnumCaseSymbol, TypeId } from symbols
+import { EnumCaseSymbol, FieldSymbol, TypeId } from symbols
 
 export extension Emitter
 {
@@ -28,6 +28,17 @@ export extension Emitter
             if (message != null && functionOf(message).kind == .Property &&
                 functionOf(message)
                 .returnType == types.text) { return callMember(message, value, []) }
+        }
+        var field := errorName ? messageField(type) : null
+        if (field != null)
+        {
+            if (kindOf(type) == .Class) { return read(Place(
+                code: fieldAddress(value.code, type, field.index),
+                type: field.type,
+            )) }
+            var text := out.value("extractvalue {llvm(type)} {value.code}, {field.index}")
+            retain(text, field.type)
+            return own(text, field.type)
         }
         var custom := replacement(type, "toString", 0)
         if (custom != null && !errorName &&
@@ -53,6 +64,14 @@ export extension Emitter
             formatters.push({ type: type, nested: nested, errorName: errorName, name: name })
         }
         return own(out.value("call ptr {quoted(name)}({llvm(type)} {value.code})"), types.text)
+    }
+
+    /// An error's own message can be a field as well as a property, as for any interface (13.2).
+    messageField(type: TypeId): FieldSymbol?
+    {
+        var item := info(type)
+        if (!item.isError || item.kind != .Struct && item.kind != .Class) { return null }
+        return item.fields.find(field => field.name == "message" && field.type == types.text && !field.isPrivate)
     }
 
     emitFormatter(formatter: Formatter)

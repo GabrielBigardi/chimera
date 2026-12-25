@@ -28,6 +28,13 @@ and error streams. The program is found the way a shell finds commands; it reads
 its standard input, and runs in `directory` when one is given. Other tasks keep running in
 the meantime.
 
+## `export function runAttached(program: string, arguments: string[] = [], directory: string? = null): int or ProcessError`
+
+Runs `program` with `arguments` as a shell does: with this program's own input, output and error
+streams, so it can talk to the user. Waits for it to end and returns its exit code. It's found
+the way a shell finds commands, and runs in `directory` when one is given. Other tasks keep
+running in the meantime.
+
 ## `export function exit(code: int): never`
 
 Ends the program at once with `code`, without waiting for tasks or running destructors.

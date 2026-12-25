@@ -252,6 +252,17 @@ public sealed class Parser
         return new(name.Text, parameters, returnType, errors, body, expression, exported, name.Span) { TypeParameters = typeParameters };
     }
 
+    // Whether a `{` starts an object literal rather than a block: `{ name: value` or `{ name, other`, on one
+    // line or several, and with `alone` also `{ name }`, which could be a lambda's block. `name: for` is a loop.
+    private bool AtObject(bool alone)
+    {
+        int Next(int index) { while (Peek(index).Kind == TokenKind.Newline) { index++; } return index; }
+        if (!At("{")) { return false; }
+        var name = Next(1);
+        if (Peek(name).Kind != TokenKind.Identifier) { return false; }
+        return Peek(name + 1).Text == "," || alone && Peek(Next(name + 1)).Text == "}" || Peek(name + 1).Text == ":" && Peek(name + 2).Text is not ("for" or "while" or "do");
+    }
+
     private (BlockStatement? Body, Expression? Expression) ParseBody()
     {
         if (At("=>") || Current.Kind == TokenKind.Newline && NextAfterLines("=>"))
@@ -259,7 +270,7 @@ public sealed class Parser
             SkipLines();
             Take();
             SkipLines();
-            if (At("{") && Peek(1).Kind == TokenKind.Identifier && (Peek(2).Text is "," or "}" || Peek(2).Text == ":" && Peek(3).Text is not ("for" or "while" or "do")))
+            if (AtObject(alone: true))
             {
                 throw Error(Current.Span, "an object literal right after \u0060=>\u0060 needs parentheses", "wrap it in parentheses: \u0060=> ({ field: value })\u0060", "CHI0028");
             }
@@ -1106,7 +1117,7 @@ public sealed class Parser
         var result = Match(":") ? ParseType(functionReturn: true) : null;
         Expect("=>");
         SkipLines();
-        if (At("{") && Peek(1).Kind == TokenKind.Identifier && (Peek(2).Text is "," || Peek(2).Text == ":" && Peek(3).Text is not ("for" or "while" or "do")))
+        if (AtObject(alone: false))
         {
             throw Error(Current.Span, "an object literal right after \u0060=>\u0060 needs parentheses", "wrap it in parentheses: \u0060value => ({ field: value })\u0060", "CHI0028");
         }

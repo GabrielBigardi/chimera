@@ -67,6 +67,7 @@ function main(args: string[]): int
         fs.write("tree/a/b/two.txt", "22")
         fs.write("tree/zeta.txt", "333")
         print("{fs.listDirectory("tree")} {fs.listDirectory("tree/a")} {fs.isDirectory("tree/a")} {fs.isDirectory("tree/zeta.txt")}")
+        print("files: {fs.exists("tree/zeta.txt")} {fs.exists("tree/a")} {fs.exists("tree/none")}")
         fs.copy("tree/zeta.txt", "tree/copy.txt")
         fs.rename("tree/copy.txt", "tree/a/moved.txt")
         print("{fs.size("tree/a/moved.txt")} {fs.listDirectory("tree/a")}")

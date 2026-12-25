@@ -42,8 +42,9 @@ internal static class TestSupport
     public static bool Release => Environment.GetEnvironmentVariable("CHIMERA_TEST_CONFIGURATION") == "Release";
     public static string[] BuildOptions => Release ? ["--release"] : [];
 
+    // `input` is what the program reads; without it, the program has this process's input.
     public static async Task<(int ExitCode, string Output, string Error)> Run(string command, string[] args, string? workingDirectory = null,
-        IReadOnlyDictionary<string, string>? environment = null, int seconds = 60)
+        IReadOnlyDictionary<string, string>? environment = null, int seconds = 60, string? input = null)
     {
         var start = new ProcessStartInfo(command)
         {
@@ -54,12 +55,27 @@ internal static class TestSupport
             StandardErrorEncoding = Encoding.UTF8,
             WorkingDirectory = workingDirectory ?? Environment.CurrentDirectory
         };
+        if (input is not null)
+        {
+            start.RedirectStandardInput = true;
+            start.StandardInputEncoding = new UTF8Encoding(false);
+        }
         foreach (var arg in args) { start.ArgumentList.Add(arg); }
         start.Environment["CHIMERA_TEST_CHECK_LEAKS"] = "1";
         foreach (var (name, value) in environment ?? new Dictionary<string, string>()) { start.Environment[name] = value; }
         using var process = Process.Start(start) ?? throw new InvalidOperationException($"failed to start {command}");
         var output = process.StandardOutput.ReadToEndAsync();
         var error = process.StandardError.ReadToEndAsync();
+        if (input is not null)
+        {
+            // A program that ends without reading its input closes the pipe.
+            try
+            {
+                await process.StandardInput.WriteAsync(input);
+                process.StandardInput.Close();
+            }
+            catch (IOException) { }
+        }
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
         try
         {
@@ -75,9 +91,9 @@ internal static class TestSupport
     }
 
     public static Task<(int ExitCode, string Output, string Error)> Cli(string[] args, string? workingDirectory = null,
-        IReadOnlyDictionary<string, string>? environment = null, int seconds = 60) =>
+        IReadOnlyDictionary<string, string>? environment = null, int seconds = 60, string? input = null) =>
         Run(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet",
-            [typeof(Chimera.Cli.Program).Assembly.Location, .. args], workingDirectory, environment, seconds);
+            [typeof(Chimera.Cli.Program).Assembly.Location, .. args], workingDirectory, environment, seconds, input);
 
     public static string Clang => Environment.GetEnvironmentVariable("CHIMERA_CLANG") ?? "clang";
 

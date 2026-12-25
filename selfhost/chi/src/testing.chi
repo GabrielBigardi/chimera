@@ -1,0 +1,145 @@
+/// `chi test`: one program holds every test and runs the one its argument numbers, each in a process of its own.
+import { CommandError, Program } from compiling
+import { build } from linking
+import { Package } from compiler.packages
+import std.fs
+import std.path
+import std.process
+import std.random
+import std.time
+import { isWindows } from toolchain
+
+struct Ended
+{
+    exitCode: int
+    output: string
+    errors: string
+}
+
+export function runTests(
+    package: Package,
+    program: Program,
+    filter: string,
+    isRelease: bool,
+    timeout: float,
+    llvm: string,
+): int
+{
+    var folder := path.joinAll([
+        package.directory,
+        "build",
+        ".chi-tests-{random.below(1_000_000_000_000)}",
+    ])
+    var tests := program.tests.filter(id => (program.binder.functionOf(id).test?.name ?? "").contains(filter))
+    mut var passed := 0
+    mut var failed := 0
+    fs.createDirectory(folder)
+    try
+    {
+        var file := path.join(folder, isWindows() ? "tests.exe" : "tests")
+        if (!tests.isEmpty)
+        {
+            build({
+                program: program,
+                native: package.native,
+                output: file,
+                isRelease: isRelease,
+                llvm: llvm,
+                tests: tests,
+                cache: path.joinAll([
+                    package.directory,
+                    "build",
+                    ".chi-cache",
+                    isRelease ? "tests.release" : "tests.debug",
+                ]),
+            })
+        }
+        for (test, i in tests)
+        {
+            var name := program.binder.functionOf(test).test?.name ?? ""
+            var result := runTest(file, i, timeout)
+            if (result.exitCode == 0)
+            {
+                passed += 1
+                print("PASS  {name}")
+                continue
+            }
+            failed += 1
+            print("FAIL  {name}")
+            var message := (result.errors + result.output).replace("\r\n", "\n").trimEnd()
+            for (line in (message.isEmpty ? "test process exited with code {result.exitCode}" : message).split("\n"))
+            {
+                print("      {line}")
+            }
+        }
+        print("\n{passed} passed, {failed} failed")
+        return failed == 0 ? 0 : 1
+    }
+    finally
+    {
+        removeFolder(folder)
+    }
+}
+
+/// Runs one test, and ends it when it takes too long.
+function runTest(file: string, number: int, timeout: float): Ended
+{
+    var child := process.start(file, ["{number}"], errorOutput: .Capture)
+    child.closeInput()
+    var output := spawn readAll(child, isErrors: false)
+    var errors := spawn readAll(child, isErrors: true)
+    var clock := time.stopwatch()
+    while (child.running())
+    {
+        if (clock.seconds > timeout)
+        {
+            child.kill()
+            child.wait()
+            return { exitCode: 1, output: await output, errors: "test timed out after {timeout.format(0)} seconds\n" + await errors }
+        }
+        time.sleep(2)
+    }
+    return { exitCode: child.wait(), output: await output, errors: await errors }
+}
+
+function readAll(child: process.Child, isErrors: bool): string
+{
+    mut var bytes: u8[] = []
+    while (true)
+    {
+        var more := isErrors ? child.readError() : child.read()
+        if (more.isEmpty)
+        {
+            return string.fromUtf8Lossy(bytes)
+        }
+        bytes.append(more)
+    }
+}
+
+/// A test program that just exited can stay locked for a moment on Windows (an antivirus scan, for example), so removing the
+/// folder is retried; failing to remove it doesn't change the test results, so it's reported as a warning.
+function removeFolder(folder: string)
+{
+    for (attempt in 1..=20)
+    {
+        try
+        {
+            if (fs.isDirectory(folder))
+            {
+                fs.deleteDirectory(folder, recursive: true)
+            }
+            return
+        }
+        catch (error: fs.IoError)
+        {
+            if (attempt == 20)
+            {
+                printError("chi: warning: couldn't remove {folder}: {error.message}")
+            }
+            else
+            {
+                time.sleep(100 * attempt.min(5))
+            }
+        }
+    }
+}

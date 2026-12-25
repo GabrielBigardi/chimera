@@ -303,7 +303,7 @@ public sealed partial class Binder
         { throw Error(syntax.Span, "lambda parameter count doesn't match its expected type", "use the expected number of parameters"); }
         var number = module.LocalFunctions++;
         var callable = new FunctionSymbol($"lambda.{number}", module)
-        { Parent = function, Lambda = syntax, LinkName = $"chi.{module.Name}.lambda.{number}" };
+        { Parent = function, Lambda = syntax, LinkName = $"chi.{module.Syntax.Key}.lambda.{number}" };
         foreach (var (parameter, index) in syntax.Parameters.Select((parameter, index) => (parameter, index)))
         {
             if (parameter.Mutable) { throw Error(parameter.Span, "lambda parameters are immutable", "use a named function for mutable parameters"); }

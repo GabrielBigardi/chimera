@@ -1,0 +1,319 @@
+/// From a package to LLVM code, and from that to objects.
+import { compile } from backend
+import { BindError, FunctionId, ModuleSymbol } from compiler.symbols
+import { Binder, binder } from compiler.binder
+import compiler.bodies
+import compiler.checks
+import compiler.generics
+import { withLibrary } from compiler.library
+import { Emitter } from compiler.llvm.emitter
+import compiler.llvm.functions
+import { ModuleCode } from compiler.llvm.splitting
+import { Package, native } from compiler.packages
+import { Target } from compiler.target
+import { report } from reporting
+import { Diagnostic, Source } from compiler.source
+import std.encoding
+import std.env
+import std.fs
+import std.hash
+import std.path
+import std.process
+import std.random
+import { findLibrary, isWindows, version } from toolchain
+
+/// Thrown when a command can't do its work, with what to show the user.
+export struct CommandError impl Error
+{
+    message: string
+}
+
+/// Thrown when the program has errors, once they've been shown.
+export struct InvalidProgram impl Error
+{
+    message: string => "the program has errors"
+}
+
+/// An error or a warning, with the source it's in.
+export struct Problem
+{
+    source: Source
+    diagnostic: Diagnostic
+}
+
+/// Thrown when the program has errors, which haven't been shown.
+export struct ProgramError impl Error
+{
+    problems: Problem[]
+
+    message: string => problems.isEmpty ? "the program has errors" : problems[0].diagnostic.message
+}
+
+export struct Program
+{
+    binder: Binder
+    /// Null for a library.
+    main: FunctionId?
+    /// The functions as they're written: generic ones, and no copies of them.
+    functions: FunctionId[]
+
+    warnings: Problem[] =>
+        binder.warnings.map(warning => Problem(
+            source: binder.moduleOf(warning.module).source,
+            diagnostic: warning.diagnostic,
+        ))
+
+    tests: FunctionId[] => binder.declaredFunctions.filter(id => binder.functionOf(id).test != null)
+}
+
+/// Checks a package, showing its errors and warnings.
+export function check(
+    package: Package,
+    target: Target,
+    requireMain: bool,
+    includeTests: bool,
+): Program
+{
+    try
+    {
+        var program := bind(package.modules, target, requireMain, includeTests)
+        for (warning in program.warnings)
+        {
+            report(warning.source, warning.diagnostic)
+        }
+        return program
+    }
+    catch (error: ProgramError)
+    {
+        for (problem in error.problems)
+        {
+            report(problem.source, problem.diagnostic)
+        }
+        throw InvalidProgram()
+    }
+}
+
+/// Works out what a program's modules mean, or throws every error in them.
+export function bind(
+    modules: ModuleSymbol[],
+    target: Target,
+    requireMain: bool,
+    includeTests: bool,
+): Program
+{
+    mut var wrong: Problem[] = []
+    for (module in modules)
+    {
+        for (error in module.syntax.errors)
+        {
+            wrong.push({ source: module.source, diagnostic: error })
+        }
+    }
+    if (!wrong.isEmpty)
+    {
+        throw ProgramError(problems: wrong)
+    }
+    var library := findLibrary()
+    if (!fs.isDirectory(library.path))
+    {
+        throw CommandError(message: "the standard library was not found: {native(library.path)} (from {library.source})")
+    }
+    var program := binder(withLibrary(modules, library.path), target)
+    try
+    {
+        program.bindDeclarations()
+        program.bindBodies(includeTests)
+        program.checkProgram(requireMain)
+        if (program.needsLargeNumbers)
+        {
+            throw CommandError(message: "a whole number too large for a u64 is needed as a float, which this compiler can't work out yet")
+        }
+        var functions := program.declaredFunctions
+        // Some mistakes, such as generic functions that need endless copies, only show in the copies.
+        program.copyGenerics()
+        return { binder: program, main: program.findMain(isRequired: false), functions: functions }
+    }
+    catch (error: BindError)
+    {
+        throw ProgramError(problems: error.problems.map(problem => Problem(
+            source: program.moduleOf(problem.module).source,
+            diagnostic: problem.diagnostic,
+        )))
+    }
+}
+
+function emitter(program: Program, isRelease: bool, tests: FunctionId[]?): Emitter =>
+    Emitter(binder: program.binder, isRelease: isRelease, tests: tests)
+
+/// One object for the whole program, for --emit-object.
+export function emitObject(program: Program, output: string, isRelease: bool)
+{
+    var code := emitter(program, isRelease, null).emit()
+    fs.createDirectory(path.parent(output) ?? ".")
+    if (env.get("CHIMERA_DUMP_IR") == "1")
+    {
+        fs.write(path.withExtension(output, ".ll"), code)
+    }
+    compile(code, program.binder.target, output, isRelease)
+}
+
+/// Code that has no object yet.
+struct Missing
+{
+    text: string
+    object: string
+}
+
+/// The program's objects, for linking: in debug builds, one for each module; in release builds, one for the whole program,
+/// so LLVM optimizes across modules. Each is kept in `cache` under a hash of its code, and a build compiles only what
+/// isn't there yet, so a rebuild compiles just the modules whose code changed. Objects this build doesn't use are removed
+/// from `cache`. `tests` makes a `chi test` program.
+export function emitObjects(
+    program: Program,
+    cache: string,
+    llvm: string,
+    isRelease: bool,
+    tests: FunctionId[]? = null,
+): string[]
+{
+    var emitter := emitter(program, isRelease, tests)
+    var modules := isRelease ? [ModuleCode(
+        name: "program",
+        text: emitter.emit(),
+    )] : emitter.emitModules()
+    var ending := program.binder.target.isWindows ? ".obj" : ".o"
+    fs.createDirectory(cache)
+    mut var objects: string[] = []
+    mut var missing: Missing[] = []
+    for (module in modules)
+    {
+        if (env.get("CHIMERA_DUMP_IR") == "1")
+        {
+            fs.write(path.join(cache, "{module.name}.ll"), module.text)
+        }
+        var mode := isRelease ? "release" : "debug"
+        var key := encoding.hex(hash.sha256("chi {version}\nLLVM {llvm}\n{mode}\n{module.text}".bytes()))
+            .slice(0, to: 32)
+        var object := native(path.join(cache, key + ending))
+        objects.push(object)
+        if (!fs.exists(object) && !missing.any(item => item.object == object))
+        {
+            missing.push({ text: module.text, object: object })
+        }
+    }
+    compileMissing(missing, program.binder.target, isRelease)
+    for (name in fs.listDirectory(cache))
+    {
+        var file := native(path.join(cache, name))
+        if (!name.endsWith(ending) || objects.contains(file))
+        {
+            continue
+        }
+        // Another program may be using an old object right now, which is no reason to fail.
+        try
+        {
+            fs.delete(file)
+        }
+        catch (_: fs.IoError)
+        {
+            continue
+        }
+    }
+    return objects
+}
+
+/// A name for a file that's still being written, so that nothing takes it for a whole one.
+function temporary(file: string): string => "{file}.{random.below(1_000_000_000_000)}.tmp"
+
+function compileTo(code: string, target: Target, object: string, isRelease: bool)
+{
+    var unfinished := temporary(object)
+    try
+    {
+        compile(code, target, unfinished, isRelease)
+        fs.rename(unfinished, object)
+    }
+    finally
+    {
+        if (fs.exists(unfinished))
+        {
+            fs.delete(unfinished)
+        }
+    }
+}
+
+/// Compiles code that has no object yet. LLVM keeps the thread it runs on busy, so a lot of code goes to other processes of
+/// chi, which compile it at the same time.
+function compileMissing(missing: Missing[], target: Target, isRelease: bool)
+{
+    var workers := (int.parse(env.get("NUMBER_OF_PROCESSORS") ?? "") ?? 4)
+        .min(8)
+        .min(missing.length)
+    if (workers < 2 || missing.map(item => item.text.byteLength).sum() < 2_000_000)
+    {
+        for (item in missing)
+        {
+            compileTo(item.text, target, item.object, isRelease)
+        }
+        return
+    }
+    // The largest first, each to the worker with the least to do.
+    mut var shares: string[][] = []
+    mut var sizes: int[] = []
+    for (_ in 0..<workers)
+    {
+        shares.push([])
+        sizes.push(0)
+    }
+    mut var files: string[] = []
+    try
+    {
+        for (item in missing.sortBy(item => item.text.byteLength, descending: true))
+        {
+            var least := sizes.indexOf(sizes.min() ?? 0) ?? 0
+            var file := temporary("{item.object}.ll")
+            fs.write(file, item.text)
+            files.push(file)
+            shares[least].append([file, item.object])
+            sizes[least] += item.text.byteLength
+        }
+        mut var running: Task<process.Output>[] = []
+        var mode := isRelease ? "release" : "debug"
+        for (share in shares)
+        {
+            running.push(spawn process.run(
+                env.programPath,
+                ["--compile", target.name, mode] + share,
+            ))
+        }
+        mut var failure: string? = null
+        for (worker in running)
+        {
+            var result := await worker
+            if (!result.succeeded)
+            {
+                failure = failure ?? result.errorOutput.trim()
+            }
+        }
+        if (failure != null)
+        {
+            throw CommandError(message: failure.startsWith("chi: ") ? failure.slice(5) : failure)
+        }
+    }
+    finally
+    {
+        for (file in files)
+        {
+            fs.delete(file)
+        }
+    }
+}
+
+/// What one of those processes does: compiles files, given in pairs with their objects.
+export function compileFiles(target: Target, isRelease: bool, pairs: string[])
+{
+    for (i in 0..<pairs.length / 2)
+    {
+        compileTo(fs.read(pairs[2 * i]), target, pairs[2 * i + 1], isRelease)
+    }
+}
