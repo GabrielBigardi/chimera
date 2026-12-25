@@ -50,7 +50,7 @@ public sealed partial class SelfHostLanguageServerTests(SelfHostCommandTests.Com
             .Where(file => !file.Contains(Path.DirectorySeparatorChar + "build" + Path.DirectorySeparatorChar)).Order(StringComparer.Ordinal).ToArray();
         await chi.Program;
         var (asked, wrong) = (0, new List<string>());
-        await Parallel.ForEachAsync(files.Index(), new ParallelOptions { MaxDegreeOfParallelism = 4 }, async (item, _) =>
+        await Parallel.ForEachAsync(files.Index(), new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 2, 1, 4) }, async (item, _) =>
         {
             var (number, file) = item;
             var random = new Random(number);

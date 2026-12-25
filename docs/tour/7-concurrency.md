@@ -11,7 +11,7 @@ import std.time
 
 function slowSquare(value: int): int
 {
-    time.sleep(200)
+    time.sleep(1000)
     return value * value
 }
 
@@ -22,7 +22,7 @@ function main()
     var second := spawn slowSquare(4)
     var total := await first + await second
     print(total)
-    print("in parallel: {watch.elapsed.milliseconds < 390}")
+    print("in parallel: {watch.seconds < 2}")
 }
 ```
 
@@ -31,7 +31,7 @@ function main()
 in parallel: true
 ```
 
-Both calls sleep at the same time, so the whole thing takes about 200 milliseconds, not 400.
+Both calls sleep at the same time, so the whole thing takes about one second, not two.
 Waiting, for a task, a sleep, the network or a file, blocks only the task that waits.
 
 ## Tasks don't outlive their function
