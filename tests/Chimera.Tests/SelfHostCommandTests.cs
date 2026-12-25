@@ -313,9 +313,12 @@ public sealed class SelfHostCommandTests(SelfHostCommandTests.Command chi)
         var build = await twins.Run("app", ["build", "--target", target, .. TestSupport.BuildOptions]);
         await twins.Run("app", ["build", "--emit-object", "--target", target, "-o", "object.o", .. TestSupport.BuildOptions]);
         twins.SameFile("app/object.o");
-        // chi can't link for macOS from elsewhere, and a Windows program holds the time it was linked.
-        Assert.Equal(target == "osx-arm64" ? 1 : 0, build.ExitCode);
-        if (target is "osx-arm64" or "win-x64") { return; }
+        // chi can't link for macOS from elsewhere, or for anything without lld, which macOS doesn't come with.
+        var flavor = TargetPlatform.Get(target).ObjectFormat switch { "ELF" => "gnu", "Wasm" => "wasm", _ => "link" };
+        var links = target != "osx-arm64" && Toolchain.FindLld(flavor).Source != "not found";
+        Assert.Equal(links ? 0 : 1, build.ExitCode);
+        // A Windows program holds the time it was linked.
+        if (!links || target == "win-x64") { return; }
         twins.SameFile(Path.Combine("app", "build", target, file));
     }
 
