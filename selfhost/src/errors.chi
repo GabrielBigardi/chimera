@@ -19,6 +19,22 @@ export struct Thrown
     parameters: Set<VariableId> = []
 }
 
+/// When a function's errors were last worked out, and the functions whose errors that took.
+struct Look
+{
+    time: int
+    consulted: Set<FunctionId>
+
+    isOutdated(changedAt: Map<FunctionId, int>): bool
+    {
+        for (id in consulted)
+        {
+            if ((changedAt[id] ?? 0) > time) { return true }
+        }
+        return false
+    }
+}
+
 export struct GuardedCode
 {
     guarded: BoundTry
@@ -44,13 +60,28 @@ export extension Binder
             var held := functionOf(id).localVariable
             if (held != null && !localFunctions.containsKey(held)) { localFunctions[held] = id }
         }
+        // Another look at a function finds something new only if a function it consulted has changed since the last one.
+        mut var looks: Map<FunctionId, Look> = [:]
+        mut var changedAt: Map<FunctionId, int> = [:]
+        mut var time := 0
         mut var changed := true
         while (changed)
         {
             changed = false
             for (id in declaredFunctions)
             {
-                if (inferErrorsOf(id)) { changed = true }
+                var last := looks[id]
+                if (last != null && !last.isOutdated(changedAt)) { continue }
+                time += 1
+                var started := time
+                consulted = []
+                if (inferErrorsOf(id))
+                {
+                    changed = true
+                    time += 1
+                    changedAt[id] = time
+                }
+                looks[id] = { time: started, consulted: consulted }
             }
         }
         checkContracts()
@@ -108,6 +139,7 @@ export extension Binder
     /// The errors a function declares, or those it was found to throw.
     errorsOf(id: FunctionId): TypeId[]
     {
+        consulted.add(id)
         var symbol := functionOf(id)
         var contract := symbol.contract
         if (contract != null)

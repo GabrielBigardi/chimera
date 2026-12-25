@@ -1,12 +1,13 @@
 /// The `chi` command (22.1), for the compiler written in Chimera.
 import { BackendError, hostTriple, startLlvm } from backend
-import { CommandError, InvalidProgram, check, compileFiles, emitObject } from compiling
+import { CommandError, InvalidProgram, check, compileFiles, emitObject, withStandard } from compiling
 import { doctor } from doctor
-import { build } from linking
+import { build, buildKey, lastBuild } from linking
 import { Package, PackageError, loadPackage, native } from compiler.packages
 import { Target, targets } from compiler.target
 import { addGit, addPath, createPackage, formatSources, writeDocumentation } from projects
 import { serve } from server
+import std.env
 import std.path
 import std.process
 import { runTests } from testing
@@ -216,9 +217,34 @@ function compileCommand(options: Options): int
     var command := options.command
     var target := options.target ?? hostTarget()
     var package := loadPackage(options.source, system: systemOf(target))
+    // A build with nothing new since the last one ends here.
+    var canKeep := (command == "build" || command == "run") && !options.emitsObject &&
+        env.get("CHIMERA_DUMP_IR") != "1"
+    var modules := canKeep ? withStandard(package.modules) : package.modules
+    var key := canKeep ? buildKey(
+        modules,
+        target,
+        [startLlvm(), "{options.isRelease}", "{options.target != null}", package.native.toJson()],
+    ) : null
+    if (key != null)
+    {
+        for (isLibrary in command == "run" ? [false] : [false, true])
+        {
+            var output := outputOf(options, package, target, isLibrary)
+            var last := lastBuild(output, options.isRelease, key)
+            if (last != null)
+            {
+                for (warning in last.warnings)
+                {
+                    printError(warning)
+                }
+                return command == "run" ? process.runAttached(output, options.arguments) : 0
+            }
+        }
+    }
     // `check` checks the tests too, as `test` and the editor do; only building leaves them out.
     var program := check(
-        package,
+        modules,
         target,
         requireMain: command == "run",
         includeTests: command == "test" || command == "check",
@@ -233,12 +259,7 @@ function compileCommand(options: Options): int
         return runTests(package, program, options.filter, options.isRelease, options.timeout, llvm)
     }
     var isLibrary := program.main == null
-    var output := native(path.absolute(options.output ?? defaultOutput(
-        options,
-        package,
-        target,
-        isLibrary,
-    )))
+    var output := outputOf(options, package, target, isLibrary)
     var isSource := package.modules.any(module => isSame(module.source.path, output)) ||
         isSame(package.manifest ?? "", output)
     if (isSource)
@@ -258,6 +279,7 @@ function compileCommand(options: Options): int
         llvm: llvm,
         isLibrary: isLibrary,
         usesKit: options.target != null,
+        key: key,
     })
     return command == "run" ? process.runAttached(output, options.arguments) : 0
 }
@@ -270,6 +292,9 @@ function systemOf(target: Target): string => switch (target.format)
     "Wasm" => "wasi"
     _ => "linux"
 }
+
+function outputOf(options: Options, package: Package, target: Target, isLibrary: bool): string =>
+    native(path.absolute(options.output ?? defaultOutput(options, package, target, isLibrary)))
 
 function defaultOutput(options: Options, package: Package, target: Target, isLibrary: bool): string
 {

@@ -54,10 +54,13 @@ public sealed partial class Binder
     }
 
     // Whether a call of a function value can await a task that the call gives it.
-    private bool AwaitsGivenTask(BoundExpression value) =>
-        (value is BoundFunction { Function: var named } ? named : LocalFunction(value)) is { } callable
-            ? callable.ErrorParameters.Any(parameter => callable.Parameters.Contains(parameter) && HoldsTask(parameter.Type))
-            : FunctionType(value.Type)?.Elements.Any(HoldsTask) == true;
+    private bool AwaitsGivenTask(BoundExpression value)
+    {
+        if ((value is BoundFunction { Function: var named } ? named : LocalFunction(value)) is not { } callable)
+        { return FunctionType(value.Type)?.Elements.Any(HoldsTask) == true; }
+        consulted.Add(callable);
+        return callable.ErrorParameters.Any(parameter => callable.Parameters.Contains(parameter) && HoldsTask(parameter.Type));
+    }
 
     // A field's default is bound on its own, but the function that makes the value works it out, so the tasks
     // that it spawns are the function's.

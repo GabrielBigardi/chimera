@@ -87,6 +87,7 @@ export extension Binder
         if (known != null)
         {
             var symbol := functionOf(known)
+            consulted.add(known)
             return symbol.parameters.any(parameter => symbol.errorParameters.contains(parameter) && holdsTask(variableOf(parameter).type))
         }
         var callable := functionIn(value.type)

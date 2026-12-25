@@ -42,6 +42,7 @@ internal static class IrPartitioner
             metadata[int.Parse(line.AsSpan(1, separator - 1), CultureInfo.InvariantCulture)] = line[(separator + 3)..];
         }
         var owners = program.Functions.Concat(program.Globals).Select(piece => piece.Owner).OfType<string>().Distinct(StringComparer.Ordinal).ToList();
+        // One at a time: as a parallel query, this crashed .NET 10 itself about once in 300 builds.
         return owners.Select(owner => Assemble(program, owner, definitions, declarations, types, metadata)).ToArray();
     }
 

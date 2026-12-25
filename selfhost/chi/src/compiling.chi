@@ -9,7 +9,7 @@ import { withLibrary } from compiler.library
 import { Emitter } from compiler.llvm.emitter
 import compiler.llvm.functions
 import { ModuleCode } from compiler.llvm.splitting
-import { Package, native } from compiler.packages
+import { native } from compiler.packages
 import { Target } from compiler.target
 import { report } from reporting
 import { Diagnostic, Source } from compiler.source
@@ -66,9 +66,9 @@ export struct Program
     tests: FunctionId[] => binder.declaredFunctions.filter(id => binder.functionOf(id).test != null)
 }
 
-/// Checks a package, showing its errors and warnings.
+/// Checks a program, showing its errors and warnings.
 export function check(
-    package: Package,
+    modules: ModuleSymbol[],
     target: Target,
     requireMain: bool,
     includeTests: bool,
@@ -76,7 +76,7 @@ export function check(
 {
     try
     {
-        var program := bind(package.modules, target, requireMain, includeTests)
+        var program := bind(modules, target, requireMain, includeTests)
         for (warning in program.warnings)
         {
             report(warning.source, warning.diagnostic)
@@ -91,6 +91,17 @@ export function check(
         }
         throw InvalidProgram()
     }
+}
+
+/// A program's modules, with those of the standard library that it needs.
+export function withStandard(modules: ModuleSymbol[]): ModuleSymbol[]
+{
+    var library := findLibrary()
+    if (!fs.isDirectory(library.path))
+    {
+        throw CommandError(message: "the standard library was not found: {native(library.path)} (from {library.source})")
+    }
+    return withLibrary(modules, library.path)
 }
 
 /// Works out what a program's modules mean, or throws every error in them.
@@ -113,12 +124,7 @@ export function bind(
     {
         throw ProgramError(problems: wrong)
     }
-    var library := findLibrary()
-    if (!fs.isDirectory(library.path))
-    {
-        throw CommandError(message: "the standard library was not found: {native(library.path)} (from {library.source})")
-    }
-    var program := binder(withLibrary(modules, library.path), target)
+    var program := binder(withStandard(modules), target)
     try
     {
         program.bindDeclarations()
@@ -247,7 +253,7 @@ function compileTo(code: string, target: Target, object: string, isRelease: bool
 function compileMissing(missing: Missing[], target: Target, isRelease: bool)
 {
     var workers := (int.parse(env.get("NUMBER_OF_PROCESSORS") ?? "") ?? 4)
-        .min(8)
+        .min(16)
         .min(missing.length)
     if (workers < 2 || missing.map(item => item.text.byteLength).sum() < 2_000_000)
     {

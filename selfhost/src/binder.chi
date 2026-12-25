@@ -41,6 +41,8 @@ export class Binder
     mut extensions: ExtensionSymbol[] = []
     /// The structs, enums, classes and interfaces written in the modules.
     mut declaredTypes: TypeId[] = []
+    /// The extensions that apply in each module that was asked about, once all are declared.
+    mut extensionsIn: Map<ModuleId, ExtensionId[]> = [:]
     /// Generic types with arguments, by definition and arguments.
     mut instances: Map<string, TypeId> = [:]
     /// The interfaces extensions implement for a type.
@@ -99,6 +101,8 @@ export class Binder
     mut localFunctions: Map<VariableId, FunctionId> = [:]
     /// The errors of the calls spawned in the function that's looked at.
     mut spawnErrors: Set<TypeId> = []
+    /// The functions whose errors were asked for, since this was last emptied.
+    mut consulted: Set<FunctionId> = []
     /// Its parameters whose errors come out of those calls.
     mut spawnParameters: Set<VariableId> = []
     /// Its parameters that hold tasks.

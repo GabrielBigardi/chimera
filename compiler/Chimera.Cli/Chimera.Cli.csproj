@@ -2,6 +2,8 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <AssemblyName>chi</AssemblyName>
+    <!-- Measuring how code runs, to compile it again for that, takes longer than a build has left to gain from it. -->
+    <TieredPGO>false</TieredPGO>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Chimera.Compiler/Chimera.Compiler.csproj" />

@@ -397,6 +397,8 @@ export extension Binder
     /// and of the standard library.
     visibleExtensions: ExtensionId[]
     {
+        var known := extensionsIn[module]
+        if (known != null) { return known }
         mut var result := current.extensions
         for (syntax in current.syntax.imports)
         {
@@ -407,6 +409,7 @@ export extension Binder
         {
             if (moduleOf(id).isStandard && id != module) { result += exportedExtensions(id) }
         }
+        extensionsIn[module] = result
         return result
     }
 

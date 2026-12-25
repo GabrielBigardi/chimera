@@ -2,8 +2,9 @@
 import { requiredVersion } from backend
 import { CommandError, Program, emitObjects } from compiling
 import { NativeOptions, native } from compiler.packages
-import { FunctionId } from compiler.symbols
+import { FunctionId, ModuleSymbol } from compiler.symbols
 import { Target } from compiler.target
+import { describe } from reporting
 import std.encoding
 import std.env
 import std.fs
@@ -28,47 +29,134 @@ export struct Build
     tests: FunctionId[]? = null
     /// Where the objects are kept; by default .chi-cache beside the output.
     cache: string? = null
+    /// What the program is made from (`buildKey`), when a later build with the same key can keep this one.
+    key: string? = null
+}
+
+/// What a build was made from and how it was linked. When a later one has the same key and the files are still as this build
+/// left them, checking and compiling everything again would only make the same program.
+export struct BuildRecord
+{
+    key: string
+    /// The warnings it showed, which the next one shows too.
+    warnings: string[]
+    tool: string
+    arguments: string[]
+}
+
+/// Everything that decides what a build makes, besides the files it links: this compiler, LLVM, the modules with their
+/// places, which messages show, and the options and tools.
+export function buildKey(modules: ModuleSymbol[], target: Target, options: string[]): string
+{
+    var isKit := fs.isDirectory(findKit(target).path)
+    mut var parts := [
+        version,
+        encoding.hex(hash.sha256(fs.readBytes(env.programPath))),
+        target.name,
+        findClang().path,
+        findArchiver().path,
+        findRuntime().path,
+        isKit ? findKit(target).path : "",
+    ]
+    parts.append(options)
+    for (module in modules)
+    {
+        parts.append([
+            module.key,
+            module.name,
+            "{module.isEntry}",
+            module.source.path,
+            module.source.text,
+        ])
+        parts.append(module.syntax.imports.map(written => written.key))
+    }
+    // Each with its length, so that no two lists are written the same way.
+    return encoding.hex(hash.sha256(parts.map(part => "{part.byteLength}:{part}").join("").bytes()))
+}
+
+function cacheOf(output: string, isRelease: bool): string => path.joinAll([
+    path.parent(output) ?? ".",
+    ".chi-cache",
+    path.fileName(output) + (isRelease ? ".release" : ".debug"),
+])
+
+/// The last build of `output`, if it's still what one with this key would make.
+export function lastBuild(output: string, isRelease: bool, key: string): BuildRecord?
+{
+    var cache := cacheOf(output, isRelease)
+    var file := path.join(cache, "build.json")
+    if (!fs.exists(file)) { return null }
+    try
+    {
+        var record := BuildRecord.fromJson(fs.read(file))
+        if (record.key != key)
+        {
+            return null
+        }
+        var link := LinkStamp(
+            file: path.join(cache, "link.txt"),
+            output: output,
+            inputs: describeInputs(record.tool, record.arguments, output, cache),
+        )
+        return link.isCurrent ? record : null
+    }
+    catch (_: Error)
+    {
+        return null
+    }
 }
 
 /// Builds an executable or a static library. The objects it links are kept, so the next build compiles only the modules that
 /// changed.
 export function build(wanted: Build)
 {
-    var folder := path.parent(wanted.output) ?? "."
-    fs.createDirectory(folder)
-    var kept := path.joinAll([
-        folder,
-        ".chi-cache",
-        path.fileName(wanted.output) + (wanted.isRelease ? ".release" : ".debug"),
-    ])
-    var cache := wanted.cache ?? kept
+    fs.createDirectory(path.parent(wanted.output) ?? ".")
+    var cache := wanted.cache ?? cacheOf(wanted.output, wanted.isRelease)
     var objects := emitObjects(wanted.program, cache, wanted.llvm, wanted.isRelease, wanted.tests)
-    var stamp := path.join(cache, "link.txt")
-    if (wanted.isLibrary)
+    var link := wanted.isLibrary ? archive(
+        objects,
+        wanted.output,
+        cache,
+    ) : wanted.usesKit ? linkWithKit(
+        wanted,
+        objects,
+        cache,
+    ) : linkHere(wanted, objects, cache)
+    var key := wanted.key
+    if (key != null)
     {
-        archive(objects, wanted.output, stamp)
-    }
-    else if (wanted.usesKit)
-    {
-        linkWithKit(wanted, objects, stamp)
-    }
-    else
-    {
-        linkHere(wanted, objects, stamp)
+        var record := BuildRecord(
+            key: key,
+            warnings: wanted.program.warnings.map(warning => describe(
+                warning.source,
+                warning.diagnostic,
+            )),
+            tool: link.tool,
+            arguments: link.arguments,
+        )
+        fs.write(path.join(cache, "build.json"), record.toJson())
     }
 }
 
-function archive(objects: string[], output: string, stamp: string)
+/// How something was linked: the tool, and what it was given.
+struct Linked
+{
+    tool: string
+    arguments: string[]
+}
+
+function archive(objects: string[], output: string, cache: string): Linked
 {
     var tool := findArchiver().path
     var link := LinkStamp(
-        file: stamp,
+        file: path.join(cache, "link.txt"),
         output: output,
-        inputs: describeInputs(tool, objects, output),
+        inputs: describeInputs(tool, objects, output, cache),
     )
+    var linked := Linked(tool: tool, arguments: objects)
     if (link.isCurrent)
     {
-        return
+        return linked
     }
     // A new archive avoids retaining members from a previous build.
     var unfinished := "{output}.{random.below(1_000_000_000_000)}.tmp"
@@ -89,10 +177,11 @@ function archive(objects: string[], output: string, stamp: string)
         }
     }
     link.save()
+    return linked
 }
 
 /// Links with this computer's own toolchain: clang, and the C library it finds.
-function linkHere(wanted: Build, objects: string[], stamp: string)
+function linkHere(wanted: Build, objects: string[], cache: string): Linked
 {
     var options := wanted.native
     var runtime := findRuntime().path
@@ -139,19 +228,20 @@ function linkHere(wanted: Build, objects: string[], stamp: string)
     arguments.append(["-o", wanted.output])
     var clang := findClang().path
     var link := LinkStamp(
-        file: stamp,
+        file: path.join(cache, "link.txt"),
         output: wanted.output,
-        inputs: describeInputs(clang, arguments, wanted.output),
+        inputs: describeInputs(clang, arguments, wanted.output, cache),
     )
+    var linked := Linked(tool: clang, arguments: arguments)
     if (link.isCurrent)
     {
-        return
+        return linked
     }
     var result := run(clang, arguments)
     if (result.succeeded)
     {
         link.save()
-        return
+        return linked
     }
     link.forget()
     throw CommandError(message: "clang failed to link the program:\n{result.errorOutput}{result.output}{linkHint(result.errorOutput, options)}")
@@ -196,7 +286,7 @@ function requireFolder(folder: string)
 /// Links a program for `--target` with LLVM's linker and the target's kit: the Chimera runtime built for the target, its entry
 /// point, and stand-ins for the system libraries programs call (scripts/build-target-kit.*). Nothing of the target's own C
 /// library or SDK is needed, so it works the same on every machine.
-function linkWithKit(wanted: Build, objects: string[], stamp: string)
+function linkWithKit(wanted: Build, objects: string[], cache: string): Linked
 {
     var target := wanted.program.binder.target
     if (target.format == "Mach-O")
@@ -226,19 +316,20 @@ function linkWithKit(wanted: Build, objects: string[], stamp: string)
         _ => coffArguments(wanted, objects, kit.path)
     }
     var link := LinkStamp(
-        file: stamp,
+        file: path.join(cache, "link.txt"),
         output: wanted.output,
-        inputs: describeInputs(lld.path, arguments, wanted.output),
+        inputs: describeInputs(lld.path, arguments, wanted.output, cache),
     )
+    var linked := Linked(tool: lld.path, arguments: arguments)
     if (link.isCurrent)
     {
-        return
+        return linked
     }
     var result := run(lld.path, arguments)
     if (result.succeeded)
     {
         link.save()
-        return
+        return linked
     }
     link.forget()
     throw CommandError(message: "lld failed to link the program for {target.name}:\n{result.errorOutput}{result.output}")
@@ -409,7 +500,7 @@ function libraryIn(argument: string): string
     return text.endsWith(".lib") && path.fileName(text) == text ? path.stem(text) : ""
 }
 
-function describeInputs(command: string, arguments: string[], output: string): string
+function describeInputs(command: string, arguments: string[], output: string, cache: string): string
 {
     mut var parts := ["{command} {fs.exists(command) ? fs.size(command) : 0}\n"]
     var libraries := arguments.map(argument => libraryIn(argument)).filter(name => !name.isEmpty)
@@ -418,7 +509,10 @@ function describeInputs(command: string, arguments: string[], output: string): s
         parts.push("{argument}\n")
         if (argument != output)
         {
-            parts.push(stateOf(argument))
+            // An object is named after the code it's made from, so its size says enough.
+            var isObject := fs.exists(argument) &&
+                path.normalize(path.parent(argument) ?? "") == path.normalize(cache)
+            parts.push(isObject ? "{fs.size(argument)}\n" : stateOf(argument))
         }
         var folder := argument.startsWith("-L") ? argument.slice(2) : argument.toLower()
             .startsWith("/libpath:") ? argument.slice(9) : ""

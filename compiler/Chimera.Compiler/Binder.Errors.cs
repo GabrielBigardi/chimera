@@ -90,15 +90,26 @@ public sealed partial class Binder
         return result;
     }
 
+    // The functions whose errors were asked for, since this was last emptied.
+    private HashSet<FunctionSymbol> consulted = new(ReferenceEqualityComparer.Instance);
+
     private void InferErrors()
     {
         foreach (var callable in Functions) { if (callable.LocalVariable is { } held) { localFunctions.TryAdd(held, callable); } }
+        // Another look at a function finds something new only if a function it consulted has changed since the last one.
+        var looks = new Dictionary<FunctionSymbol, (int Time, HashSet<FunctionSymbol> Consulted)>(ReferenceEqualityComparer.Instance);
+        var changedAt = new Dictionary<FunctionSymbol, int>(ReferenceEqualityComparer.Instance);
+        var time = 0;
         bool changed;
         do
         {
             changed = false;
             foreach (var callable in Functions)
             {
+                if (looks.TryGetValue(callable, out var last) && !last.Consulted.Any(other => changedAt.GetValueOrDefault(other) > last.Time)) { continue; }
+                consulted = new(ReferenceEqualityComparer.Instance);
+                looks[callable] = (++time, consulted);
+                var before = callable.Errors.Count + callable.ErrorParameters.Count;
                 LookAt(callable);
                 // An error that nobody awaited is thrown when the function ends, after any `try` that the
                 // task was spawned in (17.5).
@@ -106,8 +117,11 @@ public sealed partial class Binder
                 var parameters = new HashSet<VariableSymbol>(spawnParameters);
                 CollectErrors(callable.Body!, errors, parameters);
                 foreach (var value in callable.Defaults) { if (value is not null) { CollectErrors(value, errors, parameters); } }
-                foreach (var type in errors) { changed |= callable.Errors.Add(type); }
-                foreach (var parameter in parameters) { changed |= callable.ErrorParameters.Add(parameter); }
+                callable.Errors.UnionWith(errors);
+                callable.ErrorParameters.UnionWith(parameters);
+                if (callable.Errors.Count + callable.ErrorParameters.Count == before) { continue; }
+                changed = true;
+                changedAt[callable] = ++time;
             }
         } while (changed);
         foreach (var callable in Functions)
@@ -273,6 +287,7 @@ public sealed partial class Binder
     private void CallErrors(BoundCall call, HashSet<TypeSymbol> errors, HashSet<VariableSymbol> parameters)
     {
         if ((call.Direct ?? LocalFunction(call.Callee)) is not { } direct) { CalledErrors(call.Callee, errors, parameters); return; }
+        consulted.Add(direct);
         errors.UnionWith(direct.Contract ?? direct.Errors.ToArray());
         foreach (var effect in direct.ErrorParameters)
         {

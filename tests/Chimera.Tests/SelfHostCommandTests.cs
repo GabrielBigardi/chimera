@@ -257,24 +257,39 @@ public sealed class SelfHostCommandTests(SelfHostCommandTests.Command chi)
     {
         using var twins = new Twins(chi);
         twins.Write("app/chimera.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n");
-        twins.Write("app/src/main.chi", "import other\nfunction main() { print(other.value()) }\n");
+        twins.Write("app/src/main.chi", "import other\nfunction main()\n{\n    var forgotten := 1\n    print(other.value())\n}\n");
         twins.Write("app/src/other.chi", "export function value(): int => 1\n");
-        await twins.Run("app", "build");
+        Assert.Contains("`forgotten` isn't used", (await twins.Run("app", "build")).Error, StringComparison.Ordinal);
         var program = Path.Combine(twins.Actual, "app", "build", Built("app"));
         var cache = Path.Combine(twins.Actual, "app", "build", ".chi-cache", Built("app") + ".debug");
-        Dictionary<string, DateTime> Objects() => Directory.EnumerateFiles(cache).Where(file => !file.EndsWith("link.txt", StringComparison.Ordinal)).ToDictionary(file => file, File.GetLastWriteTimeUtc);
+        Dictionary<string, DateTime> Objects() => Directory.EnumerateFiles(cache).Where(file => Path.GetExtension(file) is ".obj" or ".o").ToDictionary(file => file, File.GetLastWriteTimeUtc);
         var (built, objects) = (File.GetLastWriteTimeUtc(program), Objects());
-        await twins.Run("app", "build");
+        // Nothing is even checked again, but the warnings are still there.
+        Assert.Contains("`forgotten` isn't used", (await twins.Run("app", "build")).Error, StringComparison.Ordinal);
         Assert.Equal(built, File.GetLastWriteTimeUtc(program));
         Assert.Equal(objects, Objects());
+        var kept = await twins.Run("app", "run");
+        Assert.Equal(("1\n", built), (kept.Output, File.GetLastWriteTimeUtc(program)));
+        // A mistake isn't kept, and once it's undone the program from before is.
+        twins.Write("app/src/other.chi", "export function value(): int => true\n");
+        Assert.Equal(1, (await twins.Run("app", "build")).ExitCode);
+        twins.Write("app/src/other.chi", "export function value(): int => 1\n");
+        Assert.Equal("1\n", (await twins.Run("app", "run")).Output);
+        Assert.Equal(built, File.GetLastWriteTimeUtc(program));
         twins.Write("app/src/other.chi", "export function value(): int => 2\n");
         var run = await twins.Run("app", "run");
         Assert.Equal("2\n", run.Output);
         Assert.Equal(objects.Count - 1, Objects().Count(pair => objects.TryGetValue(pair.Key, out var time) && time == pair.Value));
         twins.SameObjects(Path.Combine("app", "build", ".chi-cache", Built("app") + ".debug"));
+        // A program that's gone or isn't the one that was built is made again.
         File.Delete(program);
         await twins.Run("app", "build");
         Assert.True(File.Exists(program));
+        foreach (var root in new[] { twins.Expected, twins.Actual }) { File.WriteAllText(Path.Combine(root, "app", "build", Built("app")), "not a program"); }
+        Assert.Equal("2\n", (await twins.Run("app", "run")).Output);
+        // Another entry in the manifest can change how it's linked, and another place what its messages show.
+        twins.Write("app/chimera.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[native.windows]\nlibraries = [\"user32\"]\n");
+        Assert.Equal("2\n", (await twins.Run("app", "run")).Output);
     }
 
     // A C library from chimera.toml is linked, and linked again when it changes, even to one of the same size.

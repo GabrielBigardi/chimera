@@ -450,7 +450,9 @@ Debug builds compile each module, the standard library's included, to an object 
 in parallel, and keep the objects in `.chi-cache` beside the output (`build/.chi-cache`), named
 by a hash of their code. A rebuild compiles only the modules whose code changed, and links only
 if an object, the runtime or a library changed. Release builds optimize the whole program as
-one object, which is reused when nothing changed. Deleting `.chi-cache` is always safe.
+one object, which is reused when nothing changed. When no source, option or tool is different from
+the last build, `chi build` and `chi run` don't even check the program again. Deleting `.chi-cache`
+is always safe.
 
 A package in a git repository works the same way:
 `chi add json5 --git https://github.com/someone/json5-chi --tag v1.2.0` adds

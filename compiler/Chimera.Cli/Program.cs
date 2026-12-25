@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Chimera.Compiler;
 
@@ -116,29 +117,38 @@ public static class Program
             { throw new ArgumentException("--emit-object and --target are build options"); }
             if (command is "check" or "test" && outputPath.Length != 0) { throw new ArgumentException("-o is a build or run option"); }
             var input = Packages.Load(sourcePath, system: target?.System);
-            // `check` checks the tests too, as `test` and the editor do; only building leaves them out.
-            var unit = input.Bind(requireMain: command == "run", includeTests: command is "test" or "check", target: target);
-            foreach (var diagnostic in unit.Diagnostics) { Console.Error.Write(diagnostic.Diagnostic.Format(diagnostic.Source)); }
-            if (command == "check") { return 0; }
-            if (command == "test") { return await RunTests(input, unit, filter, release, TimeSpan.FromSeconds(timeout)); }
-            var library = unit.Main is null;
             var platform = target ?? TargetPlatform.Host;
-            if (outputPath.Length == 0)
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            string OutputPath(bool library)
             {
+                if (outputPath.Length > 0) { return Path.GetFullPath(outputPath); }
                 var windows = platform.ObjectFormat == "COFF";
                 var program = windows ? ".exe" : platform.ObjectFormat == "Wasm" ? ".wasm" : "";
                 var extension = emitObject ? windows ? ".obj" : ".o" : library ? windows ? ".lib" : ".a" : program;
                 // Builds for a target go in a folder of their own, so they don't replace the native build.
                 var folder = target is null || emitObject ? "build" : Path.Combine("build", target.RuntimeIdentifier);
-                outputPath = Path.Combine(folder, (library && !emitObject && !windows ? "lib" : "") + input.Name + extension);
+                return Path.GetFullPath(Path.Combine(folder, (library && !emitObject && !windows ? "lib" : "") + input.Name + extension));
             }
-            outputPath = Path.GetFullPath(outputPath);
-            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            // A build with nothing new since the last one ends here.
+            var key = command is "build" or "run" && !emitObject && Environment.GetEnvironmentVariable("CHIMERA_DUMP_IR") != "1" ? BuildRecord.KeyOf(input, platform, release, target is not null) : null;
+            foreach (var library in key is null ? [] : command == "run" ? new[] { false } : [false, true])
+            {
+                if (BuildRecord.Last(OutputPath(library), release, key!) is not { } last) { continue; }
+                foreach (var warning in last.Warnings) { Console.Error.Write(warning); }
+                return command == "run" ? (await RunProcess(OutputPath(false), arguments, capture: false)).ExitCode : 0;
+            }
+            // `check` checks the tests too, as `test` and the editor do; only building leaves them out.
+            var unit = input.Bind(requireMain: command == "run", includeTests: command is "test" or "check", target: target);
+            foreach (var diagnostic in unit.Diagnostics) { Console.Error.Write(diagnostic.Diagnostic.Format(diagnostic.Source)); }
+            if (command == "check") { return 0; }
+            if (command == "test") { return await RunTests(input, unit, filter, release, TimeSpan.FromSeconds(timeout)); }
+            outputPath = OutputPath(unit.Main is null);
             if (input.Modules.Any(module => string.Equals(outputPath, Path.GetFullPath(module.Source.Path), comparison)) ||
                 input.ManifestPath is not null && string.Equals(outputPath, input.ManifestPath, comparison))
             { throw new ArgumentException("the output path must differ from source files and the manifest"); }
             if (emitObject) { LlvmBackend.EmitObject(unit, platform, outputPath, release); return 0; }
-            await BuildNative(unit, input.Native, outputPath, release, library, kit: target);
+            var link = await BuildNative(unit, input.Native, outputPath, release, unit.Main is null, kit: target);
+            if (key is not null) { BuildRecord.Save(outputPath, release, new(key, unit.Diagnostics.Select(found => found.Diagnostic.Format(found.Source)).ToArray(), link.Command, link.Arguments)); }
             return command == "run" ? (await RunProcess(outputPath, arguments, capture: false)).ExitCode : 0;
         }
         catch (CompilationException error)
@@ -258,12 +268,12 @@ public static class Program
     // Builds an executable or a static library, with the native toolchain or, for `--target`, with
     // the target's kit (`kit`). The objects it links are kept in `cache` (by default .chi-cache
     // beside the output), so the next build compiles only the modules that changed.
-    private static async Task BuildNative(CompilationUnit unit, NativeOptions native, string outputPath, bool release, bool library = false,
+    private static async Task<LinkStamp> BuildNative(CompilationUnit unit, NativeOptions native, string outputPath, bool release, bool library = false,
         IReadOnlyList<FunctionSymbol>? tests = null, TargetPlatform? kit = null, string? cache = null)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         var platform = kit ?? TargetPlatform.Host;
-        cache ??= Path.Combine(Path.GetDirectoryName(outputPath)!, ".chi-cache", Path.GetFileName(outputPath) + (release ? ".release" : ".debug"));
+        cache ??= BuildRecord.Cache(outputPath, release);
         var objects = LlvmBackend.EmitObjects(unit, platform, cache, release, tests);
         var stamp = Path.Combine(cache, "link.txt");
         var clang = Toolchain.Clang;
@@ -271,7 +281,7 @@ public static class Program
         {
             var ar = Toolchain.Archiver;
             var archiving = new LinkStamp(stamp, outputPath, ar, objects);
-            if (archiving.Current) { return; }
+            if (archiving.Current) { return archiving; }
             // A new archive avoids retaining members from a previous build.
             var archive = outputPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
@@ -282,9 +292,9 @@ public static class Program
             }
             finally { if (File.Exists(archive)) { File.Delete(archive); } }
             archiving.Save();
-            return;
+            return archiving;
         }
-        if (kit is not null) { await LinkWithKit(kit, objects, outputPath, native, release, stamp); return; }
+        if (kit is not null) { return await LinkWithKit(kit, objects, outputPath, native, release, stamp); }
         var runtime = Toolchain.FindRuntimeLibrary().Path;
         if (!File.Exists(runtime)) { throw new FileNotFoundException("the C runtime library was not found; install chi with scripts/install.ps1, or build the runtime with CMake and set CHIMERA_RUNTIME_LIBRARY", runtime); }
         // A Windows program with no console still starts at `main`.
@@ -305,7 +315,7 @@ public static class Program
         foreach (var framework in native.Frameworks) { nativeOptions.AddRange(["-framework", framework]); }
         string[] command = [$"--target={TargetPlatform.Host.Triple}", .. objects, Path.GetFullPath(runtime), .. nativeOptions, .. platformOptions, "-o", outputPath];
         var linking = new LinkStamp(stamp, outputPath, clang, command);
-        if (linking.Current) { return; }
+        if (linking.Current) { return linking; }
         var link = await RunProcess(clang, command, capture: true);
         linking.Save(link.ExitCode == 0);
         if (link.ExitCode != 0)
@@ -317,13 +327,14 @@ public static class Program
                   "  winget install Microsoft.VisualStudio.2022.BuildTools --override \"--quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended\"" : "";
             throw new InvalidOperationException($"clang failed to link the program:\n{link.Error}{link.Output}{hint}");
         }
+        return linking;
     }
 
     // Links a program for `--target` with LLVM's linker and the target's kit: the Chimera runtime
     // built for the target, its entry point, and stand-ins for the system libraries programs call
     // (scripts/build-target-kit.*). Nothing of the target's own C library or SDK is needed, so it
     // works the same on every machine.
-    private static async Task LinkWithKit(TargetPlatform target, IReadOnlyList<string> objects, string outputPath, NativeOptions native, bool release, string stamp)
+    private static async Task<LinkStamp> LinkWithKit(TargetPlatform target, IReadOnlyList<string> objects, string outputPath, NativeOptions native, bool release, string stamp)
     {
         var rid = target.RuntimeIdentifier;
         if (target.ObjectFormat == "Mach-O")
@@ -400,10 +411,64 @@ public static class Program
         }
         string[] command = [.. flavorArguments, .. arguments];
         var linking = new LinkStamp(stamp, outputPath, path, command);
-        if (linking.Current) { return; }
+        if (linking.Current) { return linking; }
         var link = await RunProcess(path, command, capture: true);
         linking.Save(link.ExitCode == 0);
         if (link.ExitCode != 0) { throw new InvalidOperationException($"lld failed to link the program for {rid}:\n{link.Error}{link.Output}"); }
+        return linking;
+    }
+
+    // What a build was made from and how it was linked. When a later one has the same key and the files
+    // are still as this build left them, checking and compiling everything again would only make the same
+    // program. It shows the same warnings.
+    private sealed record BuildRecord(string Key, string[] Warnings, string Command, IReadOnlyList<string> Arguments)
+    {
+        public static string Cache(string output, bool release) => Path.Combine(Path.GetDirectoryName(output)!, ".chi-cache", Path.GetFileName(output) + (release ? ".release" : ".debug"));
+
+        // Everything that decides what a build makes, besides the files it links: this compiler, LLVM, the
+        // modules with their places, which messages show, and the options and tools.
+        public static string KeyOf(PackageInput input, TargetPlatform platform, bool release, bool kit)
+        {
+            using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+            // Each part comes after its length, so that no two lists are written the same way.
+            void Add(string part)
+            {
+                var bytes = Encoding.UTF8.GetBytes(part);
+                hash.AppendData(BitConverter.GetBytes(bytes.Length));
+                hash.AppendData(bytes);
+            }
+            foreach (var assembly in new[] { typeof(Program).Assembly, typeof(Packages).Assembly })
+            {
+                Add(assembly.ManifestModule.ModuleVersionId.ToString());
+                if (assembly.Location.Length > 0) { Add($"{new FileInfo(assembly.Location).Length} {File.GetLastWriteTimeUtc(assembly.Location).Ticks}"); }
+            }
+            foreach (var part in new[] { LlvmBackend.Version, LlvmBackend.LoadedFrom ?? "", platform.RuntimeIdentifier, $"{release} {kit}", Toolchain.Clang, Toolchain.Archiver,
+                Toolchain.FindRuntimeLibrary().Path, kit ? Toolchain.FindTargetKit(platform).Path : "" }) { Add(part); }
+            var native = input.Native;
+            Add($"{native.Subsystem} {native.DynamicCRuntime} {native.Libraries.Count} {native.LibraryPaths.Count} {native.Frameworks.Count}");
+            foreach (var part in native.Libraries.Concat(native.LibraryPaths).Concat(native.Frameworks)) { Add(part); }
+            foreach (var module in input.Modules)
+            {
+                foreach (var part in new[] { module.Key, module.Name, $"{module.EntryPackage}", module.Source.Path, module.Source.Text }) { Add(part); }
+                foreach (var import in module.Imports) { Add(import.ResolvedModule ?? import.Module); }
+            }
+            return Convert.ToHexStringLower(hash.GetHashAndReset());
+        }
+
+        // The last build of `output`, if it's still what one with this key would make.
+        public static BuildRecord? Last(string output, bool release, string key)
+        {
+            var cache = Cache(output, release);
+            try
+            {
+                var file = Path.Combine(cache, "build.json");
+                if (!File.Exists(file) || JsonSerializer.Deserialize<BuildRecord>(File.ReadAllText(file)) is not { } record || record.Key != key) { return null; }
+                return new LinkStamp(Path.Combine(cache, "link.txt"), output, record.Command, record.Arguments).Current ? record : null;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or ArgumentException) { return null; }
+        }
+
+        public static void Save(string output, bool release, BuildRecord record) => File.WriteAllText(Path.Combine(Cache(output, release), "build.json"), JsonSerializer.Serialize(record));
     }
 
     // What a link read and wrote: its command, the size and time of each file it names, and of each
@@ -412,6 +477,8 @@ public static class Program
     // rebuild with no changes doesn't link. `stamp` keeps the last link's description.
     private sealed class LinkStamp(string stamp, string output, string command, IReadOnlyList<string> arguments)
     {
+        public string Command { get; } = command;
+        public IReadOnlyList<string> Arguments { get; } = arguments;
         private readonly string inputs = Describe(command, arguments, output);
         public bool Current => File.Exists(stamp) && File.Exists(output) && File.ReadAllText(stamp) == inputs + FileState(output);
         public void Save(bool linked = true)

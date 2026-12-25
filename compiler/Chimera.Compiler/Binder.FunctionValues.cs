@@ -54,6 +54,7 @@ public sealed partial class Binder
         }
         void Known(FunctionSymbol callable)
         {
+            consulted.Add(callable);
             errors.UnionWith(callable.Contract ?? callable.Errors.ToArray());
             // Its own parameters are whoever calls it to fill in.
             parameters.UnionWith(callable.ErrorParameters.Where(parameter => !callable.Parameters.Contains(parameter)));

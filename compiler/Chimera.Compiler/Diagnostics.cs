@@ -13,22 +13,27 @@ public sealed class SourceText
         Text = text.Replace("\r\n", "\n", StringComparison.Ordinal);
     }
 
+    // Where each line starts, for finding the line of a place without reading everything before it.
+    private int[]? lines;
+    private int[] FindLines()
+    {
+        var starts = new List<int> { 0 };
+        for (var end = Text.IndexOf('\n'); end >= 0; end = Text.IndexOf('\n', end + 1)) { starts.Add(end + 1); }
+        return [.. starts];
+    }
+
     public (int Line, int Column, string Text) GetLine(SourceSpan span)
     {
         var start = Math.Clamp(span.Start, 0, Text.Length);
-        var lineStart = start == 0 ? 0 : Text.LastIndexOf('\n', start - 1) + 1;
+        var starts = lines ??= FindLines();
+        var found = Array.BinarySearch(starts, start);
+        // Without an exact match, the result is the complement of the next line's index.
+        var line = found >= 0 ? found + 1 : ~found;
+        var lineStart = starts[line - 1];
         var lineEnd = Text.IndexOf('\n', start);
         if (lineEnd < 0)
         {
             lineEnd = Text.Length;
-        }
-        var line = 1;
-        for (var i = 0; i < lineStart; i++)
-        {
-            if (Text[i] == '\n')
-            {
-                line++;
-            }
         }
         return (line, start - lineStart + 1, Text[lineStart..lineEnd]);
     }
