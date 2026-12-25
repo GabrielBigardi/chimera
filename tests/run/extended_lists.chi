@@ -1,0 +1,44 @@
+// An extension can implement an interface for a type without a name of its own, such as `int[]`
+// (13.7), and another extension of the same type can have the methods it needs.
+interface Describable
+{
+    describe(): string
+    size: int
+}
+
+extension int[] impl Describable
+{
+    describe(): string => "a list of {size}"
+}
+
+extension int[]
+{
+    size: int => length
+}
+
+extension(string, int) impl Describable
+{
+    describe(): string => "a pair"
+
+    size: int => 2
+}
+
+function show(item: Describable)
+{
+    print("{item.describe()}, size {item.size}")
+}
+
+function describeAll<T impl Describable>(items: T[]): string =>
+    items.map(item => item.describe()).join("; ")
+
+function main()
+{
+    show([1, 2, 3])
+    show(("one", 1))
+    print(describeAll([[1], [1, 2]]))
+    var stored: Describable[] = [[4, 5], ("two", 2)]
+    for (item in stored)
+    {
+        show(item)
+    }
+}

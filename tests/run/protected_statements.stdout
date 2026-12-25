@@ -1,0 +1,21 @@
+while: 0 passes, then 1
+do while: 1 pass, then 1
+for: 0
+for: 0
+for: 0
+for over a range: 10
+destructuring: 0 and 0
+guard: count stayed the same
+tuple assignment: [1, 0], then 11
+tuple assignment from a function: 24
+tuple assignment with a task in a place: [3, 0], then 40
+default argument: 0
+names: ["a", "b", "c", "d", "aa", "bb", "cc"]
+returning at b
+loop bodies: 7
+while: released
+for: released
+destructuring: released
+guard: released
+tuple assignment: released
+errors: 5

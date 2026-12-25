@@ -1,0 +1,455 @@
+/// Maps and sets, which share an insertion-ordered hash table in the runtime, and fixed-size arrays, which are values
+/// without an object of their own (6.8, 6.9).
+import { Bound, BoundBuiltin } from bound
+import llvm.aggregates
+import { Place, Value, quoted } from llvm.code
+import llvm.converting
+import { Emitter } from llvm.emitter
+import llvm.evaluation
+import llvm.helpers
+import llvm.layouts
+import llvm.lists
+import llvm.memory
+import llvm.placing
+import llvm.runtime
+import { TypeId } from symbols
+
+export extension Emitter
+{
+    // Hashes
+
+    hashId(type: TypeId): int
+    {
+        var key := typeKey(type)
+        var existing := hashIds[key]
+        if (existing != null) { return existing }
+        hashIds[key] = hashes.length
+        hashes.push(type)
+        return hashes.length - 1
+    }
+
+    hashFunction(type: TypeId): string => quoted("chi.hash.{hashId(type)}")
+    equalFunction(type: TypeId): string => quoted("chi.equal32.{hashId(type)}")
+
+    emitHashes(): bool
+    {
+        if (hashesDone >= hashes.length)
+        {
+            return false
+        }
+        while (hashesDone < hashes.length)
+        {
+            var id := hashesDone
+            var type := hashes[id]
+            hashesDone += 1
+            begin("chi.hash.{id}", "i64", "ptr %address")
+            var value := load(Place(code: "%address", type: type))
+            out.emit("ret i64 {hash(value, type)}")
+            finish()
+            begin("chi.equal32.{id}", "i32", "ptr %left, ptr %right")
+            var left := load(Place(code: "%left", type: type))
+            var right := load(Place(code: "%right", type: type))
+            var same := equal(left, right, type)
+            out.emit("ret i32 {out.value("zext i1 {same} to i32")}")
+            finish()
+        }
+        return true
+    }
+
+    combineHashes(before: string, next: string): string =>
+        out.value("xor i64 {out.value("mul i64 {before}, 1000003")}, {next}")
+
+    hash(value: string, type: TypeId): string
+    {
+        var item := info(type)
+        switch (item.kind)
+        {
+            .Boolean or .Integer or .Character =>
+            {
+                var operation := item.unsigned || item.kind == .Boolean ? "zext" : "sext"
+                var wide := item.bits == 64 ? value : out.value("{operation} {llvm(type)} {value} to i64")
+                return runtime("i64", "chi_hash_int", ["i64 {wide}"])
+            }
+            .String => return runtime("i64", "chi_string_hash", ["ptr {value}"])
+            .Pointer => return runtime(
+                "i64",
+                "chi_hash_int",
+                ["i64 {out.value("ptrtoint ptr {value} to i64")}"],
+            )
+            .Optional =>
+            {
+                var flag := hasValue(value, type)
+                return choose(
+                    flag,
+                    types.integer,
+                    () => integer(combineHashes(
+                        "1",
+                        hashPart(unwrapped(value, type), elementOf(type)),
+                    )),
+                    () => integer("0"),
+                ).code
+            }
+            .Struct or .Tuple => return hashMembers(value, type, memberTypes(type))
+            .Array =>
+            {
+                mut var members: TypeId[] = []
+                for (_ in 0..<item.length)
+                {
+                    members.push(elementOf(type))
+                }
+                return hashMembers(value, type, members)
+            }
+            .Enum => return hashCase(value, type)
+            .List =>
+            {
+                var slot := out.slot("i64")
+                out.emit("store i64 17, ptr {slot}")
+                eachElement(value, type, element => addToHash(slot, element, elementOf(type)))
+                return out.value("load i64, ptr {slot}")
+            }
+            .Set or .Map => return runtime("i64", "chi_map_length", ["ptr {value}"])
+            _ => return "0"
+        }
+    }
+
+    hashMembers(value: string, type: TypeId, members: TypeId[]): string
+    {
+        mut var result := "17"
+        for (member, i in members) { result = hashMember(result, value, type, member, i) }
+        return result
+    }
+
+    /// Adds the hash of a member to that of those before it.
+    hashMember(before: string, value: string, type: TypeId, member: TypeId, index: int): string =>
+        combineHashes(
+            before,
+            hashPart(out.value("extractvalue {llvm(type)} {value}, {index}"), member),
+        )
+
+    addToHash(slot: string, value: string, type: TypeId)
+    {
+        var before := out.value("load i64, ptr {slot}")
+        out.emit("store i64 {combineHashes(before, hashPart(value, type))}, ptr {slot}")
+    }
+
+    hashCase(value: string, type: TypeId): string
+    {
+        var tag := out.value("extractvalue {llvm(type)} {value}, 0")
+        var slot := out.slot("i64")
+        out.emit("store i64 {out.value("zext i32 {tag} to i64")}, ptr {slot}")
+        var end := out.fresh("hash.enum")
+        for (choice in info(type).cases)
+        {
+            if (choice.fields.isEmpty) { continue }
+            var body := out.fresh("hash.case")
+            var next := out.fresh("hash.next")
+            out.branch(out.value("icmp eq i32 {tag}, {choice.tag}"), body, next)
+            out.mark(body)
+            var payload := payloadOf(choice)
+            var data := payloadAddress(value, type)
+            var before := out.value("load i64, ptr {slot}")
+            var fields := load(Place(code: data, type: payload))
+            out.emit("store i64 {combineHashes(before, hashPart(fields, payload))}, ptr {slot}")
+            out.jump(end)
+            out.mark(next)
+        }
+        out.jump(end)
+        out.mark(end)
+        return out.value("load i64, ptr {slot}")
+    }
+
+    /// The hash of a value inside another. Composite types call their own hash function, so recursive types terminate.
+    hashPart(value: string, type: TypeId): string
+    {
+        switch (kindOf(type))
+        {
+            .Boolean or .Integer or .Character or .String or .Pointer => return hash(value, type)
+            _ => { }
+        }
+        var slot := out.slot(llvm(type))
+        out.emit("store {llvm(type)} {value}, ptr {slot}")
+        return out.value("call i64 {hashFunction(type)}(ptr {slot})")
+    }
+
+    // Going through elements
+
+    /// Visits each element of a list or set, or each key of a map, by value, without retaining it.
+    eachElement(collection: string, type: TypeId, body: (string) => void)
+    {
+        var isList := kindOf(type) == .List
+        var index := out.slot("i64")
+        out.emit("store i64 0, ptr {index}")
+        var length := runtime(
+            "i64",
+            isList ? "chi_list_length" : "chi_map_length",
+            ["ptr {collection}"],
+        )
+        loopFrom(index, length, out.fresh("each.check"), out.fresh("each.item"), out.fresh("each.end"), at =>
+        {
+            var address := runtime(
+                "ptr",
+                isList ? "chi_list_at" : "chi_map_key_at",
+                ["ptr {collection}", "i64 {at}"],
+            )
+            body(load(Place(code: address, type: isList ? elementOf(type) : keyTypeOf(type))))
+        })
+    }
+
+    /// Visits the address of each element of a fixed-size array.
+    eachArrayElement(address: string, type: TypeId, body: (string) => void)
+    {
+        var index := out.slot("i64")
+        out.emit("store i64 0, ptr {index}")
+        loopFrom(index, "{info(type).length}", out.fresh("array.check"), out.fresh("array.item"), out.fresh("array.end"), at =>
+        {
+            body(out.value("getelementptr {llvm(type)}, ptr {address}, i64 0, i64 {at}"))
+        })
+    }
+
+    /// The type of a map's keys, or of a set's elements.
+    keyTypeOf(type: TypeId): TypeId =>
+        kindOf(type) == .Map ? info(type).elements[0] : elementOf(type)
+    valueTypeOf(type: TypeId): TypeId? => kindOf(type) == .Map ? info(type).elements[1] : null
+
+    // Maps and sets
+
+    newMap(type: TypeId): string
+    {
+        var key := keyTypeOf(type)
+        var value := valueTypeOf(type)
+        return runtime("ptr", "chi_map_new", [
+            "i64 {bytesOf(key)}",
+            "i64 {value == null ? "0" : bytesOf(value)}",
+            "ptr {retainHelper(key)}",
+            "ptr {releaseHelper(key)}",
+            "ptr {value == null ? "null" : retainHelper(value)}",
+            "ptr {value == null ? "null" : releaseHelper(value)}",
+            "ptr {hashFunction(key)}",
+            "ptr {equalFunction(key)}",
+        ])
+    }
+
+    mapLiteral(nodes: Bound[], type: TypeId): Value
+    {
+        var values := nodes.map(node => evaluate(node))
+        var map := own(newMap(type), type)
+        var slot := map.owner ?? map.code
+        var step := kindOf(type) == .Map ? 2 : 1
+        mut var i := 0
+        while (i < values.length)
+        {
+            var key := addressOf(values[i])
+            runtime(
+                "void",
+                "chi_map_put",
+                ["ptr {slot}", "ptr {key}", "ptr {step == 2 ? addressOf(values[i + 1]) : "null"}"],
+            )
+            release(values[i])
+            if (step == 2) { release(values[i + 1]) }
+            i += step
+        }
+        return map with { code: out.value("load ptr, ptr {slot}") }
+    }
+
+    emitMapBuiltin(call: BoundBuiltin, operation: string, type: TypeId): Value
+    {
+        var map := call.receiver
+        if (map == null)
+        {
+            panic("a map was expected")
+        }
+        var anchors := current.anchors.length
+        if (["remove", "clear", "add"].contains(operation))
+        {
+            // An operation that changes the collection only needs its place.
+            var finder := placeBefore(map, optionals(call.arguments))
+            var arguments := evaluateInOrder(call.arguments, call.order)
+            var result := changeMap(operation, find(finder), arguments, type)
+            for (argument in arguments)
+            {
+                release(argument)
+            }
+            releaseAnchors(anchors)
+            return result
+        }
+        var receiver := evaluate(map)
+        var arguments := evaluateInOrder(call.arguments, call.order)
+        var result := useMap(operation, receiver, arguments, type)
+        release(receiver)
+        for (argument in arguments)
+        {
+            release(argument)
+        }
+        releaseAnchors(anchors)
+        return result
+    }
+
+    changeMap(operation: string, place: Place, arguments: Value[], type: TypeId): Value
+    {
+        if (operation == "add")
+        {
+            runtime(
+                "void",
+                "chi_map_put",
+                ["ptr {place.code}", "ptr {addressOf(arguments[0])}", "ptr null"],
+            )
+            return empty(types.nothing)
+        }
+        if (operation == "clear")
+        {
+            runtime("void", "chi_map_clear", ["ptr {place.code}"])
+            return empty(types.nothing)
+        }
+        var held := valueTypeOf(place.type)
+        if (held == null)
+        {
+            var removed := runtime(
+                "i32",
+                "chi_map_remove",
+                ["ptr {place.code}", "ptr {addressOf(arguments[0])}", "ptr null"],
+            )
+            return truth(out.value("icmp ne i32 {removed}, 0"))
+        }
+        var slot := out.slot(llvm(held))
+        var removed := runtime(
+            "i32",
+            "chi_map_remove",
+            ["ptr {place.code}", "ptr {addressOf(arguments[0])}", "ptr {slot}"],
+        )
+        var value := Value(code: load(Place(code: slot, type: held)), type: held)
+        return choose(
+            out.value("icmp ne i32 {removed}, 0"),
+            type,
+            () => optionalOf("true", own(value.code, value.type), type),
+            () => empty(type),
+        )
+    }
+
+    useMap(operation: string, receiver: Value, arguments: Value[], type: TypeId): Value
+    {
+        switch (operation)
+        {
+            "length" => return integer(mapLength(receiver.code))
+            "isEmpty" => return truth(out.value("icmp eq i64 {mapLength(receiver.code)}, 0"))
+            "get" =>
+            {
+                var found := findKey(receiver, addressOf(arguments[0]))
+                var held := info(receiver.type).elements[1]
+                return choose(
+                    out.value("icmp ne ptr {found}, null"),
+                    type,
+                    () => optionalOf("true", read(Place(code: found, type: held)), type),
+                    () => empty(type),
+                )
+            }
+            "containsKey" or "contains" => return truth(out.value("icmp ne ptr {findKey(receiver, addressOf(arguments[0]))}, null"))
+            "keys" or "values" => return partsOfMap(receiver, operation == "keys")
+            _ => return combineSets(operation, receiver, arguments[0])
+        }
+    }
+
+    mapLength(map: string): string => runtime("i64", "chi_map_length", ["ptr {map}"])
+    findKey(map: Value, key: string): string =>
+        runtime("ptr", "chi_map_find", ["ptr {map.code}", "ptr {key}"])
+
+    /// A map's keys or its values, as a list.
+    partsOfMap(map: Value, isKeys: bool): Value
+    {
+        var element := info(map.type).elements[isKeys ? 0 : 1]
+        var list := newList(types.list(element))
+        var slot := list.owner ?? list.code
+        var index := out.slot("i64")
+        out.emit("store i64 0, ptr {index}")
+        var length := mapLength(map.code)
+        loopFrom(index, length, out.fresh("keys.check"), out.fresh("keys.body"), out.fresh("keys.end"), at =>
+        {
+            var address := runtime(
+                "ptr",
+                isKeys ? "chi_map_key_at" : "chi_map_value_at",
+                ["ptr {map.code}", "i64 {at}"],
+            )
+            runtime("void", "chi_list_push", ["ptr {slot}", "ptr {address}"])
+        })
+        return list with { code: out.value("load ptr, ptr {slot}") }
+    }
+
+    /// `union`, `intersection` and `difference`.
+    combineSets(operation: string, first: Value, second: Value): Value
+    {
+        var type := first.type
+        var element := elementOf(type)
+        var set := own(newMap(type), type)
+        var slot := set.owner ?? set.code
+        if (operation == "union")
+        {
+            for (part in [first, second])
+            {
+                eachElement(part.code, type, item =>
+                {
+                    runtime(
+                        "void",
+                        "chi_map_put",
+                        [
+                            "ptr {slot}",
+                            "ptr {addressOf(Value(code: item, type: element))}",
+                            "ptr null",
+                        ],
+                    )
+                })
+            }
+        }
+        else
+        {
+            eachElement(first.code, type, item =>
+            {
+                var address := addressOf(Value(code: item, type: element))
+                var isFound := out.value("icmp ne ptr {findKey(second, address)}, null")
+                var isKept := operation == "intersection" ? isFound : out.value("xor i1 {isFound}, true")
+                var add := out.fresh("set.add")
+                var skip := out.fresh("set.skip")
+                out.branch(isKept, add, skip)
+                out.mark(add)
+                runtime("void", "chi_map_put", ["ptr {slot}", "ptr {address}", "ptr null"])
+                out.jump(skip)
+                out.mark(skip)
+            })
+        }
+        return set with { code: out.value("load ptr, ptr {slot}") }
+    }
+
+    equalMaps(left: string, right: string, type: TypeId): string
+    {
+        var held := valueTypeOf(type)
+        var same := runtime(
+            "i32",
+            "chi_map_equal",
+            ["ptr {left}", "ptr {right}", "ptr {held == null ? "null" : equalFunction(held)}"],
+        )
+        return out.value("icmp ne i32 {same}, 0")
+    }
+
+    // Fixed-size arrays
+
+    /// The address of an array's element, after a check like those of lists.
+    arrayElement(address: string, type: TypeId, index: string): string
+    {
+        var isNegative := out.value("icmp slt i64 {index}, 0")
+        var isPast := out.value("icmp sge i64 {index}, {info(type).length}")
+        trapIf(out.value("or i1 {isNegative}, {isPast}"), "array index out of range")
+        return out.value("getelementptr {llvm(type)}, ptr {address}, i64 0, i64 {index}")
+    }
+
+    /// An array with the same value everywhere.
+    filledArray(element: Value, type: TypeId): Value
+    {
+        var slot := out.slot(llvm(type))
+        eachIndex("fill", "{info(type).length}", at =>
+        {
+            retain(element.code, element.type)
+            var address := out.value("getelementptr {llvm(type)}, ptr {slot}, i64 0, i64 {at}")
+            out.emit("store {llvm(element.type)} {element.code}, ptr {address}")
+        })
+        release(element)
+        return own(load(Place(code: slot, type: type)), type)
+    }
+}

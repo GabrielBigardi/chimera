@@ -1,0 +1,320 @@
+/// Places: where a value that's assigned to, or passed to a `mut` parameter, is stored.
+import { Bound } from bound
+import { Finder, HeldList, HeldLists, Place, Value, keyOf } from llvm.code
+import { Emitter } from llvm.emitter
+import llvm.evaluation
+import llvm.functions
+import llvm.helpers
+import llvm.layouts
+import llvm.loops
+import llvm.maps
+import llvm.memory
+import llvm.objects
+import llvm.runtime
+import { bytesDiffer, followHeld } from llvm.runtime
+import { BindError, VariableId } from symbols
+
+/// How to find a `mut` argument's place, noting the lists held to reach it if anything but the call can change them. While
+/// a call holds a list, anything else that changes it copies it first, since it's shared with the call. The variable
+/// then has a list the call's argument isn't in, and what the call writes there would be lost. The binder refuses the
+/// calls it can tell do that (`access`); this stops the program at the others, such as a change through a class object
+/// or a stored function.
+export class HeldPlace
+{
+    finder: Finder
+    lists: HeldLists
+    mut found: Place? = null
+}
+
+export extension Emitter
+{
+    placeOfVariable(id: VariableId): Place
+    {
+        if (variableOf(id).isGlobal) { return Place(code: globalName(id), type: variableOf(id).type) }
+        return current.places[id] ?? panic("`{variableOf(id).name}` has no place")
+    }
+
+    find(finder: Finder): Place or BindError
+    {
+        var search := finder.find
+        return search()
+    }
+
+    /// Whether `placeOf` can find where an expression's value is stored.
+    isAddressable(node: Bound): bool
+    {
+        switch (node.form)
+        {
+            .Variable(_) => return true
+            .Unary(operator, _) => return operator == "*"
+            .Field(receiver, _) => return kindOf(receiver.type) == .Class || isAddressable(receiver)
+            .Index(receiver, _) => return isAddressable(receiver)
+            _ => return false
+        }
+    }
+
+    /// Prepares a place that is written once `later` has been evaluated, and returns how to find it. What the place needs,
+    /// such as an index, is evaluated now, but an element of a list is found when it's asked for: `later` may write,
+    /// grow or replace the list, and the element must be the one in the list it leaves. It can be found more than once.
+    /// `usedAtOnce` says no code runs between finding the place and being done with it, so nothing needs to hold its
+    /// list.
+    placeBefore(node: Bound, later: Bound?[], usedAtOnce: bool = false): Finder
+    {
+        if (!canMove(node) || later.all(item => item == null || isInert(item)))
+        {
+            var place := placeOf(node)
+            return Finder(find: () => place)
+        }
+        var operands := operandsOf(node)
+        return Finder(find: () => findAgain(node, operands, usedAtOnce))
+    }
+
+    /// Expressions as `placeBefore` takes them: those of a call can be missing.
+    optionals(nodes: Bound[]): Bound?[]
+    {
+        mut var result: Bound?[] = []
+        for (node in nodes) { result.push(node) }
+        return result
+    }
+
+    /// Finds a place after other code ran, with the operands that were evaluated before it.
+    findAgain(node: Bound, operands: Operand[], usedAtOnce: bool): Place or BindError
+    {
+        var before := current.placeMayBeNull
+        current.placeMayBeNull = true
+        // An optional call registers this very function as the way to find its receiver.
+        var key := keyOf(node)
+        var registered := current.placeOverrides.remove(key)
+        for (operand in operands)
+        {
+            current.overrides[keyOf(operand.node)] = operand.value
+        }
+        inertAssignment = usedAtOnce
+        var place := placeOf(node)
+        inertAssignment = false
+        for (operand in operands)
+        {
+            current.overrides.remove(keyOf(operand.node))
+        }
+        if (registered != null)
+        {
+            current.placeOverrides[key] = registered
+        }
+        current.placeMayBeNull = before
+        return place
+    }
+
+    /// Whether running other code can move the place or make it null: it's in a list or an optional.
+    canMove(node: Bound): bool
+    {
+        switch (node.form)
+        {
+            .Unwrap(_) => return true
+            .Field(receiver, _) => return kindOf(receiver.type) != .Class && canMove(receiver)
+            .Index(receiver, _) => return kindOf(receiver.type) != .Array && cachedList(receiver) == null || canMove(receiver)
+            _ => return hasFinder(node)
+        }
+    }
+
+    hasFinder(node: Bound): bool => !current.placeOverrides.isEmpty && current.placeOverrides.containsKey(keyOf(node))
+
+    /// Evaluates what a place needs, and keeps it until the statement is done with the place.
+    operandsOf(node: Bound): Operand[]
+    {
+        if (hasFinder(node))
+        {
+            return []
+        }
+        switch (node.form)
+        {
+            .Unwrap(value) => return operandsOf(value)
+            .Field(receiver, _) => return kindOf(receiver.type) == .Class ? [keep(receiver)] : operandsOf(receiver)
+            .Unary(operator, operand) => return operator == "*" ? [keep(operand)] : []
+            .Index(receiver, index) =>
+            {
+                var operands := operandsOf(receiver)
+                return operands + [keep(index)]
+            }
+            _ => return []
+        }
+    }
+
+    keep(node: Bound): Operand
+    {
+        var value := evaluate(node)
+        current.anchors.push(value)
+        return { node: node, value: value.borrowed }
+    }
+
+    releaseAnchors(depth: int)
+    {
+        while (current.anchors.length > depth)
+        {
+            var anchor := current.anchors.pop()
+            if (anchor != null) { release(anchor) }
+        }
+    }
+
+    placeOf(node: Bound): Place
+    {
+        if (hasFinder(node))
+        {
+            var finder := current.placeOverrides[keyOf(node)]
+            if (finder != null)
+            {
+                return find(finder)
+            }
+        }
+        switch (node.form)
+        {
+            .Variable(id) => return placeOfVariable(id)
+            .Unwrap(value) =>
+            {
+                var optional := placeOf(value)
+                if (current.placeMayBeNull)
+                {
+                    var flag := hasValue(load(optional), optional.type)
+                    trapIf(out.value("xor i1 {flag}, true"), "a value being changed became null")
+                }
+                return Place(code: insideOptional(optional.code, optional.type), type: node.type)
+            }
+            .Field(receiver, field) =>
+            {
+                if (kindOf(receiver.type) == .Class)
+                {
+                    var object := inertAssignment && !needsRelease(field.type) ? evaluateReceiver(receiver, []) : evaluate(receiver)
+                    current.anchors.push(object)
+                    return Place(code: fieldAddress(object.code, receiver.type, field.index), type: field.type)
+                }
+                var owner := placeOf(receiver)
+                return Place(code: memberAddress(owner.code, owner.type, field.index), type: field.type)
+            }
+            .Unary(_, operand) => return Place(code: evaluate(operand).code, type: node.type)
+            .Index(receiver, index) => return placeOfElement(node, receiver, index)
+            _ => panic("this expression has no place")
+        }
+    }
+
+    placeOfElement(node: Bound, receiver: Bound, index: Bound): Place
+    {
+        if (kindOf(receiver.type) == .Array)
+        {
+            var array := placeOf(receiver)
+            var at := evaluate(index)
+            var address := arrayElement(array.code, array.type, at.code)
+            release(at)
+            return Place(code: address, type: node.type)
+        }
+        var cached := cachedList(receiver)
+        if (cached != null)
+        {
+            // The loop made the list unique, and nothing in it can share or replace the list.
+            var at := evaluate(index)
+            var address := cachedElement(cached, at.code, elementOf(receiver.type), isInRange(node))
+            release(at)
+            return Place(code: address, type: node.type)
+        }
+        var place := placeOf(receiver)
+        var at := evaluate(index)
+        var element := elementOf(place.type)
+        runtime("void", "chi_list_unique", ["ptr {place.code}"])
+        var list := out.value("load ptr, ptr {place.code}")
+        var address := listElement(list, at.code, element)
+        // Keep the selected buffer alive even if the right-hand side replaces the variable.
+        if (!inertAssignment || needsRelease(element))
+        {
+            retain(list, place.type)
+            current.anchors.push(own(list, place.type))
+            var holding := current.held
+            if (holding != null) { holding.lists.push(HeldList(slot: place.code, list: list, element: element)) }
+        }
+        release(at)
+        return Place(code: address, type: node.type)
+    }
+
+    // `mut` arguments
+
+    /// Prepares the place of a `mut` argument, noting the lists held to reach it if anything but the call can change them: no
+    /// function can reach a local variable of the one calling it.
+    holdPlace(argument: Bound, later: Bound?[]): HeldPlace
+    {
+        var lists := HeldLists()
+        var outer := current.held
+        current.held = isReachable(argument) ? lists : null
+        var finder := placeBefore(argument, later)
+        current.held = outer
+        return HeldPlace(finder: finder, lists: lists)
+    }
+
+    findHeld(held: HeldPlace, argument: Bound): Place
+    {
+        var outer := current.held
+        // A place found before the other arguments was noted then, and is only returned here.
+        current.held = isReachable(argument) ? held.lists : null
+        var place := find(held.finder)
+        held.found = place
+        current.held = outer
+        return place
+    }
+
+    /// Whether a function other than the one with this place could change it.
+    isReachable(place: Bound): bool
+    {
+        switch (place.form)
+        {
+            .Variable(id) =>
+            {
+                var variable := variableOf(id)
+                return variable.isGlobal || variable.isThis || variable.isParameter && variable.mutable
+            }
+            .Field(receiver, _) => return kindOf(receiver.type) == .Class || isReachable(receiver)
+            .Index(receiver, _) => return isReachable(receiver)
+            .Unwrap(value) => return isReachable(value)
+            _ => return true
+        }
+    }
+
+    /// After the call: the program goes on if every list is still where it was. If one isn't, the argument's value is looked
+    /// for in the list there now, and it's a trap if it isn't the same.
+    checkHeld(places: HeldPlace?[])
+    {
+        for (held in places)
+        {
+            var place := held?.found
+            if (held == null || place == null || held.lists.lists.isEmpty) { continue }
+            var lists := held.lists.lists
+            mut var moved := "false"
+            for (item in lists)
+            {
+                var now := out.value("load ptr, ptr {item.slot}")
+                var isDifferent := out.value("icmp ne ptr {now}, {item.list}")
+                moved = moved == "false" ? isDifferent : out.value("or i1 {moved}, {isDifferent}")
+            }
+            var look := out.fresh("held.moved")
+            var ready := out.fresh("held.ready")
+            var message := "a list changed while a `mut` argument was one of its elements"
+            out.branch(moved, look, ready)
+            out.mark(look)
+            mut var slot := lists[0].slot
+            for (item, i in lists)
+            {
+                var inside := i + 1 < lists.length ? lists[i + 1].slot : place.code
+                define("chi.held.follow", followHeld)
+                var now := out.value("load ptr, ptr {slot}")
+                slot = out.value("call ptr @\"chi.held.follow\"(ptr {now}, ptr {item.list}, ptr {inside}, i64 {bytesOf(item.element)})")
+                trapIf(out.value("icmp eq ptr {slot}, null"), message)
+            }
+            define("chi.held.differ", bytesDiffer)
+            trapIf(out.value("call i1 @\"chi.held.differ\"(ptr {slot}, ptr {place.code}, i64 {bytesOf(place.type)})"), message)
+            out.jump(ready)
+            out.mark(ready)
+        }
+    }
+}
+
+/// Something a place needs, such as an index, and its value.
+export struct Operand
+{
+    node: Bound
+    value: Value
+}

@@ -19,6 +19,12 @@ public sealed partial class Binder
     private FunctionSymbol? LocalFunction(BoundExpression value) =>
         value is BoundVariable variable ? localFunctions.GetValueOrDefault(ParameterOrigin(variable.Variable)) : null;
 
+    // What comes out of a function value that is called here, or passed to be called.
+    private void CalledErrors(BoundExpression value, HashSet<TypeSymbol> errors, HashSet<VariableSymbol> parameters)
+    {
+        FunctionErrors(value, errors, parameters);
+        if (AwaitsGivenTask(value)) { TaskErrors(errors, parameters); }
+    }
     // What calling a function value can throw: the errors known here, and the parameters, whose
     // errors depend on what the caller passed.
     private void FunctionErrors(BoundExpression value, HashSet<TypeSymbol> errors, HashSet<VariableSymbol> parameters)

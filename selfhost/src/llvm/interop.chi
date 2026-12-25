@@ -1,0 +1,521 @@
+/// Calls to C and from it (19). LLVM passes a struct as separate values, which isn't what C compilers do, so structs that
+/// cross a C call (19.3, 19.6) are passed the way Clang passes them for each target: by the Windows x64 convention, the
+/// System V x86-64 convention (Linux and macOS), AAPCS64 (Linux, macOS and Windows on ARM64, which agree for functions
+/// that aren't variadic), or WebAssembly's C convention, where pointers are 4 bytes.
+import { BoundCall } from bound
+import calls
+import llvm.calling
+import { Value, quoted } from llvm.code
+import { Emitter } from llvm.emitter
+import llvm.evaluation
+import llvm.layouts
+import { Layout } from llvm.layouts
+import llvm.memory
+import llvm.runtime
+import signatures
+import { FunctionId, TypeId } from symbols
+
+/// How one value crosses a C call.
+enum Passing
+{
+    Direct
+    /// Reloaded from memory as these LLVM types.
+    Coerced(parts: string[])
+    /// Through a pointer to a copy, which is `byval` on System V; a result through a hidden `sret` pointer.
+    Indirect(isByValue: bool)
+}
+
+enum Convention
+{
+    Windows64
+    SystemV
+    Arm64
+    Wasm
+}
+
+/// A number, a pointer or a truth in a struct, and where it is.
+struct Leaf
+{
+    offset: int
+    type: TypeId
+}
+
+/// The result and the parameters of a C function.
+struct Crossing
+{
+    result: Passing
+    parameters: Passing[]
+}
+
+export extension Emitter
+{
+    callC(call: BoundCall, target: FunctionId, type: TypeId): Value
+    {
+        var symbol := functionOf(target)
+        var parameters := symbol.parameters.map(parameter => variableOf(parameter).type)
+        mut var arguments: Value?[] = call.arguments.map(_ => none())
+        for (index in call.order)
+        {
+            var argument := call.arguments[index]
+            // A callback is passed as its wrapper's address, so its value isn't needed.
+            if (argument == null || kindOf(parameters[index]) == .Function) { continue }
+            arguments[index] = evaluate(argument)
+        }
+        var result := symbol.returnType
+        var crossing := classify(sideOfC(result), parameters.map(parameter => sideOfC(parameter)))
+        mut var types: string[] = []
+        mut var operands: string[] = []
+        mut var resultSlot: string? = null
+        if (crossing.result is .Indirect(_))
+        {
+            var slot := out.slot(llvm(result))
+            types.push(resultPointer(result))
+            operands.push("{resultPointer(result)} {slot}")
+            resultSlot = slot
+        }
+        for (parameter, i in parameters)
+        {
+            if (kindOf(parameter) == .Function)
+            {
+                var passed := call.arguments[i]
+                var callback := passed == null ? null : binder.callbackFunction(passed)
+                types.push("ptr")
+                operands.push("ptr {callback == null ? "null" : callbackWrapper(callback)}")
+                continue
+            }
+            var given := arguments[i]?.code ?? "zeroinitializer"
+            switch (crossing.parameters[i])
+            {
+                .Direct =>
+                {
+                    types.push(typeForC(sideOfC(parameter)))
+                    operands.push("{typeForC(sideOfC(parameter))} {given}")
+                }
+                .Coerced(parts) =>
+                {
+                    var slot := coercionSlot(parameter, parts)
+                    out.emit("store {llvm(parameter)} {given}, ptr {slot}")
+                    for (part, number in parts)
+                    {
+                        types.push(part)
+                        operands.push("{part} {out.value("load {part}, ptr {partAddress(slot, number)}")}")
+                    }
+                }
+                .Indirect(isByValue) =>
+                {
+                    var copy := out.slot(llvm(parameter))
+                    out.emit("store {llvm(parameter)} {given}, ptr {copy}")
+                    types.push(argumentPointer(parameter, isByValue))
+                    operands.push("{argumentPointer(parameter, isByValue)} {copy}")
+                }
+            }
+        }
+        var name := symbol.externName ?? symbol.name
+        var returned := resultForC(result, crossing.result)
+        define(name, "declare {returned} {quoted(name)}({types.join(", ")})")
+        var instruction := "call {returned} {quoted(name)}({operands.join(", ")})"
+        mut var value := "zeroinitializer"
+        if (returned == "void")
+        {
+            out.emit(instruction)
+            if (resultSlot != null) { value = out.value("load {llvm(result)}, ptr {resultSlot}") }
+        }
+        else if (crossing.result is .Coerced(parts))
+        {
+            var slot := coercionSlot(result, parts)
+            out.emit("store {returned} {out.value(instruction)}, ptr {slot}")
+            value = out.value("load {llvm(result)}, ptr {slot}")
+        }
+        else
+        {
+            value = out.value(instruction)
+        }
+        releaseAll(arguments)
+        return Value(code: value, type: type)
+    }
+
+    /// The name of the wrapper through which C calls a function passed to it.
+    callbackWrapper(id: FunctionId): string
+    {
+        var existing := callbacks[id]
+        if (existing != null) { return quoted(existing) }
+        var name := "chi.callback.{functionOf(id).linkName}"
+        callbacks[id] = name
+        return quoted(name)
+    }
+
+    emitCallbacks()
+    {
+        for ((id, name) in callbacks)
+        {
+            emitForC(id, name)
+        }
+    }
+
+    /// A function with the C calling convention, under a name of its own, that calls a function of the program.
+    emitForC(id: FunctionId, name: string)
+    {
+        var symbol := functionOf(id)
+        var result := symbol.returnType
+        var types := symbol.parameters.map(parameter => variableOf(parameter).type)
+        var crossing := classify(sideOfC(result), types.map(type => sideOfC(type)))
+        mut var parameters: string[] = []
+        if (crossing.result is .Indirect(_)) { parameters.push("{resultPointer(result)} %result") }
+        for (type, i in types)
+        {
+            switch (crossing.parameters[i])
+            {
+                .Direct => parameters.push("{typeForC(sideOfC(type))} %c{i}")
+                .Coerced(parts) =>
+                {
+                    for (part, number in parts)
+                    {
+                        parameters.push("{part} %c{i}.{number}")
+                    }
+                }
+                .Indirect(isByValue) => parameters.push("{argumentPointer(type, isByValue)} %c{i}")
+            }
+        }
+        var returned := resultForC(result, crossing.result)
+        begin(name, returned, parameters.join(", "))
+        mut var values: string[] = []
+        for (type, i in types)
+        {
+            switch (crossing.parameters[i])
+            {
+                .Direct => values.push("%c{i}")
+                .Coerced(parts) =>
+                {
+                    var slot := coercionSlot(type, parts)
+                    for (part, number in parts)
+                    {
+                        out.emit("store {part} %c{i}.{number}, ptr {partAddress(slot, number)}")
+                    }
+                    values.push(out.value("load {llvm(type)}, ptr {slot}"))
+                }
+                .Indirect(_) => values.push(out.value("load {llvm(type)}, ptr %c{i}"))
+            }
+        }
+        var error := out.slot("ptr")
+        mut var arguments := ""
+        for (type, i in types) { arguments += ", {llvm(type)} {values[i]}, i1 true" }
+        var call := "call {llvm(result)} {quoted(symbol.linkName)}(ptr null, ptr {error}{arguments})"
+        if (kindOf(result) == .Void)
+        {
+            out.emit(call)
+            out.emit("ret void")
+        }
+        else
+        {
+            switch (crossing.result)
+            {
+                .Direct => out.emit("ret {llvm(sideOfC(result))} {out.value(call)}")
+                .Coerced(parts) =>
+                {
+                    var slot := coercionSlot(result, parts)
+                    out.emit("store {llvm(result)} {out.value(call)}, ptr {slot}")
+                    out.emit("ret {returned} {out.value("load {returned}, ptr {slot}")}")
+                }
+                .Indirect(_) =>
+                {
+                    out.emit("store {llvm(result)} {out.value(call)}, ptr %result")
+                    out.emit("ret void")
+                }
+            }
+        }
+        finish()
+    }
+
+    // Types in C
+
+    /// `T*?` is a plain pointer to C, null when it's absent, which is how Chimera stores it too.
+    sideOfC(type: TypeId): TypeId => binder.isNullablePointer(type) ? elementOf(type) : type
+
+    /// A parameter's type with what C expects of it: numbers narrower than an `int` are widened.
+    typeForC(type: TypeId): string
+    {
+        var item := info(type)
+        if (item.kind == .Boolean) { return "i1 zeroext" }
+        if (item.kind == .Integer &&
+            item.bits < 32) { return "i{item.bits} {item.unsigned ? "zeroext" : "signext"}" }
+        return llvm(type)
+    }
+
+    /// Return attributes go before the type in LLVM, parameter attributes after it.
+    resultForC(type: TypeId, passing: Passing): string
+    {
+        var item := info(sideOfC(type))
+        switch (passing)
+        {
+            .Coerced(parts) => return parts.length == 1 ? parts[0] : "\{ {parts.join(", ")} \}"
+            .Indirect(_) => return "void"
+            .Direct => { }
+        }
+        if (item.kind == .Boolean)
+        {
+            return "zeroext i1"
+        }
+        if (item.kind == .Integer && item.bits < 32)
+        {
+            return "{item.unsigned ? "zeroext" : "signext"} i{item.bits}"
+        }
+        return llvm(sideOfC(type))
+    }
+
+    argumentPointer(type: TypeId, isByValue: bool): string =>
+        isByValue ? "ptr byval({llvm(type)}) align 8" : "ptr"
+    resultPointer(type: TypeId): string => "ptr sret({llvm(type)}) align {layoutInC(type).align}"
+
+    /// Memory large enough for a struct and its coerced parts, so neither read goes out of bounds.
+    coercionSlot(type: TypeId, parts: string[]): string =>
+        out.slot("[{(coercedBytes(type, parts) + 7) / 8} x i64]")
+
+    partAddress(slot: string, part: int): string =>
+        part == 0 ? slot : out.value("getelementptr i8, ptr {slot}, i64 8")
+
+    // Conventions
+
+    convention: Convention
+    {
+        if (target.format == "Wasm") { return .Wasm }
+        if (!target.isX64) { return .Arm64 }
+        return target.isWindows ? .Windows64 : .SystemV
+    }
+
+    classify(result: TypeId, parameters: TypeId[]): Crossing
+    {
+        // System V passes a struct in registers only if all of it fits in the ones still free.
+        mut var integers := 6
+        mut var vectors := 8
+        var given: Passing = kindOf(result) == .Struct ? classifyResult(result) : .Direct
+        if (given is .Indirect(_))
+        {
+            integers -= 1
+        }
+        mut var passed: Passing[] = []
+        for (type in parameters)
+        {
+            if (kindOf(type) == .Struct)
+            {
+                var passing := classifyParameter(type, integers, vectors)
+                if (convention == .SystemV && passing is .Coerced(parts))
+                {
+                    var whole := parts.count(part => part.startsWith("i"))
+                    integers -= whole
+                    vectors -= parts.length - whole
+                }
+                passed.push(passing)
+                continue
+            }
+            if (kindOf(type) == .Float)
+            {
+                vectors -= 1
+            }
+            else
+            {
+                integers -= 1
+            }
+            passed.push(.Direct)
+        }
+        return { result: given, parameters: passed }
+    }
+
+    classifyParameter(type: TypeId, integers: int, vectors: int): Passing
+    {
+        var size := layoutInC(type).size
+        switch (convention)
+        {
+            .Wasm =>
+            {
+                var scalar := onlyScalar(type)
+                return scalar == null ? .Indirect(isByValue: true) : .Coerced([scalar])
+            }
+            .Windows64 => return isRegister(size) ? .Coerced(["i{size * 8}"]) : .Indirect(isByValue: false)
+            .Arm64 =>
+            {
+                var floats := sameFloats(type)
+                if (floats != null)
+                {
+                    return .Coerced([floats])
+                }
+                return size <= 8 ? .Coerced(["i64"]) : size <= 16 ? .Coerced(["[2 x i64]"]) : .Indirect(isByValue: false)
+            }
+            .SystemV =>
+            {
+                var parts := eightbytes(type)
+                if (parts == null)
+                {
+                    return .Indirect(isByValue: true)
+                }
+                var whole := parts.count(part => part.startsWith("i"))
+                return whole > integers ||
+                    parts.length - whole > vectors ? .Indirect(isByValue: true) : .Coerced(parts)
+            }
+        }
+    }
+
+    classifyResult(type: TypeId): Passing
+    {
+        var size := layoutInC(type).size
+        switch (convention)
+        {
+            .Wasm =>
+            {
+                // WebAssembly passes and returns a struct of one scalar as that scalar, and any other struct through a pointer.
+                var scalar := onlyScalar(type)
+                return scalar == null ? .Indirect(isByValue: false) : .Coerced([scalar])
+            }
+            .Windows64 => return isRegister(size) ? .Coerced(["i{size * 8}"]) : .Indirect(isByValue: false)
+            .Arm64 =>
+            {
+                var floats := sameFloats(type)
+                if (floats != null)
+                {
+                    return .Coerced([floats])
+                }
+                return size <= 8 ? .Coerced(["i{size * 8}"]) : size <= 16 ? .Coerced(["[2 x i64]"]) : .Indirect(isByValue: false)
+            }
+            .SystemV =>
+            {
+                var parts := eightbytes(type)
+                return parts == null ? .Indirect(isByValue: false) : .Coerced(parts)
+            }
+        }
+    }
+
+    isRegister(size: int): bool => size == 1 || size == 2 || size == 4 || size == 8
+
+    /// The LLVM type of the only scalar in a struct, if it has just one that takes all of it.
+    onlyScalar(type: TypeId): string?
+    {
+        var leaves := leavesOf(type)
+        if (leaves.length != 1 ||
+            layoutInC(type).size != layoutInC(leaves[0].type).size) { return null }
+        return kindOf(leaves[0].type) == .Boolean ? "i8" : llvm(leaves[0].type)
+    }
+
+    /// System V classifies each eightbyte as INTEGER or SSE; anything over 16 bytes, or with a misaligned field, is passed in
+    /// memory.
+    eightbytes(type: TypeId): string[]?
+    {
+        var size := layoutInC(type).size
+        var leaves := leavesOf(type)
+        if (size > 16 ||
+            leaves.any(leaf => leaf.offset % layoutInC(leaf.type).align != 0)) { return null }
+        mut var parts: string[] = []
+        for (i in 0..<(size + 7) / 8)
+        {
+            var inside := leaves.filter(leaf => leaf.offset / 8 == i)
+            var bytes := (size - 8 * i).min(8)
+            var doubles := inside.count(leaf => kindOf(leaf.type) == .Float && info(leaf.type).bits == 64)
+            var floats := inside.count(leaf => kindOf(leaf.type) == .Float && info(leaf.type).bits == 32)
+            if (inside.length > doubles + floats || inside.isEmpty) { parts.push("i{bytes * 8}") }
+            else
+            {
+                parts.push(doubles > 0 ? "double" : floats == 1 ? "float" : "<2 x float>")
+            }
+        }
+        // The second eightbyte must start at offset 8, so a lone float in the first one widens.
+        if (parts.length == 2 && parts[0] == "float") { parts[0] = "double" }
+        return parts
+    }
+
+    /// A homogeneous floating-point aggregate, as an array: one to four fields, all `f32` or all `f64`.
+    sameFloats(type: TypeId): string?
+    {
+        var leaves := leavesOf(type)
+        if (leaves.isEmpty || leaves.length > 4) { return null }
+        var bits := info(leaves[0].type).bits
+        if (leaves.any(leaf => kindOf(leaf.type) != .Float || info(leaf.type).bits != bits)) { return null }
+        if (layoutInC(type).size != leaves.length * (bits / 8)) { return null }
+        return "[{leaves.length} x {bits == 32 ? "float" : "double"}]"
+    }
+
+    layoutInC(type: TypeId): Layout
+    {
+        var item := info(type)
+        switch (item.kind)
+        {
+            .Boolean => return { size: 1, align: 1 }
+            .Integer or .Float or .Character => return { size: item.bits / 8, align: item.bits / 8 }
+            .Pointer => return { size: target.pointerBytes, align: target.pointerBytes }
+            .Array =>
+            {
+                var element := layoutInC(elementOf(type))
+                return { size: element.size * item.length, align: element.align }
+            }
+            .Struct =>
+            {
+                mut var offset := 0
+                mut var align := 1
+                mut var offsets: int[] = []
+                for (field in item.fields)
+                {
+                    var inner := layoutInC(field.type)
+                    if (!isPacked(type))
+                    {
+                        offset = alignUp(offset, inner.align)
+                        align = align.max(inner.align)
+                    }
+                    offsets.push(offset)
+                    offset += inner.size
+                }
+                return { size: alignUp(offset, align), align: align, offsets: offsets }
+            }
+            _ => panic("`{types.display(type)}` isn't a C type")
+        }
+    }
+
+    alignUp(value: int, align: int): int => (value + align - 1) / align * align
+
+    leavesOf(type: TypeId, start: int = 0): Leaf[]
+    {
+        mut var leaves: Leaf[] = []
+        switch (kindOf(type))
+        {
+            .Struct =>
+            {
+                var offsets := layoutInC(type).offsets
+                for (field, i in info(type).fields)
+                {
+                    leaves.append(leavesOf(field.type, start + offsets[i]))
+                }
+            }
+            .Array =>
+            {
+                var size := layoutInC(elementOf(type)).size
+                for (i in 0..<info(type).length)
+                {
+                    leaves.append(leavesOf(elementOf(type), start + i * size))
+                }
+            }
+            _ => leaves.push({ offset: start, type: type })
+        }
+        return leaves
+    }
+
+    /// Bytes of memory that hold both the struct and its coerced parts.
+    coercedBytes(type: TypeId, parts: string[]): int
+    {
+        var coerced := parts.length == 1 ? partBytes(parts[0]) : 8 + partBytes(parts[1])
+        return layoutInC(type).size.max(coerced)
+    }
+
+    partBytes(part: string): int
+    {
+        switch (part)
+        {
+            "ptr" => return target.pointerBytes
+            "float" => return 4
+            "double" or "<2 x float>" or "i64" => return 8
+            "[2 x i64]" => return 16
+            _ => { }
+        }
+        if (part.startsWith("["))
+        {
+            var count := int.parse(part.slice(1, to: part.indexOf(" ") ?? 1)) ?? 0
+            return count * (part.endsWith("double]") ? 8 : 4)
+        }
+        return ((int.parse(part.slice(1)) ?? 0) + 7) / 8
+    }
+}

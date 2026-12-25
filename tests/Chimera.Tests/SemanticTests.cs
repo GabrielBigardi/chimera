@@ -163,6 +163,350 @@ public sealed class SemanticTests
         Assert.DoesNotContain(unit.Diagnostics, diagnostic => diagnostic.Diagnostic.Code == "CHI0302");
     }
 
+    // Whether a type parameter supports `==` depends on its constraints, not on what else the program uses.
+    [Theory]
+    [InlineData("function same<T impl Walk>(a: T, b: T): bool => a == b")]
+    [InlineData("struct Index<T impl Walk>\n{\nplaces: Map<T, int>\n}")]
+    [InlineData("struct Index<T impl Walk>\n{\nplaces: Set<T>\n}\nfunction least<T impl Comparable<T>>(a: T): T => a")]
+    public void OnlySomeConstraintsGiveEquality(string declaration)
+    {
+        Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", "interface Walk\n{\nwalk()\n}\n" + declaration + "\nfunction main()\n{\nprint(1)\n}")).Parse());
+    }
+
+    // Fields are checked against types declared after them, and against their own type's constraints.
+    [Theory]
+    [InlineData("struct Index\n{\nplaces: Map<Point, int>\n}\nstruct Point\n{\nx: f64\n}", "`Point` can't be a map key or set element")]
+    [InlineData("struct Trip\n{\npath: Path<int>?\n}\nstruct Path<T impl Walk>\n{\nsteps: T[]\n}\ninterface Walk\n{\nwalk()\n}", "`int` doesn't implement `Walk`")]
+    [InlineData("struct Index<T>\n{\nplaces: Map<T, int>\n}", "`T` can't be a map key or set element")]
+    [InlineData("struct Trip\n{\npath: Path<Step>\n}\nstruct Path<T impl Walk>\n{\nsteps: T[]\n}\nstruct Step impl Walk\n{\nsize: Missing\nwalk() { }\n}\ninterface Walk\n{\nwalk()\n}", "name `Missing` isn't declared")]
+    public void FieldsAreCheckedOnceEveryTypeIsDeclared(string declarations, string message)
+    {
+        var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", declarations + "\nfunction main()\n{\nprint(1)\n}")).Parse());
+        Assert.Equal(message, Assert.Single(exception.Errors).Diagnostic.Message);
+    }
+
+    // What a type with an error lacks isn't an error too, even where it was already in use.
+    [Theory]
+    [InlineData("struct Node impl Walk\n{\nsize: Missing\nvalue: int\ntotal(): int => value\nwalk() { }\n}", "name `Missing` isn't declared")]
+    [InlineData("class Node\n{\nvalue: int\nmut next: Tree<int>\ntotal(): int => value + next.item\nwalk() { }\n}\nstruct Tree<T>\n{\nitem: T\nmore: Tree<T?[]>[]\n}", "generic instantiation doesn't terminate", true)]
+    public void ATypeWithAnErrorIsReportedOnce(string declaration, string message, bool stillWhole = false)
+    {
+        var use = stillWhole ? "print(holder.node.next.item)" : "print(holder.node.value + holder.node.total())\nvar walker: Walk = holder.node\nvar other := holder.node with { value: 3 }";
+        var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi",
+            "interface Walk\n{\nwalk()\n}\nstruct Holder\n{\nnode: Node\n}\n" + declaration + $"\nfunction show(holder: Holder)\n{{\n{use}\n}}\nfunction main()\n{{\nprint(1)\n}}")).Parse());
+        Assert.Equal(message, Assert.Single(exception.Errors).Diagnostic.Message);
+    }
+
+    // A null check says a variable isn't null, not that it can change (6.7, 11.4).
+    [Theory]
+    [InlineData("var fixed: Counter? = Counter(count: 1)\nif (fixed != null)\n{\nfixed.step()\n}", "`fixed` can't be changed because it was declared with `var`")]
+    [InlineData("mut var free: Counter? = Counter(count: 1)\nif (free != null)\n{\nfree.step()\nprint(free.count)\n}", null)]
+    [InlineData("var holder := Holder(inner: Counter(count: 1))\nif (holder.inner != null)\n{\nholder.inner.step()\n}", "`holder` can't be changed because it was declared with `var`")]
+    public void ANullCheckDoesNotMakeAVariableChangeable(string body, string? message)
+    {
+        var source = $"struct Counter\n{{\ncount: int\nmut step() {{ count += 1 }}\n}}\nstruct Holder\n{{\ninner: Counter?\n}}\nfunction main()\n{{\n{body}\n}}";
+        if (message is null) { Assert.NotNull(new Parser(new SourceText("main.chi", source)).Parse()); return; }
+        var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", source)).Parse());
+        Assert.Equal(message, Assert.Single(exception.Errors).Diagnostic.Message);
+    }
+
+    // What a null check proves ends with a change that can run before the use, wherever it's written.
+    [Theory]
+    [InlineData("try\n{\nnode = null\nprint(risky())\n}\ncatch\n{\nprint(node.value)\n}")]
+    [InlineData("try\n{\nprint(risky())\n}\ncatch\n{\nnode = null\n}\nfinally\n{\nprint(node.value)\n}")]
+    [InlineData("defer print(node.value)\nnode = null")]
+    [InlineData("for (_ in 0..<2)\n{\nprint(node.value)\nnode = null\n}")]
+    [InlineData("if (holder.node == null) { return }\nholder.clear()\nprint(holder.node.value)")]
+    [InlineData("if (holder.node == null) { return }\nwipe(mut holder)\nprint(holder.node.value)")]
+    [InlineData("if (holder.node == null) { return }\nholder.node = null\nprint(holder.node.value)")]
+    [InlineData("if (holder.node == null) { return }\nholder = Holder(node: null)\nprint(holder.node.value)")]
+    [InlineData("if (node != null && [drop(mut node)].length > 0) { print(node.value) }")]
+    [InlineData("if (node != null && \"{drop(mut node)}\" != \"\") { print(node.value) }")]
+    [InlineData("if (holder.node != null && holder.cleared()) { print(holder.node.value) }")]
+    [InlineData("var other := find()\ndo { print(other.value) } while (other != null)")]
+    public void AChangeEndsWhatANullCheckProved(string body)
+    {
+        var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", NullChecks(body))).Parse());
+        Assert.Contains("might be `null`", Assert.Single(exception.Errors).Diagnostic.Message, StringComparison.Ordinal);
+    }
+
+    // Changing part of a value leaves the rest as it was.
+    [Theory]
+    [InlineData("mut var point: Point? = Point(x: 1, y: 2)\nif (point == null) { return }\npoint.x = 3\npoint.move()\nprint(point.x)")]
+    [InlineData("mut var pair := (a: find(), b: find())\nif (pair.a == null) { return }\npair.b = null\nprint(pair.a.value)")]
+    [InlineData("if (holder.node == null) { return }\nholder.count = 3\nprint(holder.node.value)")]
+    [InlineData("try { print(risky()) } catch { print(node.value) } finally { print(node.value) }")]
+    [InlineData("mut var items: int[]? = [1]\nif (items == null) { return }\nitems.push(2)\nitems[0] = 3\nprint(items.length)")]
+    [InlineData("mut var point: Point? = Point(x: 1, y: 2)\nif (point != null && point.moved()) { print(point.x) }")]
+    public void ANullCheckHoldsForWhatDoesNotChange(string body) => Assert.NotNull(new Parser(new SourceText("main.chi", NullChecks(body))).Parse());
+
+    private static string NullChecks(string body) => $$"""
+        class Node
+        {
+            value: int
+        }
+
+        struct Holder
+        {
+            node: Node?
+            count: int = 0
+
+            mut clear() { node = null }
+            mut cleared(): bool
+            {
+                node = null
+                return true
+            }
+        }
+
+        struct Point
+        {
+            x: int
+            y: int
+
+            mut move() { x += 1 }
+            mut moved(): bool
+            {
+                x += 1
+                return true
+            }
+        }
+
+        enum Fault impl Error
+        {
+            Missing
+        }
+
+        function risky(): int or Fault => throw Fault.Missing
+        function find(): Node? => null
+        function wipe(mut holder: Holder) { holder.clear() }
+        function drop(mut node: Node?): bool
+        {
+            node = null
+            return true
+        }
+
+        function main()
+        {
+            mut var node: Node? = Node(value: 1)
+            mut var holder := Holder(node: Node(value: 1))
+            if (node == null) { return }
+            drop(mut holder.node)
+            wipe(mut holder)
+        {{body}}
+        }
+        """;
+
+    // The declaration to write puts `mut` where it goes, after `export` or `static`.
+    [Theory]
+    [InlineData("export var limit := 3\nfunction main()\n{\nlimit = 4\n}", "export mut var limit := 3")]
+    [InlineData("struct Point\n{\nx: int\nstatic var made: int = 3\n}\nfunction main()\n{\nPoint.made = 4\n}", "static mut var made: int = 3")]
+    [InlineData("function main()\n{\n    var items := [1]\n    items = []\n}", "mut var items := [1]")]
+    public void TheHelpShowsAValidDeclaration(string source, string declaration)
+    {
+        var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", source)).Parse());
+        Assert.Equal($"declare it as `{declaration}` if it needs to change", Assert.Single(exception.Errors).Diagnostic.Help);
+    }
+
+    // One failed statement doesn't also make a function seem to lack its return.
+    [Theory]
+    [InlineData("function find(item: Missing): int => 1\nfunction use(): int\n{\nreturn find(3)\n}")]
+    [InlineData("var broken := missing\nfunction use(given: int?): int\n{\nif (given == null) { return broken }\nreturn given\n}")]
+    public void AFailedReturnStillEndsItsFunction(string declarations)
+    {
+        var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", declarations + "\nfunction main() { }")).Parse());
+        Assert.Contains("issing` isn't declared", Assert.Single(exception.Errors).Diagnostic.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ComparingReferencesThatAreAlwaysNullIsConstant()
+    {
+        var unit = new Parser(new SourceText("main.chi", "class Node\n{\nvalue: int\n}\nvar first: Node? = null\nvar same := first === first\nvar differs := first !== null\nfunction main()\n{\nprint(same)\nprint(differs)\n}")).Parse();
+        Assert.Equal(true, unit.Globals.Single(variable => variable.Name == "same").Constant!.Value);
+        Assert.Equal(false, unit.Globals.Single(variable => variable.Name == "differs").Constant!.Value);
+    }
+
+    [Theory]
+    [InlineData("u8", "255", "the raw value of `B`, 256, doesn't fit `u8`")]
+    [InlineData("i8", "127", "the raw value of `B`, 128, doesn't fit `i8`")]
+    [InlineData("u64", "18446744073709551615", "the raw value of `B`, 18446744073709551616, doesn't fit `u64`")]
+    [InlineData("u8", "254", null)]
+    public void ACountedRawValueMustFit(string type, string value, string? message)
+    {
+        var source = new SourceText("main.chi", $"enum Coded: {type}\n{{\nA = {value}\nB\n}}\nfunction main()\n{{\nprint(Coded.B)\n}}");
+        if (message is null) { Assert.NotNull(new Parser(source).Parse()); return; }
+        var exception = Assert.Throws<CompilationException>(() => new Parser(source).Parse());
+        Assert.Equal(message, Assert.Single(exception.Errors).Diagnostic.Message);
+    }
+
+    // A constant is the nearest number, as when it's worked out while running, and rounded only once.
+    [Theory]
+    [InlineData("var a: float = 18446744073709551615", 18446744073709551616.0)]
+    [InlineData("var a := 9223372036854775807 as float", 9223372036854775808.0)]
+    [InlineData("var a: f32 = 1152921573326323713", 1152921642045800448.0)]
+    [InlineData("var a := 1152921573326323713 as f32", 1152921642045800448.0)]
+    [InlineData("var a: float = -9007199254740995", -9007199254740996.0)]
+    public void AnIntegerConstantBecomesTheNearestFloat(string declaration, double expected)
+    {
+        var unit = new Parser(new SourceText("main.chi", declaration + "\nfunction main() { print(a) }")).Parse();
+        Assert.Equal(expected, unit.Globals.Single(variable => variable.Name == "a").Constant!.Value);
+    }
+
+    // The index is tried as part of a place first, and then as a value; its error is reported once, as it is.
+    [Fact]
+    public void AnErrorInALambdaInsideAPlaceIsReportedAsItIs()
+    {
+        var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi",
+            "class Node\n{\nmut x: int\n}\nfunction main()\n{\nvar nodes := [Node(x: 1)]\nnodes[[1].map((n): int => { return missing })[0]].x = 3\n}")).Parse());
+        Assert.Equal("name `missing` isn't declared", Assert.Single(exception.Errors).Diagnostic.Message);
+    }
+
+    [Fact]
+    public void AListInATupleIsNamedInTheErrorAboutIt()
+    {
+        var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi",
+            "mut var state := (items: [1, 2], count: 0)\nfunction change(mut item: int)\n{\nstate.items.push(3)\nitem = 9\n}\nfunction main()\n{\nchange(mut state.items[0])\n}")).Parse());
+        Assert.StartsWith("`change` is given an element of `state.items` as `mut`", Assert.Single(exception.Errors).Diagnostic.Message, StringComparison.Ordinal);
+    }
+
+    // The argument is bound once to infer the type argument and again as that type.
+    [Fact]
+    public void AWarningIsGivenOnce()
+    {
+        var unit = new Parser(new SourceText("main.chi", "struct Box<T>\n{\nvalue: T\n}\nfunction main()\n{\nvar box := Box(value: [1].map(n => 3))\nprint(box.value)\n}")).Parse();
+        Assert.Equal("variable `n` isn't used", Assert.Single(unit.Diagnostics).Diagnostic.Message);
+    }
+
+    [Fact]
+    public void AGuardCountsAsReadingAProtectedVariable()
+    {
+        var unit = new Parser(new SourceText("main.chi", "mut var total: int = 0\nfunction main()\n{\nswitch (1)\n{\n1 when total > 3 => total += 1\n_ => { }\n}\n}")).Parse();
+        Assert.Equal("CHI0304", Assert.Single(unit.Diagnostics).Diagnostic.Code);
+    }
+
+    // Binds a `main` that has a task which changes a protected variable, and gives the warnings, without
+    // those about variables that `body` doesn't use.
+    private static Diagnostic[] WithTask(string body) => new Parser(new SourceText("main.chi",
+        "shared class Holder\n{\nmut items: int[]\nmut total: int\n}\nmut var low := 1\nmut var high := 2\nmut var values := [0, 0]\nmut var entries: Map<int, int> = [:]\n" +
+        "mut var spare: int?[] = [null]\nmut var holders: Holder[] = []\nfunction next(): int\n{\nlow += 1\nreturn 0\n}\nfunction slow(): int => await spawn next()\n" +
+        "function main()\n{\nmut var local := [0, 0]\nvar task := spawn next()\n" + body + "\nprint(\"{local} {await task}\")\n}")).Parse()
+        .Diagnostics.Select(diagnostic => diagnostic.Diagnostic).Where(diagnostic => diagnostic.Code != "CHI0302").ToArray();
+
+    // A statement that uses a protected variable holds the lock while it finds the place it assigns to
+    // as well, so if it awaited there, a task that needs the lock could never finish (17.6).
+    [Theory]
+    [InlineData("values[await task] = low")]
+    [InlineData("values[await task] = 1")]
+    [InlineData("values[await task] += 1")]
+    [InlineData("local[await task] = low")]
+    [InlineData("local[await task] += low")]
+    [InlineData("entries[await task] = 1")]
+    [InlineData("entries[await task] += 1")]
+    [InlineData("spare[await task] ??= 1")]
+    // The place is in an object, but a protected variable is what leads to it.
+    [InlineData("holders[0].items[await task] = 1")]
+    [InlineData("holders[0].total = await task")]
+    [InlineData("holders[await task].total += 1")]
+    [InlineData("(values[await task], _) = (1, 2)")]
+    [InlineData("(low, values[await task]) = (1, 2)")]
+    [InlineData("(low, _) = (await task, high)")]
+    public void AStatementCantAwaitWhileItHoldsTheLock(string statement)
+    {
+        var exception = Assert.Throws<CompilationException>(() => WithTask(statement));
+        Assert.Equal("CHI0019", Assert.Single(exception.Errors).Diagnostic.Code);
+    }
+
+    // A tuple assignment takes the lock for its value only if the value uses a protected variable, and
+    // place by place if one of them awaits.
+    [Theory]
+    [InlineData("local[await task] = 1")]
+    [InlineData("(low, values[0]) = (await task, 1)")]
+    [InlineData("(local[await task], low) = (1, 2)")]
+    [InlineData("(local[await task], _) = (low, 1)")]
+    public void AStatementCanAwaitWhereItHoldsNoLock(string statement) => Assert.Empty(WithTask(statement));
+
+    // A call that waits stalls the tasks that need the lock, wherever it is in a statement that holds it (17.6).
+    [Theory]
+    [InlineData("low = slow()")]
+    [InlineData("values[slow()] = 1")]
+    [InlineData("local[slow()] = low")]
+    [InlineData("entries[slow()] = 1")]
+    [InlineData("spare[slow()] ??= 1")]
+    [InlineData("holders[0].total = slow()")]
+    [InlineData("(values[slow()], _) = (1, 2)")]
+    // The value takes the lock, and keeps it while the places are assigned.
+    [InlineData("(local[slow()], _) = (low, 1)")]
+    // The places are assigned under one lock, so another place needing it is enough.
+    [InlineData("(local[slow()], low) = (1, 2)")]
+    [InlineData("local[slow()] = 1", false)]
+    [InlineData("(low, _) = (slow(), 1)", false)]
+    [InlineData("(local[slow()], _) = (1, 2)", false)]
+    // A place awaits, so each is assigned on its own.
+    [InlineData("(local[slow()], local[await task]) = (low, 1)", false)]
+    [InlineData("(local[await task], local[slow()], low) = (1, 2, 3)", false)]
+    public void ACallThatWaitsWhileAStatementHoldsTheLockIsAWarning(string statement, bool warned = true) =>
+        Assert.Equal(warned ? ["CHI0303"] : [], WithTask(statement).Select(diagnostic => diagnostic.Code));
+
+    // A tuple assignment is one step, so no other task can change a variable between its value and its places,
+    // unless a place awaits (17.6).
+    [Theory]
+    [InlineData("(low, high) = (high, low)")]
+    [InlineData("(low, high) = (high, low)\n(low, high) = (high, low)")]
+    [InlineData("(values[0], values[1]) = (values[1], values[0])")]
+    [InlineData("(values[low], low) = (1, 2)")]
+    [InlineData("(local[await task], low) = (1, low + 1)", "low")]
+    [InlineData("(local[await task], low, high) = (1, high, low)", "low", "high")]
+    [InlineData("if (low > 1) { (low, high) = (high, low) }", "low")]
+    [InlineData("(local[0], high) = (low, 1)\nlow = 3\nhigh = 4", "low")]
+    public void ATupleAssignmentIsOneStep(string body, params string[] warned)
+    {
+        var diagnostics = WithTask(body);
+        Assert.All(diagnostics, diagnostic => Assert.Equal("CHI0304", diagnostic.Code));
+        Assert.Equal(warned, diagnostics.Select(diagnostic => diagnostic.Message.Split('`')[1]));
+    }
+
+    // An import can be there only for the extensions its module exports.
+    [Theory]
+    [InlineData("print(3.doubled())", false)]
+    [InlineData("print(3)", true)]
+    public void AnImportIsUsedWhenItsExtensionsAre(string statement, bool unused)
+    {
+        ModuleSyntax Module(string key, string text) => new Parser(new SourceText(key + ".chi", text)).ParseModule(key) with { Key = key };
+        var modules = new[] { Module("main", $"import numbers\nfunction main()\n{{\n{statement}\n}}"), Module("numbers", "export extension int\n{\ndoubled(): int => this * 2\n}") };
+        var unit = new CompilationUnit(modules, requireMain: true);
+        Assert.Equal(unused, unit.Diagnostics.Any(diagnostic => diagnostic.Diagnostic.Code == "CHI0301"));
+    }
+
+    // Each needs itself with ever larger arguments, without end.
+    [Theory]
+    [InlineData("class Node<T>\n{\nmut next: Node<Node<T>>? = null\n}")]
+    [InlineData("struct Pair<A, B>\n{\nother: Pair<(A, A), B>*\n}")]
+    [InlineData("enum Tree<T>\n{\nLeaf\nBranch(both: Tree<Tree<T>>[])\n}")]
+    public void TypesThatNeedEverLargerOnesAreReported(string declaration)
+    {
+        var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", declaration + "\nfunction main()\n{\nprint(1)\n}")).Parse());
+        Assert.Equal("generic instantiation doesn't terminate", Assert.Single(exception.Errors).Diagnostic.Message);
+    }
+
+    // So do functions that call themselves, or each other, with ever larger types.
+    [Theory]
+    [InlineData("function grow<T>(value: T, times: int): int => times == 0 ? 0 : grow([value], times - 1) + 1", "grow(1, 3)")]
+    [InlineData("function left<T>(value: T, n: int): int => n == 0 ? 1 : right((value, 1), n - 1)\nfunction right<T>(value: T, n: int): int => n == 0 ? 1 : left([value], n - 1)", "left(1, 3)")]
+    [InlineData("struct Box<T>\n{\nvalue: T\nwrap(n: int): int => n == 0 ? 1 : Box(value: [value]).wrap(n - 1)\n}", "Box(value: 1).wrap(3)")]
+    public void FunctionsThatNeedEverLargerTypesAreReported(string declarations, string call)
+    {
+        var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", declarations + $"\nfunction main()\n{{\nprint({call})\n}}")).Parse());
+        Assert.Equal("generic instantiation doesn't terminate", Assert.Single(exception.Errors).Diagnostic.Message);
+    }
+
+    [Fact]
+    public void AnUnexpectedCharacterIsShownWhole()
+    {
+        var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", "function main()\n{\nvar x := 😀\n}")).Parse());
+        Assert.Equal("unexpected character `😀`", exception.Diagnostic.Message);
+        Assert.Equal(2, exception.Diagnostic.Span.Length);
+    }
+
     // A null check holds until something may have changed the variable: a `mut` argument, or whoever
     // has its address, wherever in the code before that happens.
     [Theory]
@@ -173,6 +517,12 @@ public sealed class SemanticTests
     [InlineData("var done := flag ? change(mut x) : false\nprint(x.length)")]
     [InlineData("var done := flag ? false : reach(&x)\nprint(x.length)")]
     [InlineData("if (reach(&x) && x.length > 0) { print(1) }")]
+    [InlineData("switch (1)\n{\n1 =>\n{\nif (later == null) { return }\nprint(later.length)\n}\n_ => print(later.length)\n}")]
+    [InlineData("switch (1)\n{\n1 => { if (later == null) { return } }\n_ => {}\n}\nprint(later.length)")]
+    [InlineData("switch (1)\n{\n1 => change(mut x)\n_ => {}\n}\nprint(x.length)")]
+    [InlineData("switch (1)\n{\n1 when change(mut x) => print(1)\n_ => print(x.length)\n}")]
+    [InlineData("switch (1)\n{\n1 => { if (later == null) { return } }\n_ => return\n}\nprint(later.length)", false)]
+    [InlineData("var length := switch (1)\n{\n1 => x.length\n_ => fixed.length\n}\nprint(x.length)", false)]
     [InlineData("*pointer = 1")]
     [InlineData("print(*pointer)")]
     [InlineData("var done := flag && x.length > 1 ? x.length : 2\nprint(x.length)", false)]
@@ -181,7 +531,7 @@ public sealed class SemanticTests
     {
         var source = "function change(mut value: string?): bool\n{\nvalue = null\nreturn true\n}\n" +
             "function reach(value: string?*): bool\n{\nunsafe\n{\n*value = null\n}\nreturn true\n}\n" +
-            "function main()\n{\nvar flag := \"a\".length == 1\nmut var x: string? = \"x\"\nvar fixed: string? = \"y\"\nvar pointer: int*? = null\n" +
+            "function main()\n{\nvar flag := \"a\".length == 1\nmut var x: string? = \"x\"\nvar fixed: string? = \"y\"\nvar later: string? = flag ? null : \"z\"\nvar pointer: int*? = null\n" +
             "unsafe\n{\nif (x != null && fixed != null)\n{\n" + body + "\n}\nprint(pointer == null)\n}\n}";
         if (!refused) { _ = new Parser(new SourceText("main.chi", source)).Parse(); return; }
         var exception = Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", source)).Parse());

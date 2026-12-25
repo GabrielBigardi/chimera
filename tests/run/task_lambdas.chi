@@ -1,0 +1,84 @@
+// A lambda waits for the tasks that it spawns, so it can await them but not return them. It can return a
+// task that it was given (17.3).
+enum Fault impl Error
+{
+    Missing(name: string)
+}
+
+struct Named
+{
+    name: string
+    task: Task<int>
+}
+
+function size(name: string): int or Fault
+{
+    if (name == "lost")
+    {
+        throw .Missing(name)
+    }
+    return name.length
+}
+
+/// Starts them all before it waits for any, which a lambda given to `map` can't.
+function sizes(names: string[]): int[]
+{
+    mut var tasks: Task<int>[] = []
+    for (name in names)
+    {
+        tasks.push(spawn size(name))
+    }
+    return tasks.map(task => await task)
+}
+
+function main()
+{
+    print(sizes(["a", "bc", "def"]))
+
+    // Its own tasks, awaited.
+    print(["a", "bc"].map(name => await spawn size(name)))
+    print(["a", "bc"].map(name =>
+    {
+        var once := spawn size(name)
+        var twice := spawn size(name + name)
+        return await once + await twice
+    }))
+
+    // Tasks that it was given, even if it spawns others.
+    var tasks := [spawn size("four"), spawn size("to")]
+    var large := tasks.filter(task => await task > 2)
+    print("{large.length} {await large[0]}")
+    var named := tasks.map(task =>
+    {
+        spawn size("other")
+        return Named(name: "task", task: task)
+    })
+    for (item in named)
+    {
+        print("{item.name} {await item.task}")
+    }
+
+    // A lambda's errors are those of the tasks that it spawned.
+    try
+    {
+        print(["a", "lost", "b"].map(name => await spawn size(name)))
+    }
+    catch (error: Fault)
+    {
+        print(error.message)
+    }
+    var forgets: (string) => string or Fault = name =>
+    {
+        spawn size(name)
+        return "done"
+    }
+    try
+    {
+        print(forgets("a"))
+        print(forgets("lost"))
+    }
+    catch (error: Fault)
+    {
+        print("forgotten: {error.message}")
+    }
+}

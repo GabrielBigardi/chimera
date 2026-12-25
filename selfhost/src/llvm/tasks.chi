@@ -1,0 +1,268 @@
+/// Tasks, structured waiting and protected top-level variables (17). The runtime runs one task at a time and
+/// switches only when a task waits, so reference counts need no atomic operations.
+import { Bound, BoundCall } from bound
+import builtins
+import concurrency
+import llvm.calling
+import { Cleanup, Place, Value, quoted } from llvm.code
+import llvm.debugging
+import { Emitter } from llvm.emitter
+import llvm.evaluation
+import llvm.failing
+import llvm.helpers
+import llvm.layouts
+import { addressPair } from llvm.layouts
+import llvm.memory
+import { SpawnThunk } from llvm.queues
+import llvm.runtime
+import { Span } from source
+import { TypeId } from symbols
+
+export extension Emitter
+{
+    /// Starts a task: what's called and its arguments travel in an object of the task's.
+    emitSpawn(spawned: Bound, type: TypeId): Value
+    {
+        var call := callIn(spawned)
+        var isClosure := call != null &&
+            (call.direct == null || !(call.callee.form is .Function(_, _)))
+        mut var values: Value[] = []
+        mut var present: bool[] = []
+        if (call == null)
+        {
+            // A comparison of built-in values can't wait or throw, so nobody can tell that it's done here
+            // and that the task only gives the result.
+            values.push(evaluate(spawned))
+        }
+        else
+        {
+            if (isClosure)
+            {
+                values.push(evaluate(call.callee))
+            }
+            for (argument in evaluateArguments(call))
+            {
+                if (argument != null)
+                {
+                    values.push(argument)
+                }
+            }
+            present = call.arguments.map(argument => argument != null)
+        }
+        var tuple: TypeId? = values.isEmpty ? null : types.plainTuple(values.map(value => value.type))
+        mut var block := "null"
+        if (tuple != null)
+        {
+            block = runtime(
+                "ptr",
+                "chi_alloc",
+                ["i64 {bytesOf(tuple)}", "ptr {destroyHelper(tuple)}"],
+            )
+            var body := gathered(values, tuple)
+            var data := runtime("ptr", "chi_data", ["ptr {block}"])
+            out.emit("store {llvm(tuple)} {body}, ptr {data}")
+        }
+        var name := "chi.spawn.{spawnThunks.length}"
+        spawnThunks.push({
+            call: call,
+            type: spawned.type,
+            name: name,
+            arguments: tuple,
+            present: present,
+            isClosure: isClosure,
+        })
+        var hasResult := !hasNoValue(spawned.type)
+        var task := runtime("ptr", "chi_task_spawn", [
+            "ptr {quoted(name)}",
+            "ptr {block}",
+            "i64 {hasResult ? bytesOf(spawned.type) : "0"}",
+            "ptr {hasResult ? releaseHelper(spawned.type) : "null"}",
+        ])
+        return own(task, type)
+    }
+
+    /// The call that's spawned. In copies of generic functions there may be none, since a constraint's member can be
+    /// built in: `compareTo` of an `int` is.
+    callIn(node: Bound): BoundCall?
+    {
+        if (node.form is .Call(call)) { return call }
+        return null
+    }
+
+    /// The values as a tuple's or a struct's members, which takes their references.
+    gathered(values: Value[], type: TypeId): string
+    {
+        mut var body := "zeroinitializer"
+        for (value, i in values)
+        {
+            body = out.value("insertvalue {llvm(type)} {body}, {llvm(value.type)} {take(value)}, {i}")
+        }
+        return body
+    }
+
+    /// The function that a task runs.
+    emitSpawnThunk(thunk: SpawnThunk)
+    {
+        begin(thunk.name, "void", "ptr %task")
+        var call := thunk.call
+        var slot := out.slot("ptr")
+        mut var values: string[] = []
+        var tuple := thunk.arguments
+        if (tuple != null)
+        {
+            var block := runtime("ptr", "chi_task_arguments", ["ptr %task"])
+            var address := runtime("ptr", "chi_data", ["ptr {block}"])
+            var data := out.value("load {llvm(tuple)}, ptr {address}")
+            for (_, i in info(tuple).elements)
+            {
+                values.push(out.value("extractvalue {llvm(tuple)} {data}, {i}"))
+            }
+        }
+        if (call == null)
+        {
+            // The task keeps its arguments too, so the result needs a reference of its own.
+            retain(values[0], thunk.type)
+            var result := runtime("ptr", "chi_task_result", ["ptr %task"])
+            out.emit("store {llvm(thunk.type)} {values[0]}, ptr {result}")
+            out.emit("ret void")
+            finish()
+            return
+        }
+        mut var next := 0
+        mut var code := ""
+        mut var environment := "null"
+        var direct := call.direct
+        var receiver := dispatchedOn(call)
+        if (thunk.isClosure)
+        {
+            code = out.value("extractvalue {addressPair} {values[0]}, 0")
+            environment = out.value("extractvalue {addressPair} {values[0]}, 1")
+            next = 1
+        }
+        else if (direct != null && receiver != null)
+        {
+            var behind := tableFunction(values[0], direct)
+            environment = behind.box
+            code = behind.code
+            next = 1
+        }
+        else if (direct != null)
+        {
+            code = quoted(functionOf(direct).linkName)
+        }
+        mut var arguments := "ptr {environment}, ptr {slot}"
+        for (isGiven, i in thunk.present)
+        {
+            // A table's functions have the box in place of the receiver.
+            if (receiver != null && i == 0) { continue }
+            mut var type := ""
+            if (direct != null &&
+                receiver != null) { type = argumentType(call, direct, receiver, i) }
+            else
+            {
+                type = llvm(info(call.callee.type).elements[i])
+            }
+            arguments += isGiven ? ", {type} {values[next]}, i1 true" : ", {type} zeroinitializer, i1 false"
+            if (isGiven)
+            {
+                next += 1
+            }
+        }
+        var output := callResult("call {llvm(thunk.type)} {code}({arguments})", thunk.type)
+        var error := out.value("load ptr, ptr {slot}")
+        var failed := out.fresh("task.failed")
+        var done := out.fresh("task.done")
+        out.branch(out.value("icmp ne ptr {error}, null"), failed, done)
+        out.mark(failed)
+        runtime("void", "chi_task_fail", ["ptr %task", "ptr {error}"])
+        out.emit("ret void")
+        out.mark(done)
+        if (!hasNoValue(thunk.type))
+        {
+            var result := runtime("ptr", "chi_task_result", ["ptr %task"])
+            out.emit("store {llvm(thunk.type)} {output}, ptr {result}")
+        }
+        out.emit("ret void")
+        finish()
+    }
+
+    /// Emits a call and returns its result, or the zero value when it has none.
+    callResult(instruction: string, type: TypeId): string
+    {
+        if (!hasNoValue(type))
+        {
+            return out.value(instruction)
+        }
+        out.emit(instruction)
+        return "zeroinitializer"
+    }
+
+    emitAwait(awaited: Bound, type: TypeId, span: Span): Value
+    {
+        var task := evaluate(awaited)
+        runtime("void", "chi_task_await", ["ptr {task.code}"])
+        var error := runtime("ptr", "chi_task_error", ["ptr {task.code}"])
+        var failed := out.fresh("await.failed")
+        var ready := out.fresh("await.ready")
+        out.branch(out.value("icmp ne ptr {error}, null"), failed, ready)
+        out.mark(failed)
+        leavesError()
+        out.emit("store ptr {error}, ptr {current.error}")
+        addFrame(error, span, isThrown: false)
+        propagate()
+        out.mark(ready)
+        var result := hasNoValue(type) ? empty(type) : read(Place(
+            code: runtime("ptr", "chi_task_result", ["ptr {task.code}"]),
+            type: type,
+        ))
+        release(task)
+        return result
+    }
+
+    // Protected variables
+
+    /// Each statement that touches a protected variable runs as one step (17.6): takes the lock when these expressions
+    /// do. Whoever calls this passes what it returns to `unlockAfter`.
+    lockFor(expressions: Bound[]): bool
+    {
+        if (!binder.isConcurrent) { return false }
+        mut var nodes: Bound[] = []
+        for (expression in expressions) { binder.collectNodes(expression, mut nodes) }
+        return binder.usesProtected(nodes) && takeLock()
+    }
+
+    /// Takes the lock, which leaving the code it's for in any way releases.
+    takeLock(): bool
+    {
+        if (!binder.isConcurrent)
+        {
+            return false
+        }
+        runtime("void", "chi_global_lock")
+        current.cleanups.push(Cleanup(
+            body: null,
+            handlers: current.handlers.length,
+            scopes: current.scopes.length - 1,
+        ))
+        return true
+    }
+
+    unlockAfter(isLocked: bool)
+    {
+        if (!isLocked) { return }
+        current.cleanups.pop()
+        if (!out.isDead) { runtime("void", "chi_global_unlock") }
+    }
+
+    /// Releases the lock when an error, a `return` or a jump leaves the code that holds it.
+    runUnlock()
+    {
+        var before := out.location
+        locate(Span(start: 0, length: 0))
+        if (!out.isDead)
+        {
+            runtime("void", "chi_global_unlock")
+        }
+        out.location = before
+    }
+}

@@ -1,0 +1,23 @@
+enum Level
+{
+    Low
+    High
+
+    compareTo(other: Level): int => this == other ? 0 : this == Level.High ? -1 : 1
+}
+
+enum Size
+{
+    Small
+    Large
+}
+
+var small := Size.Small < Size.Large
+var low := Level.Low < Level.High
+var text := "{Level.Low >= Level.High}"
+var either := true || Level.Low < Level.High
+
+function main()
+{
+    print("{small} {low} {text} {either}")
+}

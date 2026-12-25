@@ -1,0 +1,62 @@
+/// Loading the modules of a program, with those of the standard library it needs.
+import parser
+import { source } from source
+import std.fs
+import { ModuleSymbol } from symbols
+
+/// Reads and parses a module. `key` is its name among all the modules of a program, and `shown` what to call its
+/// source, if not by its path.
+export function readModule(
+    key: string,
+    path: string,
+    isStandard: bool = false,
+    shown: string? = null,
+): ModuleSymbol
+{
+    var read := source(shown ?? path, fs.read(path))
+    return ModuleSymbol(
+        name: key,
+        key: key,
+        source: read,
+        syntax: parser.parseModule(read),
+        isStandard: isStandard,
+    )
+}
+
+/// `modules` and the standard library's modules they need, from the folder `library`: the prelude
+/// always, others when a module imports them.
+export function withLibrary(modules: ModuleSymbol[], library: string): ModuleSymbol[]
+{
+    mut var result := modules
+    mut var loaded: Set<string> = []
+    mut var pending := ["std.prelude"]
+    for (module in modules)
+    {
+        // A module of the standard library brings the rest itself.
+        if (module.isStandard)
+        {
+            return modules
+        }
+        pending += standardImports(module)
+    }
+    mut var index := 0
+    while (index < pending.length)
+    {
+        var key := pending[index]
+        index += 1
+        var path := "{library}/{key.slice(4)}.chi"
+        if (loaded.contains(key) || !fs.exists(path))
+        {
+            continue
+        }
+        loaded.add(key)
+        var module := readModule(key, path, isStandard: true, shown: "<{key}>")
+        result.push(module)
+        pending += standardImports(module)
+    }
+    return result
+}
+
+function standardImports(module: ModuleSymbol): string[] =>
+    module.syntax.imports.filter(syntax => syntax.module.startsWith("std."))
+    .map(syntax => syntax.module)

@@ -1,0 +1,441 @@
+/// Breaks lines of code that are too long. A code line longer than 100 characters puts the items of
+/// its outermost bracketed list with commas on lines of their own, each with a trailing comma, which
+/// formatting keeps. Lines in comments and raw strings, and the text of strings, are never changed.
+
+var lineLimit: int = 100
+
+export function wrap(text: string): string
+{
+    mut var output: string[] = []
+    mut var raw := false
+    mut var commentDepth := 0
+    for (line in text.split("\n"))
+    {
+        var bytes := line.bytes()
+        var isCode := !raw && commentDepth == 0 && !line.contains("\"\"\"") && !line.contains("/*")
+        mut var index := 0
+        while (index < bytes.length)
+        {
+            if (raw)
+            {
+                if (isRawQuote(bytes, index))
+                {
+                    raw = false
+                    index += 2
+                }
+            }
+            else if (follows(bytes, index, 0x2F, 0x2A))
+            {
+                commentDepth += 1
+                index += 1
+            }
+            else if (commentDepth > 0)
+            {
+                if (follows(bytes, index, 0x2A, 0x2F))
+                {
+                    commentDepth -= 1
+                    index += 1
+                }
+            }
+            else if (follows(bytes, index, 0x2F, 0x2F))
+            {
+                break
+            }
+            else if (isRawQuote(bytes, index))
+            {
+                raw = true
+                index += 2
+            }
+            else if (isQuote(bytes[index]))
+            {
+                index = skipQuoted(bytes, index) - 1
+            }
+            index += 1
+        }
+        if (isCode)
+        {
+            wrapLine(bytes, mut output)
+        }
+        else
+        {
+            output.push(line)
+        }
+    }
+    return output.join("\n")
+}
+
+function isQuote(byte: u8): bool => byte == 0x22 || byte == 0x27
+
+function follows(line: u8[], index: int, first: u8, second: u8): bool =>
+    line[index] == first && index + 1 < line.length && line[index + 1] == second
+
+function isRawQuote(line: u8[], index: int): bool =>
+    follows(line, index, 0x22, 0x22) && index + 2 < line.length && line[index + 2] == 0x22
+
+function isDigit(byte: u8): bool => byte >= 0x30 && byte <= 0x39
+
+function isLetter(byte: u8): bool => byte >= 0x41 && byte <= 0x5A || byte >= 0x61 && byte <= 0x7A
+
+function isWord(byte: u8): bool => isLetter(byte) || isDigit(byte) || byte == 0x5F
+
+/// How long text is, counting as C# and editors do: a character that takes four bytes is two.
+function width(bytes: u8[]): int
+{
+    mut var result := 0
+    for (byte in bytes)
+    {
+        if (byte & 0xC0 != 0x80)
+        {
+            result += byte >= 0xF0 ? 2 : 1
+        }
+    }
+    return result
+}
+
+function trimStart(bytes: u8[]): u8[]
+{
+    mut var start := 0
+    while (start < bytes.length && bytes[start] == 0x20)
+    {
+        start += 1
+    }
+    return bytes[start..<bytes.length]
+}
+
+function trimEnd(bytes: u8[]): u8[]
+{
+    mut var end := bytes.length
+    while (end > 0 && bytes[end - 1] == 0x20)
+    {
+        end -= 1
+    }
+    return bytes[0..<end]
+}
+
+function trim(bytes: u8[]): u8[] => trimStart(trimEnd(bytes))
+
+function spaces(count: int): u8[] => " ".repeat(count).bytes()
+
+/// The index after the string or character that starts at `start`, through any interpolations.
+function skipQuoted(line: u8[], start: int): int
+{
+    var quote := line[start]
+    mut var index := start + 1
+    while (index < line.length)
+    {
+        if (line[index] == 0x5C)
+        {
+            index += 2
+            continue
+        }
+        if (line[index] == quote)
+        {
+            return index + 1
+        }
+        if (quote == 0x22 && line[index] == 0x7B)
+        {
+            mut var depth := 1
+            index += 1
+            while (index < line.length && depth > 0)
+            {
+                if (isQuote(line[index]))
+                {
+                    index = skipQuoted(line, index)
+                    continue
+                }
+                if (line[index] == 0x7B)
+                {
+                    depth += 1
+                }
+                else if (line[index] == 0x7D)
+                {
+                    depth -= 1
+                }
+                index += 1
+            }
+            continue
+        }
+        index += 1
+    }
+    return line.length
+}
+
+/// A bracket and the commas directly inside it. A `<` that opens type arguments has no index, since
+/// its commas don't separate items.
+struct Bracket
+{
+    index: int?
+    commas: int[] = []
+}
+
+struct ItemList
+{
+    open: int
+    close: int
+    commas: int[]
+    depth: int
+}
+
+/// The outermost bracketed list with commas.
+function outermostList(line: u8[]): ItemList?
+{
+    mut var open: Bracket[] = []
+    mut var best: ItemList? = null
+    mut var index := 0
+    while (index < line.length)
+    {
+        var byte := line[index]
+        if (follows(line, index, 0x2F, 0x2F)) { break }
+        if (isQuote(byte))
+        {
+            index = skipQuoted(line, index)
+            continue
+        }
+        var insideAngles := !open.isEmpty && open[open.length - 1].index == null
+        // Canonical style spaces comparisons, so `<` right after a name opens type arguments.
+        if (byte == 0x3C && index > 0 &&
+            isWord(line[index - 1])) { open.push(Bracket(index: null)) }
+        else if (byte == 0x3E && insideAngles && line[index - 1] != 0x20 &&
+            line[index - 1] != 0x3D) { open.pop() }
+        else if (byte == 0x28 || byte == 0x5B) { open.push(Bracket(index: index)) }
+        else if ((byte == 0x29 || byte == 0x5D) && !open.isEmpty)
+        {
+            while (!open.isEmpty && open[open.length - 1].index == null) { open.pop() }
+            var bracket := open.pop()
+            var start := bracket?.index
+            if (bracket != null && start != null)
+            {
+                var depth := open.count(entry => entry.index != null)
+                if (!bracket.commas.isEmpty && (best == null || depth < best.depth))
+                { best = ItemList(open: start, close: index, commas: bracket.commas, depth: depth) }
+            }
+        }
+        else if (byte == 0x2C && !open.isEmpty &&
+            !insideAngles) { open[open.length - 1].commas.push(index) }
+        index += 1
+    }
+    return best
+}
+
+/// Adds `line` to `output`, broken into as many lines as it takes.
+function wrapLine(line: u8[], mut output: string[])
+{
+    if (width(line) <= lineLimit)
+    {
+        output.push(string.fromUtf8Lossy(line))
+        return
+    }
+    var indent := spaces(line.length - trimStart(line).length)
+    var continuation := indent + spaces(4)
+    // A declaration's expression body moves to the next line after its `=>`, when the declaration
+    // itself fits on its line.
+    var arrow := bodyArrow(line)
+    if (arrow != null && width(line[0..<arrow + 3]) <= lineLimit)
+    {
+        wrapLine(trimEnd(line[0..<arrow + 3]), mut output)
+        wrapLine(continuation + trim(line[arrow + 4..<line.length]), mut output)
+        return
+    }
+    var packed := packChain(line, continuation)
+    if (packed.length > 1)
+    {
+        for (part in packed)
+        {
+            wrapLine(part, mut output)
+        }
+        return
+    }
+    // A method chain puts each call after the first on a line of its own, starting with `.`.
+    var calls := chainedCalls(line)
+    if (!calls.isEmpty)
+    {
+        wrapLine(trimEnd(line[0..<calls[0]]), mut output)
+        for (call, i in calls)
+        {
+            var end := i + 1 < calls.length ? calls[i + 1] : line.length
+            wrapLine(continuation + trim(line[call..<end]), mut output)
+        }
+        return
+    }
+    var list := outermostList(line)
+    if (list == null)
+    {
+        output.push(string.fromUtf8Lossy(line))
+        return
+    }
+    output.push(string.fromUtf8Lossy(trimEnd(line[0..<list.open + 1])))
+    mut var start := list.open + 1
+    for (end in list.commas + [list.close])
+    {
+        var item := trim(line[start..<end])
+        start = end + 1
+        if (!item.isEmpty)
+        {
+            wrapLine(continuation + item + [0x2C], mut output)
+        }
+    }
+    wrapLine(indent + trimStart(line[list.close..<line.length]), mut output)
+}
+
+/// A chain of `&&`, `||` or `??` broken after its operators, with as much as fits on each line.
+function packChain(line: u8[], continuation: u8[]): u8[][]
+{
+    var breaks := chainBreaks(line)
+    if (breaks.isEmpty)
+    {
+        return []
+    }
+    mut var lines: u8[][] = []
+    mut var text := trimEnd(line[0..<breaks[0]])
+    for (start, i in breaks)
+    {
+        var end := i + 1 < breaks.length ? breaks[i + 1] : line.length
+        var operand := trim(line[start..<end])
+        if (width(text) + 1 + width(operand) <= lineLimit)
+        {
+            text = text + [0x20] + operand
+            continue
+        }
+        lines.push(text)
+        text = continuation + operand
+    }
+    lines.push(text)
+    return lines
+}
+
+/// A character of a line's code, with the number of brackets around it and the index of the
+/// innermost one (-1 at the top).
+struct Place
+{
+    index: int
+    depth: int
+    owner: int
+}
+
+/// Each character of a line outside strings and comments.
+function code(line: u8[]): Place[]
+{
+    mut var result: Place[] = []
+    mut var open: int[] = []
+    mut var index := 0
+    while (index < line.length)
+    {
+        var byte := line[index]
+        if (follows(line, index, 0x2F, 0x2F))
+        {
+            break
+        }
+        if (byte == 0x29 || byte == 0x5D || byte == 0x7D)
+        {
+            open.pop()
+        }
+        result.push(Place(index: index, depth: open.length, owner: open.last ?? -1))
+        if (isQuote(byte))
+        {
+            index = skipQuoted(line, index)
+            continue
+        }
+        if (byte == 0x28 || byte == 0x5B || byte == 0x7B)
+        {
+            open.push(index)
+        }
+        index += 1
+    }
+    return result
+}
+
+function matches(line: u8[], index: int, text: u8[]): bool
+{
+    if (index + text.length > line.length)
+    {
+        return false
+    }
+    for (byte, i in text)
+    {
+        if (line[index + i] != byte)
+        {
+            return false
+        }
+    }
+    return true
+}
+
+/// The `=>` of a function, method or property declared with an expression body, at the top of the
+/// line. Switch arms, which also use `=>`, start with a pattern instead.
+function bodyArrow(line: u8[]): int?
+{
+    if (!startsDeclaration(trimStart(line))) { return null }
+    var arrow := " => ".bytes()
+    for (place in code(line))
+    {
+        if (place.depth == 0 && matches(line, place.index, arrow)) { return place.index }
+    }
+    return null
+}
+
+/// Whether text starts as a function does, or as a method or property: a name, and then `(` or `: `.
+function startsDeclaration(text: u8[]): bool
+{
+    for (start in ["function ", "export function ", "private ", "static "])
+    {
+        if (matches(text, 0, start.bytes()))
+        {
+            return true
+        }
+    }
+    if (text.isEmpty || text[0] < 0x61 || text[0] > 0x7A)
+    {
+        return false
+    }
+    mut var end := 1
+    while (end < text.length && (isLetter(text[end]) || isDigit(text[end])))
+    {
+        end += 1
+    }
+    return end < text.length && (text[end] == 0x28 || follows(text, end, 0x3A, 0x20))
+}
+
+/// Where a long line can break after `&&`, `||` or `??`: after the operators of a chain at the top of
+/// the line, or in the condition of `if` or `while`. An operator inside an argument list stays, since
+/// the list itself breaks between its items.
+function chainBreaks(line: u8[]): int[]
+{
+    var trimmed := trimStart(line)
+    mut var condition := -1
+    for (keyword in ["if (", "else if (", "while (", "\} while ("])
+    {
+        if (matches(trimmed, 0, keyword.bytes()))
+        {
+            condition = line.length - trimmed.length + keyword.length - 1
+            break
+        }
+    }
+    // The top level and a condition don't mix: a condition's chain is the one to break.
+    return code(line)
+        .filter(place => place.owner == condition && startsOperator(line, place.index))
+        .map(place => place.index + 3)
+}
+
+function startsOperator(line: u8[], index: int): bool =>
+    matches(line, index, " && ".bytes()) || matches(line, index, " || ".bytes()) ||
+    matches(line, index, " ?? ".bytes())
+
+/// The `.` of each call chained on another call's result, as in `items.map(f).filter(g)`, at the top
+/// of the line. A module or type name before the first call isn't split off.
+function chainedCalls(line: u8[]): int[]
+{
+    mut var calls: int[] = []
+    for (place in code(line))
+    {
+        var i := place.index
+        if (place.depth != 0 || line[i] != 0x2E || i == 0 || i + 1 >= line.length)
+        {
+            continue
+        }
+        if ((line[i - 1] == 0x29 || line[i - 1] == 0x5D) && isLetter(line[i + 1]))
+        {
+            calls.push(i)
+        }
+    }
+    return calls
+}

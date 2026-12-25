@@ -42,7 +42,8 @@ public sealed record BoundNew(TypeSymbol ClassType, IReadOnlyList<BoundExpressio
 { public IReadOnlyList<int>? EvaluationOrder { get; init; } }
 public sealed record BoundIs(BoundExpression Value, BoundPattern Pattern, SourceSpan Span) : BoundExpression(Types.Bool, Span);
 public sealed record BoundWith(BoundExpression Value, IReadOnlyList<(FieldSymbol Field, BoundExpression Value)> Changes, SourceSpan Span) : BoundExpression(Value.Type, Span);
-public sealed record BoundSpawn(BoundCall Call, TypeSymbol TaskType, SourceSpan Span) : BoundExpression(TaskType, Span);
+// `Call` is a BoundCall, except in copies of generic functions, where a constraint's member can be built in: `compareTo` of an `int` is.
+public sealed record BoundSpawn(BoundExpression Call, TypeSymbol TaskType, SourceSpan Span) : BoundExpression(TaskType, Span);
 public sealed record BoundAwait(BoundExpression Task, SourceSpan Span) : BoundExpression(Task.Type.Element!, Span);
 
 public abstract record BoundStatement(SourceSpan Span);

@@ -196,8 +196,8 @@ public sealed partial class Binder
                         foreach (var argument in arguments.Where(argument => !(parts[0] == "Task" && argument == Types.Void))) { RequireValueType(argument, named.Span); }
                         switch (parts[0])
                         {
-                            case "Map": RequireHashable(arguments[0], named.Span); return Types.Map(arguments[0], arguments[1]);
-                            case "Set": RequireHashable(arguments[0], named.Span); return Types.Set(arguments[0]);
+                            case "Map": CheckOnceDeclared(arguments, () => RequireHashable(arguments[0], named.Span)); return Types.Map(arguments[0], arguments[1]);
+                            case "Set": CheckOnceDeclared(arguments, () => RequireHashable(arguments[0], named.Span)); return Types.Set(arguments[0]);
                             case "Task": return Types.Task(arguments[0]);
                             case "Comparable": return Instantiate(BuiltinInterface("Comparable"), arguments);
                             default: return BuiltinInterface(parts[0]);
@@ -220,11 +220,12 @@ public sealed partial class Binder
                     { throw Error(named.Span, $"\u0060{Display(resolved)}\u0060 needs {resolved.TypeParameters.Count} type argument{(resolved.TypeParameters.Count == 1 ? "" : "s")}", $"write \u0060{Display(resolved)}<...>\u0060 with every type argument"); }
                     foreach (var argument in arguments) { RequireValueType(argument, named.Span); }
                     var instance = Instantiate(resolved, arguments);
-                    if (fieldsReady)
+                    CheckOnceDeclared([resolved, .. arguments], () =>
                     {
                         var map = Substitution(resolved.TypeParameters, arguments);
                         for (var index = 0; index < arguments.Length; index++) { CheckTypeArgument(resolved.TypeParameters[index], arguments[index], map, named.Span); }
-                    }
+                        CheckTaskKeeper(instance, named.Span);
+                    });
                     return instance;
                 }
                 if (arguments.Length != 0) { throw Error(named.Span, $"\u0060{Display(resolved)}\u0060 isn't generic", "remove the type arguments"); }
@@ -352,8 +353,10 @@ public sealed partial class Binder
             CheckFunctionShape(value.Type, target, span);
             return value;
         }
+        if (value.Type.Kind == TypeKind.Function && target is { Kind: TypeKind.Optional, Element.Kind: TypeKind.Function })
+        { return new BoundConversion(Convert(value, target.Element, span), target, false, span); }
         if (!Types.Lossless(value.Type, target))
-        { throw Error(span, $"\u0060{Display(value.Type)}\u0060 can't convert automatically to \u0060{Display(target)}\u0060", "use compatible types, or an explicit checked numeric conversion with \u0060as\u0060", "CHI0021"); }
+        { throw ErrorAbout(value.Type, span, $"\u0060{Display(value.Type)}\u0060 can't convert automatically to \u0060{Display(target)}\u0060", "use compatible types, or an explicit checked numeric conversion with \u0060as\u0060", "CHI0021"); }
         return new BoundConversion(value, target, false, span);
     }
     private void CheckFunctionShape(TypeSymbol actual, TypeSymbol expected, SourceSpan span)
@@ -408,10 +411,11 @@ public sealed partial class Binder
             { throw Error(span, "a string can't be added to a non-string", "use interpolation, such as \u0060\"total: {count}\"\u0060", "CHI0020"); }
             return new BoundBinary(left, op, right, Types.String, span);
         }
-        if (op is "==" or "!=" && (left.Type == Types.Null && right.Type.Kind == TypeKind.Optional || right.Type == Types.Null && left.Type.Kind == TypeKind.Optional))
+        if (op is "==" or "!=" && (left.Type == Types.Null && right.Type.Kind is TypeKind.Optional or TypeKind.Class || right.Type == Types.Null && left.Type.Kind is TypeKind.Optional or TypeKind.Class))
         {
-            // Asking whether an optional is null never compares the values inside it.
-            var optional = left.Type == Types.Null ? right.Type : left.Type;
+            // Asking whether an optional is null never compares the values inside it. It can be asked
+            // again of one that a check has shown isn't.
+            var optional = Maybe(left.Type == Types.Null ? right.Type : left.Type);
             return new BoundBinary(Convert(left, optional, left.Span), op, Convert(right, optional, right.Span), Types.Bool, span);
         }
         if (op is "==" or "!=")
@@ -480,7 +484,7 @@ public sealed partial class Binder
         if (type.Kind == TypeKind.Pointer) { return !printable; }
         if (type.Kind == TypeKind.TypeParameter)
         {
-            return printable || type.Constraints.Any(constraint => constraint == equatable || constraint == hashable || constraint.Definition == comparable);
+            return printable || type.Constraints.Any(constraint => constraint == equatable || constraint == hashable || comparable is not null && constraint.Definition == comparable);
         }
         if (type.Kind is TypeKind.Optional or TypeKind.List or TypeKind.Set or TypeKind.Array) { return SupportsValueOperation(type.Element!, printable, visited); }
         if (type.Kind is TypeKind.Tuple or TypeKind.Map) { return type.Elements.All(element => SupportsValueOperation(element, printable, visited)); }
@@ -518,24 +522,27 @@ public sealed partial class Binder
             _ => true
         };
     }
+    // Whether a value of the type can hold a task. Objects of classes and errors can't (17.3), which
+    // CheckTaskFields and TaskKeeper make sure of.
     private static bool ContainsTask(TypeSymbol type, HashSet<TypeSymbol> visited)
     {
-        if (!visited.Add(type)) { return false; }
+        if (!visited.Add(type) || OutlivesFunctions(type)) { return false; }
         return type.Kind switch
         {
             TypeKind.Task => true,
             TypeKind.Optional or TypeKind.List or TypeKind.Set or TypeKind.Array => ContainsTask(type.Element!, visited),
             TypeKind.Tuple or TypeKind.Map => type.Elements.Any(element => ContainsTask(element, visited)),
-            TypeKind.Struct or TypeKind.Class => type.Fields.Any(field => ContainsTask(field.Type, visited)),
+            TypeKind.Struct => type.Fields.Any(field => ContainsTask(field.Type, visited)),
             TypeKind.Enum => type.Cases.SelectMany(item => item.Fields).Any(field => ContainsTask(field.Type, visited)),
             _ => false
         };
     }
     private void RequireLocalTask(TypeSymbol type, SourceSpan span, string where)
     {
-        if (ContainsTask(type, []))
-        { throw Error(span, $"a task can't be {where}, because it would outlive the function that started it", "keep the task in a local variable and \u0060await\u0060 it before returning", "CHI0018"); }
+        if (ContainsTask(type, [])) { throw TaskOutlives(span, where); }
     }
+    private CompilationException TaskOutlives(SourceSpan span, string where) =>
+        Error(span, $"a task can't be {where}, because it would outlive the function that started it", "keep the task in a local variable and \u0060await\u0060 it before returning", "CHI0018");
     private void RequireJson(TypeSymbol type, SourceSpan span)
     {
         if (!JsonSupported(type, []))
@@ -593,9 +600,14 @@ public sealed partial class Binder
             BoundExpression place;
             BoundExpression? attempt = null;
             CompilationException? notPlace = null;
+            var goBack = Checkpoint();
             speculation++;
             try { attempt = BindPlace(receiver); }
-            catch (CompilationException error) { notPlace = error; }
+            catch (CompilationException error)
+            {
+                goBack();
+                notPlace = error;
+            }
             finally { speculation--; }
             if (attempt is not null) { place = attempt; }
             else
@@ -618,6 +630,8 @@ public sealed partial class Binder
         if (expression is IndexExpression index)
         {
             var place = BindPlace(index.Receiver);
+            if (place.Type.Kind == TypeKind.Optional && NarrowedPlace(place) is { } known && narrowed.Contains(known)) { place = new BoundUnwrap(place, place.Span); }
+            CheckNotOptional(place, index.Receiver.Span);
             if (place.Type.Kind is TypeKind.List or TypeKind.Array)
             { return new BoundIndex(place, Convert(BindExpression(index.Index, Types.Int), Types.Int, index.Span), index.Span); }
             if (place.Type.Kind == TypeKind.Map)
@@ -708,7 +722,32 @@ public sealed partial class Binder
             }
         }
     }
-    private void InvalidateNarrowing(VariableSymbol variable) => narrowed.RemoveWhere(place => place.Root == variable);
+    // A place that may have changed, with what's in it, or, if `Inside`, only what's in it: a `mut` method
+    // can change a value's fields, but not make the variable it's in `null`. The path is NarrowedPlace's.
+    private sealed record Change(VariableSymbol Root, string Path, bool Inside)
+    {
+        public bool Affects((VariableSymbol Root, string Path) proved) =>
+            proved.Root == Root && (proved.Path.StartsWith(Path + ".", StringComparison.Ordinal) || !Inside && proved.Path == Path);
+    }
+    // Every change so far, in the order the code makes them.
+    private readonly List<Change> changes = [];
+    private static Change? ChangeOf(BoundExpression place, bool inside) => place switch
+    {
+        BoundVariable variable => new(variable.Variable, "", inside),
+        BoundField field when field.Receiver.Type.Kind != TypeKind.Class && ChangeOf(field.Receiver, false) is { } outer =>
+            outer.Inside ? outer : new(outer.Root, outer.Path + "." + field.Field.Index, inside),
+        BoundIndex index => ChangeOf(index.Receiver, true),
+        BoundMapEntry entry => ChangeOf(entry.Receiver, true),
+        BoundUnwrap unwrap => ChangeOf(unwrap.Value, true),
+        _ => null
+    };
+    // Forgets what null checks proved about a place that changes.
+    private void InvalidateNarrowing(BoundExpression place, bool inside = false)
+    {
+        if (ChangeOf(place, inside) is not { } change) { return; }
+        changes.Add(change);
+        narrowed.RemoveWhere(change.Affects);
+    }
     private void RequireMutable(BoundExpression place, SourceSpan span, bool method)
     {
         for (var item = place; ;)
@@ -753,63 +792,38 @@ public sealed partial class Binder
         {
             message = $"\u0060{variable.Name}\u0060 can't be changed because it was declared with \u0060var\u0060";
             var declaration = variable.Declaration;
-            var sourceLine = declaration is null ? $"var {variable.Name} := 0" : variable.Module!.Syntax.Source.GetLine(declaration.Span).Text.Trim();
-            help = method ? $"declare it as \u0060mut {sourceLine}\u0060 to add items" :
-                $"declare it as \u0060mut {sourceLine}\u0060 if it needs to change";
+            var sourceLine = declaration is null ? $"mut var {variable.Name} := 0" : ChangeableLine(variable.Module!.Syntax.Source, declaration.Span.Start);
+            help = method ? $"declare it as \u0060{sourceLine}\u0060 to add items" : $"declare it as \u0060{sourceLine}\u0060 if it needs to change";
         }
         throw Error(new(span.Start, variable.Name.Length), message, help, method ? "CHI0003" : "CHI0002");
+    }
+    // The line that declares the variable whose name is at `start`, with `mut` before its `var`, which
+    // `export` or `static` can come before.
+    private static string ChangeableLine(SourceText source, int start)
+    {
+        var text = source.Text;
+        var first = start == 0 ? 0 : text.LastIndexOf('\n', start - 1) + 1;
+        var last = text.IndexOf('\n', start) is var end and >= 0 ? end : text.Length;
+        var word = text.LastIndexOf("var", start, start - first + 1, StringComparison.Ordinal);
+        return (text[first..Math.Max(first, word)] + "mut " + text[Math.Max(first, word)..last]).Trim();
     }
     private void ApplyNarrowing(BoundExpression condition, bool truth)
     {
         ApplyNarrowingCore(condition, truth);
-        foreach (var variable in ModifiedVariables(condition)) { InvalidateNarrowing(variable); }
+        foreach (var change in ChangesIn(condition)) { narrowed.RemoveWhere(change.Affects); }
     }
-    private static IEnumerable<VariableSymbol> ModifiedVariables(BoundExpression expression)
+    // What working out an expression may change.
+    private static IEnumerable<Change> ChangesIn(BoundExpression expression)
     {
-        switch (expression)
+        foreach (var node in Nodes(expression))
         {
-            case BoundCall call:
-                foreach (var variable in ModifiedVariables(call.Callee)) { yield return variable; }
-                for (var index = 0; index < call.Arguments.Count; index++)
-                {
-                    if (call.Arguments[index] is not { } argument) { continue; }
-                    if (call.Callee.Type.MutableParameters[index] && RootVariable(argument) is { } root) { yield return root; }
-                    foreach (var variable in ModifiedVariables(argument)) { yield return variable; }
-                }
-                break;
-            case BoundConditional conditional:
-                foreach (var variable in ModifiedVariables(conditional.Condition).Concat(ModifiedVariables(conditional.Then)).Concat(ModifiedVariables(conditional.Else))) { yield return variable; }
-                break;
-            case BoundOptionalAccess optional:
-                foreach (var variable in ModifiedVariables(optional.Receiver).Concat(ModifiedVariables(optional.Access))) { yield return variable; }
-                break;
-            case BoundUnwrap unwrap:
-                foreach (var variable in ModifiedVariables(unwrap.Value)) { yield return variable; }
-                break;
-            case BoundField field:
-                foreach (var variable in ModifiedVariables(field.Receiver)) { yield return variable; }
-                break;
-            case BoundIndex index:
-                foreach (var variable in ModifiedVariables(index.Receiver).Concat(ModifiedVariables(index.Index))) { yield return variable; }
-                break;
-            case BoundBinary binary:
-                foreach (var variable in ModifiedVariables(binary.Left).Concat(ModifiedVariables(binary.Right))) { yield return variable; }
-                break;
-            case BoundUnary unary:
-                if (unary.Operator == "&" && RootVariable(unary.Operand) is { Mutable: true } addressed) { yield return addressed; }
-                foreach (var variable in ModifiedVariables(unary.Operand)) { yield return variable; }
-                break;
-            case BoundConversion conversion:
-                foreach (var variable in ModifiedVariables(conversion.Value)) { yield return variable; }
-                break;
-            case BoundBuiltin builtin:
-                if (builtin.Receiver is { } receiver)
-                {
-                    if (builtin.Name is "list.push" or "list.pop" or "list.insert" or "list.removeAt" or "list.clear" && RootVariable(receiver) is { } root) { yield return root; }
-                    foreach (var variable in ModifiedVariables(receiver)) { yield return variable; }
-                }
-                foreach (var variable in builtin.Arguments.SelectMany(ModifiedVariables)) { yield return variable; }
-                break;
+            if (node is BoundUnary { Operator: "&" } unary && ChangeOf(unary.Operand, false) is { Root.Mutable: true } addressed) { yield return addressed; }
+            if (node is not BoundCall call) { continue; }
+            for (var index = 0; index < call.Arguments.Count; index++)
+            {
+                if (call.Arguments[index] is { } argument && call.Callee.Type.MutableParameters[index] &&
+                    ChangeOf(argument, index == 0 && call.Direct?.HasThis == true) is { } change) { yield return change; }
+            }
         }
     }
     private void ApplyNarrowingCore(BoundExpression condition, bool truth)

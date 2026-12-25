@@ -1,0 +1,249 @@
+/// Calls of the runtime (chi_runtime.h), and inline versions of those that hot loops make.
+import { quoted } from llvm.code
+import { Emitter } from llvm.emitter
+import llvm.layouts
+import { TypeId } from symbols
+
+/// std.math's exact operations, which give the same results as C's and which LLVM makes an instruction of where
+/// the processor has one.
+export var mathInstructions: Map<string, string> = [
+    "chi_math_sqrt": "llvm.sqrt.f64",
+    "chi_math_floor": "llvm.floor.f64",
+    "chi_math_ceil": "llvm.ceil.f64",
+    "chi_math_trunc": "llvm.trunc.f64",
+    "chi_math_round": "llvm.round.f64",
+]
+
+export extension Emitter
+{
+    /// Calls a function of the runtime or an LLVM intrinsic, and returns its result. Each argument comes with its
+    /// type, as in `ptr %v1`.
+    runtime(result: string, called: string, arguments: string[] = []): string
+    {
+        mut var name := mathInstructions[called] ?? called
+        if (!declarations.containsKey(name))
+        {
+            var types := arguments.map(argument => argument.split(" ")[0])
+            // Traps end the program, which lets LLVM treat the code before them as the rare case. The rest of
+            // std.math reads and writes no memory the program can see (only C's errno), so values the program
+            // keeps in memory stay put across it.
+            var attributes := name == "chi_trap" || name == "chi_trap_string" ? " noreturn cold" :
+                name.startsWith("chi_math_") ? " memory(inaccessiblemem: readwrite) nounwind willreturn" : ""
+            declarations[name] = "declare {result} {quoted(name)}({types.join(", ")}){attributes}"
+        }
+        var path := isRelease ? fastPaths[name] : null
+        if (path != null)
+        {
+            // The common case runs inline; anything unusual still calls the runtime.
+            name = "chi.fast.{name}"
+            define(name, "define internal {result} {quoted(name)}{path}")
+        }
+        var call := "call {result} {quoted(name)}({arguments.join(", ")})"
+        if (result == "void")
+        {
+            out.emit(call)
+            return "zeroinitializer"
+        }
+        return out.value(call)
+    }
+
+    /// Adds a declaration or a function written in LLVM's language, unless it's there already.
+    define(name: string, text: string)
+    {
+        if (!declarations.containsKey(name))
+        {
+            declarations[name] = text.replace("$ELEMENTS$", "{listElementsOffset}")
+        }
+    }
+
+    /// Where the elements' address is in a list: after a chi_header (16 bytes), three int64_t fields and two
+    /// function pointers (chi_runtime.h).
+    listElementsOffset: int => 40 + 2 * target.pointerBytes
+
+    /// The address of a list element. Release builds check the index inline and use the element size the compiler
+    /// knows, which lists are created with (`newList`), instead of the stored one.
+    listElement(list: string, index: string, element: TypeId): string
+    {
+        if (!isRelease) { return runtime("ptr", "chi_list_at", ["ptr {list}", "i64 {index}"]) }
+        declareListAt()
+        define("chi.fast.list_element", fastListElement)
+        return out.value("call ptr {quoted("chi.fast.list_element")}(ptr {list}, i64 {index}, i64 {bytesOf(element)})")
+    }
+
+    declareListAt()
+    {
+        define("chi_list_at", "declare ptr {quoted("chi_list_at")}(ptr, i64)")
+    }
+}
+
+var fastListElement := """
+    define internal ptr @"chi.fast.list_element"(ptr %list, i64 %index, i64 %size) alwaysinline {
+      %lengthField = getelementptr inbounds i8, ptr %list, i64 16
+      %length = load i64, ptr %lengthField
+      %inside = icmp ult i64 %index, %length
+      br i1 %inside, label %fast, label %slow
+    fast:
+      %elementsField = getelementptr inbounds i8, ptr %list, i64 $ELEMENTS$
+      %elements = load ptr, ptr %elementsField
+      %offset = mul nuw nsw i64 %index, %size
+      %address = getelementptr inbounds i8, ptr %elements, i64 %offset
+      ret ptr %address
+    slow:
+      call ptr @"chi_list_at"(ptr %list, i64 %index) noreturn
+      unreachable
+    }
+    """
+
+// Offsets follow chi_header and chi_list in chi_runtime.h. Release builds never trace leaks, so retain and release
+// only need to leave immortal objects (negative counts) to the runtime. An index out of range goes to chi_list_at
+// only to trap, so LLVM knows the access goes on only when the index is in range, and can merge and move the checks.
+var fastPaths: Map<string, string> = [
+    "chi_data": """
+        (ptr %object) alwaysinline {
+          %data = getelementptr inbounds i8, ptr %object, i64 16
+          ret ptr %data
+        }
+        """,
+    "chi_weak_clear": """
+        (ptr %object) alwaysinline {
+          %extraField = getelementptr inbounds i8, ptr %object, i64 16
+          %extra = load ptr, ptr %extraField
+          %nothing = icmp eq ptr %extra, null
+          br i1 %nothing, label %done, label %slow
+        slow:
+          call void @"chi_weak_clear"(ptr %object)
+          ret void
+        done:
+          ret void
+        }
+        """,
+    "chi_list_length": """
+        (ptr %list) alwaysinline {
+          %field = getelementptr inbounds i8, ptr %list, i64 16
+          %length = load i64, ptr %field
+          ret i64 %length
+        }
+        """,
+    "chi_list_at": """
+        (ptr %list, i64 %index) alwaysinline {
+          %lengthField = getelementptr inbounds i8, ptr %list, i64 16
+          %length = load i64, ptr %lengthField
+          %inside = icmp ult i64 %index, %length
+          br i1 %inside, label %fast, label %slow
+        fast:
+          %sizeField = getelementptr inbounds i8, ptr %list, i64 32
+          %size = load i64, ptr %sizeField
+          %elementsField = getelementptr inbounds i8, ptr %list, i64 $ELEMENTS$
+          %elements = load ptr, ptr %elementsField
+          %offset = mul i64 %index, %size
+          %address = getelementptr inbounds i8, ptr %elements, i64 %offset
+          ret ptr %address
+        slow:
+          call ptr @"chi_list_at"(ptr %list, i64 %index) noreturn
+          unreachable
+        }
+        """,
+    "chi_list_unique": """
+        (ptr %place) alwaysinline {
+          %list = load ptr, ptr %place
+          %count = load i64, ptr %list
+          %only = icmp eq i64 %count, 1
+          br i1 %only, label %done, label %slow
+        slow:
+          call void @"chi_list_unique"(ptr %place)
+          ret void
+        done:
+          ret void
+        }
+        """,
+    "chi_retain": """
+        (ptr %object) alwaysinline {
+          %present = icmp ne ptr %object, null
+          br i1 %present, label %check, label %done
+        check:
+          %count = load i64, ptr %object
+          %ordinary = icmp ult i64 %count, 9223372036854775807
+          br i1 %ordinary, label %fast, label %slow
+        fast:
+          %more = add nuw nsw i64 %count, 1
+          store i64 %more, ptr %object
+          ret void
+        slow:
+          call void @"chi_retain"(ptr %object)
+          ret void
+        done:
+          ret void
+        }
+        """,
+    "chi_release": """
+        (ptr %object) alwaysinline {
+          %present = icmp ne ptr %object, null
+          br i1 %present, label %check, label %done
+        check:
+          %count = load i64, ptr %object
+          %shared = icmp sgt i64 %count, 1
+          br i1 %shared, label %fast, label %slow
+        fast:
+          %less = sub nsw i64 %count, 1
+          store i64 %less, ptr %object
+          ret void
+        slow:
+          call void @"chi_release"(ptr %object)
+          ret void
+        done:
+          ret void
+        }
+        """,
+]
+
+/// Where the address `%inside` the held list's elements is in the list there now, or null when that one is too
+/// short (`placing`).
+export var followHeld := """
+    define internal ptr @"chi.held.follow"(ptr %now, ptr %held, ptr %inside, i64 %size) noinline cold {
+      %gone = icmp eq ptr %now, null
+      br i1 %gone, label %none, label %look
+    look:
+      %heldField = getelementptr inbounds i8, ptr %held, i64 $ELEMENTS$
+      %heldElements = load ptr, ptr %heldField
+      %nowField = getelementptr inbounds i8, ptr %now, i64 $ELEMENTS$
+      %nowElements = load ptr, ptr %nowField
+      %lengthField = getelementptr inbounds i8, ptr %now, i64 16
+      %length = load i64, ptr %lengthField
+      %address = ptrtoint ptr %inside to i64
+      %start = ptrtoint ptr %heldElements to i64
+      %offset = sub i64 %address, %start
+      %end = mul i64 %length, %size
+      %present = icmp ult i64 %offset, %end
+      br i1 %present, label %found, label %none
+    found:
+      %result = getelementptr inbounds i8, ptr %nowElements, i64 %offset
+      ret ptr %result
+    none:
+      ret ptr null
+    }
+    """
+
+/// Whether two values differ in any byte.
+export var bytesDiffer := """
+    define internal i1 @"chi.held.differ"(ptr %left, ptr %right, i64 %size) noinline cold {
+      br label %check
+    check:
+      %at = phi i64 [ 0, %0 ], [ %next, %same ]
+      %more = icmp ult i64 %at, %size
+      br i1 %more, label %compare, label %equal
+    compare:
+      %leftByte = getelementptr inbounds i8, ptr %left, i64 %at
+      %rightByte = getelementptr inbounds i8, ptr %right, i64 %at
+      %first = load i8, ptr %leftByte
+      %second = load i8, ptr %rightByte
+      %next = add i64 %at, 1
+      %match = icmp eq i8 %first, %second
+      br i1 %match, label %same, label %different
+    same:
+      br label %check
+    equal:
+      ret i1 false
+    different:
+      ret i1 true
+    }
+    """

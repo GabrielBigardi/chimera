@@ -1,0 +1,397 @@
+/// Works out what the names in a program's modules stand for. The binder holds the tables of
+/// symbols and what it's working on; other modules extend it with each step:
+///
+/// - `names` looks up names and turns written types into types;
+/// - `declarations` declares types, their fields and members, and extensions;
+/// - `signatures` binds functions' parameters and results, and checks interfaces are implemented;
+/// - `bodies`, `statements` and `expressions` turn what functions do into a typed tree, with the help
+///   of `calls`, `builtins`, `patterns`, `places`, `conversions` and `constants`;
+/// - `checks` does what needs the whole program: what functions throw (`errors`, `stored`), `mut` access
+///   (`access`), tasks (`tasks`, `concurrency`), `main` and warnings.
+///
+/// An error is recorded and binding goes on with the next declaration, so one run reports every
+/// error. A name whose declaration failed is poisoned: using it fails silently, so one mistake
+/// doesn't produce a cascade of reports (23.5).
+import { Change, Narrowing, Scope } from bound
+import declarations
+import { Table, UnfinishedCopy } from generics
+import names
+import signatures
+import { DeferredCode, GuardedCode } from errors
+import { Diagnostic, Span } from source
+import {
+    BindError, ExtensionId, ExtensionSymbol, FunctionId, FunctionSymbol, Located, ModuleId, ModuleSymbol, Symbol, TypeId, VariableId, VariableSymbol,
+} from symbols
+
+import { Target } from target
+import tasks
+import { TypeInfo, TypeKind, Types, types } from types
+
+export class Binder
+{
+    types: Types
+    modules: ModuleSymbol[]
+    /// What it's compiled for, which decides the sizes of C's types.
+    target: Target
+    mut functions: FunctionSymbol[] = []
+    /// Every variable: top-level, static, local and parameters.
+    mut variables: VariableSymbol[] = []
+    /// The top-level and static variables, in the order they're declared.
+    mut globals: VariableId[] = []
+    mut extensions: ExtensionSymbol[] = []
+    /// The structs, enums, classes and interfaces written in the modules.
+    mut declaredTypes: TypeId[] = []
+    /// Generic types with arguments, by definition and arguments.
+    mut instances: Map<string, TypeId> = [:]
+    /// The interfaces extensions implement for a type.
+    mut extensionInterfaces: Map<TypeId, TypeId[]> = [:]
+    /// Interfaces that are always there (13.6), once a program names them.
+    mut builtinInterfaces: Map<string, TypeId> = [:]
+    /// The functions of a program in the order they're declared, without those that aren't written.
+    mut declaredFunctions: FunctionId[] = []
+
+    // What's being bound
+    mut module: ModuleId = ModuleId(index: 0)
+    mut enclosing: FunctionId? = null
+    /// The type parameters in scope, innermost last.
+    mut typeScopes: Map<string, TypeId>[] = []
+    /// Whether every declared type has its fields.
+    mut fieldsReady: bool = false
+    /// Whether every declared type also has its constraints, interfaces and members.
+    mut typesReady: bool = false
+    /// The type being declared.
+    mut declaring: TypeId? = null
+    mut laterChecks: LaterCheck[] = []
+    /// Instances still to be given their fields.
+    mut unfilled: TypeId[] = []
+    mut isFilling: bool = false
+    /// Generic types that need themselves with ever larger arguments.
+    mut endless: Set<TypeId> = []
+
+    mut problems: Located[] = []
+    /// How many statements and declarations have failed, with a report or silently.
+    mut failures: int = 0
+    /// Whether a number too large for a `u64` was needed as a `float`, which isn't worked out yet.
+    mut needsLargeNumbers: bool = false
+
+    // What's being bound in a function's body
+    mut scope: Scope? = null
+    mut narrowed: Set<Narrowing> = []
+    /// Every change so far, in the order the code makes them.
+    mut changes: Change[] = []
+    /// The labels of the loops around, innermost last, with null for one without.
+    mut loops: string?[] = []
+    mut unsafeDepth: int = 0
+    mut lockDepth: int = 0
+    mut expressionDepth: int = 0
+    /// Above zero while binding is only an attempt that its caller may retry differently.
+    mut speculation: int = 0
+    /// The top-level variables whose values are being worked out.
+    mut initializing: Set<VariableId> = []
+    /// Numbers the hidden variables of loops over iterators.
+    mut hiddenNames: int = 0
+    // What the checks of the whole program need
+    mut guardedCode: GuardedCode[] = []
+    mut deferredCode: DeferredCode[] = []
+    /// Functions passed to C (19.3).
+    mut callbacks: Callback[] = []
+    /// The local functions, by the variable that holds each one's closure.
+    mut localFunctions: Map<VariableId, FunctionId> = [:]
+    /// The errors of the calls spawned in the function that's looked at.
+    mut spawnErrors: Set<TypeId> = []
+    /// Its parameters whose errors come out of those calls.
+    mut spawnParameters: Set<VariableId> = []
+    /// Its parameters that hold tasks.
+    mut taskParameters: Set<VariableId> = []
+    /// Whether each type that was asked about holds tasks.
+    mut holdingTasks: Map<TypeId, bool> = [:]
+    /// Parameters that a function keeps rather than only calls: it stores them, returns them, or puts them
+    /// in a closure it stores.
+    mut keptParameters: Set<VariableId> = []
+    /// The functions that can wait, for a task or for something outside the program.
+    mut waiting: Set<FunctionId> = []
+    /// The variables to report when they aren't used.
+    mut watched: Set<VariableId> = []
+    mut warnings: Located[] = []
+    /// The copies of generic functions, and the tables of types stored as interfaces, by what they're for.
+    mut copies: Map<string, FunctionId> = [:]
+    mut tables: Map<string, Table> = [:]
+    mut unfinished: UnfinishedCopy[] = []
+    mut isCopying: bool = false
+    /// The lambdas and local functions written in each function.
+    mut nestedIn: Map<FunctionId, FunctionId[]> = [:]
+    /// Whether anything is spawned.
+    mut isConcurrent: bool = false
+
+    current: ModuleSymbol => modules[module.index]
+    moduleOf(id: ModuleId): ModuleSymbol => modules[id.index]
+    functionOf(id: FunctionId): FunctionSymbol => functions[id.index]
+    variableOf(id: VariableId): VariableSymbol => variables[id.index]
+    extensionOf(id: ExtensionId): ExtensionSymbol => extensions[id.index]
+    info(type: TypeId): TypeInfo => types.infos[type.index]
+    kindOf(type: TypeId): TypeKind => types.infos[type.index].kind
+    display(type: TypeId): string => types.display(type)
+
+    addVariable(symbol: VariableSymbol): VariableId
+    {
+        variables.push(symbol)
+        return VariableId(index: variables.length - 1)
+    }
+
+    addFunction(symbol: FunctionSymbol): FunctionId
+    {
+        functions.push(symbol)
+        return FunctionId(index: functions.length - 1)
+    }
+
+    // Errors
+
+    error(span: Span, message: string, help: string, code: string = "CHI0099"): BindError
+    {
+        var diagnostic := Diagnostic(code: code, span: span, message: message, help: help)
+        return BindError(problems: [Located(module: module, diagnostic: diagnostic)])
+    }
+
+    silent: BindError => BindError(problems: [], isSilent: true)
+
+    record(error: BindError)
+    {
+        failures += 1
+        for (problem in error.problems)
+        {
+            if (!problems.any(known => known.module == problem.module && known.diagnostic.span == problem.diagnostic.span && known.diagnostic.message == problem.diagnostic.message))
+            { problems.push(problem) }
+        }
+    }
+
+    /// What's being bound, to go back to after an error.
+    state: State => State(
+        module: module,
+        enclosing: enclosing,
+        typeScopes: typeScopes,
+        scope: scope,
+        narrowed: narrowed,
+        loops: loops,
+        unsafeDepth: unsafeDepth,
+        lockDepth: lockDepth,
+        expressionDepth: expressionDepth,
+    )
+
+    restore(before: State)
+    {
+        module = before.module
+        enclosing = before.enclosing
+        typeScopes = before.typeScopes
+        scope = before.scope
+        narrowed = before.narrowed
+        loops = before.loops
+        unsafeDepth = before.unsafeDepth
+        lockDepth = before.lockDepth
+        expressionDepth = before.expressionDepth
+    }
+
+    /// Records an error and goes back to `before`. An attempt's error is for whoever is attempting.
+    resume(before: State, error: BindError): void or BindError
+    {
+        if (speculation > 0) { throw error }
+        restore(before)
+        record(error)
+    }
+
+    /// Runs `action`; on an error, records it, goes back to what was being bound and calls `failed`.
+    recover(action: () => void or BindError, failed: () => void = () => { })
+    {
+        var before := state
+        try
+        {
+            action()
+        }
+        catch (error: BindError)
+        {
+            resume(before, error)
+            failed()
+        }
+    }
+
+    isPoisoned(symbol: Symbol): bool => switch (symbol)
+    {
+        .Poison => true
+        .Type(type, _) => isPoisonedType(type)
+        .Function(id) => isPoisonedFunction(id)
+        .Variable(variable) => variableOf(variable).poisoned
+        _ => false
+    }
+
+    isPoisonedType(type: TypeId): bool
+    {
+        var definition := info(type).definition
+        return info(type).poisoned || definition != null && info(definition).poisoned
+    }
+
+    isPoisonedFunction(id: FunctionId): bool
+    {
+        var owner := functionOf(id).ownerType
+        return functionOf(id).poisoned || owner != null && isPoisonedType(owner)
+    }
+
+    // The steps
+
+    /// Binds everything but the bodies of functions and the values of variables.
+    bindDeclarations(): void or BindError
+    {
+        declareCTypes()
+        for (id in moduleIds)
+        {
+            module = id
+            for (declaration in current.syntax.declarations) { declareTopLevel(declaration) }
+        }
+        for (id in moduleIds)
+        {
+            module = id
+            for (syntax in current.syntax.imports) { recover(
+                () => bindImport(syntax),
+                () => poisonImport(syntax),
+            ) }
+        }
+        eachType(type =>
+        {
+            declareTypeParameters(type)
+            applyTypeAttributes(type)
+        })
+        for (id in moduleIds)
+        {
+            module = id
+            checkAttributes()
+        }
+        eachType(type => bindFields(type))
+        fieldsReady = true
+        for (instance in instances.values) { fill(instance) }
+        eachType(type => bindInterfaces(type))
+        eachType(type => declareMembers(type))
+        eachExtension(extension => declareExtension(extension))
+        eachType(type => checkTaskFields(type))
+        checkDeclared()
+        eachType(type =>
+        {
+            if (kindOf(type) == .Struct)
+            {
+                checkRecursion(type, [])
+            }
+        })
+        for (id in declaredFunctions)
+        {
+            if (!isPoisonedFunction(id)) { recover(() => bindSignature(id), () =>
+            {
+                functionOf(id).poisoned = true
+            }) }
+        }
+        eachType(type => checkConformance(type))
+        eachExtension(extension => checkExtensionConformance(extension))
+    }
+
+    /// Whether a type can be a map key or meets a constraint depends on the fields, constraints and
+    /// interfaces of types that may be declared later, so while types are being declared these checks wait.
+    checkOnceDeclared(needs: TypeId[], check: () => void or BindError): void or BindError
+    {
+        if (typesReady)
+        {
+            check()
+        }
+        else
+        {
+            laterChecks.push({ module: module, declaring: declaring, needs: needs, check: check })
+        }
+    }
+
+    checkDeclared()
+    {
+        typesReady = true
+        for (later in laterChecks)
+        {
+            // What a type with an error of its own supports isn't known.
+            if (later.needs.any(type => hasPoison(type))) { continue }
+            module = later.module
+            recover(later.check, () =>
+            {
+                var type := later.declaring
+                if (type != null)
+                {
+                    info(type).poisoned = true
+                }
+            })
+        }
+        laterChecks = []
+    }
+
+    hasPoison(type: TypeId): bool
+    {
+        var item := info(type)
+        var element := item.element ?? item.result
+        return isPoisonedType(type) || element != null && hasPoison(element) ||
+            item.elements.any(part => hasPoison(part)) ||
+            item.arguments.any(part => hasPoison(part))
+    }
+
+    moduleIds: ModuleId[] => (0..<modules.length).map(index => ModuleId(index: index))
+
+    eachType(step: (TypeId) => void or BindError)
+    {
+        for (type in declaredTypes)
+        {
+            if (info(type).poisoned)
+            {
+                continue
+            }
+            module = info(type).module ?? module
+            declaring = type
+            recover(() => step(type), () =>
+            {
+                info(type).poisoned = true
+            })
+        }
+        declaring = null
+    }
+
+    eachExtension(step: (ExtensionId) => void or BindError)
+    {
+        for (index in 0..<extensions.length)
+        {
+            module = extensions[index].module
+            recover(() => step(ExtensionId(index: index)))
+        }
+    }
+}
+
+export struct State
+{
+    module: ModuleId
+    enclosing: FunctionId?
+    typeScopes: Map<string, TypeId>[]
+    scope: Scope?
+    narrowed: Set<Narrowing>
+    loops: string?[]
+    unsafeDepth: int
+    lockDepth: int
+    expressionDepth: int
+}
+
+/// A function passed to C, which has no room for captured values or errors.
+export struct Callback
+{
+    id: FunctionId
+    span: Span
+    module: ModuleId
+}
+
+/// A check that waits until every type is declared.
+struct LaterCheck
+{
+    module: ModuleId
+    declaring: TypeId?
+    /// The types it's about.
+    needs: TypeId[]
+    check: () => void or BindError
+}
+
+export function binder(modules: ModuleSymbol[], target: Target): Binder =>
+    Binder(types: types(), modules: modules, target: target)

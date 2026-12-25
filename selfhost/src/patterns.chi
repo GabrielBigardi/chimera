@@ -1,0 +1,254 @@
+/// `switch` arms and the patterns in them, and in `is`.
+import { Binder } from binder
+import { Bound, BoundArm, BoundPattern, BoundPatternForm, Narrowing, Scope } from bound
+import constants
+import conversions
+import expressions
+import names
+import places
+import { Span } from source
+import statements
+import { BindError, EnumCaseSymbol, TypeId, VariableId, VariableSymbol } from symbols
+import syntax
+
+export extension Binder
+{
+    /// The arms of a `switch` on a `subject`, which must match every value it can have. `isValue` is
+    /// for a `switch` that gives a value; `keyword` is where it starts.
+    bindArms(subject: TypeId, written: syntax.SwitchArmSyntax[], isValue: bool, expected: TypeId?, keyword: Span): BoundArm[] or BindError
+    {
+        mut var arms: BoundArm[] = []
+        mut var covered: Set<string> = []
+        mut var allCovered := false
+        // Every arm starts from what null checks proved before the switch, and what they prove in all
+        // the arms that go on to the code after it holds there.
+        mut var before := narrowed
+        mut var after: Set<Narrowing>? = null
+        for (arm in written)
+        {
+            narrowed = before
+            if (allCovered) { throw error(arm.span, "this switch arm can never match", "remove the arm after the wildcard", "CHI0010") }
+            var outer := scope
+            var inner := Scope(parent: outer)
+            scope = inner
+            mut var patterns: BoundPattern[] = []
+            mut var bindings: Map<string, VariableId> = [:]
+            for (pattern in arm.patterns)
+            {
+                mut var own: Map<string, VariableId> = [:]
+                var bound := bindPattern(pattern, subject, bindings, mut own)
+                if (!patterns.isEmpty && !haveSameKeys(bindings, own))
+                {
+                    throw error(pattern.span, "alternative patterns must bind the same names and types", "use the same bindings in every alternative")
+                }
+                for ((name, id) in own)
+                {
+                    if (!bindings.containsKey(name)) { bindings[name] = id }
+                }
+                patterns.push(bound)
+                var key := coverageKey(bound)
+                if (arm.guard != null || key == null) { continue }
+                // After a name has matched every value that isn't `null`, only `null` is left.
+                if (covered.contains(key) || covered.contains("nonnull") && key != "null")
+                {
+                    throw error(pattern.span, "this switch arm can never match", "remove the duplicate arm", "CHI0010")
+                }
+                covered.add(key)
+                if (key == "*" || covered.contains("null") && covered.contains("nonnull")) { allCovered = true }
+            }
+            for ((_, id) in bindings) { addLocal(id) }
+            var condition := arm.guard
+            var guard: Bound? = condition == null ? null : requireBool(bindExpression(condition), condition.span)
+            // The next arms run after this guard too, so they can't rely on what it changed.
+            before = before.intersection(narrowed)
+            var result := arm.value
+            var statement := arm.body
+            var value: Bound? = isValue && result != null ? bindExpression(result, expected) : null
+            var body := !isValue && statement != null ? bindStatement(statement) : null
+            arms.push(BoundArm(patterns: patterns, guard: guard, value: value, body: body, variables: inner.locals, span: arm.span))
+            var ends := value != null && kindOf(value.type) == .Never || body != null && terminates(body)
+            if (!ends) { after = after == null ? narrowed : after.intersection(narrowed) }
+            scope = outer
+        }
+        narrowed = after ?? before
+        if (arms.isEmpty) { throw error(Span(start: 0, length: 0), "a switch needs an arm", "add an exhaustive set of arms", "CHI0009") }
+        if (!allCovered) { checkComplete(subject, covered, keyword) }
+        return arms
+    }
+
+    haveSameKeys(left: Map<string, VariableId>, right: Map<string, VariableId>): bool =>
+        left.length == right.length && left.keys.all(name => right.containsKey(name))
+
+    checkComplete(subject: TypeId, covered: Set<string>, keyword: Span): void or BindError
+    {
+        var core := elementIfOptional(subject)
+        var isEnum := kindOf(core) == .Enum
+        var missing := info(core).cases.filter(choice => !covered.contains("case:{choice.name}"))
+        var coversValues := covered.contains("nonnull") || isEnum && missing.isEmpty ||
+            core == types.boolean && covered.contains("literal:true") && covered.contains("literal:false")
+        if (coversValues && (kindOf(subject) != .Optional || covered.contains("null")))
+        {
+            return
+        }
+        var names := isEnum ? missing.map(choice => "`.{choice.name}{choice.fields.isEmpty ? "" : "({choice.fields.map(field => field.name).join(", ")})"}`") : []
+        var help := names.isEmpty ? "add a `_` arm for the remaining values" :
+            names.length == 1 ? "add an arm for {names[0]}, or `_` for everything else" : "add arms for {names.join(", ")}, or `_` for everything else"
+        throw error(Span(start: keyword.start, length: 6), "this `switch` doesn't handle every `{display(subject)}`", help, "CHI0009")
+    }
+
+    /// `known` are the variables that the arm's patterns before this one bind, and `bindings` those
+    /// this one does.
+    bindPattern(pattern: syntax.PatternSyntax, subject: TypeId, known: Map<string, VariableId>, mut bindings: Map<string, VariableId>): BoundPattern or BindError
+    {
+        var core := elementIfOptional(subject)
+        var span := pattern.span
+        switch (pattern.form)
+        {
+            .Binding(name) =>
+            {
+                if (name == "_")
+                {
+                    return BoundPattern(form: .Binding(null), type: subject, span: span)
+                }
+                if (bindings.containsKey(name))
+                {
+                    throw error(span, "a pattern binds this name more than once", "use distinct names", "CHI0030")
+                }
+                var id := known[name] ?? addVariable(VariableSymbol(name: name, type: core, span: span, module: module, owner: enclosing))
+                if (!types.same(variableOf(id).type, core))
+                {
+                    throw error(span, "alternative patterns bind incompatible types", "use matching types")
+                }
+                bindings[name] = id
+                return BoundPattern(form: .Binding(id), type: subject, span: span)
+            }
+            .Literal(literal) =>
+            {
+                var isNull := literal is .Null
+                if (isNull && kindOf(subject) != .Optional)
+                {
+                    throw error(span, "null can't match a non-optional value", "remove this arm", "CHI0010")
+                }
+                var type := isNull ? subject : core
+                var constant := evaluate(convert(bindLiteral(literal, span, type), type, span), "use a literal pattern")
+                return BoundPattern(form: .Literal(constant), type: constant.type, span: span)
+            }
+            .Range(start, end, inclusive) =>
+            {
+                if (!info(core).isNumeric && core != types.character)
+                {
+                    throw error(span, "range patterns need numbers or characters", "use a compatible literal pattern")
+                }
+                var first := convert(bindLiteral(start, span, core), core, span)
+                var last := convert(bindLiteral(end, span, core), core, span)
+                return BoundPattern(form: .Range(evaluate(first, "use a literal"), evaluate(last, "use a literal"), inclusive), type: core, span: span)
+            }
+            .Case(node) =>
+            {
+                var choice := caseFor(core, node.typeName, node.name, span)
+                return bindCase(choice, core, node.fields, node.rest, span, known, mut bindings)
+            }
+            .Tuple(elements) =>
+            {
+                var parts := info(core).elements
+                if (kindOf(core) != .Tuple || parts.length != elements.length)
+                {
+                    throw error(span, "this tuple pattern doesn't match the value's type", "use one pattern per tuple element")
+                }
+                mut var bound: BoundPattern[] = []
+                for (element, i in elements)
+                {
+                    bound.push(bindPattern(element, parts[i], known, mut bindings))
+                }
+                return BoundPattern(form: .Tuple(bound), type: core, span: span)
+            }
+        }
+    }
+
+    caseFor(type: TypeId, typeName: string?, name: string, span: Span): EnumCaseSymbol or BindError
+    {
+        if (kindOf(type) != .Enum) { throw error(span, "an enum case pattern needs an enum subject", "match a value of the enum type") }
+        if (typeName != null)
+        {
+            var written := resolveTypeValue(syntax.Expression(form: .Name(typeName), span: span))
+            if (written == null || rootOf(written) != rootOf(type))
+            {
+                throw error(span, "this enum case belongs to a different type", "use a case of the subject's type")
+            }
+        }
+        return findCase(type, name, span)
+    }
+
+    rootOf(type: TypeId): TypeId => info(type).definition ?? type
+
+    findCase(type: TypeId, name: string, span: Span): EnumCaseSymbol or BindError
+    {
+        var found := info(type).cases.find(choice => choice.name == name)
+        if (found == null)
+        {
+            throw error(span, "enum `{display(type)}` has no case `{name}`", "use a declared enum case")
+        }
+        return found
+    }
+
+    bindCase(
+        choice: EnumCaseSymbol,
+        type: TypeId,
+        written: syntax.PatternField[],
+        rest: bool,
+        span: Span,
+        known: Map<string, VariableId>,
+        mut bindings: Map<string, VariableId>,
+    ): BoundPattern or BindError
+    {
+        if (written.length > choice.fields.length || !rest && written.length < choice.fields.length)
+        {
+            throw error(span, "enum case pattern has the wrong number of fields",
+                rest ? "remove fields the case doesn't have" : "match every associated field, or end the pattern with `..`")
+        }
+        mut var found: Map<int, BoundPattern> = [:]
+        for (item, i in written)
+        {
+            var name := item.name
+            var index := name == null ? i : choice.fields.findIndex(field => field.name == name) ?? -1
+            if (index < 0 || found.containsKey(index))
+            {
+                throw error(span, "enum pattern field names must match and be unique", "match each case field once")
+            }
+            found[index] = bindPattern(item.pattern, choice.fields[index].type, known, mut bindings)
+        }
+        // `..` matches each field not written with a discard.
+        mut var fields: BoundPattern[] = []
+        for (field, i in choice.fields)
+        {
+            fields.push(found[i] ?? BoundPattern(form: .Binding(null), type: field.type, span: span))
+        }
+        return BoundPattern(form: .Case(choice, fields), type: type, span: span)
+    }
+
+    /// Whether a pattern matches every value of its type.
+    isIrrefutable(pattern: BoundPattern): bool
+    {
+        switch (pattern.form)
+        {
+            .Binding(null) => return true
+            .Binding(_) => return kindOf(pattern.type) != .Optional
+            .Tuple(elements) => return elements.all(element => isIrrefutable(element))
+            _ => return false
+        }
+    }
+
+    /// What a pattern matches in full: `*` for anything, `nonnull`, or one value or case. Null when it's
+    /// only part of one of those.
+    coverageKey(pattern: BoundPattern): string?
+    {
+        switch (pattern.form)
+        {
+            .Binding(_) => return isIrrefutable(pattern) ? "*" : "nonnull"
+            .Literal(constant) => return constant.value is .Null ? "null" : "literal:{format(constant, false)}"
+            .Case(choice, fields) => return fields.all(field => isIrrefutable(field)) ? "case:{choice.name}" : null
+            .Tuple(_) => return isIrrefutable(pattern) ? "*" : null
+            .Range(_, _, _) => return null
+        }
+    }
+}

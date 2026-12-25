@@ -1,0 +1,58 @@
+/// What the emitter has been asked for and emits after the program's own functions.
+import { BoundCall } from bound
+import { Table } from generics
+import { TypeId } from symbols
+
+/// Functions that retain, release, destroy and compare whole values of a type.
+export struct TypeHelper
+{
+    type: TypeId
+    id: int
+}
+
+/// A function that writes a value of a type as text.
+export struct Formatter
+{
+    type: TypeId
+    nested: bool
+    /// Whether an enum's case comes with the enum's name, as in an error's message.
+    errorName: bool
+    name: string
+}
+
+/// A comparison of two values of a type, which the runtime's sort calls.
+export struct Comparator
+{
+    type: TypeId
+    name: string
+}
+
+/// What frees an object: its destructor, then its fields.
+export struct ClassDestroy
+{
+    type: TypeId
+    name: string
+}
+
+/// The functions behind an interface's members, for the values of a type.
+export struct TableToWrite
+{
+    table: Table
+    name: string
+    /// Its place among the tables, which numbers its functions.
+    index: int
+}
+
+/// The function that a task runs: it takes the arguments apart and calls what was spawned.
+export struct SpawnThunk
+{
+    /// What's called, or null when the only argument is the result.
+    call: BoundCall?
+    type: TypeId
+    name: string
+    /// The tuple that the arguments travel in, or null when there are none.
+    arguments: TypeId?
+    present: bool[]
+    /// Whether what's called is the first value of that tuple.
+    isClosure: bool
+}

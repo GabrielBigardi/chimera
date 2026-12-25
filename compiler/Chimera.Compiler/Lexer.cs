@@ -101,7 +101,7 @@ public sealed class Lexer(SourceText source)
             '\n' => TokenKind.Newline, ';' => TokenKind.Semicolon,
             '=' or '+' or '*' or '/' or '%' or '&' or '|' or '^' or '~' or '<' or '>' or
                 '!' or '?' or '[' or ']' or ',' or '.' or '@' => TokenKind.Symbol,
-            _ => throw Error(start, 1, $"unexpected character \u0060{current}\u0060", "use the syntax described in chimera-spec.md")
+            _ => throw Error(start, CharacterLength(start), $"unexpected character \u0060{Text.Substring(start, CharacterLength(start))}\u0060", "use the syntax described in chimera-spec.md")
         };
         position++;
         return new(kind, Text[start..position], new(start, 1));
@@ -163,7 +163,7 @@ public sealed class Lexer(SourceText source)
             {
                 '\\' => '\\', '"' => '"', '\'' => '\'', '{' => '{', '}' => '}',
                 'n' => '\n', 'r' => '\r', 't' => '\t', '0' => '\0',
-                _ => throw Error(position - 2, 2, "unknown string escape", "use an escape listed in section 3.6 of chimera-spec.md")
+                _ => throw Error(position - 2, 1 + CharacterLength(position - 1), "unknown string escape", "use an escape listed in section 3.6 of chimera-spec.md")
             });
         }
         if (position >= Text.Length || Text[position] != quote) { throw Error(start, 1, character ? "character isn't closed" : "string isn't closed", "add the closing quote"); }
@@ -246,6 +246,9 @@ public sealed class Lexer(SourceText source)
         }
         return new Rune(codePoint).ToString();
     }
+
+    // How much of the text the character at `index` takes: two `char`s for an emoji, for example.
+    private int CharacterLength(int index) => char.IsSurrogatePair(Text, index) ? 2 : 1;
 
     private CompilationException Error(int start, int length, string message, string help) =>
         new(new("CHI0099", new(start, length), message, help), source);

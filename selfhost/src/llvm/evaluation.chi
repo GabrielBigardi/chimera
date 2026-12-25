@@ -1,0 +1,362 @@
+/// Expressions.
+import bodies
+import { Bound, BoundChange } from bound
+import llvm.aggregates
+import llvm.arithmetic
+import llvm.builtins
+import llvm.calling
+import { Place, Value, keyOf, quoted } from llvm.code
+import llvm.constants
+import llvm.converting
+import llvm.debugging
+import { Emitter } from llvm.emitter
+import llvm.failing
+import llvm.formatting
+import llvm.helpers
+import llvm.layouts
+import { addressPair } from llvm.layouts
+import llvm.loops
+import llvm.maps
+import llvm.matching
+import llvm.memory
+import llvm.objects
+import llvm.placing
+import llvm.runtime
+import llvm.tasks
+import { FieldSymbol, FunctionId, TypeId } from symbols
+
+export extension Emitter
+{
+    evaluate(node: Bound): Value
+    {
+        var before := out.location
+        locate(node.span)
+        var value := evaluateNode(node)
+        out.location = before
+        return value
+    }
+
+    evaluateNode(node: Bound): Value
+    {
+        if (out.isDead) { return empty(node.type) }
+        // Evaluating an index or an object is no part of the place it's for.
+        var held := current.held
+        current.held = null
+        var given := overridden(node)
+        var value := given == null ? evaluateForm(node) : reread(given)
+        current.held = held
+        return value
+    }
+
+    /// The value that stands for a node that was evaluated before, if it was.
+    overridden(node: Bound): Value? => current.overrides.isEmpty ? null : current.overrides[keyOf(node)]
+
+    reread(value: Value): Value
+    {
+        retain(value.code, value.type)
+        return own(value.code, value.type)
+    }
+
+    evaluateForm(node: Bound): Value
+    {
+        switch (node.form)
+        {
+            // Constants live in the program's data and are never freed (their counts are negative), so they need no
+            // reference and no cleanup. Nor do the values of module-level constants, which are constants too.
+            .Constant(constant) => return Value(code: this.constant(constant), type: constant.type)
+            .Variable(id) =>
+            {
+                var place := placeOfVariable(id)
+                return variableOf(id).isGlobal && !variableOf(id).mutable ? Value(code: load(place), type: place.type) : read(place)
+            }
+            .Function(id, _) => return closure(id)
+            .Conversion(value, isChecked) => return convertNode(value, node.type, isChecked)
+            .Unary(operator, operand) => return evaluateUnary(operator, operand, node.type)
+            .Binary(left, operator, right) => return evaluateBinary(node, left, operator, right)
+            .Conditional(condition, then, otherwise) =>
+            {
+                var chosen := evaluate(condition)
+                var result := choose(chosen.code, node.type, () => evaluate(then), () => evaluate(otherwise))
+                release(chosen)
+                return result
+            }
+            .Unwrap(inner) =>
+            {
+                var optional := evaluate(inner)
+                var value := unwrapped(optional.code, optional.type)
+                retain(value, node.type)
+                release(optional)
+                return own(value, node.type)
+            }
+            .OptionalAccess(receiver, access) => return evaluateAccess(receiver, access, node.type)
+            .Field(receiver, field) => return kindOf(receiver.type) == .Class ? objectField(receiver, field) : memberOf(receiver, field)
+            .Index(receiver, index) => return evaluateIndex(node, receiver, index)
+            .MapEntry(_, _) => panic("a map's entry is only a place")
+            .Default => return defaultValue(node.type)
+            .New(values, order) => return emitNew(node, values, order)
+            .Is(tested, pattern) =>
+            {
+                var value := evaluate(tested)
+                var result := matches(pattern, value)
+                release(value)
+                return truth(result)
+            }
+            .With(inner, changes) => return evaluateWith(inner, changes, node.type)
+            .Spawn(call) => return emitSpawn(call, node.type)
+            .Await(task) => return emitAwait(task, node.type, node.span)
+            .Aggregate(values, order) => return emitAggregate(values, order, node.type)
+            .Enum(choice, values, order) => return emitCase(choice, values, order, node.type)
+            .Interpolation(parts) => return interpolate(parts)
+            .Call(call) =>
+            {
+                var result := emitCall(call, node.type, node.span)
+                if (kindOf(node.type) != .Never)
+                {
+                    return result
+                }
+                // A call to a `never` function doesn't come back.
+                out.emit("unreachable")
+                return empty(node.type)
+            }
+            .Builtin(call) => return emitBuiltin(call, node.type, node.span)
+            .Throw(value) => return emitThrow(value, node.span)
+            .Switch(subject, arms) => return evaluateSwitch(subject, arms, node.type)
+        }
+    }
+
+    memberOf(node: Bound, field: FieldSymbol): Value
+    {
+        var receiver := evaluateReceiver(node, [])
+        var value := out.value("extractvalue {llvm(receiver.type)} {receiver.code}, {field.index}")
+        retain(value, field.type)
+        release(receiver)
+        return own(value, field.type)
+    }
+
+    evaluateIndex(node: Bound, list: Bound, index: Bound): Value
+    {
+        if (kindOf(list.type) == .Array)
+        {
+            var array := evaluate(list)
+            var at := evaluate(index)
+            var value := read(Place(code: arrayElement(addressOf(array), array.type, at.code), type: node.type))
+            release(at)
+            release(array)
+            return value
+        }
+        var cached := cachedList(list)
+        if (cached != null)
+        {
+            var at := evaluate(index)
+            var value := read(Place(code: cachedElement(cached, at.code, elementOf(list.type), isInRange(node)), type: node.type))
+            release(at)
+            return value
+        }
+        var receiver := evaluateReceiver(list, [index])
+        var at := evaluate(index)
+        var value := read(Place(code: listElement(receiver.code, at.code, elementOf(receiver.type)), type: node.type))
+        release(at)
+        release(receiver)
+        return value
+    }
+
+    /// `receiver?.access`: the access runs with the receiver's value, when there is one.
+    evaluateAccess(receiver: Bound, access: Bound, type: TypeId): Value
+    {
+        var anchors := current.anchors.length
+        var changed := argumentsOfChange(access)
+        var finder := changed == null ? null : placeBefore(receiver, optionals(changed))
+        var value := finder == null ? evaluate(receiver) : read(find(finder))
+        var flag := hasValue(value.code, value.type)
+        var key := keyOf(receiver)
+        var result := choose(flag, type, () =>
+        {
+            current.overrides[key] = value.borrowed
+            if (finder != null)
+            {
+                current.placeOverrides[key] = finder
+            }
+            var inner := evaluate(access)
+            current.overrides.remove(key)
+            if (finder != null)
+            {
+                current.placeOverrides.remove(key)
+            }
+            if (kindOf(type) == .Void || kindOf(access.type) == .Optional)
+            {
+                return inner
+            }
+            return own(wrapped(take(inner), type), type)
+        }, () => empty(type))
+        release(value)
+        releaseAnchors(anchors)
+        return result
+    }
+
+    /// The arguments of a method that changes a list, or null for anything else.
+    argumentsOfChange(access: Bound): Bound[]?
+    {
+        if (access.form is .Builtin(call) && ["list.push", "list.pop", "list.insert", "list.removeAt", "list.clear"].contains(call.name)) { return call.arguments }
+        return null
+    }
+
+    /// `value with { ... }`: a copy with other values in some fields.
+    evaluateWith(inner: Bound, changes: BoundChange[], type: TypeId): Value
+    {
+        var value := evaluate(inner)
+        mut var result := take(value)
+        for (change in changes)
+        {
+            var field := change.field
+            var replacement := evaluate(change.value)
+            releaseCode(out.value("extractvalue {llvm(type)} {result}, {field.index}"), field.type)
+            result = out.value("insertvalue {llvm(type)} {result}, {llvm(field.type)} {take(replacement)}, {field.index}")
+        }
+        return own(result, type)
+    }
+
+    // Values read without taking a reference
+
+    /// A receiver that is only looked into, like `list` in `list[i]` or `point` in `point.x`. A variable is read without
+    /// taking a reference when the code that runs before the receiver is used (`between`) can't call anything, so
+    /// nothing can change the variable meanwhile.
+    evaluateReceiver(receiver: Bound, between: Bound[]): Value
+    {
+        if (receiver.form is .Variable(id) && between.all(node => isInert(node)) && overridden(receiver) == null)
+        {
+            var place := placeOfVariable(id)
+            return Value(code: load(place), type: place.type)
+        }
+        return evaluate(receiver)
+    }
+
+    /// A variable's value, or an optional variable's unwrapped value, without taking a reference, for a use that ends
+    /// before anything can change the variable: a comparison, or an argument, which the function called takes a
+    /// reference to as it starts (`receive`). Null for anything else.
+    borrow(node: Bound): Value?
+    {
+        if (out.isDead || overridden(node) != null) { return null }
+        if (node.form is .Variable(id))
+        {
+            var place := placeOfVariable(id)
+            return Value(code: load(place), type: place.type)
+        }
+        if (node.form is .Unwrap(inner) && overridden(inner) == null && inner.form is .Variable(id))
+        {
+            var place := placeOfVariable(id)
+            var optional := load(place)
+            return Value(code: unwrapped(optional, place.type), type: node.type)
+        }
+        return null
+    }
+
+    /// Whether evaluating an expression can't call anything.
+    isInert(node: Bound): bool
+    {
+        switch (node.form)
+        {
+            .Constant(_) => return true
+            .Variable(_) => return true
+            .Field(receiver, _) => return isInert(receiver)
+            .Index(receiver, index) => return (kindOf(receiver.type) == .List || kindOf(receiver.type) == .Array) && isInert(receiver) && isInert(index)
+            .Conversion(value, _) => return isNull(value) || isScalar(value.type) && isScalar(node.type) && isInert(value)
+            .Unary(_, operand) => return isScalar(operand.type) && isInert(operand)
+            .Binary(left, _, right) => return isScalar(left.type) && isScalar(right.type) && isInert(left) && isInert(right)
+            _ => return false
+        }
+    }
+
+    isNull(node: Bound): bool => node.form is .Constant(constant) && constant.value is .Null
+
+    isScalar(type: TypeId): bool => switch (kindOf(type))
+    {
+        .Boolean or .Integer or .Float or .Character => true
+        _ => false
+    }
+
+    // Text
+
+    /// The parts are evaluated first, then written into the result by one runtime call, which formats integers and
+    /// characters itself (chi_text_join), so the text is allocated once.
+    interpolate(parts: Bound[]): Value
+    {
+        mut var kinds: int[] = []
+        mut var words: string[] = []
+        mut var held: Value[] = []
+        for (part in parts)
+        {
+            if (part.form is .Constant(constant) && constant.value is .Text("")) { continue }
+            var value := evaluate(part)
+            if (out.isDead) { return empty(types.text) }
+            var item := info(value.type)
+            switch (item.kind)
+            {
+                .Integer =>
+                {
+                    kinds.push(item.unsigned ? 2 : 1)
+                    words.push(item.bits == 64 ? value.code : out.value("{item.unsigned ? "zext" : "sext"} {llvm(value.type)} {value.code} to i64"))
+                }
+                .Character =>
+                {
+                    kinds.push(3)
+                    words.push(out.value("zext i32 {value.code} to i64"))
+                }
+                _ =>
+                {
+                    var text := asText(value)
+                    held.push(value)
+                    held.push(text)
+                    kinds.push(0)
+                    words.push(out.value("ptrtoint ptr {text.code} to i64"))
+                }
+            }
+        }
+        if (kinds.isEmpty) { return Value(code: text(""), type: types.text) }
+        var pieces := "[{kinds.length} x \{ i64, i64 \}]"
+        var array := out.scratch(pieces)
+        for (kind, i in kinds)
+        {
+            var first := out.value("getelementptr {pieces}, ptr {array}, i64 0, i64 {i}, i32 0")
+            out.emit("store i64 {kind}, ptr {first}")
+            var second := out.value("getelementptr {pieces}, ptr {array}, i64 0, i64 {i}, i32 1")
+            out.emit("store i64 {words[i]}, ptr {second}")
+        }
+        var joined := own(runtime("ptr", "chi_text_join", ["ptr {array}", "i64 {kinds.length}"]), types.text)
+        for (value in held) { release(value) }
+        return joined
+    }
+
+    // Functions as values
+
+    /// A function with the variables it captures, in an object of its own.
+    closure(id: FunctionId): Value
+    {
+        var symbol := functionOf(id)
+        var type := binder.functionType(id)
+        // A function that captures nothing is a constant, which takes no reference to release.
+        if (symbol.captures.isEmpty)
+        {
+            return Value(code: "\{ ptr {quoted(symbol.linkName)}, ptr null \}", type: type)
+        }
+        mut var environment := "%env"
+        if (id == current.symbol)
+        {
+            runtime("void", "chi_retain", ["ptr %env"])
+        }
+        else
+        {
+            var captured := types.plainTuple(symbol.captures.map(item => variableOf(item.copy).type))
+            environment = runtime("ptr", "chi_alloc", ["i64 {bytesOf(captured)}", "ptr {destroyHelper(captured)}"])
+            var data := runtime("ptr", "chi_data", ["ptr {environment}"])
+            mut var body := "zeroinitializer"
+            for (item, i in symbol.captures)
+            {
+                var value := read(placeOfVariable(item.original))
+                body = out.value("insertvalue {llvm(captured)} {body}, {llvm(value.type)} {take(value)}, {i}")
+            }
+            out.emit("store {llvm(captured)} {body}, ptr {data}")
+        }
+        var code := out.value("insertvalue {addressPair} zeroinitializer, ptr {quoted(symbol.linkName)}, 0")
+        return own(out.value("insertvalue {addressPair} {code}, ptr {environment}, 1"), type)
+    }
+}

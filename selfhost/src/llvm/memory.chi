@@ -1,0 +1,261 @@
+/// Reference counts, and the slots that values are kept in while the code around them runs. Whatever makes a value
+/// owns it: the value is released at the end of its statement unless something takes its references first.
+import { Code, Place, Value } from llvm.code
+import llvm.constants
+import llvm.debugging
+import { Emitter } from llvm.emitter
+import llvm.helpers
+import llvm.layouts
+import llvm.runtime
+import { TypeId, VariableId } from symbols
+
+export extension Emitter
+{
+    /// Whether values of a type hold references.
+    needsRelease(type: TypeId): bool
+    {
+        var known := releasing[type]
+        if (known != null) { return known }
+        var item := info(type)
+        var element := item.element
+        var needs := isReference(type) || switch (item.kind)
+        {
+            .Enum or .Function or .Interface => true
+            .Array or .Optional => element != null && needsRelease(element)
+            .Struct or .Tuple => memberTypes(type).any(member => needsRelease(member))
+            _ => false
+        }
+        releasing[type] = needs
+        return needs
+    }
+
+    retain(code: string, type: TypeId)
+    {
+        changeCount(code, type, retaining: true)
+    }
+    releaseCode(code: string, type: TypeId) { changeCount(code, type, retaining: false) }
+
+    changeCount(code: string, type: TypeId, retaining: bool)
+    {
+        if (!needsRelease(type) || out.isDead) { return }
+        var operation := retaining ? "chi_retain" : "chi_release"
+        // Values that are one reference, or null, are counted directly.
+        if (isReference(type) || isNullable(type))
+        {
+            runtime("void", operation, ["ptr {code}"])
+            return
+        }
+        var kind := kindOf(type)
+        if (kind == .Enum || kind == .Function || kind == .Interface)
+        {
+            var object := out.value("extractvalue {llvm(type)} {code}, {kind == .Interface ? 0 : 1}")
+            runtime("void", operation, ["ptr {object}"])
+            return
+        }
+        // Others go through their type's helper, which takes the value's address: a slot each function keeps for
+        // that type, since the helper is done with it when it returns.
+        var address := out.scratch(llvm(type))
+        out.emit("store {llvm(type)} {code}, ptr {address}")
+        out.emit("call void {retaining ? retainHelper(type) : releaseHelper(type)}(ptr {address})")
+    }
+
+    /// `code` as a value that owns its references, in a slot that's released with the statement.
+    own(code: string, type: TypeId): Value
+    {
+        if (!needsRelease(type) || out.isDead)
+        {
+            return Value(code: code, type: type)
+        }
+        var slot := out.slot(llvm(type))
+        out.emit("store {llvm(type)} {code}, ptr {slot}")
+        current.temporaries.push(Place(code: slot, type: type))
+        return Value(code: code, type: type, owner: slot)
+    }
+
+    /// The value's code, with its references, which are the caller's from now on.
+    take(value: Value): string
+    {
+        var owner := value.owner
+        if (owner != null) { out.emit("store {llvm(value.type)} zeroinitializer, ptr {owner}") }
+        return value.code
+    }
+
+    release(value: Value)
+    {
+        var owner := value.owner
+        if (owner == null || out.isDead)
+        {
+            return
+        }
+        releaseSlot(Place(code: owner, type: value.type))
+    }
+
+    /// Releases what a slot holds and leaves it empty.
+    releaseSlot(slot: Place)
+    {
+        releaseCode(out.value("load {llvm(slot.type)}, ptr {slot.code}"), slot.type)
+        out.emit("store {llvm(slot.type)} zeroinitializer, ptr {slot.code}")
+    }
+
+    releaseAll(values: Value?[])
+    {
+        for (value in values)
+        {
+            if (value != null) { release(value) }
+        }
+    }
+
+    /// Makes room for a local variable, which its scope releases.
+    allocate(variable: VariableId): string
+    {
+        var type := variableOf(variable).type
+        var slot := out.slot(llvm(type))
+        current.places[variable] = Place(code: slot, type: type)
+        current.scopes[current.scopes.length - 1].push(Place(code: slot, type: type))
+        declareVariable(variable, slot, atEntry: true)
+        return slot
+    }
+
+    /// Puts a value in a place, in place of what's there.
+    store(place: Place, value: Value)
+    {
+        if (needsRelease(place.type)) { releaseCode(
+            out.value("load {llvm(place.type)}, ptr {place.code}"),
+            place.type,
+        ) }
+        out.emit("store {llvm(place.type)} {take(value)}, ptr {place.code}")
+    }
+
+    /// What's in a place, with references of its own.
+    read(place: Place): Value
+    {
+        var code := load(place)
+        retain(code, place.type)
+        return own(code, place.type)
+    }
+
+    /// What's in a place, whose references stay the place's.
+    load(place: Place): string => out.value("load {llvm(place.type)}, ptr {place.code}")
+
+    /// Where a value can be read: its slot, or a new one.
+    addressOf(value: Value): string
+    {
+        var owner := value.owner
+        if (owner != null) { return owner }
+        var slot := out.slot(llvm(value.type))
+        out.emit("store {llvm(value.type)} {value.code}, ptr {slot}")
+        return slot
+    }
+
+    /// Releases the variables of the scopes from `depth` on, the last ones first.
+    cleanUpScopes(depth: int)
+    {
+        mut var i := current.scopes.length - 1
+        while (i >= depth)
+        {
+            for (local in current.scopes[i].reversed())
+            {
+                if (needsRelease(local.type))
+                {
+                    releaseSlot(local)
+                }
+            }
+            i -= 1
+        }
+    }
+
+    /// Releases everything the function still holds, before it returns.
+    cleanUp()
+    {
+        cleanUpScopes(0)
+        for (temporary in current.temporaries) { releaseSlot(temporary) }
+    }
+
+    /// Releases the temporaries from `depth` on, the last ones first.
+    cleanUpTemporaries(depth: int)
+    {
+        mut var i := current.temporaries.length - 1
+        while (i >= depth)
+        {
+            releaseSlot(current.temporaries[i])
+            i -= 1
+        }
+    }
+
+    /// Ends the innermost scope.
+    leaveScope()
+    {
+        cleanUpScopes(current.scopes.length - 1)
+        current.scopes.pop()
+    }
+
+    // Choices
+
+    /// The value of `then` where the condition holds, and otherwise that of `otherwise`.
+    choose(condition: string, type: TypeId, then: () => Value, otherwise: () => Value): Value
+    {
+        var yes := out.fresh("yes")
+        var no := out.fresh("no")
+        var end := out.fresh("merge")
+        var slot := hasNoValue(type) ? null : out.slot(llvm(type))
+        if (slot != null &&
+            needsRelease(type)) { current.temporaries.push(Place(code: slot, type: type)) }
+        out.branch(condition, yes, no)
+        out.mark(yes)
+        var first := then()
+        var firstEnds := leaveChoice(first, type, slot, end)
+        out.mark(no)
+        var second := otherwise()
+        var secondEnds := leaveChoice(second, type, slot, end)
+        out.mark(end)
+        if (!firstEnds && !secondEnds)
+        {
+            out.emit("unreachable")
+            return empty(type)
+        }
+        if (slot == null) { return empty(type) }
+        return Value(
+            code: load(Place(code: slot, type: type)),
+            type: type,
+            owner: needsRelease(type) ? slot : null,
+        )
+    }
+
+    /// Stores what one side of a choice gives and goes on after it, unless that side doesn't get there.
+    leaveChoice(value: Value, type: TypeId, slot: string?, end: string): bool
+    {
+        if (out.isDead)
+        {
+            return false
+        }
+        if (slot != null)
+        {
+            out.emit("store {llvm(type)} {take(value)}, ptr {slot}")
+        }
+        out.jump(end)
+        return true
+    }
+
+    /// The zero value of a type, which stands for a value that's never there too.
+    empty(type: TypeId): Value => Value(code: "zeroinitializer", type: type)
+
+    truth(code: string): Value => Value(code: code, type: types.boolean)
+    integer(code: string): Value => Value(code: code, type: types.integer)
+
+    /// Ends the program with a message when `bad` is true.
+    trapIf(bad: string, message: string)
+    {
+        var trapped := out.fresh("trap")
+        var ready := out.fresh("checked")
+        out.branch(bad, trapped, ready)
+        out.mark(trapped)
+        trap(message)
+        out.mark(ready)
+    }
+
+    trap(message: string)
+    {
+        runtime("void", "chi_trap_string", ["ptr {text(message)}"])
+        out.emit("unreachable")
+    }
+}

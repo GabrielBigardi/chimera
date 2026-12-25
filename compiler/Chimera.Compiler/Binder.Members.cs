@@ -6,11 +6,43 @@ public sealed partial class Binder
 {
     private int nextTypeId;
     private bool fieldsReady;
+
+    // Whether a type can be a map key or meets a constraint depends on the fields, constraints and
+    // interfaces of types that may be declared later, so while types are being declared these checks wait.
+    private bool typesReady;
+    private TypeSymbol? declaring;
+    private readonly List<(ModuleSymbol Module, TypeSymbol? Declaring, IReadOnlyList<TypeSymbol> Types, Action Check)> laterChecks = [];
+    private void CheckOnceDeclared(IReadOnlyList<TypeSymbol> types, Action check)
+    {
+        if (typesReady) { check(); } else { laterChecks.Add((module, declaring, types, check)); }
+    }
+    private void CheckDeclared()
+    {
+        typesReady = true;
+        foreach (var (owner, type, types, check) in laterChecks)
+        {
+            // What a type with an error of its own supports isn't known.
+            if (types.Any(HasPoison)) { continue; }
+            module = owner;
+            Recover(check, () => { if (type is not null) { type.Poisoned = true; } });
+        }
+        laterChecks.Clear();
+    }
+    private static bool HasPoison(TypeSymbol type) => type.Poisoned || type.Root.Poisoned || type.Element is { } element && HasPoison(element) ||
+        type.Elements.Any(HasPoison) || type.Arguments.Any(HasPoison) || type.Result is { } result && HasPoison(result);
+
     private int unsafeDepth;
     private int lockDepth;
     private readonly Dictionary<string, TypeSymbol> instances = new(StringComparer.Ordinal);
     private readonly List<Dictionary<string, TypeSymbol>> typeScopes = [];
-    private readonly Dictionary<TypeSymbol, List<TypeSymbol>> extensionInterfaces = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<TypeSymbol, List<TypeSymbol>> extensionInterfaces = new(new SameType());
+
+    // Types such as `int[]` are a new symbol each time they're written, so they're compared by what they are.
+    private sealed class SameType : IEqualityComparer<TypeSymbol>
+    {
+        public bool Equals(TypeSymbol? left, TypeSymbol? right) => left is not null && right is not null && Types.Same(left, right);
+        public int GetHashCode(TypeSymbol type) => HashCode.Combine(type.Kind, type.Nominal ? type.Root.Id : 0);
+    }
     private TypeSymbol? comparable;
     private TypeSymbol? equatable;
     private TypeSymbol? hashable;
@@ -132,9 +164,50 @@ public sealed partial class Binder
         { Module = definition.Module, Declaration = definition.Declaration, Definition = definition, Arguments = arguments, IsShared = definition.IsShared, Id = ++nextTypeId };
         instance.IsError = definition.IsError;
         instances.Add(key, instance);
-        if (fieldsReady) { FillInstance(instance); }
+        // A type whose fields need itself with larger arguments, as in `class Node<T> { next: Node<Node<T>>? }`,
+        // would need infinitely many. No type anyone writes has this many parts.
+        if (arguments.Sum(Parts) > 200) { ReportEndless(definition); }
+        if (fieldsReady) { Fill(instance); }
         return instance;
     }
+
+    // The instances still to be given their fields. Filling one in can need others, which wait here instead
+    // of being filled in within it, so that a long chain of them doesn't use up the stack.
+    private readonly Stack<TypeSymbol> unfilled = [];
+    private bool filling;
+    private readonly HashSet<TypeSymbol> endless = new(ReferenceEqualityComparer.Instance);
+    private void Fill(TypeSymbol instance)
+    {
+        unfilled.Push(instance);
+        if (filling) { return; }
+        filling = true;
+        while (unfilled.TryPop(out var next))
+        {
+            if (!endless.Contains(next.Definition!)) { FillInstance(next); }
+            if (endless.Contains(next.Definition!)) { Empty(next); }
+        }
+        filling = false;
+    }
+    private void ReportEndless(TypeSymbol definition)
+    {
+        // `Comparable` isn't the one at fault: the type that implements it is.
+        if (definition.Declaration is null || !endless.Add(definition)) { return; }
+        definition.Poisoned = true;
+        // Without fields, its instances don't lead to each other.
+        foreach (var instance in instances.Values.Where(instance => instance.Definition == definition)) { Empty(instance); }
+        Record(new CompilationException(new("CHI0099", definition.Declaration.Span, "generic instantiation doesn't terminate", "avoid generic recursion that creates ever larger types"),
+            definition.Module!.Syntax.Source));
+    }
+
+    private static void Empty(TypeSymbol instance)
+    {
+        instance.Fields.Clear();
+        instance.Cases.Clear();
+        instance.Interfaces.Clear();
+    }
+    // How many types a type is written with.
+    private static int Parts(TypeSymbol type) =>
+        1 + (type.Element is { } element ? Parts(element) : 0) + type.Elements.Sum(Parts) + type.Arguments.Sum(Parts) + (type.Result is { } result ? Parts(result) : 0) + type.Errors.Sum(Parts);
     private void FillInstance(TypeSymbol instance)
     {
         var definition = instance.Definition!;
@@ -212,7 +285,7 @@ public sealed partial class Binder
             if (type.Interfaces.Any(existing => Types.Same(existing, contract))) { throw Error(item.Span, "this interface is listed twice", "list it once", "CHI0032"); }
             type.Interfaces.Add(contract);
         }
-        foreach (var instance in instances.Values.Where(instance => instance.Definition == type)) { instance.Interfaces.Clear(); FillInstance(instance); }
+        foreach (var instance in instances.Values.Where(instance => instance.Definition == type).ToArray()) { instance.Interfaces.Clear(); Fill(instance); }
     }
 
     private void DeclareMembers(TypeSymbol type)
@@ -379,9 +452,11 @@ public sealed partial class Binder
             { throw Error(implementation.Span, $"`{requirement.Name}` must be a {(requirement.Kind == FunctionKind.Property ? "property" : "method")} to implement `{Display(contract)}`", "match the interface declaration", "CHI0037"); }
             var expected = requirement.Parameters.Skip(1).Select(parameter => Substitute(parameter.Type, map)).ToArray();
             var actual = implementation.Parameters.Skip(1).Select(parameter => parameter.Type).ToArray();
-            // A `mut` requirement can be met with or without `mut`; other requirements can't be met with it.
+            // A `mut` requirement can be met with or without `mut`; other requirements can't be met with it. Whoever calls
+            // either one passes an address for a `mut` parameter, so those must be the same.
             if (implementation.Mutating && !requirement.Mutating || implementation.Static || implementation.Generic && implementation.TypeParameters.Count > 0 || expected.Length != actual.Length ||
-                !expected.Zip(actual).All(pair => Types.Same(pair.First, pair.Second)) || !Types.Same(Substitute(requirement.ReturnType, map), implementation.ReturnType))
+                !expected.Zip(actual).All(pair => Types.Same(pair.First, pair.Second)) ||
+                requirement.Parameters.Zip(implementation.Parameters).Skip(1).Any(pair => pair.First.Mutable != pair.Second.Mutable) || !Types.Same(Substitute(requirement.ReturnType, map), implementation.ReturnType))
             {
                 throw Error(implementation.Span, $"`{implementation.Name}` doesn't match `{Display(contract)}`",
                     "use the parameter and return types the interface declares, and `mut` only where it does", "CHI0037");
@@ -398,7 +473,7 @@ public sealed partial class Binder
         var root = type.Definition ?? type;
         if (root.Methods.TryGetValue(name, out var method) && method.OwnerType?.Kind != TypeKind.Interface) { return method; }
         if (extension?.Methods.GetValueOrDefault(name) is { } extended && extended.OwnerType?.Kind != TypeKind.Interface) { return extended; }
-        foreach (var item in Modules.SelectMany(candidate => candidate.Extensions).Where(item => item.Target is not null && ReferenceEquals(item.Target, root)))
+        foreach (var item in Modules.SelectMany(candidate => candidate.Extensions).Where(item => item.Target is not null && Types.Same(item.Target, root)))
         {
             if (item.Methods.GetValueOrDefault(name) is { } candidate && candidate.OwnerType?.Kind != TypeKind.Interface) { return candidate; }
         }
@@ -485,7 +560,7 @@ public sealed partial class Binder
         var initial = new List<BoundExpression>();
         foreach (var field in thisType.Fields)
         {
-            if (field.Syntax?.Default is { } value) { initial.Add(BindFieldDefault(field, value)); }
+            if (field.Syntax?.Default is { } value) { initial.Add(BindFieldDefault(field, value)); KeepSpawned(initial[^1]); }
             else { initial.Add(new BoundDefault(field.Type, callable.Span)); }
         }
         var start = new BoundVariableStatement(self, type.Kind == TypeKind.Class ? new BoundNew(thisType, initial, callable.Span) : new BoundAggregate(initial, thisType, callable.Span), callable.Span);

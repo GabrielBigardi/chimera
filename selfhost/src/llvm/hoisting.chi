@@ -1,0 +1,397 @@
+/// Finds the lists that a loop only reads and writes elements of, and the accesses to them that can be checked before
+/// the loop runs (`loops`).
+import { Bound, BoundArm, BoundFor, BoundStatement } from bound
+import builtins
+import { Emitter } from llvm.emitter
+import llvm.evaluation
+import { TypeId, VariableId } from symbols
+
+/// An access a versioned loop checks once, before it runs: `list[counter + offset]`, where the offset is the sum of
+/// `terms`, which the loop doesn't change. `sums` are the additions and subtractions in the index that involve the
+/// counter.
+export struct Hoisted
+{
+    index: Bound
+    list: VariableId
+    terms: Term[]
+    sums: PartialSum[]
+}
+
+/// Part of a sum, added or subtracted.
+export struct Term
+{
+    isAdded: bool
+    value: Bound
+}
+
+/// The counter, added or subtracted, plus terms of its own.
+export struct PartialSum
+{
+    node: Bound
+    isCounterAdded: bool
+    terms: Term[]
+}
+
+/// A list variable that a loop uses, and whether the loop writes its elements.
+export struct UsedList
+{
+    variable: VariableId
+    isWritten: bool
+}
+
+/// Part of an index: the counter times `sign` (1, -1, or 0 when it isn't in it) plus terms the loop doesn't change.
+struct Decomposed
+{
+    sign: int
+    terms: Term[]
+}
+
+/// The accesses an innermost loop over a range can check before it runs: each `list[i]` of a cached list, and each
+/// `list[i + offset]` that runs on every pass, since one that runs only on some passes may be out of range on the others
+/// without the loop ever trapping. None when the loop can't be versioned.
+export function findHoistable(emitter: Emitter, loop: BoundFor): Hoisted[]
+{
+    if (emitter.kindOf(loop.collection.type) != .Range || containsLoop(loop.body.asStatement))
+    {
+        return []
+    }
+    var index := loop.index
+    var search := HoistSearch(emitter: emitter, counter: loop.variable)
+    // The variables that can differ from one pass to the next: those the loop declares.
+    search.inside.add(loop.variable)
+    if (index != null)
+    {
+        search.inside.add(index)
+    }
+    search.declare(loop.body.asStatement)
+    search.look(loop.body.asStatement, isSometimes: false)
+    return search.found
+}
+
+function containsLoop(statement: BoundStatement): bool
+{
+    switch (statement.form)
+    {
+        .While(_) => return true
+        .For(_) => return true
+        .Block(block) => return block.statements.any(item => containsLoop(item))
+        .If(branch) =>
+        {
+            var otherwise := branch.otherwise
+            return containsLoop(branch.then.asStatement) || otherwise != null && containsLoop(otherwise)
+        }
+        _ => return false
+    }
+}
+
+class HoistSearch
+{
+    emitter: Emitter
+    counter: VariableId
+    mut inside: Set<VariableId> = []
+    mut found: Hoisted[] = []
+
+    declare(statement: BoundStatement)
+    {
+        switch (statement.form)
+        {
+            .Block(block) =>
+            {
+                for (variable in block.locals)
+                {
+                    inside.add(variable)
+                }
+                for (item in block.statements)
+                {
+                    declare(item)
+                }
+            }
+            .Variable(id, _) => inside.add(id)
+            .If(branch) =>
+            {
+                var otherwise := branch.otherwise
+                declare(branch.then.asStatement)
+                if (otherwise != null)
+                {
+                    declare(otherwise)
+                }
+            }
+            _ => { }
+        }
+    }
+
+    look(statement: BoundStatement, isSometimes: bool)
+    {
+        switch (statement.form)
+        {
+            .Block(block) =>
+            {
+                for (item in block.statements)
+                {
+                    look(item, isSometimes)
+                }
+            }
+            .Variable(_, initializer) => lookIn(initializer, isSometimes)
+            .Expression(expression) => lookIn(expression, isSometimes)
+            .Assignment(place, _, value) =>
+            {
+                lookIn(place, isSometimes)
+                lookIn(value, isSometimes)
+            }
+            .Return(value) => lookIn(value, isSometimes)
+            .If(branch) =>
+            {
+                var otherwise := branch.otherwise
+                lookIn(branch.condition, isSometimes)
+                look(branch.then.asStatement, isSometimes: true)
+                if (otherwise != null)
+                {
+                    look(otherwise, isSometimes: true)
+                }
+            }
+            _ => { }
+        }
+    }
+
+    lookIn(node: Bound, isSometimes: bool)
+    {
+        switch (node.form)
+        {
+            .Index(receiver, index) =>
+            {
+                consider(node, receiver, index, isSometimes)
+                lookIn(receiver, isSometimes)
+                lookIn(index, isSometimes)
+            }
+            .Conditional(condition, then, otherwise) =>
+            {
+                lookIn(condition, isSometimes)
+                lookIn(then, isSometimes: true)
+                lookIn(otherwise, isSometimes: true)
+            }
+            .Binary(left, operator, right) =>
+            {
+                lookIn(left, isSometimes)
+                lookIn(right, isSometimes || operator == "&&" || operator == "||" || operator == "??")
+            }
+            .Unary(_, operand) => lookIn(operand, isSometimes)
+            .Conversion(value, _) => lookIn(value, isSometimes)
+            .Field(receiver, _) => lookIn(receiver, isSometimes)
+            .Unwrap(value) => lookIn(value, isSometimes)
+            .Constant(_) => { }
+            .Variable(_) => { }
+            _ =>
+            {
+                // Anything else is looked into as if it ran only sometimes, which is never wrong.
+                mut var nodes: Bound[] = []
+                emitter.binder.collectNodes(node, mut nodes)
+                for (inner in nodes.slice(1))
+                {
+                    if (inner.form is .Index(receiver, index))
+                    {
+                        consider(inner, receiver, index, isSometimes: true)
+                    }
+                }
+            }
+        }
+    }
+
+    consider(node: Bound, receiver: Bound, index: Bound, isSometimes: bool)
+    {
+        var list := receiver.form is .Variable(id) ? id : null
+        if (list == null || !emitter.current.cachedLists.containsKey(list)) { return }
+        if (index.form is .Variable(id) && id == counter)
+        {
+            found.push({ index: node, list: list, terms: [], sums: [] })
+            return
+        }
+        if (isSometimes || index.type != emitter.types.integer) { return }
+        mut var sums: PartialSum[] = []
+        var parts := decompose(index, mut sums)
+        if (parts != null && parts.sign == 1) { found.push({ index: node, list: list, terms: parts.terms, sums: sums }) }
+    }
+
+    decompose(part: Bound, mut sums: PartialSum[]): Decomposed?
+    {
+        if (part.form is .Variable(id) && id == counter) { return { sign: 1, terms: [] } }
+        if (part.form is .Binary(first, operator, second) && (operator == "+" || operator == "-") && part.type == emitter.types.integer)
+        {
+            var left := decompose(first, mut sums)
+            if (left == null) { return null }
+            var right := decompose(second, mut sums)
+            if (right == null || left.sign != 0 && right.sign != 0) { return null }
+            var isAdded := operator == "+"
+            var sign := left.sign + (isAdded ? right.sign : -right.sign)
+            var terms := left.terms + right.terms.map(term => Term(isAdded: isAdded == term.isAdded, value: term.value))
+            if (sign != 0) { sums.push({ node: part, isCounterAdded: sign > 0, terms: terms }) }
+            return { sign: sign, terms: terms }
+        }
+        return isInvariant(part) ? { sign: 0, terms: [{ isAdded: true, value: part }] } : null
+    }
+
+    /// Whether the loop can't change a value: an integer constant, an immutable variable it doesn't declare, or `+`, `-` and
+    /// `*` and widening conversions of those.
+    isInvariant(node: Bound): bool
+    {
+        var types := emitter.types
+        switch (node.form)
+        {
+            .Constant(constant) => return constant.value is .Integer(_) && types.kind(node.type) == .Integer
+            .Variable(id) => return types.kind(node.type) == .Integer && !emitter.variableOf(id).mutable && !inside.contains(id)
+            .Conversion(value, _) => return widens(value.type, node.type) && isInvariant(value)
+            .Binary(left, operator, right) =>
+            {
+                return (operator == "+" || operator == "-" || operator == "*") && types.kind(node.type) == .Integer &&
+                    left.type == node.type && right.type == node.type && isInvariant(left) && isInvariant(right)
+            }
+            _ => return false
+        }
+    }
+
+    /// Whether every value survives a conversion between integers.
+    widens(from: TypeId, to: TypeId): bool
+    {
+        var a := emitter.info(from)
+        var b := emitter.info(to)
+        return a.kind == .Integer && b.kind == .Integer && b.bits > a.bits && (a.unsigned || !b.unsigned)
+    }
+}
+
+/// The local list variables a loop only indexes and measures, or none when the loop does something that could share, resize
+/// or replace a list: anything but arithmetic, element reads and writes, `length`, std.math and control flow.
+export function listsOf(emitter: Emitter, loop: BoundStatement): UsedList[]
+{
+    var search := ListSearch(emitter: emitter)
+    if (!search.allows(loop))
+    {
+        return []
+    }
+    mut var lists: UsedList[] = []
+    for ((variable, isWritten) in search.written)
+    {
+        if (!search.excluded.contains(variable) && !emitter.variableOf(variable).isGlobal)
+        {
+            lists.push({ variable: variable, isWritten: isWritten })
+        }
+    }
+    return lists
+}
+
+class ListSearch
+{
+    emitter: Emitter
+    mut written: Map<VariableId, bool> = [:]
+    mut excluded: Set<VariableId> = []
+
+    use(variable: VariableId, isWrite: bool): bool
+    {
+        written[variable] = isWrite || (written[variable] ?? false)
+        return true
+    }
+
+    /// A list declared in the loop, read whole or assigned whole isn't cached.
+    exclude(variable: VariableId): bool
+    {
+        if (emitter.kindOf(emitter.variableOf(variable).type) == .List) { excluded.add(variable) }
+        return true
+    }
+
+    allows(statement: BoundStatement): bool
+    {
+        switch (statement.form)
+        {
+            .Block(block) => return block.locals.all(variable => exclude(variable)) && block.statements.all(item => allows(item))
+            .Variable(id, initializer) => return exclude(id) && allowsValue(initializer)
+            .Expression(expression) => return allowsValue(expression)
+            .Assignment(place, _, value) => return allowsPlace(place) && allowsValue(value)
+            .If(branch) =>
+            {
+                var otherwise := branch.otherwise
+                return allowsValue(branch.condition) && allows(branch.then.asStatement) && (otherwise == null || allows(otherwise))
+            }
+            .While(loop) => return allowsValue(loop.condition) && allows(loop.body.asStatement)
+            .For(loop) =>
+            {
+                var index := loop.index
+                exclude(loop.variable)
+                if (index != null)
+                {
+                    exclude(index)
+                }
+                for (part in loop.parts ?? [])
+                {
+                    if (part != null)
+                    {
+                        exclude(part)
+                    }
+                }
+                return allowsValue(loop.collection) && allows(loop.body.asStatement)
+            }
+            .Jump(_) => return true
+            .Return(value) => return allowsValue(value)
+            .Return(_) => return true
+            _ => return false
+        }
+    }
+
+    allowsPlace(place: Bound): bool
+    {
+        switch (place.form)
+        {
+            .Variable(id) => return exclude(id)
+            .Index(receiver, index) =>
+            {
+                var kind := emitter.kindOf(receiver.type)
+                if (kind == .List && receiver.form is .Variable(id))
+                {
+                    return use(id, isWrite: true) && allowsValue(index)
+                }
+                return (kind == .List || kind == .Array) && allowsPlace(receiver) && allowsValue(index)
+            }
+            .Field(receiver, _) => return emitter.kindOf(receiver.type) == .Class ? allowsValue(receiver) : allowsPlace(receiver)
+            .Unwrap(value) => return allowsPlace(value)
+            _ => return false
+        }
+    }
+
+    allowsValue(node: Bound): bool
+    {
+        switch (node.form)
+        {
+            .Constant(_) => return true
+            .Variable(id) => return exclude(id)
+            .Index(receiver, index) =>
+            {
+                var kind := emitter.kindOf(receiver.type)
+                if (kind == .List && receiver.form is .Variable(id))
+                {
+                    return use(id, isWrite: false) && allowsValue(index)
+                }
+                return (kind == .List || kind == .Array) && allowsValue(receiver) && allowsValue(index)
+            }
+            .Builtin(call) =>
+            {
+                var receiver := call.receiver
+                if (receiver != null && (call.name == "list.length" || call.name == "list.isEmpty") && receiver.form is .Variable(id))
+                {
+                    return use(id, isWrite: false)
+                }
+                return emitter.isScalar(node.type) && (receiver == null || emitter.isScalar(receiver.type) && allowsValue(receiver)) &&
+                    call.arguments.all(argument => emitter.isScalar(argument.type) && allowsValue(argument))
+            }
+            .Call(call) =>
+            {
+                var direct := call.direct
+                var name := direct == null ? null : emitter.functionOf(direct).intrinsic
+                return name != null && name.startsWith("chi_math_") && call.arguments.all(argument => argument == null || allowsValue(argument))
+            }
+            .Conversion(value, _) => return allowsValue(value)
+            .Unary(_, operand) => return allowsValue(operand)
+            .Binary(left, _, right) => return allowsValue(left) && allowsValue(right)
+            .Conditional(condition, then, otherwise) => return allowsValue(condition) && allowsValue(then) && allowsValue(otherwise)
+            .Field(receiver, _) => return allowsValue(receiver)
+            .Unwrap(value) => return allowsValue(value)
+            _ => return false
+        }
+    }
+}

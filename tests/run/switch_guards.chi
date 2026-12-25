@@ -1,0 +1,23 @@
+// A guard ends at its arm's `=>`, so a name or something in parentheses before one isn't a lambda.
+function describe(n: int, ready: bool): string => switch (n)
+{
+    0 when ready => "zero, ready"
+    x when (x > 100) => "over a hundred"
+    x when ready ? x > 10 : ready => "over ten, ready"
+    x when [1, 2, 3].any(item => item == x) => "small"
+    _ when !ready => "not ready"
+    _ => "other"
+}
+
+function main()
+{
+    print("{describe(0, true)}; {describe(0, false)}")
+    print("{describe(101, false)}; {describe(50, true)}; {describe(50, false)}")
+    print("{describe(2, true)}; {describe(7, true)}")
+    var done := true
+    switch (3)
+    {
+        3 when done => print("done")
+        _ => print("not done")
+    }
+}

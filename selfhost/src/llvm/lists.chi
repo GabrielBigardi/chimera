@@ -1,0 +1,436 @@
+/// What lists can do.
+import { Bound, BoundBuiltin } from bound
+import llvm.aggregates
+import llvm.arithmetic
+import llvm.calling
+import { Place, Value, quoted } from llvm.code
+import llvm.converting
+import { Emitter } from llvm.emitter
+import llvm.evaluation
+import llvm.helpers
+import llvm.layouts
+import llvm.loops
+import llvm.memory
+import llvm.placing
+import llvm.runtime
+import { Span } from source
+import { TypeId } from symbols
+
+export extension Emitter
+{
+    newList(type: TypeId): Value
+    {
+        var element := elementOf(type)
+        return own(
+            runtime(
+                "ptr",
+                "chi_list_new",
+                [
+                    "i64 {bytesOf(element)}",
+                    "ptr {retainHelper(element)}",
+                    "ptr {releaseHelper(element)}",
+                ],
+            ),
+            type,
+        )
+    }
+
+    /// A value, when the flag holds, as an optional.
+    optionalOf(flag: string, element: Value, type: TypeId): Value
+    {
+        // A list or map of optionals gives an element that is already optional as it is (`T??` isn't a type).
+        var isOptional := kindOf(element.type) == .Optional
+        return choose(flag, type, () => own(
+            isOptional ? take(element) : wrapped(take(element), type),
+            type,
+        ), () =>
+        {
+            release(element)
+            return empty(type)
+        })
+    }
+
+    emitListBuiltin(call: BoundBuiltin, operation: string, type: TypeId, span: Span): Value
+    {
+        var list := call.receiver
+        if (list == null) { panic("a list was expected") }
+        var isMeasure := operation == "length" || operation == "isEmpty"
+        var cached := isMeasure ? cachedList(list) : null
+        if (cached != null) { return operation == "length" ? integer(cached.length) : truth(out.value("icmp eq i64 {cached.length}, 0")) }
+        var anchors := current.anchors.length
+        if (["push", "append", "pop", "insert", "removeAt", "clear"].contains(operation))
+        {
+            // An operation that changes the list only needs its place.
+            var finder := placeBefore(list, optionals(call.arguments))
+            var arguments := evaluateInOrder(call.arguments, call.order)
+            var result := changeList(operation, find(finder), elementOf(list.type), arguments, type)
+            for (argument in arguments) { release(argument) }
+            releaseAnchors(anchors)
+            return result
+        }
+        var receiver := isMeasure ? evaluateReceiver(list, []) : evaluate(list)
+        var arguments := evaluateInOrder(call.arguments, call.order)
+        var result := useList(operation, receiver, arguments, type, span)
+        release(receiver)
+        for (argument in arguments) { release(argument) }
+        releaseAnchors(anchors)
+        return result
+    }
+
+    changeList(
+        operation: string,
+        place: Place,
+        element: TypeId,
+        arguments: Value[],
+        type: TypeId,
+    ): Value
+    {
+        switch (operation)
+        {
+            "push" => runtime(
+                "void",
+                "chi_list_push",
+                ["ptr {place.code}", "ptr {addressOf(arguments[0])}"],
+            )
+            "append" => runtime(
+                "void",
+                "chi_list_append",
+                ["ptr {place.code}", "ptr {arguments[0].code}"],
+            )
+            "insert" => runtime(
+                "void",
+                "chi_list_insert",
+                ["ptr {place.code}", "i64 {arguments[0].code}", "ptr {addressOf(arguments[1])}"],
+            )
+            "clear" => runtime("void", "chi_list_clear", ["ptr {place.code}"])
+            "removeAt" => return removeElement(place, arguments[0].code, element)
+            _ =>
+            {
+                // `pop`
+                var stored := out.value("load ptr, ptr {place.code}")
+                var length := runtime("i64", "chi_list_length", ["ptr {stored}"])
+                return choose(out.value("icmp sgt i64 {length}, 0"), type, () =>
+                {
+                    var value := removeElement(place, out.value("sub i64 {length}, 1"), element)
+                    return optionalOf("true", value, type)
+                }, () => empty(type))
+            }
+        }
+        return empty(types.nothing)
+    }
+
+    removeElement(place: Place, index: string, element: TypeId): Value
+    {
+        var slot := out.slot(llvm(element))
+        runtime("void", "chi_list_remove", ["ptr {place.code}", "i64 {index}", "ptr {slot}"])
+        return own(load(Place(code: slot, type: element)), element)
+    }
+
+    useList(operation: string, receiver: Value, arguments: Value[], type: TypeId, span: Span): Value
+    {
+        switch (operation)
+        {
+            "length" => return integer(listLength(receiver))
+            "isEmpty" => return truth(out.value("icmp eq i64 {listLength(receiver)}, 0"))
+            "get" or "first" or "last" =>
+            {
+                var length := listLength(receiver)
+                var index := operation == "get" ? arguments[0]
+                    .code : operation == "first" ? "0" : out.value("sub i64 {length}, 1")
+                var isPositive := out.value("icmp sge i64 {index}, 0")
+                var isBelow := out.value("icmp slt i64 {index}, {length}")
+                var element := elementOf(receiver.type)
+                return choose(
+                    out.value("and i1 {isPositive}, {isBelow}"),
+                    type,
+                    () => optionalOf(
+                        "true",
+                        read(Place(
+                            code: runtime(
+                                "ptr",
+                                "chi_list_at",
+                                ["ptr {receiver.code}", "i64 {index}"],
+                            ),
+                            type: element,
+                        )),
+                        type,
+                    ),
+                    () => empty(type),
+                )
+            }
+            "part" =>
+            {
+                var optional := llvm(arguments[1].type)
+                var isGiven := out.value("extractvalue {optional} {arguments[1].code}, 0")
+                var given := out.value("extractvalue {optional} {arguments[1].code}, 1")
+                var length := listLength(receiver)
+                return partOf(
+                    receiver,
+                    arguments[0].code,
+                    out.value("select i1 {isGiven}, i64 {given}, i64 {length}"),
+                )
+            }
+            "slice" =>
+            {
+                var range := llvm(types.range)
+                var first := out.value("extractvalue {range} {arguments[0].code}, 0")
+                var last := out.value("extractvalue {range} {arguments[0].code}, 1")
+                var inclusive := out.value("extractvalue {range} {arguments[0].code}, 2")
+                var end := choose(
+                    inclusive,
+                    types.integer,
+                    () => integer(arithmetic(last, "1", types.integer, "+")),
+                    () => integer(last),
+                )
+                return partOf(receiver, first, end.code)
+            }
+            "join" => return own(
+                runtime("ptr", "chi_list_join", ["ptr {receiver.code}", "ptr {arguments[0].code}"]),
+                types.text,
+            )
+            "sorted" => return sortList(receiver, null, "false", span)
+            "sortBy" => return sortList(receiver, arguments[0], arguments[1].code, span)
+            _ => return visitList(operation, receiver, arguments, type, span)
+        }
+    }
+
+    listLength(list: Value): string => runtime("i64", "chi_list_length", ["ptr {list.code}"])
+
+    /// The elements from `start` to before `end`, as a list of their own.
+    partOf(list: Value, start: string, end: string): Value =>
+        own(
+            runtime("ptr", "chi_list_slice", ["ptr {list.code}", "i64 {start}", "i64 {end}"]),
+            list.type,
+        )
+
+    /// The operations that go through a list's elements: `map`, `filter`, `find`, `sum` and the like.
+    visitList(
+        operation: string,
+        receiver: Value,
+        arguments: Value[],
+        type: TypeId,
+        span: Span,
+    ): Value
+    {
+        var result := Place(code: out.slot(llvm(type)), type: type)
+        if (needsRelease(type)) { current.temporaries.push(result) }
+        switch (operation)
+        {
+            "map" or "filter" or "reversed" or "flatten" => out.emit("store ptr {take(newList(type))}, ptr {result.code}")
+            "reduce" =>
+            {
+                retain(arguments[0].code, arguments[0].type)
+                out.emit("store {llvm(type)} {arguments[0].code}, ptr {result.code}")
+            }
+            "all" => out.emit("store i1 true, ptr {result.code}")
+            _ => out.emit("store {llvm(type)} zeroinitializer, ptr {result.code}")
+        }
+        var cursor := out.slot("i64")
+        out.emit("store i64 0, ptr {cursor}")
+        var length := listLength(receiver)
+        var check := out.fresh("list.check")
+        var body := out.fresh("list.body")
+        var step := out.fresh("list.step")
+        var end := out.fresh("list.end")
+        out.jump(check)
+        out.mark(check)
+        var at := out.value("load i64, ptr {cursor}")
+        out.branch(out.value("icmp slt i64 {at}, {length}"), body, end)
+        out.mark(body)
+        var selected := operation == "reversed" ? out.value("sub i64 {out.value("sub i64 {length}, 1")}, {at}") : at
+        var place := Place(
+            code: runtime("ptr", "chi_list_at", ["ptr {receiver.code}", "i64 {selected}"]),
+            type: elementOf(receiver.type),
+        )
+        var element := Value(code: load(place), type: place.type)
+        switch (operation)
+        {
+            "map" =>
+            {
+                var mapped := invoke(arguments[0], [element], span)
+                runtime("void", "chi_list_push", ["ptr {result.code}", "ptr {addressOf(mapped)}"])
+                release(mapped)
+            }
+            "reduce" =>
+            {
+                var before := Value(code: load(result), type: type)
+                store(result, invoke(arguments[1], [before, element], span))
+            }
+            "sum" =>
+            {
+                var sum := arithmetic(load(result), element.code, type, "+")
+                out.emit("store {llvm(type)} {sum}, ptr {result.code}")
+            }
+            "reversed" => runtime(
+                "void",
+                "chi_list_push",
+                ["ptr {result.code}", "ptr {place.code}"],
+            )
+            "flatten" => runtime(
+                "void",
+                "chi_list_append",
+                ["ptr {result.code}", "ptr {element.code}"],
+            )
+            "min" or "max" => keepBest(operation, result, element, step)
+            _ => testElement(operation, result, place, element, at, arguments, step, end, span)
+        }
+        out.jump(step)
+        out.mark(step)
+        advance(cursor, at, check)
+        out.mark(end)
+        return Value(code: load(result), type: type, owner: needsRelease(type) ? result.code : null)
+    }
+
+    /// Keeps the least or greatest element so far, which `result` holds, null at first.
+    keepBest(operation: string, result: Place, element: Value, step: string)
+    {
+        var before := load(result)
+        var isPresent := hasValue(before, result.type)
+        var best := unwrapped(before, result.type)
+        var isBetter := choose(
+            isPresent,
+            types.boolean,
+            () => truth(compare(element.code, best, element.type, operation == "min" ? "<" : ">")),
+            () => truth("true"),
+        )
+        var update := out.fresh("update")
+        out.branch(isBetter.code, update, step)
+        out.mark(update)
+        retain(element.code, element.type)
+        store(result, optionalOf("true", own(element.code, element.type), result.type))
+    }
+
+    /// The operations that ask something of each element.
+    testElement(
+        operation: string,
+        result: Place,
+        place: Place,
+        element: Value,
+        at: string,
+        arguments: Value[],
+        step: string,
+        end: string,
+        span: Span,
+    )
+    {
+        var isEqual := operation == "contains" || operation == "indexOf"
+        var answer := isEqual ? truth(equal(
+            element.code,
+            arguments[0].code,
+            element.type,
+        )) : invoke(
+            arguments[0],
+            [element],
+            span,
+        )
+        var matching := out.fresh("matches")
+        var failing := out.fresh("does.not.match")
+        out.branch(answer.code, matching, failing)
+        out.mark(matching)
+        switch (operation)
+        {
+            "filter" => runtime("void", "chi_list_push", ["ptr {result.code}", "ptr {place.code}"])
+            "count" =>
+            {
+                var count := arithmetic(load(result), "1", types.integer, "+")
+                out.emit("store i64 {count}, ptr {result.code}")
+            }
+            "find" or "indexOf" or "findIndex" =>
+            {
+                var found := operation == "find" ? read(place) : integer(at)
+                store(result, optionalOf("true", found, result.type))
+                out.jump(end)
+            }
+            "any" or "contains" =>
+            {
+                out.emit("store i1 true, ptr {result.code}")
+                out.jump(end)
+            }
+            _ => { }
+        }
+        out.jump(step)
+        out.mark(failing)
+        if (operation == "all")
+        {
+            out.emit("store i1 false, ptr {result.code}")
+            out.jump(end)
+        }
+    }
+
+    // Sorting
+
+    /// A sorted copy: the keys (the elements themselves, or what `key` gives for each) are compared by a comparison function
+    /// generated for their type, and the runtime merge-sorts, stably.
+    sortList(receiver: Value, key: Value?, descending: string, span: Span): Value
+    {
+        var length := listLength(receiver)
+        var result := partOf(receiver, "0", length)
+        var keyType := key == null ? elementOf(receiver.type) : info(key.type).result ??
+            types.nothing
+        var keys := key == null ? result : keysFor(receiver, key, keyType, length, span)
+        // 64-bit numbers are compared inside the runtime; other keys through a comparator.
+        var item := info(keyType)
+        var kind := item.bits != 64 ? 0 : item.kind == .Integer ? (item.unsigned ? 2 : 1) : item.kind == .Float ? 3 : 0
+        var comparator := comparatorFor(keyType)
+        var direction := out.value("zext i1 {descending} to i32")
+        runtime(
+            "void",
+            "chi_list_sort",
+            [
+                "ptr {result.code}",
+                "ptr {keys.code}",
+                "ptr {comparator}",
+                "i32 {direction}",
+                "i32 {kind}",
+            ],
+        )
+        if (key != null)
+        {
+            release(keys)
+        }
+        return result
+    }
+
+    keysFor(receiver: Value, key: Value, keyType: TypeId, length: string, span: Span): Value
+    {
+        var keys := newList(types.list(keyType))
+        var slot := keys.owner ?? keys.code
+        eachIndex("keys", length, at =>
+        {
+            var address := runtime("ptr", "chi_list_at", ["ptr {receiver.code}", "i64 {at}"])
+            var place := Place(code: address, type: elementOf(receiver.type))
+            var mapped := invoke(key, [Value(code: load(place), type: place.type)], span)
+            runtime("void", "chi_list_push", ["ptr {slot}", "ptr {addressOf(mapped)}"])
+            release(mapped)
+        })
+        return keys with { code: out.value("load ptr, ptr {slot}") }
+    }
+
+    /// The name of `int compare(left, right)` for values of a type, which the runtime's sort calls.
+    comparatorFor(type: TypeId): string
+    {
+        var key := typeKey(type)
+        var existing := comparatorNames[key]
+        if (existing != null) { return quoted(existing) }
+        var name := "chi.compare.{comparatorNames.length}"
+        comparatorNames[key] = name
+        comparators.push({ type: type, name: name })
+        return quoted(name)
+    }
+
+    emitComparator(): bool
+    {
+        if (comparatorsDone >= comparators.length)
+        {
+            return false
+        }
+        var comparator := comparators[comparatorsDone]
+        comparatorsDone += 1
+        begin(comparator.name, "i32", "ptr %left, ptr %right")
+        var left := load(Place(code: "%left", type: comparator.type))
+        var right := load(Place(code: "%right", type: comparator.type))
+        out.emit("ret i32 {ordering(left, right, comparator.type, "i32")}")
+        finish()
+        return true
+    }
+}

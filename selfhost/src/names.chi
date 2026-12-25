@@ -1,0 +1,1012 @@
+/// Looking up names, and turning the types written in the source into types.
+import { cTypes } from target
+import { Binder } from binder
+import calls
+import declarations
+import patterns
+import places
+import { Diagnostic, Span } from source
+import { BindError, ExtensionId, FunctionSymbol, Located, ModuleId, ModuleSymbol, Symbol, TypeId, VariableId, VariableSymbol } from symbols
+import syntax
+import tasks
+
+function isReserved(name: string): bool => switch (name)
+{
+    "as" or "await" or "break" or "catch" or "class" or "constructor" or "continue" or "defer" or "destructor" or "do" or "else" => true
+    "enum" or "export" or "extension" or "false" or "finally" or "for" or "function" or "if" or "impl" or "import" or "in" => true
+    "interface" or "is" or "lock" or "mut" or "null" or "or" or "private" or "return" or "shared" or "spawn" or "static" => true
+    "struct" or "switch" or "this" or "throw" or "true" or "try" or "unsafe" or "var" or "void" or "weak" or "when" or "while" or "with" => true
+    _ => false
+}
+
+function isStringMember(name: string): bool => switch (name)
+{
+    "length" or "byteLength" or "isEmpty" or "chars" or "bytes" or "contains" or "startsWith" or "endsWith" or "indexOf" or "slice" => true
+    "split" or "replace" or "trim" or "trimStart" or "trimEnd" or "toLower" or "toUpper" or "repeat" or "padStart" or "padEnd" => true
+    "toString" or "cString" => true
+    _ => false
+}
+
+function isListMember(name: string): bool => switch (name)
+{
+    "length" or "isEmpty" or "first" or "last" or "get" or "slice" or "contains" or "indexOf" or "find" or "any" or "all" or "count" => true
+    "filter" or "map" or "reduce" or "sortBy" or "sorted" or "reversed" or "join" or "sum" or "min" or "max" or "push" or "append" => true
+    "pop" or "insert" or "removeAt" or "clear" or "toString" or "findIndex" or "flatten" => true
+    _ => false
+}
+
+/// Functions that are always there.
+function isCoreFunction(name: string): bool => switch (name)
+{
+    "print" or "printError" or "panic" or "assert" or "assertEqual" or "assertThrows" or "sizeOf" or "alignOf" or "capture" => true
+    _ => false
+}
+
+export function plural(count: int): string => count == 1 ? "" : "s"
+
+export function lastPart(path: string): string => path.split(".").last ?? path
+
+export extension Binder
+{
+    /// std.c's types are C's types with the sizes the target gives them, such as `long` (19.6).
+    declareCTypes()
+    {
+        for (module in modules)
+        {
+            if (module.key != "std.c") { continue }
+            for ((name, type) in cTypes(target)) { module.members[name] = .Type(types.builtin(type), name) }
+        }
+    }
+
+    validateName(name: string, span: Span): void or BindError
+    {
+        if (types.named.containsKey(name) || isReserved(name))
+        {
+            throw error(span, "`{name}` is reserved and can't be redeclared", "choose a different name", "CHI0032")
+        }
+    }
+
+    // Imports
+
+    importedName(syntax: syntax.ImportSyntax): string => syntax.alias ?? lastPart(syntax.module)
+
+    bindImport(syntax: syntax.ImportSyntax): void or BindError
+    {
+        var found := moduleIds.find(id => moduleOf(id).key == syntax.module)
+        if (found == null) { throw error(syntax.span, "module `{syntax.module}` was not found", "check the module path and package dependencies") }
+        if (syntax.names.isEmpty)
+        {
+            addImport(importedName(syntax), .Module(found, syntax.alias ?? moduleOf(found).name), syntax.span)
+            return
+        }
+        for (name in syntax.names)
+        {
+            var symbol := moduleOf(found).members[name.text]
+            if (symbol == null) { throw error(name.span, "module `{syntax.module}` has no declaration `{name.text}`", "check the exported name") }
+            checkVisible(symbol, name.text, found, name.span)
+            addImport(name.text, symbol, name.span)
+        }
+    }
+
+    /// After an import failed: its names, unless they're there.
+    poisonImport(syntax: syntax.ImportSyntax)
+    {
+        var names := syntax.names.isEmpty ? [importedName(syntax)] : syntax.names.map(name => name.text)
+        for (name in names)
+        {
+            if (!current.imports.containsKey(name))
+            {
+                current.imports[name] = .Poison
+            }
+        }
+    }
+
+    addImport(name: string, symbol: Symbol, span: Span): void or BindError
+    {
+        validateName(name, span)
+        if (current.imports.containsKey(name) || current.members.containsKey(name))
+        { throw error(span, "the imported name `{name}` is already declared", "use a different module alias", "CHI0032") }
+        current.imports[name] = symbol
+    }
+
+    /// Whether another module may use a declaration of `owner`.
+    checkVisible(symbol: Symbol, name: string, owner: ModuleId, span: Span): void or BindError
+    {
+        if (owner != module && !isExported(symbol))
+        {
+            throw error(span, "`{name}` is private to module `{moduleOf(owner).name}`", "mark its declaration with `export`")
+        }
+    }
+
+    isExported(symbol: Symbol): bool
+    {
+        switch (symbol)
+        {
+            .Variable(variable) => return variableOf(variable).exported
+            .Function(id) => return functionOf(id).declaration?.exported ?? false
+            .Type(type, _) =>
+            {
+                switch (info(type).declaration)
+                {
+                    .Struct(structure) => return structure.exported
+                    .Enum(enumeration) => return enumeration.exported
+                    .Interface(contract) => return contract.exported
+                    _ => return true
+                }
+            }
+            .Builtin(_) => return true
+            _ => return false
+        }
+    }
+
+    // Names
+
+    resolveSymbol(name: string, span: Span): Symbol or BindError
+    {
+        if (name == "_") { throw error(span, "`_` is a discard, not a readable variable", "give the value a name if it needs to be read") }
+        var symbol := findSymbol(name)
+        if (symbol == null && name == "this")
+        {
+            throw error(span, "`this` is only available inside methods, properties and constructors",
+                "use a parameter, or move the code into a method")
+        }
+        if (symbol == null) { throw error(span, "name `{name}` isn't declared", "declare it, or import its module") }
+        if (isPoisoned(symbol)) { throw silent }
+        return symbol
+    }
+
+    /// What a name means here, from the inside out: local variables, members of `this`, static members
+    /// of the type around, the module's declarations and imports, then what's always there.
+    findSymbol(name: string): Symbol?
+    {
+        var local := scope?.find(name) ?? boundByPattern(name)
+        if (local != null) { return local }
+        if (name == "this") { return null }
+        var self := thisVariable
+        if (self != null && hasMember(variableOf(self).type, name)) { return .ThisMember(name, self) }
+        var owner := currentOwner
+        if (owner != null)
+        {
+            var member := findStatic(owner, name)
+            if (member != null) { return member }
+        }
+        var member := current.members[name]
+        if (member != null) { return member }
+        var imported := current.imports[name]
+        if (imported != null)
+        {
+            current.usedImports.add(name)
+            return imported
+        }
+        if (name == lastPart(current.name)) { return .Module(module, name) }
+        var type := types.named[name]
+        if (type != null) { return .Type(type, name) }
+        if (name == "Comparable" || name == "Equatable" || name == "Hashable") { return .Type(builtinInterface(name), name) }
+        if (isCoreFunction(name)) { return .Builtin(name) }
+        var prelude := modules.find(module => module.key == "std.prelude")
+        var always := prelude == null ? null : prelude.members[name]
+        if (always != null) { return always }
+        return self != null && isBuiltinMember(variableOf(self).type, name) ? .ThisMember(name, self) : null
+    }
+
+    /// The variable a pattern in a condition has bound, where the condition holds.
+    boundByPattern(name: string): Symbol?
+    {
+        for (place in narrowed)
+        {
+            if (place.path == "#bind" && variableOf(place.root).name == name) { return .Variable(place.root) }
+        }
+        return null
+    }
+
+    thisVariable: VariableId?
+    {
+        if (scope?.find("this") is .Variable(id)) { return id }
+        return null
+    }
+
+    /// Whether a type declares a field, method or property.
+    hasMember(type: TypeId, name: string): bool => fieldOf(type, name) != null || findMethod(type, name) != null
+
+    /// Whether an extension of a built-in type can use one of its members without `this`.
+    isBuiltinMember(type: TypeId, name: string): bool
+    {
+        if (type == types.text)
+        {
+            return isStringMember(name)
+        }
+        return kindOf(type) == .List && isListMember(name) || info(type).isNumeric && ["abs", "min", "max", "format", "toString"].contains(name)
+    }
+
+    /// The type whose members the function being bound is in, or null.
+    currentOwner: TypeId?
+    {
+        mut var inside := enclosing
+        while (inside != null)
+        {
+            var symbol := functionOf(inside)
+            var owner := symbol.ownerType
+            if (owner != null) { return owner }
+            inside = symbol.parent
+        }
+        return null
+    }
+
+    /// `private` members are usable anywhere in the module that declares their type (11.7).
+    checkPrivate(isPrivate: bool, owner: TypeId, span: Span, name: string): void or BindError
+    {
+        if (!isPrivate || isInside(owner))
+        {
+            return
+        }
+        throw error(span, "`{name}` is private to `{display(owner)}`", "use it in the module that declares the type, or remove `private`")
+    }
+
+    isInside(owner: TypeId): bool
+    {
+        var root := rootOf(owner)
+        if (info(root).module == module) { return true }
+        mut var inside := enclosing
+        while (inside != null)
+        {
+            var symbol := functionOf(inside)
+            var type := symbol.ownerType
+            if (symbol.test != null && symbol.module == info(root).module) { return true }
+            if (type != null && rootOf(type) == root && (symbol.extension == null || symbol.module == info(root).module)) { return true }
+            inside = symbol.parent
+        }
+        return false
+    }
+
+    /// Whether `name` means a variable a pattern bound, a member of `this` or a static member of the
+    /// type around, which hide imports and the module's own name: a field named `net` is the field even
+    /// where std.net is imported.
+    hidesModuleNames(name: string): bool
+    {
+        if (boundByPattern(name) != null)
+        {
+            return true
+        }
+        var self := thisVariable
+        if (self != null && hasMember(variableOf(self).type, name))
+        {
+            return true
+        }
+        var owner := currentOwner
+        return owner != null && findStatic(owner, name) != null
+    }
+
+    /// What a name in front of a `.` means, when it can be a module or a type.
+    findQualifier(name: string): Symbol? or BindError
+    {
+        var local := scope?.find(name)
+        if (local == null && hidesModuleNames(name)) { return null }
+        var symbol := local ?? current.members[name] ?? current.imports[name]
+        if (symbol != null && isPoisoned(symbol)) { throw silent }
+        return symbol
+    }
+
+    /// `module.name`, or null when `receiver` isn't a module.
+    resolveQualified(receiver: syntax.Expression?, name: string, span: Span): Symbol? or BindError
+    {
+        if (receiver == null)
+        {
+            return null
+        }
+        if (receiver.form is .Name(qualifier))
+        {
+            mut var symbol := findQualifier(qualifier)
+            if (symbol == null)
+            {
+                if (qualifier != lastPart(current.name) || hidesModuleNames(qualifier))
+                {
+                    return null
+                }
+                symbol = .Module(module, qualifier)
+            }
+            if (symbol is .Module(id, _))
+            {
+                if (current.imports.containsKey(qualifier))
+                {
+                    current.usedImports.add(qualifier)
+                }
+                var member := moduleOf(id).members[name]
+                if (member == null)
+                {
+                    throw error(span, "module `{moduleOf(id).name}` has no member `{name}`", "check the exported name")
+                }
+                checkVisible(member, name, id, span)
+                if (isPoisoned(member))
+                {
+                    throw silent
+                }
+                return member
+            }
+        }
+        return null
+    }
+
+    /// The type an expression names, or null when it's a value.
+    resolveTypeValue(expression: syntax.Expression): TypeId? or BindError
+    {
+        switch (expression.form)
+        {
+            .Name(name) =>
+            {
+                if (scope?.find(name) == null && hidesModuleNames(name))
+                {
+                    return null
+                }
+                var symbol := findQualifier(name)
+                if (symbol == null)
+                {
+                    return types.named[name] ?? findTypeParameter(name)
+                }
+                if (current.imports.containsKey(name))
+                {
+                    current.usedImports.add(name)
+                }
+                if (symbol is .Type(type, _))
+                {
+                    return type
+                }
+            }
+            .Member(member) =>
+            {
+                if (resolveQualified(member.receiver, member.name, expression.span) is .Type(type, _))
+                {
+                    return type
+                }
+            }
+            _ => { }
+        }
+        return null
+    }
+
+    findStatic(type: TypeId, name: string): Symbol?
+    {
+        var root := info(type).definition ?? type
+        var member := info(root).statics[name]
+        if (member != null) { return member }
+        for (id in visibleExtensions)
+        {
+            var target := extensionOf(id).target
+            if (target == null || target != root && !types.same(target, type)) { continue }
+            var extended := extensionOf(id).statics[name]
+            if (extended != null)
+            {
+                markImportUsed(extensionOf(id).module)
+                return extended
+            }
+        }
+        return null
+    }
+
+    /// An import is used when it's what makes an extension of `owner` apply here (CHI0301).
+    markImportUsed(owner: ModuleId)
+    {
+        for (syntax in current.syntax.imports)
+        {
+            if (syntax.module == moduleOf(owner).key)
+            {
+                current.usedImports.add(syntax.names.isEmpty ? importedName(syntax) : syntax.names[0].text)
+            }
+        }
+    }
+
+    /// The extensions that apply here: the module's own, and the exported ones of those it imports
+    /// and of the standard library.
+    visibleExtensions: ExtensionId[]
+    {
+        mut var result := current.extensions
+        for (syntax in current.syntax.imports)
+        {
+            var target := moduleIds.find(id => moduleOf(id).key == syntax.module)
+            if (target != null && target != module) { result += exportedExtensions(target) }
+        }
+        for (id in moduleIds)
+        {
+            if (moduleOf(id).isStandard && id != module) { result += exportedExtensions(id) }
+        }
+        return result
+    }
+
+    exportedExtensions(id: ModuleId): ExtensionId[] => moduleOf(id).extensions.filter(extension => extensionOf(extension).declaration.exported)
+
+    /// Interfaces that are always there (13.6). Each program has its own, so extensions can't leak
+    /// between programs.
+    builtinInterface(name: string): TypeId
+    {
+        var existing := builtinInterfaces[name]
+        if (existing != null)
+        {
+            return existing
+        }
+        var type := types.add({ name: name, kind: .Interface, module: ModuleId(index: 0) })
+        builtinInterfaces[name] = type
+        if (name != "Comparable")
+        {
+            return type
+        }
+        var parameter := types.add({ name: "T", kind: .TypeParameter })
+        info(type).typeParameters.push(parameter)
+        var nowhere := Span(start: 0, length: 0)
+        var compare := addFunction(FunctionSymbol(
+            name: "compareTo",
+            module: ModuleId(index: 0),
+            ownerType: type,
+            kind: .Method,
+            isAbstract: true,
+            linkName: "chi.Comparable.compareTo",
+            returnType: types.builtin("int"),
+        ))
+        var self := addVariable(VariableSymbol(name: "this", type: type, span: nowhere, module: module, owner: compare, isParameter: true, isThis: true, used: true))
+        functionOf(compare).thisVariable = self
+        functionOf(compare).parameters = [
+            self,
+            addVariable(VariableSymbol(name: "other", type: parameter, span: nowhere, module: module, owner: compare, isParameter: true, used: true)),
+        ]
+        info(type).methods["compareTo"] = compare
+        return type
+    }
+
+    // Written types
+
+    findTypeParameter(name: string): TypeId?
+    {
+        for (scope in typeScopes.reversed())
+        {
+            var type := scope[name]
+            if (type != null) { return type }
+        }
+        return null
+    }
+
+    /// Brings type parameters into scope, until `typeScopes.pop()`.
+    enterTypes(parameters: TypeId[])
+    {
+        mut var names: Map<string, TypeId> = [:]
+        for (parameter in parameters)
+        {
+            names[info(parameter).name] = parameter
+        }
+        typeScopes.push(names)
+    }
+
+    resolveType(written: syntax.TypeSyntax): TypeId or BindError
+    {
+        switch (written.form)
+        {
+            .Named(name, arguments) => return resolveNamed(name, arguments.map(argument => resolveType(argument)), written.span)
+            .Array(inner, length) =>
+            {
+                var element := resolveType(inner)
+                requireValueType(element, written.span)
+                return types.array(element, length)
+            }
+            .Pointer(inner) =>
+            {
+                var element := resolveType(inner)
+                if (kindOf(element) == .Never || kindOf(element) == .Null)
+                {
+                    throw error(written.span, "this pointer needs a concrete element type", "use a type such as `u8*`")
+                }
+                return types.pointer(element)
+            }
+            .Optional(inner) =>
+            {
+                var element := resolveType(inner)
+                requireValueType(element, written.span)
+                if (kindOf(element) == .Optional)
+                {
+                    throw error(written.span, "an optional can't be optional again", "use one `?`")
+                }
+                return types.optional(element)
+            }
+            .List(inner) =>
+            {
+                var element := resolveType(inner)
+                requireValueType(element, written.span)
+                return types.list(element)
+            }
+            .Tuple(items) =>
+            {
+                var elements := items.map(item => resolveType(item.type))
+                for (element in elements)
+                {
+                    requireValueType(element, written.span)
+                }
+                mut var labels: Set<string> = []
+                for (item in items)
+                {
+                    var label := item.name
+                    if (label == null)
+                    {
+                        continue
+                    }
+                    if (labels.contains(label))
+                    {
+                        throw error(written.span, "tuple labels must be distinct", "give each labeled element a unique name", "CHI0032")
+                    }
+                    labels.add(label)
+                }
+                return types.tuple(elements, items.map(item => item.name))
+            }
+            .Function(inputs, output, failures) =>
+            {
+                var parameters := inputs.map(input => resolveType(input))
+                for (parameter in parameters)
+                {
+                    requireValueType(parameter, written.span)
+                }
+                var result := resolveType(output)
+                return types.callable(parameters, parameters.map(_ => false), result, failures.map(failure => resolveErrorType(failure)))
+            }
+        }
+    }
+
+    resolveNamed(name: string, arguments: TypeId[], span: Span): TypeId or BindError
+    {
+        var parts := name.split(".")
+        if (parts.length == 1)
+        {
+            var parameter := findTypeParameter(name)
+            if (parameter != null)
+            {
+                if (!arguments.isEmpty) { throw error(span, "a type parameter takes no type arguments", "remove the type arguments") }
+                return parameter
+            }
+            if (!current.members.containsKey(name) && !current.imports.containsKey(name))
+            {
+                var type := resolveBuiltinGeneric(name, arguments, span)
+                if (type != null) { return type }
+            }
+        }
+        mut var symbol := resolveSymbol(parts[0], span)
+        for (part in parts[1..<parts.length])
+        {
+            if (symbol is .Module(id, _))
+            {
+                var member := moduleOf(id).members[part]
+                if (member == null) { throw error(span, "type `{name}` isn't declared", "check the type name and import") }
+                checkVisible(member, part, id, span)
+                if (isPoisoned(member)) { throw silent }
+                symbol = member
+            }
+            else
+            {
+                throw error(span, "this qualified type path isn't a module member", "use the imported type name")
+            }
+        }
+        if (symbol is .Type(type, _)) { return applyArguments(type, arguments, span) }
+        throw error(span, "`{name}` isn't a type", "use a type name")
+    }
+
+    /// `Map<K, V>`, `Set<T>`, `Task<T>` and the interfaces that are always there, or null for another name.
+    resolveBuiltinGeneric(name: string, arguments: TypeId[], span: Span): TypeId? or BindError
+    {
+        var count := switch (name)
+        {
+            "Map" => 2
+            "Set" or "Task" or "Comparable" => 1
+            "Equatable" or "Hashable" => 0
+            _ => -1
+        }
+        if (count < 0)
+        {
+            return null
+        }
+        if (arguments.length != count)
+        {
+            throw error(span, "`{name}` needs {count} type argument{plural(count)}", "write every type argument")
+        }
+        for (argument in arguments)
+        {
+            if (name != "Task" || argument != types.nothing)
+            {
+                requireValueType(argument, span)
+            }
+        }
+        switch (name)
+        {
+            "Map" =>
+            {
+                checkOnceDeclared(arguments, () => requireHashable(arguments[0], span))
+                return types.map(arguments[0], arguments[1])
+            }
+            "Set" =>
+            {
+                checkOnceDeclared(arguments, () => requireHashable(arguments[0], span))
+                return types.set(arguments[0])
+            }
+            "Task" => return types.task(arguments[0])
+            "Comparable" => return instantiate(builtinInterface(name), arguments)
+            _ => return builtinInterface(name)
+        }
+    }
+
+    applyArguments(type: TypeId, arguments: TypeId[], span: Span): TypeId or BindError
+    {
+        var parameters := info(type).typeParameters
+        if (parameters.isEmpty)
+        {
+            if (!arguments.isEmpty) { throw error(span, "`{display(type)}` isn't generic", "remove the type arguments") }
+            return type
+        }
+        if (arguments.length != parameters.length)
+        { throw error(span, "`{display(type)}` needs {parameters.length} type argument{plural(parameters.length)}", "write `{display(type)}<...>` with every type argument") }
+        for (argument in arguments) { requireValueType(argument, span) }
+        var instance := instantiate(type, arguments)
+        checkOnceDeclared([type] + arguments, () =>
+        {
+            var replaced := substitution(parameters, arguments)
+            for (argument, i in arguments)
+            {
+                checkTypeArgument(parameters[i], argument, replaced, span)
+            }
+            checkTaskKeeper(instance, span)
+        })
+        return instance
+    }
+
+    checkTypeArgument(parameter: TypeId, argument: TypeId, replaced: Map<TypeId, TypeId>, span: Span): void or BindError
+    {
+        requireValueType(argument, span)
+        for (constraint in info(parameter).constraints)
+        {
+            var contract := substitute(constraint, replaced)
+            if (!implementsInterface(argument, contract))
+            {
+                throw error(span, "`{display(argument)}` doesn't implement `{display(contract)}`", "use a type that implements `{display(contract)}`")
+            }
+        }
+    }
+
+    resolveErrorType(written: syntax.TypeSyntax): TypeId or BindError
+    {
+        var type := resolveType(written)
+        if (!info(type).isError)
+        {
+            throw error(written.span, "`{display(type)}` doesn't implement `Error`", "declare it with `impl Error`")
+        }
+        return type
+    }
+
+    requireValueType(type: TypeId, span: Span): void or BindError
+    {
+        var kind := kindOf(type)
+        if (kind == .Void || kind == .Never || kind == .Null)
+        {
+            throw error(span, "this value needs a concrete non-void type", "write a type annotation; use an optional type for `null`")
+        }
+    }
+
+    requireHashable(type: TypeId, span: Span): void or BindError
+    {
+        if (!implementsInterface(type, builtinInterface("Hashable")))
+        {
+            throw error(span, "`{display(type)}` can't be a map key or set element", "use a type whose fields support equality and contain no floating-point values")
+        }
+    }
+
+    // Generic types
+
+    /// A generic type with arguments in place of its parameters.
+    instantiate(definition: TypeId, arguments: TypeId[]): TypeId or BindError
+    {
+        if (arguments == info(definition).typeParameters)
+        {
+            return definition
+        }
+        var key := "{definition.index}<{types.identities(arguments)}>"
+        var existing := instances[key]
+        if (existing != null)
+        {
+            return existing
+        }
+        var from := info(definition)
+        var instance := types.add({
+            name: "{types.declaredName(definition)}<{types.displayAll(arguments)}>",
+            kind: from.kind,
+            module: from.module,
+            declaration: from.declaration,
+            definition: definition,
+            arguments: arguments,
+            isShared: from.isShared,
+            isError: from.isError,
+        })
+        instances[key] = instance
+        // A type whose fields need itself with larger arguments, as in
+        // `class Node<T> \{ next: Node<Node<T>>? \}`, would need infinitely many. No type anyone writes
+        // has this many parts.
+        if (arguments.map(argument => parts(argument)).sum() > 200)
+        {
+            reportEndless(definition)
+        }
+        if (fieldsReady)
+        {
+            fill(instance)
+        }
+        return instance
+    }
+
+    /// Fills in an instance. That can need others, which wait in `unfilled` instead of being filled in
+    /// within it, so that a long chain of them doesn't use up the stack.
+    fill(instance: TypeId)
+    {
+        unfilled.push(instance)
+        if (isFilling)
+        {
+            return
+        }
+        isFilling = true
+        mut var next := unfilled.pop()
+        while (next != null)
+        {
+            var definition := info(next).definition ?? next
+            if (!endless.contains(definition))
+            {
+                fillInstance(next)
+            }
+            if (endless.contains(definition))
+            {
+                empty(next)
+            }
+            next = unfilled.pop()
+        }
+        isFilling = false
+    }
+
+    reportEndless(definition: TypeId)
+    {
+        var owner := info(definition).module
+        // `Comparable` isn't the one at fault: the type that implements it is.
+        if (owner == null || info(definition).declaration == null || endless.contains(definition)) { return }
+        endless.add(definition)
+        info(definition).poisoned = true
+        // Without fields, its instances don't lead to each other.
+        for (instance in instances.values)
+        {
+            if (info(instance).definition == definition) { empty(instance) }
+        }
+        var diagnostic := Diagnostic(
+            code: "CHI0099",
+            span: spanOf(definition),
+            message: "generic instantiation doesn't terminate",
+            help: "avoid generic recursion that creates ever larger types",
+        )
+        record(BindError(problems: [Located(module: owner, diagnostic: diagnostic)]))
+    }
+
+    empty(instance: TypeId)
+    {
+        info(instance).fields = []
+        info(instance).cases = []
+        info(instance).interfaces = []
+    }
+
+    /// How many types a type is written with.
+    parts(type: TypeId): int
+    {
+        var item := info(type)
+        mut var count := 1
+        for (part in item.elements + item.arguments + item.errors)
+        {
+            count += parts(part)
+        }
+        var element := item.element ?? item.result
+        return element == null ? count : count + parts(element)
+    }
+
+    /// Gives an instance its definition's fields, cases and interfaces, with its arguments in place.
+    fillInstance(instance: TypeId)
+    {
+        var definition := info(instance).definition
+        if (definition == null)
+        {
+            return
+        }
+        var from := info(definition)
+        var replaced := substitution(from.typeParameters, info(instance).arguments)
+        if (info(instance).fields.isEmpty)
+        {
+            for (field in from.fields)
+            {
+                info(instance).fields.push(field with { type: substitute(field.type, replaced) })
+            }
+        }
+        if (info(instance).cases.isEmpty)
+        {
+            for (item in from.cases)
+            {
+                var fields := item.fields.map(field => field with { type: substitute(field.type, replaced) })
+                info(instance).cases.push(item with { fields: fields })
+            }
+        }
+        info(instance).rawType = from.rawType
+        if (info(instance).interfaces.isEmpty)
+        {
+            for (contract in from.interfaces)
+            {
+                info(instance).interfaces.push(substitute(contract, replaced))
+            }
+        }
+    }
+
+    substitution(parameters: TypeId[], arguments: TypeId[]): Map<TypeId, TypeId>
+    {
+        mut var result: Map<TypeId, TypeId> = [:]
+        for (i in 0..<parameters.length.min(arguments.length))
+        {
+            result[parameters[i]] = arguments[i]
+        }
+        return result
+    }
+
+    /// `type` with the types that are keys of `replaced` replaced.
+    substitute(type: TypeId, replaced: Map<TypeId, TypeId>): TypeId
+    {
+        if (replaced.isEmpty)
+        {
+            return type
+        }
+        var replacement := replaced[type]
+        if (replacement != null)
+        {
+            return replacement
+        }
+        var from := info(type)
+        var element := from.element
+        if (element != null)
+        {
+            var inner := substitute(element, replaced)
+            switch (from.kind)
+            {
+                .Optional => return types.optional(inner)
+                .List => return types.list(inner)
+                .Set => return types.set(inner)
+                .Task => return types.task(inner)
+                .Pointer => return types.pointer(inner)
+                _ => return types.array(inner, from.length)
+            }
+        }
+        var elements := from.elements.map(item => substitute(item, replaced))
+        switch (from.kind)
+        {
+            .Map => return types.map(elements[0], elements[1])
+            .Tuple => return types.tuple(elements, from.labels)
+            .Function =>
+            {
+                var result := substitute(from.result ?? types.nothing, replaced)
+                return types.callable(elements, from.mutableParameters, result, from.errors.map(failure => substitute(failure, replaced)))
+            }
+            .Struct or .Enum or .Class or .Interface =>
+            {
+                var definition := from.definition ?? type
+                var parameters := info(definition).typeParameters
+                if (parameters.isEmpty)
+                {
+                    return type
+                }
+                var arguments := from.definition == null ? parameters : from.arguments
+                return instantiate(definition, arguments.map(argument => substitute(argument, replaced)))
+            }
+            _ => return type
+        }
+    }
+
+    // What types support
+
+    implementsInterface(type: TypeId, contract: TypeId): bool
+    {
+        if (contract == builtinInterfaces["Equatable"]) { return hasEquality(type) }
+        if (contract == builtinInterfaces["Hashable"])
+        {
+            mut var visited: Set<TypeId> = []
+            return hasEquality(type) && !containsFloat(type, mut visited)
+        }
+        var kind := kindOf(type)
+        var comparable := builtinInterfaces["Comparable"]
+        var definition := info(contract).definition
+        if (comparable != null && definition == comparable && types.same(info(contract).arguments[0], type) && isOrdered(type)) { return true }
+        if (kind == .TypeParameter) { return info(type).constraints.any(constraint => types.same(constraint, contract)) }
+        if (types.same(type, contract) || info(type).interfaces.any(item => types.same(item, contract))) { return true }
+        var own := info(type).definition
+        var extended := interfacesFromExtensions(own ?? type)
+        if (own == null) { return extended.any(item => types.same(item, contract)) }
+        var replaced := substitution(info(own).typeParameters, info(type).arguments)
+        return extended.any(item => types.same(substitute(item, replaced), contract))
+    }
+
+    /// The interfaces that extensions implement for a type.
+    interfacesFromExtensions(type: TypeId): TypeId[]
+    {
+        for ((target, contracts) in extensionInterfaces)
+        {
+            if (types.same(target, type))
+            {
+                return contracts
+            }
+        }
+        return []
+    }
+
+    addExtensionInterface(target: TypeId, contract: TypeId)
+    {
+        var key := extensionInterfaces.keys.find(known => types.same(known, target)) ?? target
+        extensionInterfaces[key] = (extensionInterfaces[key] ?? []) + [contract]
+    }
+
+    /// Whether `<` compares values of a type without `Comparable`.
+    isOrdered(type: TypeId): bool
+    {
+        var kind := kindOf(type)
+        return kind == .Integer || kind == .Float || kind == .Character || kind == .String || kind == .Enum && info(type).cases.all(item => item.fields.isEmpty)
+    }
+
+    hasEquality(type: TypeId): bool
+    {
+        mut var visited: Set<TypeId> = []
+        return supportsValues(type, false, mut visited)
+    }
+
+    /// Whether values can be compared with `==`, or, if `printable`, turned into text.
+    supportsValues(type: TypeId, printable: bool, mut visited: Set<TypeId>): bool
+    {
+        if (visited.contains(type)) { return true }
+        visited.add(type)
+        var item := info(type)
+        switch (item.kind)
+        {
+            .Void or .Never or .Function or .Range or .Task => return false
+            .Error or .Class or .Interface => return printable
+            .Pointer => return !printable
+            .TypeParameter => return printable || item.constraints.any(constraint => givesEquality(constraint))
+            .Optional or .List or .Set or .Array or .Tuple or .Map or .Struct or .Enum =>
+            {
+                for (part in partsOf(type))
+                {
+                    if (!supportsValues(part, printable, mut visited))
+                    {
+                        return false
+                    }
+                }
+                return true
+            }
+            _ => return true
+        }
+    }
+
+    givesEquality(constraint: TypeId): bool
+    {
+        var definition := info(constraint).definition
+        return constraint == builtinInterfaces["Equatable"] || constraint == builtinInterfaces["Hashable"] ||
+            definition != null && definition == builtinInterfaces["Comparable"]
+    }
+
+    containsFloat(type: TypeId, mut visited: Set<TypeId>): bool
+    {
+        if (visited.contains(type)) { return false }
+        visited.add(type)
+        if (kindOf(type) == .Float) { return true }
+        for (part in partsOf(type))
+        {
+            if (containsFloat(part, mut visited)) { return true }
+        }
+        return false
+    }
+
+    /// The types of what a value of `type` holds. Class objects are references, which hold nothing.
+    partsOf(type: TypeId): TypeId[]
+    {
+        var item := info(type)
+        switch (item.kind)
+        {
+            .Optional or .List or .Set or .Array => return [item.element ?? types.nothing]
+            .Tuple or .Map => return item.elements
+            .Struct => return item.fields.map(field => field.type)
+            .Enum => return item.cases.map(choice => choice.fields.map(field => field.type)).flatten()
+            _ => return []
+        }
+    }
+}

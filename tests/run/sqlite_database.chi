@@ -152,7 +152,11 @@ function main(): void or sqlite.SqliteError or json.JsonError or fs.IoError
     // Tasks sharing one connection.
     var common := sqlite.open(":memory:")
     common.execute("CREATE TABLE pages (writer INTEGER, page INTEGER)")
-    var writers := (1..=4).map(writer => spawn addPages(common, writer))
+    mut var writers: Task<void>[] = []
+    for (writer in 1..=4)
+    {
+        writers.push(spawn addPages(common, writer))
+    }
     for (writer in writers)
     {
         await writer

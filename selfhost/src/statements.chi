@@ -1,0 +1,713 @@
+/// Statements, and the names they declare.
+import { Binder } from binder
+import bodies
+import { Bound, BoundBlock, BoundCatch, BoundStatement, BoundStatementForm, BoundTry, Constant, Narrowing, Scope } from bound
+import builtins
+import calls
+import conversions
+import { made } from conversions
+import expressions
+import { Token } from lexer
+import names
+import patterns
+import places
+import signatures
+import { Span } from source
+import { BindError, FunctionSymbol, TypeId, VariableId, VariableSymbol } from symbols
+import syntax
+
+function withLabel(labels: string[], label: string?): string[] => label == null ? labels : labels + [label]
+
+function step(form: BoundStatementForm, span: Span): BoundStatement => BoundStatement(form: form, span: span)
+
+export extension Binder
+{
+    /// `initial` are the variables that whatever the block belongs to declares in it.
+    bindBlock(block: syntax.Block, initial: VariableId[] = []): BoundBlock or BindError
+    {
+        var outer := scope
+        var inner := Scope(parent: outer)
+        scope = inner
+        for (id in initial) { addLocal(id) }
+        var statements := bindStatements(block.statements, block.span)
+        scope = outer
+        return BoundBlock(statements: statements, locals: inner.locals, span: block.span)
+    }
+
+    /// A block's statements, in the current scope. At a `defer`, the rest of the block runs in a `try`
+    /// whose `finally` is the deferred statement, so it runs however the block ends, and later defers
+    /// run first (16.6).
+    bindStatements(written: syntax.Statement[], span: Span): BoundStatement[] or BindError
+    {
+        mut var statements: BoundStatement[] = []
+        for (statement, i in written)
+        {
+            var before := state
+            try
+            {
+                if (statement.form is .Defer(body))
+                {
+                    statements.push(bindDefer(body, syntax.Block(statements: written.slice(i + 1), span: span), statement.span))
+                    return statements
+                }
+                statements.push(bindStatement(statement))
+            }
+            catch (error: BindError)
+            {
+                resume(before, error)
+                if (statement.form is .Defer(_))
+                {
+                    return statements
+                }
+                poisonNames(statement)
+                // It ends the block even so, which null checks and a missing `return` depend on.
+                if (statement.form is .Return(_))
+                {
+                    statements.push(step(.Return(null), statement.span))
+                }
+            }
+        }
+        return statements
+    }
+
+    /// The names a failed statement would have declared.
+    poisonNames(statement: syntax.Statement)
+    {
+        var names: string[] = switch (statement.form)
+        {
+            .Variable(declaration) => [declaration.name]
+            .Destructure(written, _, _) => written.map(name => name.text)
+            .Function(declaration) => [declaration.name]
+            _ => []
+        }
+        var inner := scope
+        if (inner == null) { return }
+        for (name in names)
+        {
+            if (name != "_") { inner.names[name] = .Poison }
+        }
+    }
+
+    /// Declares a variable in the current scope.
+    addLocal(id: VariableId): void or BindError
+    {
+        watched.add(id)
+        var variable := variableOf(id)
+        var name := variable.name
+        validateName(name, variable.span)
+        var inner := scope
+        if (inner == null)
+        {
+            return
+        }
+        if (name != "_")
+        {
+            if (inner.find(name) != null)
+            {
+                throw error(variable.span, "a local or parameter named `{name}` is already in scope", "choose a different name", "CHI0030")
+            }
+            inner.names[name] = .Variable(id)
+        }
+        inner.locals.push(id)
+    }
+
+    local(name: string, type: TypeId, span: Span, mutable: bool = false, used: bool = false, declaration: syntax.VariableDeclaration? = null): VariableId =>
+        addVariable(VariableSymbol(name: name, type: type, mutable: mutable, span: span, module: module, owner: enclosing, declaration: declaration, used: used))
+
+    bindStatement(statement: syntax.Statement): BoundStatement or BindError
+    {
+        var span := statement.span
+        switch (statement.form)
+        {
+            .Block(statements) => return bindBlock(syntax.Block(statements: statements, span: span)).asStatement
+            .Variable(declaration) => return bindVariableStatement(declaration, span)
+            .Destructure(names, mutable, initializer) => return bindDestructure(names, mutable, initializer, span)
+            .Function(declaration) => return bindLocalFunction(declaration, span)
+            .Expression(expression) => return bindExpressionStatement(expression, span)
+            .Assignment(target, operator, value) =>
+            {
+                if (target.form is .Tuple(tuple))
+                {
+                    return bindTupleAssignment(target, tuple, operator, value, span)
+                }
+                return bindAssignment(target, operator, value, span)
+            }
+            .Return(value) => return bindReturn(value, span)
+            .Return(_) => return bindReturn(null, span)
+            .If(branch) => return bindIf(branch, span)
+            .While(loop) => return bindWhile(loop, span)
+            .For(loop) => return bindFor(loop, span)
+            .Jump(jump) =>
+            {
+                var label := jump.label
+                if (loops.isEmpty || label != null && !loops.contains(label))
+                {
+                    throw error(span, "this jump has no matching enclosing loop", "put it inside a loop, or check its label")
+                }
+                return step(.Jump(jump), span)
+            }
+            .Try(guarded) => return bindTry(guarded, span)
+            .Switch(subject, arms) =>
+            {
+                var value := bindExpression(subject)
+                return step(.Switch(value, bindArms(value.type, arms, false, null, span)), span)
+            }
+            .Lock(names, body) => return bindLock(names, body, span)
+            .Unsafe(body) =>
+            {
+                unsafeDepth += 1
+                var block := bindBlock(body)
+                unsafeDepth -= 1
+                return block.asStatement
+            }
+            // Alone as a branch's body, it runs when the branch ends.
+            .Defer(_) => return bindBlock(syntax.Block(statements: [statement], span: span)).asStatement
+        }
+    }
+
+    bindInitializer(declaration: syntax.VariableDeclaration, expected: TypeId?): Bound or BindError
+    {
+        var written := declaration.initializer
+        if (written != null) { return bindExpression(written, expected) }
+        if (expected == null || kindOf(expected) != .Optional)
+        {
+            throw error(declaration.span, "this variable needs an initializer", "initialize it here, or declare an optional type")
+        }
+        return made(.Constant(Constant(type: expected, value: .Null)), expected, declaration.span)
+    }
+
+    bindVariableStatement(declaration: syntax.VariableDeclaration, span: Span): BoundStatement or BindError
+    {
+        var written := declaration.type
+        var expected: TypeId? = written == null ? null : resolveType(written)
+        var value := bindInitializer(declaration, expected)
+        var type := expected ?? value.type
+        requireValueType(type, declaration.span)
+        var id := local(declaration.name, type, declaration.span, mutable: declaration.mutable, declaration: declaration)
+        addLocal(id)
+        var initializer := convert(value, type, declaration.span)
+        variableOf(id).initializer = initializer
+        return step(.Variable(id, initializer), span)
+    }
+
+    bindDestructure(names: Token[], mutable: bool, initializer: syntax.Expression, span: Span): BoundStatement or BindError
+    {
+        var value := bindExpression(initializer)
+        if (kindOf(value.type) != .Tuple || info(value.type).elements.length != names.length)
+        {
+            throw error(span, "tuple destructuring must name every element of a matching tuple", "use one name or underscore per tuple element")
+        }
+        var parts := takeApart(names, value.type, mutable)
+        for (part in parts)
+        {
+            if (part != null) { addLocal(part) }
+        }
+        return step(.Destructure(parts, value), span)
+    }
+
+    /// A variable for each element of a tuple, or null for one that's skipped with `_`.
+    takeApart(names: Token[], tuple: TypeId, mutable: bool): VariableId?[]
+    {
+        mut var parts: VariableId?[] = []
+        for (name, i in names)
+        {
+            if (name.text == "_")
+            {
+                parts.push(null)
+            }
+            else
+            {
+                parts.push(local(name.text, info(tuple).elements[i], name.span, mutable: mutable))
+            }
+        }
+        return parts
+    }
+
+    bindLocalFunction(declaration: syntax.FunctionDeclaration, span: Span): BoundStatement or BindError
+    {
+        var parent := enclosing
+        var around := parent == null ? "" : functionOf(parent).name
+        var number := current.localFunctions
+        current.localFunctions += 1
+        var id := addFunction(FunctionSymbol(
+            name: declaration.name,
+            module: module,
+            parent: enclosing,
+            declaration: declaration,
+            returnType: types.nothing,
+            linkName: "chi.{current.name}.{around}.local.{number}.{declaration.name}",
+        ))
+        bindSignature(id)
+        var variable := local(declaration.name, functionType(id), declaration.span)
+        addLocal(variable)
+        var inner := scope
+        if (inner != null) { inner.names[declaration.name] = .Function(id) }
+        functionOf(id).localVariable = variable
+        declaredFunctions.push(id)
+        bindFunction(id, inner)
+        return step(.Function(variable, id), span)
+    }
+
+    bindExpressionStatement(expression: syntax.Expression, span: Span): BoundStatement or BindError
+    {
+        var isAction := switch (expression.form)
+        {
+            .Call(_, _) => true
+            .Throw(_) => true
+            .Unary(operator, _) => operator == "await" || operator == "spawn"
+            _ => false
+        }
+        if (!isAction)
+        {
+            throw error(span, "this expression's value isn't used", "assign it to a variable, or remove it", "CHI0025")
+        }
+        return step(.Expression(bindExpression(expression)), span)
+    }
+
+    bindAssignment(target: syntax.Expression, operator: string, written: syntax.Expression, span: Span): BoundStatement or BindError
+    {
+        var place := bindPlace(target)
+        requireMutable(place, target.span, false)
+        var isDefault := operator == "??="
+        var type := isDefault ? elementIfOptional(place.type) : place.type
+        var value := convert(bindExpression(written, type), type, written.span)
+        if (isDefault && kindOf(place.type) != .Optional)
+        {
+            throw error(span, "`??=` requires an optional variable", "use `=` for a non-optional variable")
+        }
+        if (operator != "=" && !isDefault) { checkBinary(place, operator.slice(0, operator.length - 1), value, span) }
+        invalidateNarrowing(place)
+        return step(.Assignment(place, operator, value), span)
+    }
+
+    /// `(a, b) = value` works out the whole tuple first, then assigns its elements left to right, so
+    /// `(a, b) = (b, a)` swaps (6.10). It runs as a block that keeps the tuple in a hidden variable.
+    bindTupleAssignment(
+        target: syntax.Expression,
+        targets: syntax.TupleExpression,
+        operator: string,
+        value: syntax.Expression,
+        span: Span,
+    ): BoundStatement or BindError
+    {
+        if (operator != "=")
+        {
+            throw error(span, "`{operator}` can't assign to a tuple of places", "use `=`, or update each place on its own")
+        }
+        if (targets.labels != null)
+        {
+            throw error(target.span, "the places a tuple is assigned to have no labels", "remove the labels")
+        }
+        var written := targets.elements
+        mut var places: Bound?[] = []
+        for (item in written)
+        {
+            if (item.form is .Name("_"))
+            {
+                places.push(null)
+            }
+            else
+            {
+                places.push(bindPlace(item))
+            }
+        }
+        for (place, i in places)
+        {
+            if (place != null)
+            {
+                requireMutable(place, written[i].span, false)
+            }
+        }
+        var tuple := bindAssignedTuple(places, value)
+        var type := info(tuple.type)
+        if (type.kind != .Tuple || type.elements.length != places.length)
+        {
+            throw error(span, "a tuple assignment needs a tuple with one element for each place", "write one place, or `_` to skip an element, per tuple element")
+        }
+        var hidden := local("(tuple)", tuple.type, span, used: true)
+        mut var statements := [step(.Variable(hidden, tuple), span)]
+        for (place, i in places)
+        {
+            if (place == null)
+            {
+                continue
+            }
+            var element := tupleElement(variableNode(hidden, span), type.labels[i] ?? "{i}", i, written[i].span)
+            statements.push(step(.Assignment(place, "=", convert(element, place.type, written[i].span)), written[i].span))
+            invalidateNarrowing(place)
+        }
+        return BoundBlock(statements: statements, locals: [hidden], span: span).asStatement
+    }
+
+    bindAssignedTuple(places: Bound?[], value: syntax.Expression): Bound or BindError
+    {
+        if (value.form is .Tuple(literal))
+        {
+            var elements := literal.elements
+            if (elements.length != places.length) { return bindExpression(value) }
+            // Each element takes its place's type, as literals do in a plain assignment.
+            mut var values: Bound[] = []
+            for (item, i in elements)
+            {
+                var place := places[i]
+                values.push(place == null ? bindExpression(item) : convert(bindExpression(item, place.type), place.type, item.span))
+            }
+            for (element in values) { requireValueType(element.type, element.span) }
+            var type := types.plainTuple(values.map(element => element.type))
+            return made(.Aggregate(values, []), type, value.span)
+        }
+        mut var wanted: TypeId[] = []
+        for (place in places)
+        {
+            if (place != null) { wanted.push(place.type) }
+        }
+        return bindExpression(value, wanted.length == places.length ? types.plainTuple(wanted) : null)
+    }
+
+    bindReturn(written: syntax.Expression?, span: Span): BoundStatement or BindError
+    {
+        var id := enclosing
+        if (id == null)
+        {
+            throw silent
+        }
+        var target := functionOf(id)
+        var self := target.thisVariable
+        if (target.kind == .Constructor && self != null)
+        {
+            if (written != null)
+            {
+                throw error(span, "a constructor returns the value it builds", "write plain `return`")
+            }
+            return step(.Return(variableNode(self, span)), span)
+        }
+        if (target.returnType == types.noReturn)
+        {
+            throw error(span, "`{target.name}` is declared `never`, so it can't return",
+                "end it with a call that doesn't return, a `throw` or an endless loop, or give it a result type")
+        }
+        var value: Bound? = written == null ? null : bindExpression(written, target.returnType == types.bottom ? null : target.returnType)
+        if (target.returnType == types.bottom)
+        {
+            target.returnType = value?.type ?? types.nothing
+        }
+        var isNothing := target.returnType == types.nothing
+        if (isNothing != (value == null))
+        {
+            throw error(span, "this return doesn't match the function's return type", isNothing ? "write plain `return`" : "return a value of the declared type")
+        }
+        return step(.Return(value == null ? null : convert(value, target.returnType, span)), span)
+    }
+
+    bindIf(branch: syntax.IfStatement, span: Span): BoundStatement or BindError
+    {
+        var otherwise := branch.otherwise
+        var condition := requireBool(bindExpression(branch.condition), branch.condition.span)
+        var before := narrowed
+        applyNarrowing(condition, true)
+        var first := bindBlock(branch.then)
+        var afterThen := narrowed
+        narrowed = before
+        applyNarrowing(condition, false)
+        var second: BoundStatement? = otherwise == null ? null : bindStatement(otherwise)
+        // What's known after is what holds on every path that goes on.
+        if (!blockTerminates(first))
+        {
+            narrowed = second != null && terminates(second) ? afterThen : narrowed.intersection(afterThen)
+        }
+        return step(.If({ condition: condition, then: first, otherwise: second }), span)
+    }
+
+    bindWhile(loop: syntax.WhileStatement, span: Span): BoundStatement or BindError
+    {
+        forgetMutable()
+        var condition := requireBool(bindExpression(loop.condition), loop.condition.span)
+        loops.push(loop.label)
+        // `do` runs its body once before the condition is asked.
+        if (!loop.isDoWhile)
+        {
+            applyNarrowing(condition, true)
+        }
+        var block := bindBlock(loop.body)
+        loops.pop()
+        forgetMutable()
+        return step(.While({ condition: condition, body: block, isDoWhile: loop.isDoWhile, label: loop.label }), span)
+    }
+
+    bindFor(loop: syntax.ForStatement, span: Span): BoundStatement or BindError
+    {
+        var written := loop.collection
+        var names := loop.names
+        var indexName := loop.indexName
+        var collection := bindExpression(written)
+        checkNotOptional(collection)
+        var type := info(collection.type)
+        var element: TypeId? = switch (type.kind)
+        {
+            .List or .Array or .Set => type.element
+            .Range => types.integer
+            .Map => types.plainTuple(type.elements)
+            _ => null
+        }
+        if (element == null)
+        {
+            var produced := iteratorElement(collection.type)
+            if (produced != null) { return bindIteratorLoop(loop, collection, produced, span) }
+            throw error(written.span, "this value can't be iterated", "use a list, array, set, map, range, or a type that implements `Iterator<T>`")
+        }
+        mut var parts: VariableId?[]? = null
+        mut var initial: VariableId[] = []
+        if (names != null)
+        {
+            if (kindOf(element) != .Tuple || info(element).elements.length != names.length)
+            {
+                throw error(span, "the loop's names don't match the tuple elements", "use one name per tuple element")
+            }
+            var taken := takeApart(names, element, false)
+            for (part in taken)
+            {
+                if (part != null) { initial.push(part) }
+            }
+            parts = taken
+        }
+        var variable := names == null ? local(loop.name, element, span) : local("(tuple)", element, span, used: true)
+        if (names == null) { initial.push(variable) }
+        var index: VariableId? = indexName == null ? null : local(indexName, types.integer, span)
+        if (index != null) { initial.push(index) }
+        loops.push(loop.label)
+        // The body runs again after what it changes.
+        forgetMutable()
+        var outer := scope
+        var inner := Scope(parent: outer)
+        scope = inner
+        if (names != null) { inner.locals.push(variable) }
+        for (id in initial) { addLocal(id) }
+        var statements := bindStatements(loop.body.statements, loop.body.span)
+        var block := BoundBlock(statements: statements, locals: inner.locals, span: loop.body.span)
+        scope = outer
+        loops.pop()
+        forgetMutable()
+        return step(.For({ variable: variable, index: index, collection: collection, body: block, label: loop.label, parts: parts }), span)
+    }
+
+    /// The values a type gives `for` through the prelude's `Iterator<T>` (8.4), or null.
+    iteratorElement(type: TypeId): TypeId?
+    {
+        var iterator := standardType("std.prelude", "Iterator")
+        if (iterator == null) { return null }
+        var item := info(type)
+        var replaced := argumentsOf(type)
+        mut var contracts := item.interfaces + info(rootOf(type)).interfaces.map(contract => substitute(contract, replaced))
+        if (item.kind == .TypeParameter) { contracts += item.constraints }
+        if (item.kind == .Interface) { contracts.push(type) }
+        contracts += interfacesFromExtensions(rootOf(type)).map(contract => substitute(contract, replaced))
+        var found := contracts.find(contract => rootOf(contract) == iterator && info(contract).arguments.length == 1)
+        return found == null ? null : info(found).arguments[0]
+    }
+
+    /// `for (item in iterator)` runs as this, on a copy of the iterator, so `break`, `continue`,
+    /// labels, destructuring and index names work as they do for lists:
+    ///
+    ///     mut var $iterator := iterator
+    ///     while (true)
+    ///     \{
+    ///         var $next := $iterator.next()
+    ///         if ($next == null) \{ break \}
+    ///         var item := $next
+    ///         ...
+    ///     \}
+    bindIteratorLoop(loop: syntax.ForStatement, collection: Bound, element: TypeId, span: Span): BoundStatement or BindError
+    {
+        var names := loop.names
+        var indexName := loop.indexName
+        if (kindOf(element) == .Optional)
+        {
+            throw error(loop.collection.span, "a loop can't take values from an iterator of optionals", "`next` can't tell the end from a `null` value; give values that aren't optional")
+        }
+        hiddenNames += 1
+        var number := hiddenNames
+        var outer := scope
+        var inner := Scope(parent: outer)
+        scope = inner
+        var iterator := local("$iterator{number}", collection.type, span, mutable: true, used: true)
+        addLocal(iterator)
+        mut var statements := [step(.Variable(iterator, collection), span)]
+        var node := (form: syntax.ExpressionForm) => syntax.Expression(form: form, span: span)
+        var written := (form: syntax.StatementForm) => syntax.Statement(form: form, span: span)
+        var declared := (called: string, value: syntax.Expression) => syntax.Statement(form: .Variable(syntax.VariableDeclaration(name: called, mutable: false, type: null, initializer: value, exported: false, span: span)), span: span)
+        var counter := node(.Name("$index{number}"))
+        if (indexName != null)
+        {
+            var index := local("$index{number}", types.integer, span, mutable: true, used: true)
+            addLocal(index)
+            statements.push(step(.Variable(index, constantNode(types.integer, .Integer(syntax.Whole()), span)), span))
+        }
+        var next := node(.Name("$next{number}"))
+        var call := node(.Call(node(.Member({ receiver: node(.Name("$iterator{number}")), name: "next", optional: false })), []))
+        var leave := syntax.Block(statements: [written(.Jump({ isBreak: true, label: null }))], span: span)
+        mut var steps := [
+            declared("$next{number}", call),
+            written(.If({ condition: node(.Binary(next, "==", node(.Literal(.Null)))), then: leave, otherwise: null })),
+            names == null ? declared(loop.name, next) : written(.Destructure(names, false, next)),
+        ]
+        if (indexName != null)
+        {
+            steps.push(declared(indexName, counter))
+            steps.push(written(.Assignment(counter, "+=", node(.Literal(.Integer(syntax.Whole(magnitude: 1)))))))
+        }
+        var endless := node(.Literal(.Boolean(true)))
+        var body := syntax.Block(statements: steps + loop.body.statements, span: loop.body.span)
+        statements.push(bindStatement(written(.While({ condition: endless, body: body, isDoWhile: false, label: loop.label }))))
+        scope = outer
+        return BoundBlock(statements: statements, locals: inner.locals, span: span).asStatement
+    }
+
+    bindLock(names: Token[], body: syntax.Block, span: Span): BoundStatement or BindError
+    {
+        for (name in names)
+        {
+            var symbol := resolveSymbol(name.text, name.span)
+            mut var isProtected := false
+            if (symbol is .Variable(id))
+            {
+                var variable := variableOf(id)
+                isProtected = variable.isGlobal && variable.mutable
+                if (isProtected) { variable.used = true }
+            }
+            if (!isProtected) { throw error(name.span, "`{name.text}` isn't a top-level or static `mut var`", "lock only protected variables") }
+        }
+        lockDepth += 1
+        var block := bindBlock(body)
+        lockDepth -= 1
+        return step(.Lock(block), span)
+    }
+
+    bindTry(guarded: syntax.TryStatement, span: Span): BoundStatement or BindError
+    {
+        var cleanup := guarded.cleanup
+        // A handler runs after any part of the body, so what the body changes isn't known there; nor is
+        // what the body and the handlers change in the `finally` block.
+        var before := narrowed
+        var start := changes.length
+        var body := bindBlock(guarded.body)
+        var afterBody := withoutChanges(before, start)
+        mut var bound: BoundCatch[] = []
+        for (handler in guarded.catches)
+        {
+            var written := handler.type
+            var type := written == null ? types.anyError : resolveErrorType(written)
+            if (bound.any(earlier => earlier.type == types.anyError || earlier.type == type))
+            {
+                throw error(handler.span, "this catch clause can never run", "remove it, or move it before the catch-all clause", "CHI0012")
+            }
+            narrowed = afterBody
+            var name := handler.name
+            var variable: VariableId? = name == null ? null : local(name, type, handler.span)
+            var block := bindBlock(handler.body, variable == null ? [] : [variable])
+            bound.push({ variable: variable, type: type, body: block, span: handler.span })
+        }
+        narrowed = withoutChanges(before, start)
+        var last: BoundBlock? = cleanup == null ? null : bindBlock(cleanup)
+        forgetMutable()
+        var result: BoundTry = { body: body, catches: bound, cleanup: last }
+        guardedCode.push({ guarded: result, module: module, owner: enclosing })
+        return step(.Try(result), span)
+    }
+
+    /// What null checks proved, except about places changed since `start`.
+    withoutChanges(known: Set<Narrowing>, start: int): Set<Narrowing>
+    {
+        var changed := changes.slice(start)
+        mut var kept: Set<Narrowing> = []
+        for (place in known)
+        {
+            if (!changed.any(change => change.affects(place))) { kept.add(place) }
+        }
+        return kept
+    }
+
+    bindDefer(body: syntax.Statement, rest: syntax.Block, span: Span): BoundStatement or BindError
+    {
+        checkDeferredExits(body, [], false)
+        mut var cleanup := syntax.Block(statements: [body], span: body.span)
+        if (body.form is .Block(statements))
+        {
+            cleanup = syntax.Block(statements: statements, span: body.span)
+        }
+        var bound := bindTry({ body: rest, catches: [], cleanup: cleanup }, span)
+        if (bound.form is .Try(guarded))
+        {
+            var last := guarded.cleanup
+            if (last != null)
+            {
+                deferredCode.push({ body: last, module: module, owner: enclosing, span: span })
+            }
+        }
+        return bound
+    }
+
+    /// Deferred code runs to its end: a `return`, or a `break` or `continue` for a loop outside it,
+    /// would leave the block in the middle of its cleanup. Lambdas and local functions inside are their
+    /// own functions, so their statements aren't looked at.
+    checkDeferredExits(statement: syntax.Statement, labels: string[], inLoop: bool): void or BindError
+    {
+        var help := "deferred code always runs to its end; move the decision before `defer`"
+        switch (statement.form)
+        {
+            .Return(_) => throw error(statement.span, "deferred code can't `return`", help, "CHI0041")
+            .Jump(jump) =>
+            {
+                var label := jump.label
+                if (!inLoop || label != null && !labels.contains(label))
+                {
+                    throw error(statement.span, "deferred code can't `{jump.isBreak ? "break" : "continue"}` out of itself", help, "CHI0041")
+                }
+            }
+            .Block(statements) => checkEachExit(statements, labels, inLoop)
+            .If(branch) =>
+            {
+                var otherwise := branch.otherwise
+                checkEachExit(branch.then.statements, labels, inLoop)
+                if (otherwise != null)
+                {
+                    checkDeferredExits(otherwise, labels, inLoop)
+                }
+            }
+            .While(loop) => checkEachExit(loop.body.statements, withLabel(labels, loop.label), true)
+            .For(loop) => checkEachExit(loop.body.statements, withLabel(labels, loop.label), true)
+            .Try(guarded) =>
+            {
+                var cleanup := guarded.cleanup
+                checkEachExit(guarded.body.statements, labels, inLoop)
+                for (handler in guarded.catches)
+                {
+                    checkEachExit(handler.body.statements, labels, inLoop)
+                }
+                if (cleanup != null)
+                {
+                    checkEachExit(cleanup.statements, labels, inLoop)
+                }
+            }
+            .Switch(_, arms) =>
+            {
+                for (arm in arms)
+                {
+                    var body := arm.body
+                    if (body != null)
+                    {
+                        checkDeferredExits(body, labels, inLoop)
+                    }
+                }
+            }
+            .Lock(_, body) => checkEachExit(body.statements, labels, inLoop)
+            .Unsafe(body) => checkEachExit(body.statements, labels, inLoop)
+            .Defer(body) => checkDeferredExits(body, labels, inLoop)
+            _ => { }
+        }
+    }
+
+    checkEachExit(statements: syntax.Statement[], labels: string[], inLoop: bool): void or BindError
+    {
+        for (statement in statements) { checkDeferredExits(statement, labels, inLoop) }
+    }
+}

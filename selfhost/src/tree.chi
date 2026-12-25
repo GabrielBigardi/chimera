@@ -1,0 +1,184 @@
+/// Writes typed trees out as text, for the tests to compare with the C# compiler: each node as its kind,
+/// its parts, its type and its place, in parentheses.
+import { Binder } from binder
+import { Bound, BoundArm, BoundBlock, BoundPattern, BoundStatement, Constant } from bound
+import { Table } from generics
+import outline
+import { Span } from source
+import { FunctionId, TypeId, VariableId } from symbols
+
+function at(span: Span): string => "@{span.start}+{span.length}"
+
+export extension Binder
+{
+    /// Every function with its body, then every variable with its value.
+    writeBodies(): string[] =>
+        declaredFunctions.map(id => writeFunction(id)) + globals.map(id => "{moduleOf(variableOf(id).module).key} {writeDeclared(id)} = {writeOptional(variableOf(id).initializer)} is {writeKnown(id)}")
+
+    writeTable(table: Table): string
+    {
+        var entries := table.entries.map(entry => "{describeLink(entry.method) ?? "-"} {entry.field?.name ?? "-"}")
+        return "{describe(table.type)} as {describe(table.contract)}: {entries.join(", ")}"
+    }
+
+    writeKnown(id: VariableId): string
+    {
+        var constant := variableOf(id).constant
+        return constant == null ? "unknown" : writeConstant(constant)
+    }
+
+    writeFunction(id: FunctionId): string
+    {
+        var symbol := functionOf(id)
+        var body := symbol.body
+        var parameters := symbol.parameters.map(parameter => writeDeclared(parameter)).join(" ")
+        var captures := symbol.captures.map(captured => "{writeVariable(captured.original)}={writeDeclared(captured.copy)}").join(" ")
+        var written := body == null ? "none" : writeBlock(body)
+        return "{symbol.linkName}{symbol.spawns ? " spawns" : ""} [{parameters}] [{symbol.defaults.map(value => writeOptional(value)).join(" ")}] [{captures}] {describe(symbol.returnType)} {written}"
+    }
+
+    writeVariable(id: VariableId): string
+    {
+        var variable := variableOf(id)
+        return "{variable.name}{variable.isCaptured ? "^" : ""}{variable.isGlobal ? "*" : ""}@{variable.span.start}"
+    }
+
+    writeDeclared(id: VariableId): string
+    {
+        var variable := variableOf(id)
+        return "{writeVariable(id)}:{describe(variable.type)}{variable.mutable ? " mut" : ""}{variable.used ? " used" : ""}{variable.poisoned ? " poisoned" : ""}"
+    }
+
+    writeOptional(value: Bound?): string => value == null ? "-" : write(value)
+
+    writeAll(values: Bound[]): string => "[{values.map(value => write(value)).join(" ")}]"
+
+    write(node: Bound): string => "({writeForm(node)} :{describe(node.type)} {at(node.span)})"
+
+    writeForm(node: Bound): string
+    {
+        switch (node.form)
+        {
+            .Constant(constant) => return "constant {writeConstant(constant)}"
+            .Variable(id) => return "variable {writeVariable(id)}"
+            .Function(id, arguments) => return "function {functionOf(id).linkName} <{describeAll(arguments)}>"
+            .Conversion(value, isChecked) => return "convert{isChecked ? "!" : ""} {write(value)}"
+            .Unary(operator, operand) => return "unary {operator} {write(operand)}"
+            .Binary(left, operator, right) => return "binary {operator} {write(left)} {write(right)}"
+            .Conditional(condition, then, otherwise) => return "if {write(condition)} {write(then)} {write(otherwise)}"
+            .Field(receiver, field) => return "field {field.name}#{field.index} {write(receiver)}"
+            .Index(receiver, index) => return "index {write(receiver)} {write(index)}"
+            .MapEntry(receiver, key) => return "entry {write(receiver)} {write(key)}"
+            .Unwrap(value) => return "unwrap {write(value)}"
+            .OptionalAccess(receiver, access) => return "access {write(receiver)} {write(access)}"
+            .Call(call) =>
+            {
+                var direct := call.direct
+                var target := direct == null ? "-" : functionOf(direct).linkName
+                return "call{call.dispatch ? " dispatch" : ""} {target} <{describeAll(call.typeArguments)}> {write(call.callee)} [{call.arguments.map(value => writeOptional(value)).join(" ")}] {call.order}"
+            }
+            .Builtin(call) =>
+            {
+                return "builtin {call.name} {writeOptional(call.receiver)} {writeAll(call.arguments)} {call.order} <{describeOptional(call.typeArgument) ?? "-"}>"
+            }
+            .Interpolation(parts) => return "text {writeAll(parts)}"
+            .Aggregate(values, order) => return "aggregate {writeAll(values)} {order}"
+            .Enum(choice, values, order) => return "case {choice.name} {writeAll(values)} {order}"
+            .Throw(value) => return "throw {write(value)}"
+            .Switch(subject, arms) => return "switch {write(subject)} {writeArms(arms)}"
+            .Default => return "default"
+            .New(values, order) => return "new {writeAll(values)} {order}"
+            .Is(value, pattern) => return "is {write(value)} {writePattern(pattern)}"
+            .With(value, changes) => return "with {write(value)} [{changes.map(change => "{change.field.name}={write(change.value)}").join(" ")}]"
+            .Spawn(call) => return "spawn {write(call)}"
+            .Await(task) => return "await {write(task)}"
+        }
+    }
+
+    writeArms(arms: BoundArm[]): string => "[{arms.map(arm => writeArm(arm)).join(" ")}]"
+
+    writeArm(arm: BoundArm): string
+    {
+        var body := arm.body
+        return "([{arm.patterns.map(pattern => writePattern(pattern)).join(" ")}] {writeOptional(arm.guard)} {writeOptional(arm.value)} {body == null ? "-" : writeStatement(body)} {writeLocals(arm.variables)} {at(arm.span)})"
+    }
+
+    writePattern(pattern: BoundPattern): string
+    {
+        var form := switch (pattern.form)
+        {
+            .Binding(variable) => "bind {writeVariable(variable)}"
+            .Binding(_) => "any"
+            .Literal(constant) => "literal {writeConstant(constant)}"
+            .Range(start, end, inclusive) => "range {writeConstant(start)} {writeConstant(end)} {inclusive}"
+            .Case(choice, fields) => "case {choice.name} [{fields.map(field => writePattern(field)).join(" ")}]"
+            .Tuple(elements) => "tuple [{elements.map(element => writePattern(element)).join(" ")}]"
+        }
+        return "({form} :{describe(pattern.type)} {at(pattern.span)})"
+    }
+
+    writeConstant(constant: Constant): string
+    {
+        var value := switch (constant.value)
+        {
+            .Null => "null"
+            .Text(text) => "{text.byteLength}:{text}"
+            .Boolean(truth) => "{truth}"
+            .Integer(number) => "{number.negative ? "-" : ""}{number.magnitude}"
+            .Float(number) => "{number}"
+            .Present(inner) => "some {writeConstant(inner)}"
+            .Several(values) => "[{values.map(item => writeConstant(item)).join(" ")}]"
+            .Case(name, tag, fields) => "{name}#{tag} [{fields.map(field => writeConstant(field)).join(" ")}]"
+        }
+        return "\{{value}:{describe(constant.type)}\}"
+    }
+
+    // Statements
+
+    writeLocals(ids: VariableId[]): string => "[{ids.map(id => writeDeclared(id)).join(" ")}]"
+
+    writeBlock(block: BoundBlock): string =>
+        "(block {writeLocals(block.locals)} {block.statements.map(statement => writeStatement(statement)).join(" ")} {at(block.span)})"
+
+    writeStatement(statement: BoundStatement): string => "({writeStep(statement)} {at(statement.span)})"
+
+    writeStep(statement: BoundStatement): string
+    {
+        switch (statement.form)
+        {
+            .Block(block) => return writeBlock(block)
+            .Variable(id, initializer) => return "var {writeVariable(id)} {write(initializer)}"
+            .Destructure(ids, initializer) => return "destructure {writeParts(ids)} {write(initializer)}"
+            .Function(variable, id) => return "local {writeVariable(variable)} {functionOf(id).linkName}"
+            .Expression(expression) => return "do {write(expression)}"
+            .Assignment(place, operator, value) => return "assign {operator} {write(place)} {write(value)}"
+            .Return(value) => return "return {write(value)}"
+            .Return(_) => return "return -"
+            .If(branch) =>
+            {
+                var otherwise := branch.otherwise
+                return "if {write(branch.condition)} {writeBlock(branch.then)} {otherwise == null ? "-" : writeStatement(otherwise)}"
+            }
+            .While(loop) => return "while {loop.isDoWhile} {loop.label ?? "-"} {write(loop.condition)} {writeBlock(loop.body)}"
+            .For(loop) =>
+            {
+                var index := loop.index
+                var parts := loop.parts
+                return "for {writeVariable(loop.variable)} {index == null ? "-" : writeVariable(index)} {parts == null ? "-" : writeParts(parts)} {loop.label ?? "-"} {write(loop.collection)} {writeBlock(loop.body)}"
+            }
+            .Lock(body) => return "lock {writeBlock(body)}"
+            .Jump(jump) => return "{jump.isBreak ? "break" : "continue"} {jump.label ?? "-"}"
+            .Try(guarded) =>
+            {
+                var cleanup := guarded.cleanup
+                var catches := guarded.catches.map(handler => "({writePart(handler.variable)} {describe(handler.type)} {writeBlock(handler.body)} {at(handler.span)})")
+                return "try {writeBlock(guarded.body)} [{catches.join(" ")}] {cleanup == null ? "-" : writeBlock(cleanup)}"
+            }
+            .Switch(subject, arms) => return "switch {write(subject)} {writeArms(arms)}"
+        }
+    }
+
+    writePart(id: VariableId?): string => id == null ? "_" : writeVariable(id)
+
+    writeParts(ids: VariableId?[]): string => "[{ids.map(id => writePart(id)).join(" ")}]"
+}

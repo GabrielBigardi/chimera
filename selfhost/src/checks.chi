@@ -1,0 +1,263 @@
+/// The checks that need the whole program, once everything in it is bound without errors: what functions
+/// throw, `mut` access, tasks, `main`, and warnings.
+import access
+import { Binder } from binder
+import concurrency
+import errors
+import names
+import { lastPart } from names
+import signatures
+import { Span } from source
+import tasks
+import { BindError, FunctionId, ModuleId } from symbols
+import syntax
+
+/// Whether a name follows the naming convention: letters and digits, starting in upper case for types and
+/// cases (`isUpper`), and in lower case for everything else (2.6).
+function isConventional(name: string, isUpper: bool): bool
+{
+    var characters := name.chars()
+    if (characters.isEmpty)
+    {
+        return false
+    }
+    var first := characters[0]
+    return first.isAsciiLetter && first.isUpper == isUpper &&
+        characters.all(character => character.isAsciiAlphanumeric)
+}
+
+/// Whether part of a module's name is in lower case, with digits and underscores after the first letter.
+function isModuleName(part: string): bool
+{
+    var characters := part.chars()
+    return !characters.isEmpty && isLowerLetter(characters[0]) &&
+        characters.all(character => isLowerLetter(character) || character.isDigit || character == '_')
+}
+
+function isLowerLetter(character: char): bool => character.isAsciiLetter && character.isLower
+
+export extension Binder
+{
+    /// `requireMain` is for a program that is run, not a library.
+    checkProgram(requireMain: bool): void or BindError
+    {
+        stopAtProblems()
+        checkTasks()
+        inferErrors()
+        checkCallbacks()
+        checkMutAccess()
+        checkConcurrency()
+        var entry := findMain(requireMain)
+        reportWarnings()
+        if (entry != null && !functionOf(entry).errors.isEmpty)
+        {
+            module = functionOf(entry).module
+            warn(functionOf(entry).span, "these error types can escape main: {displayEach(functionOf(entry).errors).sorted().join(", ")}",
+                "catch them, or allow them to end the program with exit code 1", "CHI0400")
+        }
+    }
+
+    /// Throws every problem found so far, in the order of the source.
+    stopAtProblems(): void or BindError
+    {
+        if (!problems.isEmpty)
+        {
+            throw BindError(problems: problems.sortBy(problem => problem.module.index * 1_000_000_000 + problem.diagnostic.span.start))
+        }
+    }
+
+    /// C has no room for errors, so functions passed to it can't throw (19.3).
+    checkCallbacks(): void or BindError
+    {
+        for (callback in callbacks)
+        {
+            var errors := functionOf(callback.id).errors
+            if (errors.isEmpty) { continue }
+            module = callback.module
+            record(error(callback.span, "a C callback can't throw, but this one can throw `{displayEach(errors)[0]}`",
+                "catch its errors inside the function, since C can't handle them", "CHI0038"))
+        }
+        stopAtProblems()
+    }
+
+    findMain(isRequired: bool): FunctionId? or BindError
+    {
+        var mains := declaredFunctions.filter(id => isMain(id))
+        if (mains.length > 1)
+        {
+            module = functionOf(mains[1]).module
+            throw error(
+                functionOf(mains[1]).span,
+                "an executable can't have two `main` functions",
+                "keep exactly one `main` function",
+                "CHI0008",
+            )
+        }
+        if (mains.isEmpty)
+        {
+            if (!isRequired)
+            {
+                return null
+            }
+            module = ModuleId(index: 0)
+            throw error(
+                Span(start: 0, length: 0),
+                "an executable needs one `main` function",
+                "add `function main()` with a body",
+                "CHI0008",
+            )
+        }
+        var symbol := functionOf(mains[0])
+        var parameters := parametersOf(symbol)
+        var isRight := (symbol.returnType == types.nothing || symbol.returnType == types.integer) &&
+            !isGeneric(symbol) && parameters.length <= 1 &&
+            parameters.all(parameter => !parameter.mutable && types.same(
+                parameter.type,
+                types.list(types.text),
+            ))
+        if (!isRight)
+        {
+            module = symbol.module
+            throw error(
+                symbol.span,
+                "`main` must return `void` or `int` and accept either no parameters or `args: string[]`",
+                "use a main signature from section 4.6",
+            )
+        }
+        return mains[0]
+    }
+
+    isMain(id: FunctionId): bool
+    {
+        var symbol := functionOf(id)
+        return symbol.declaration?.name == "main" && symbol.parent == null &&
+            symbol.ownerType == null && !moduleOf(symbol.module).isStandard
+    }
+
+    // Warnings
+
+    reportWarnings()
+    {
+        for (id in moduleIds)
+        {
+            if (moduleOf(id).isStandard) { continue }
+            module = id
+            if (!current.name.split(".").all(part => isModuleName(part)))
+            {
+                warn(Span(
+                    start: 0,
+                    length: 0,
+                ), "module name `{current.name}` breaks Chimera's naming convention",
+                    "use lowercase file and directory names, joining words with underscores", "CHI0300")
+            }
+            for (declaration in current.syntax.declarations) { checkNames(declaration) }
+            for (written in current.syntax.imports)
+            {
+                var names := written.names.isEmpty ? [written.alias ?? lastPart(written.module)] : written.names.map(name => name.text)
+                if (!names.any(name => current.usedImports.contains(name)))
+                {
+                    warn(
+                        written.span,
+                        "import `{written.module}` isn't used",
+                        "remove the unused import",
+                        "CHI0301",
+                    )
+                }
+            }
+        }
+        for (id in watched)
+        {
+            var variable := variableOf(id)
+            if (moduleOf(variable.module).isStandard || variable.name == "(tuple)") { continue }
+            module = variable.module
+            if (!variable.isGlobal) { checkName(variable.name, variable.span, false) }
+            if (!variable.used && !variable.exported && variable.name != "_")
+            {
+                warn(
+                    variable.span,
+                    "variable `{variable.name}` isn't used",
+                    "remove it, or use `_` to discard an evaluated value",
+                    "CHI0302",
+                )
+            }
+        }
+    }
+
+    checkName(name: string, span: Span, isUpper: bool)
+    {
+        // `_` discards a value, and names starting with `$` are the compiler's own (8.4).
+        if (name == "_" || name.startsWith("$") || isConventional(name, isUpper))
+        {
+            return
+        }
+        warn(
+            span,
+            "name `{name}` breaks Chimera's naming convention",
+            isUpper ? "use PascalCase" : "use camelCase",
+            "CHI0300",
+        )
+    }
+
+    checkNames(declaration: syntax.Declaration)
+    {
+        switch (declaration)
+        {
+            .Variable(variable) => checkName(variable.name, variable.span, false)
+            .Function(written) =>
+            {
+                if (!written.attributes.any(attribute => attribute.name == "extern"))
+                {
+                    checkName(written.name, written.span, false)
+                }
+                else if (!isConventional(written.name, false))
+                {
+                    warn(written.span, "name `{written.name}` breaks Chimera's naming convention",
+                        "use camelCase, and name the C function with `@extern(\"C\", \"{written.name}\")`", "CHI0300")
+                }
+            }
+            .Struct(structure) =>
+            {
+                checkName(structure.name, structure.span, true)
+                checkMemberNames(structure.members)
+                checkFieldNames(structure.fields)
+                for (variable in structure.statics)
+                {
+                    checkName(variable.name, variable.span, false)
+                }
+            }
+            .Enum(enumeration) =>
+            {
+                checkName(enumeration.name, enumeration.span, true)
+                checkMemberNames(enumeration.members)
+                for (choice in enumeration.cases)
+                {
+                    checkName(choice.name, choice.span, true)
+                    checkFieldNames(choice.fields)
+                }
+            }
+            .Interface(contract) =>
+            {
+                checkName(contract.name, contract.span, true)
+                checkMemberNames(contract.members)
+            }
+            .Extension(extended) => checkMemberNames(extended.members)
+        }
+    }
+
+    checkMemberNames(members: syntax.FunctionDeclaration[])
+    {
+        for (member in members)
+        {
+            if (member.kind == .Method ||
+                member.kind == .Property) { checkName(member.name, member.span, false) }
+        }
+    }
+
+    checkFieldNames(fields: syntax.FieldSyntax[])
+    {
+        for (field in fields)
+        {
+            checkName(field.name, field.span, false)
+        }
+    }
+}

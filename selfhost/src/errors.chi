@@ -1,0 +1,578 @@
+/// Which errors functions throw. A function without an `or` contract throws whatever the code in it can,
+/// worked out from the functions it calls until nothing new turns up (16.4).
+import { Binder } from binder
+import { Bound, BoundArm, BoundBlock, BoundCall, BoundStatement, BoundTry } from bound
+import builtins
+import calls
+import names
+import patterns
+import signatures
+import { Span } from source
+import stored
+import { BindError, FunctionId, ModuleId, TypeId, VariableId } from symbols
+import tasks
+
+/// The errors some code throws, and the parameters it calls or awaits, whose errors depend on what's passed.
+export struct Thrown
+{
+    errors: Set<TypeId> = []
+    parameters: Set<VariableId> = []
+}
+
+export struct GuardedCode
+{
+    guarded: BoundTry
+    module: ModuleId
+    owner: FunctionId?
+}
+
+/// Deferred code, which may not let an error out (16.6).
+export struct DeferredCode
+{
+    body: BoundBlock
+    module: ModuleId
+    owner: FunctionId?
+    span: Span
+}
+
+export extension Binder
+{
+    inferErrors(): void or BindError
+    {
+        for (id in declaredFunctions)
+        {
+            var held := functionOf(id).localVariable
+            if (held != null && !localFunctions.containsKey(held)) { localFunctions[held] = id }
+        }
+        mut var changed := true
+        while (changed)
+        {
+            changed = false
+            for (id in declaredFunctions)
+            {
+                if (inferErrorsOf(id)) { changed = true }
+            }
+        }
+        checkContracts()
+        checkInterfaceErrors()
+        for (deferred in deferredCode)
+        {
+            lookAt(deferred.owner)
+            mut var escaping := Thrown()
+            collectBlockErrors(deferred.body, mut escaping)
+            if (escaping.errors.isEmpty) { continue }
+            module = deferred.module
+            var names := displayEach(escaping.errors).map(name => "`{name}`").sorted()
+            throw error(deferred.span, "deferred code can throw {names.join(", ")}",
+                "catch it inside the deferred code, with `try` and `catch`; an error there would replace the one that may be ending the block", "CHI0042")
+        }
+        // Before the `catch` clauses: one for an undeclared error of a stored function would be reported
+        // as catching nothing, which hides the actual mistake.
+        checkStoredFunctions()
+        for (item in guardedCode) { checkCatches(item) }
+    }
+
+    /// Whether another round found out more about a function.
+    inferErrorsOf(id: FunctionId): bool
+    {
+        var symbol := functionOf(id)
+        var body := symbol.body
+        lookAt(id)
+        // An error that nobody awaited is thrown when the function ends, after any `try` that the task was
+        // spawned in (17.5).
+        mut var thrown := Thrown(errors: spawnErrors, parameters: spawnParameters)
+        if (body != null)
+        {
+            collectBlockErrors(body, mut thrown)
+        }
+        for (value in symbol.defaults)
+        {
+            if (value != null)
+            {
+                collectErrors(value, mut thrown)
+            }
+        }
+        var before := symbol.errors.length + symbol.errorParameters.length
+        symbol.errors = symbol.errors.union(thrown.errors)
+        symbol.errorParameters = symbol.errorParameters.union(thrown.parameters)
+        return symbol.errors.length + symbol.errorParameters.length > before
+    }
+
+    displayEach(types: Set<TypeId>): string[]
+    {
+        mut var names: string[] = []
+        for (type in types) { names.push(display(type)) }
+        return names
+    }
+
+    /// The errors a function declares, or those it was found to throw.
+    errorsOf(id: FunctionId): TypeId[]
+    {
+        var symbol := functionOf(id)
+        var contract := symbol.contract
+        if (contract != null)
+        {
+            return contract
+        }
+        mut var errors: TypeId[] = []
+        for (type in symbol.errors)
+        {
+            errors.push(type)
+        }
+        return errors
+    }
+
+    // What must hold
+
+    checkContracts(): void or BindError
+    {
+        for (id in declaredFunctions)
+        {
+            var symbol := functionOf(id)
+            var contract := symbol.contract
+            if (contract == null || contract.contains(types.anyError))
+            {
+                continue
+            }
+            for (type in symbol.errors)
+            {
+                if (contract.contains(type))
+                {
+                    continue
+                }
+                module = symbol.module
+                throw error(symbol.span, "function `{symbol.name}` can throw an error outside its contract",
+                    "add the error type to the `or` contract, or catch it", "CHI0013")
+            }
+        }
+        for (id in declaredFunctions)
+        {
+            var symbol := functionOf(id)
+            if (symbol.errors.isEmpty)
+            {
+                continue
+            }
+            module = symbol.module
+            if (symbol.exportName != null)
+            {
+                throw error(symbol.span, "`{symbol.name}` is exported to C but can throw {displayEach(symbol.errors).sorted().join(", ")}",
+                    "catch the errors inside the exported function", "CHI0038")
+            }
+            if (symbol.kind == .Destructor)
+            {
+                throw error(
+                    symbol.span,
+                    "a destructor can't throw",
+                    "catch the errors inside the destructor",
+                    "CHI0013",
+                )
+            }
+        }
+    }
+
+    /// What implements an interface's member throws only what the member declares.
+    checkInterfaceErrors(): void or BindError
+    {
+        mut var implementing := declaredTypes
+        for (extended in modules.map(module => module.extensions).flatten())
+        {
+            var target := extensionOf(extended).target
+            if (target != null && !implementing.contains(target))
+            {
+                implementing.push(target)
+            }
+        }
+        for (type in implementing)
+        {
+            for (contract in info(type).interfaces + interfacesFromExtensions(type))
+            {
+                checkErrorsAgainst(
+                    type,
+                    contract,
+                )
+            }
+        }
+    }
+
+    checkErrorsAgainst(type: TypeId, contract: TypeId): void or BindError
+    {
+        var definition := rootOf(contract)
+        var replaced := argumentsOf(contract)
+        for (required in info(definition).methods.values)
+        {
+            var requirement := functionOf(required)
+            var id := findImplementation(type, requirement.name, null)
+            if (id == null)
+            {
+                continue
+            }
+            var allowed := (requirement.contract ?? [])
+                .map(failure => substitute(failure, replaced))
+            if (allowed.contains(types.anyError))
+            {
+                continue
+            }
+            var extra := errorsOf(id).filter(failure => !allowed.contains(failure))
+            if (extra.isEmpty)
+            {
+                continue
+            }
+            var symbol := functionOf(id)
+            module = symbol.module
+            throw error(symbol.span, "`{symbol.name}` can throw {extra.map(failure => display(failure)).sorted().join(", ")}, which `{display(contract)}` doesn't declare",
+                "declare it on the interface member with `or {display(extra[0])}`, or catch it", "CHI0013")
+        }
+    }
+
+    /// Each `catch` has something to catch.
+    checkCatches(item: GuardedCode): void or BindError
+    {
+        lookAt(item.owner)
+        mut var remaining := Thrown()
+        collectBlockErrors(item.guarded.body, mut remaining)
+        // Nothing here says what a task that was passed in throws, so any `catch` can be for it.
+        for (parameter in remaining.parameters)
+        {
+            if (holdsTask(variableOf(parameter).type))
+            {
+                remaining.errors.add(types.anyError)
+            }
+        }
+        for (handler in item.guarded.catches)
+        {
+            if (handler.type == types.anyError)
+            {
+                remaining = Thrown()
+                continue
+            }
+            if (!remaining.errors.contains(handler.type) &&
+                !remaining.errors.contains(types.anyError))
+            {
+                module = item.module
+                mut var nodes: Bound[] = []
+                collectBlock(item.guarded.body, mut nodes)
+                var later := spawnedErrors(nodes).errors
+                throw error(handler.span, "nothing in this `try` block can throw `{display(handler.type)}`",
+                    later.contains(handler.type) ||
+                    later.contains(types.anyError) ? "`await` the task in the `try` block; a spawned call's error is thrown there, or when the function ends" : "remove this `catch`; the code in the `try` block can't fail", "CHI0011")
+            }
+            remaining.errors.remove(handler.type)
+        }
+    }
+
+    // What code throws
+
+    collectBlockErrors(block: BoundBlock, mut thrown: Thrown)
+    {
+        for (statement in block.statements)
+        {
+            collectStatementErrors(statement, mut thrown)
+        }
+    }
+
+    collectStatementErrors(statement: BoundStatement, mut thrown: Thrown)
+    {
+        switch (statement.form)
+        {
+            .Block(block) => collectBlockErrors(block, mut thrown)
+            .Variable(_, initializer) => collectErrors(initializer, mut thrown)
+            .Destructure(_, initializer) => collectErrors(initializer, mut thrown)
+            .Expression(expression) => collectErrors(expression, mut thrown)
+            .Assignment(place, _, value) =>
+            {
+                collectErrors(place, mut thrown)
+                collectErrors(value, mut thrown)
+            }
+            .Return(value) => collectErrors(value, mut thrown)
+            .If(branch) =>
+            {
+                var otherwise := branch.otherwise
+                collectErrors(branch.condition, mut thrown)
+                collectBlockErrors(branch.then, mut thrown)
+                if (otherwise != null)
+                {
+                    collectStatementErrors(otherwise, mut thrown)
+                }
+            }
+            .While(loop) =>
+            {
+                collectErrors(loop.condition, mut thrown)
+                collectBlockErrors(loop.body, mut thrown)
+            }
+            .For(loop) =>
+            {
+                collectErrors(loop.collection, mut thrown)
+                collectBlockErrors(loop.body, mut thrown)
+            }
+            .Switch(subject, arms) =>
+            {
+                collectErrors(subject, mut thrown)
+                collectArmErrors(arms, mut thrown)
+            }
+            .Lock(body) => collectBlockErrors(body, mut thrown)
+            .Try(guarded) => collectTryErrors(guarded, mut thrown)
+            _ => { }
+        }
+    }
+
+    collectTryErrors(guarded: BoundTry, mut thrown: Thrown)
+    {
+        mut var inner := Thrown()
+        collectBlockErrors(guarded.body, mut inner)
+        for (handler in guarded.catches)
+        {
+            if (handler.type == types.anyError)
+            {
+                inner = Thrown()
+            }
+            else
+            {
+                inner.errors.remove(handler.type)
+            }
+            collectBlockErrors(handler.body, mut thrown)
+        }
+        thrown.errors = thrown.errors.union(inner.errors)
+        thrown.parameters = thrown.parameters.union(inner.parameters)
+        var cleanup := guarded.cleanup
+        if (cleanup != null) { collectBlockErrors(cleanup, mut thrown) }
+    }
+
+    collectArmErrors(arms: BoundArm[], mut thrown: Thrown)
+    {
+        for (arm in arms)
+        {
+            var guard := arm.guard
+            var value := arm.value
+            var body := arm.body
+            if (guard != null)
+            {
+                collectErrors(guard, mut thrown)
+            }
+            if (value != null)
+            {
+                collectErrors(value, mut thrown)
+            }
+            if (body != null)
+            {
+                collectStatementErrors(body, mut thrown)
+            }
+        }
+    }
+
+    collectErrors(expression: Bound, mut thrown: Thrown)
+    {
+        switch (expression.form)
+        {
+            .Switch(subject, arms) =>
+            {
+                collectErrors(subject, mut thrown)
+                collectArmErrors(arms, mut thrown)
+                return
+            }
+            // The arguments are worked out here; the call's own errors come out of an `await`, or later (17.5).
+            .Spawn(call) =>
+            {
+                for (part in partsOfNode(call))
+                {
+                    collectErrors(part, mut thrown)
+                }
+                return
+            }
+            .Await(task) =>
+            {
+                if (task.form is .Spawn(call))
+                {
+                    collectErrors(call, mut thrown)
+                    return
+                }
+            }
+            .Throw(value) => thrown.errors.add(value.type)
+            .Builtin(call) =>
+            {
+                var failure := call.name == "json.decode" ? standardType(
+                    "std.json",
+                    "JsonError",
+                ) : null
+                if (failure != null)
+                {
+                    thrown.errors.add(failure)
+                }
+            }
+            _ => { }
+        }
+        for (part in partsOfNode(expression))
+        {
+            collectErrors(part, mut thrown)
+        }
+        switch (expression.form)
+        {
+            .Call(call) => collectCallErrors(call, mut thrown)
+            .Builtin(call) =>
+            {
+                if (!call.name.startsWith("list.") || call.name == "list.push" ||
+                    call.name == "list.insert")
+                {
+                    return
+                }
+                for (argument in call.arguments)
+                {
+                    if (kindOf(argument.type) == .Function)
+                    {
+                        collectCalledErrors(argument, mut thrown)
+                    }
+                }
+            }
+            .Await(_) => collectTaskErrors(mut thrown)
+            _ => { }
+        }
+    }
+
+    /// What a call itself throws, besides what working out its arguments does.
+    collectCallErrors(call: BoundCall, mut thrown: Thrown)
+    {
+        var direct := call.direct ?? localFunction(call.callee)
+        if (direct == null)
+        {
+            collectCalledErrors(call.callee, mut thrown)
+            return
+        }
+        var target := functionOf(direct)
+        for (type in errorsOf(direct)) { thrown.errors.add(type) }
+        for (effect in target.errorParameters)
+        {
+            var index := target.parameters.indexOf(effect)
+            var argument := index == null ? null : call.arguments[index]
+            if (index == null) { thrown.parameters.add(effect) }
+            else if (argument != null)
+            {
+                if (holdsTask(variableOf(effect).type)) { collectTaskErrors(mut thrown) }
+                else
+                {
+                    collectCalledErrors(argument, mut thrown)
+                }
+            }
+        }
+        // Which implementation runs isn't known, so neither is whether it awaits what it's given.
+        if ((call.dispatch || target.isAbstract) &&
+            call.arguments.any(argument => argument != null && holdsTask(argument.type)))
+        {
+            collectTaskErrors(mut thrown)
+        }
+    }
+
+    // Function values
+
+    /// The local function a value is, when that's known. It's called through the variable that holds its
+    /// closure, but that never holds anything else, so its errors are known as a named function's are.
+    localFunction(value: Bound): FunctionId?
+    {
+        if (value.form is .Variable(id)) { return localFunctions[parameterOrigin(id)] }
+        return null
+    }
+
+    /// The variable outside that a function's copy came from.
+    parameterOrigin(id: VariableId): VariableId
+    {
+        mut var origin := id
+        while (variableOf(origin).isCaptured)
+        {
+            var copy := origin
+            var owner := variableOf(copy).owner
+            var captured := owner == null ? null : functionOf(owner)
+                .captures.find(item => item.copy == copy)
+            if (captured == null)
+            {
+                return origin
+            }
+            origin = captured.original
+        }
+        return origin
+    }
+
+    /// What comes out of a function value that is called here, or passed to be called.
+    collectCalledErrors(value: Bound, mut thrown: Thrown)
+    {
+        collectFunctionErrors(value, mut thrown)
+        if (awaitsGivenTask(value)) { collectTaskErrors(mut thrown) }
+    }
+
+    /// What calling a function value can throw.
+    collectFunctionErrors(value: Bound, mut thrown: Thrown)
+    {
+        switch (value.form)
+        {
+            .Function(id, _) => collectKnownErrors(id, mut thrown)
+            .Variable(id) =>
+            {
+                var local := localFunction(value)
+                if (local != null)
+                {
+                    collectKnownErrors(local, mut thrown)
+                    return
+                }
+                collectTypeErrors(value.type, mut thrown)
+                var origin := parameterOrigin(id)
+                if (variableOf(origin).isParameter)
+                {
+                    thrown.parameters.add(origin)
+                }
+            }
+            .Conversion(inner, _) => collectFunctionErrors(inner, mut thrown)
+            .Unwrap(inner) => collectFunctionErrors(inner, mut thrown)
+            .Conditional(_, then, otherwise) =>
+            {
+                collectFunctionErrors(then, mut thrown)
+                collectFunctionErrors(otherwise, mut thrown)
+            }
+            .Binary(left, operator, right) when operator == "??" =>
+            {
+                collectFunctionErrors(left, mut thrown)
+                collectFunctionErrors(right, mut thrown)
+            }
+            .Switch(_, arms) =>
+            {
+                for (arm in arms)
+                {
+                    var result := arm.value
+                    if (result != null)
+                    {
+                        collectFunctionErrors(result, mut thrown)
+                    }
+                }
+            }
+            _ => collectTypeErrors(value.type, mut thrown)
+        }
+    }
+
+    collectKnownErrors(id: FunctionId, mut thrown: Thrown)
+    {
+        var symbol := functionOf(id)
+        for (type in errorsOf(id)) { thrown.errors.add(type) }
+        // Its own parameters are whoever calls it to fill in.
+        for (parameter in symbol.errorParameters)
+        {
+            if (!symbol.parameters.contains(parameter)) { thrown.parameters.add(parameter) }
+        }
+    }
+
+    collectTypeErrors(type: TypeId, mut thrown: Thrown)
+    {
+        var callable := functionIn(type)
+        if (callable == null)
+        {
+            return
+        }
+        for (failure in info(callable).errors)
+        {
+            thrown.errors.add(failure)
+        }
+    }
+
+    /// The function type that a type is, or that it's an optional of.
+    functionIn(type: TypeId): TypeId?
+    {
+        var element := info(type).element
+        if (kindOf(type) == .Function) { return type }
+        return kindOf(type) == .Optional && element != null ? functionIn(element) : null
+    }
+}

@@ -1,0 +1,95 @@
+// Spawning a member of an interface value runs what the value's own type has for it (13.4, 17.1).
+enum Refusal impl Error
+{
+    TooMuch(amount: int)
+}
+
+interface Greeter
+{
+    name: string
+    greet(): string => "hello from {name}"
+    leave()
+}
+
+struct Plain impl Greeter
+{
+    name: string
+    leave() { print("{name} left") }
+}
+
+struct Loud impl Greeter
+{
+    name: string
+    greet(): string => "HELLO FROM {name}"
+    leave() { print("{name} LEFT") }
+}
+
+interface Store<T>
+{
+    add(value: T, extra: T? = null): T or Refusal
+    describe(prefix: string = "store"): string
+}
+
+struct Words impl Store<string>
+{
+    first: string
+    add(value: string, extra: string? = null): string => first + value + (extra ?? ".")
+    describe(prefix: string = "words"): string => "{prefix} {first}"
+}
+
+shared class Total impl Store<int>
+{
+    mut sum: int = 0
+    add(value: int, extra: int? = null): int or Refusal
+    {
+        if (value > 100)
+        {
+            throw .TooMuch(value)
+        }
+        sum += value + (extra ?? 0)
+        return sum
+    }
+    describe(prefix: string = "total"): string => "{prefix} {sum}"
+}
+
+// The type argument can be the interface itself, whose values say only as the program runs what they are.
+function greeted<T impl Greeter>(greeter: T): string => await spawn greeter.greet()
+
+function all(greeters: Greeter[]): string[]
+{
+    mut var tasks: Task<string>[] = []
+    for (greeter in greeters)
+    {
+        tasks.push(spawn greeter.greet())
+    }
+    return tasks.map(task => await task)
+}
+
+function main()
+{
+    var plain: Greeter = Plain(name: "a" + "1")
+    var loud: Greeter = Loud(name: "b" + "2")
+    print("{await spawn plain.greet()}, {await spawn loud.greet()}")
+    print("{greeted(plain)}, {greeted(loud)}, {greeted(Loud(name: "c"))}")
+    print(all([plain, loud, Plain(name: "d")]))
+    await spawn plain.leave()
+    await spawn loud.leave()
+
+    // What's left out is up to the value's type, with or without a task.
+    var words: Store<string> = Words(first: "w" + "x")
+    var total: Store<int> = Total()
+    print("{words.describe()} {await spawn words.describe()} {await spawn words.describe("two" + "!")}")
+    try
+    {
+        print("{words.add("y")} {await spawn words.add("y")} {await spawn words.add(extra: "z", value: "y")}")
+        print("{total.add(1)} {await spawn total.add(2)} {await spawn total.add(3, extra: 4)}")
+        print(await spawn total.add(500))
+    }
+    catch (error: Refusal)
+    {
+        print(error.message)
+    }
+    print(await spawn total.describe())
+    // Nobody waits for this one but `main`.
+    spawn loud.leave()
+}

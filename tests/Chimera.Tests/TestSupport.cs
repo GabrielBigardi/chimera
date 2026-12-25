@@ -43,7 +43,7 @@ internal static class TestSupport
     public static string[] BuildOptions => Release ? ["--release"] : [];
 
     public static async Task<(int ExitCode, string Output, string Error)> Run(string command, string[] args, string? workingDirectory = null,
-        IReadOnlyDictionary<string, string>? environment = null)
+        IReadOnlyDictionary<string, string>? environment = null, int seconds = 60)
     {
         var start = new ProcessStartInfo(command)
         {
@@ -60,7 +60,7 @@ internal static class TestSupport
         using var process = Process.Start(start) ?? throw new InvalidOperationException($"failed to start {command}");
         var output = process.StandardOutput.ReadToEndAsync();
         var error = process.StandardError.ReadToEndAsync();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
         try
         {
             await process.WaitForExitAsync(timeout.Token);
@@ -69,15 +69,15 @@ internal static class TestSupport
         {
             process.Kill(entireProcessTree: true);
             await process.WaitForExitAsync();
-            throw new TimeoutException($"{command} did not finish within 60 seconds");
+            throw new TimeoutException($"{command} did not finish within {seconds} seconds");
         }
         return (process.ExitCode, await output, await error);
     }
 
     public static Task<(int ExitCode, string Output, string Error)> Cli(string[] args, string? workingDirectory = null,
-        IReadOnlyDictionary<string, string>? environment = null) =>
+        IReadOnlyDictionary<string, string>? environment = null, int seconds = 60) =>
         Run(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet",
-            [typeof(Chimera.Cli.Program).Assembly.Location, .. args], workingDirectory, environment);
+            [typeof(Chimera.Cli.Program).Assembly.Location, .. args], workingDirectory, environment, seconds);
 
     public static string Clang => Environment.GetEnvironmentVariable("CHIMERA_CLANG") ?? "clang";
 

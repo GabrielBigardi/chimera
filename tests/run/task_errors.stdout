@@ -1,0 +1,18 @@
+one failed: Missing(name: "lost")
+both isn't done yet
+the other failed: Missing(name: "lost")
+here: 4
+  finally 4
+lost: Missing(name: "lost")
+  finally -1
+here: gave up, Stuck
+  finally 4
+total 8
+each [3, 5]
+last twice 10
+lengths [3, 5]
+no total: Missing(name: "lost")
+not each: Missing(name: "lost")
+not twice: Missing(name: "lost")
+lengths [3, 27]
+caught on the spot

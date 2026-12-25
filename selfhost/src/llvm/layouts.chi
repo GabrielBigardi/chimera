@@ -1,0 +1,251 @@
+/// How types are named and laid out in LLVM.
+import { escaped } from llvm.code
+import { Emitter } from llvm.emitter
+import { EnumCaseSymbol, TypeId } from symbols
+
+/// A value's size and alignment in bytes, and, for one with members, where each starts.
+export struct Layout
+{
+    size: int
+    align: int
+    offsets: int[] = []
+}
+
+/// What LLVM writes for a value of one address and the address of what it's about: a function and its
+/// captured variables, or a boxed value and its interface's table.
+export var addressPair := "\{ ptr, ptr \}"
+
+export extension Emitter
+{
+    /// How LLVM writes a type. Naming a struct has it defined.
+    llvm(type: TypeId): string
+    {
+        var existing := typeNames[type]
+        if (existing != null) { return existing }
+        var name := llvmName(type)
+        typeNames[type] = name
+        return name
+    }
+
+    llvmName(type: TypeId): string
+    {
+        var item := info(type)
+        var element := item.element ?? type
+        switch (item.kind)
+        {
+            .Void or .Never => return "void"
+            .Boolean => return "i1"
+            .Integer or .Character => return "i{item.bits}"
+            .Float => return item.bits == 32 ? "float" : "double"
+            .String or .List or .Error or .Null or .Map or .Set or .Class or .Task or .Pointer => return "ptr"
+            .Interface or .Function => return addressPair
+            .Array => return "[{item.length} x {llvm(element)}]"
+            .Optional => return isNullable(type) ? "ptr" : "\{ i1, {llvm(element)} \}"
+            .Tuple => return tupleOf(item.elements)
+            .Struct =>
+            {
+                var name := "%\"chi.type.{escaped(typeKey(type))}\""
+                if (!structs.containsKey(name))
+                {
+                    structs[name] = type
+                }
+                return name
+            }
+            .Enum => return "\{ i32, ptr \}"
+            .Range => return "\{ i64, i64, i1 \}"
+            .TypeParameter => panic("a type parameter reached the emitter")
+        }
+    }
+
+    /// How LLVM writes values next to each other.
+    tupleOf(elements: TypeId[]): string =>
+        "\{ {elements.map(element => llvm(element)).join(", ")} \}"
+
+    /// The LLVM type of a class's objects: hidden words before the fields, one that points at the weak cell and
+    /// lock once the object needs either (chi_object_extra), and in debug builds one for the leak report.
+    objectType(type: TypeId): string
+    {
+        var name := "%\"chi.class.{escaped(typeKey(type))}\""
+        if (!objects.containsKey(name)) { objects[name] = type }
+        return name
+    }
+
+    hiddenWords: int => isRelease ? 1 : 2
+
+    /// The definitions of the structs and objects that the program uses.
+    typeDefinitions(): string[]
+    {
+        // A definition names the types of the fields, and those can be structs that nothing else in the
+        // program uses, such as `Box<int>` in a struct that's never made. They need definitions too.
+        mut var known := -1
+        while (known < structs.length)
+        {
+            known = structs.length
+            for (type in structs.values + objects.values)
+            {
+                for (field in info(type).fields)
+                {
+                    llvm(field.type)
+                }
+            }
+        }
+        mut var definitions: string[] = []
+        for ((name, type) in structs)
+        {
+            var fields := info(type).fields.map(field => llvm(field.type)).join(", ")
+            definitions.push(isPacked(type) ? "{name} = type <\{ {fields} \}>" : "{name} = type \{ {fields} \}")
+        }
+        for ((name, type) in objects)
+        {
+            var fields := info(type).fields.map(field => ", {llvm(field.type)}").join("")
+            definitions.push("{name} = type \{ ptr{isRelease ? "" : ", i64"}{fields} \}")
+        }
+        return definitions
+    }
+
+    isPacked(type: TypeId): bool => info(info(type).definition ?? type).packed
+
+    /// The size of a type in bytes, as a constant that LLVM works out.
+    bytesOf(type: TypeId): string => bytesOfLlvm(llvm(type))
+    bytesOfLlvm(type: string): string =>
+        "ptrtoint (ptr getelementptr ({type}, ptr null, i32 1) to i64)"
+
+    /// A type as text that's the same for types that are used the same way in LLVM, so they share helpers:
+    /// those that differ only in the labels of tuples, or in the errors of functions.
+    typeKey(type: TypeId): string
+    {
+        var existing := typeKeys[type]
+        if (existing != null) { return existing }
+        var item := info(type)
+        var inner := item.element
+        var name := switch (item.kind)
+        {
+            .Optional or .List or .Set or .Task or .Pointer => "{item.kind}:{typeKey(inner ?? type)}"
+            .Array => "array{item.length}:{typeKey(inner ?? type)}"
+            .Tuple or .Map => "{item.kind}:{keysOf(item.elements, ";")}"
+            .Function => "function:{keysOf(item.elements, ";")}=>{typeKey(item.result ?? type)}"
+            _ => namedKey(type)
+        }
+        typeKeys[type] = name
+        return name
+    }
+
+    keysOf(types: TypeId[], separator: string): string =>
+        types.map(type => typeKey(type)).join(separator)
+
+    namedKey(type: TypeId): string
+    {
+        var item := info(type)
+        var arguments := item.arguments.isEmpty ? "" : "<{keysOf(item.arguments, ",")}>"
+        var module := item.module
+        if (item.isNominal && item.declaration != null && module != null)
+        {
+            return "{item.kind}:{binder.moduleOf(module).key}.{types.declaredName(item.definition ?? type)}{arguments}"
+        }
+        return "{item.kind}:{item.name}{arguments}"
+    }
+
+    // Optionals
+
+    /// `T?` of a reference type (a string, list, map, set, object, error or task) is a pointer, null for none,
+    /// since those are never null; other optionals are a flag and the value. `T*?` is a pointer too, so C can
+    /// read and write one through its address as it does its own pointers (19.6).
+    isNullable(type: TypeId): bool
+    {
+        var element := info(type).element
+        return kindOf(type) == .Optional && element != null &&
+            (isReference(element) || kindOf(element) == .Pointer)
+    }
+
+    /// Whether a value is one reference that's counted.
+    isReference(type: TypeId): bool => switch (kindOf(type))
+    {
+        .String or .List or .Error or .Map or .Set or .Class or .Task => true
+        _ => false
+    }
+
+    elementOf(type: TypeId): TypeId =>
+        info(type).element ?? panic("`{types.display(type)}` has no elements")
+
+    /// Whether the optional `code` isn't null.
+    hasValue(code: string, type: TypeId): string =>
+        isNullable(type) ? out.value("icmp ne ptr {code}, null") : out.value("extractvalue {llvm(type)} {code}, 0")
+
+    /// What the optional `code` holds.
+    unwrapped(code: string, type: TypeId): string =>
+        isNullable(type) ? code : out.value("extractvalue {llvm(type)} {code}, 1")
+
+    /// `code` as an optional that holds it and takes its references.
+    wrapped(code: string, type: TypeId): string
+    {
+        if (isNullable(type)) { return code }
+        var present := out.value("insertvalue {llvm(type)} zeroinitializer, i1 true, 0")
+        return out.value("insertvalue {llvm(type)} {present}, {llvm(elementOf(type))} {code}, 1")
+    }
+
+    /// The address of the value inside the optional stored at `address`.
+    insideOptional(address: string, type: TypeId): string =>
+        isNullable(type) ? address : out.value("getelementptr {llvm(type)}, ptr {address}, i32 0, i32 1")
+
+    // Members
+
+    /// The types of a struct's fields or a tuple's elements.
+    memberTypes(type: TypeId): TypeId[] =>
+        kindOf(type) == .Struct ? info(type).fields.map(field => field.type) : info(type).elements
+
+    /// What the values of a case are stored as, together.
+    payloadOf(choice: EnumCaseSymbol): TypeId =>
+        types.plainTuple(choice.fields.map(field => field.type))
+
+    /// Whether a call of this type gives LLVM no value.
+    hasNoValue(type: TypeId): bool => kindOf(type) == .Void || kindOf(type) == .Never
+
+    /// LLVM's layout of a value, as `llvm` lays it out.
+    layoutOf(type: TypeId): Layout
+    {
+        var item := info(type)
+        switch (item.kind)
+        {
+            .Boolean => return { size: 1, align: 1 }
+            .Integer or .Character or .Float => return { size: item.bits / 8, align: item.bits / 8 }
+            .Interface or .Function or .Enum => return { size: 16, align: 8 }
+            .Range => return { size: 24, align: 8 }
+            .Array =>
+            {
+                var element := layoutOf(elementOf(type))
+                return { size: element.size * item.length, align: element.align }
+            }
+            .Optional =>
+            {
+                if (isNullable(type))
+                {
+                    return { size: 8, align: 8 }
+                }
+                return together([types.boolean, elementOf(type)])
+            }
+            .Tuple => return together(item.elements)
+            .Struct => return together(item.fields.map(field => field.type), isPacked(type))
+            _ => return { size: 8, align: 8 }
+        }
+    }
+
+    /// The layout of members one after another, each at a multiple of its alignment unless they're packed.
+    together(members: TypeId[], packed: bool = false): Layout
+    {
+        mut var offset := 0
+        mut var align := 1
+        mut var offsets: int[] = []
+        for (member in members)
+        {
+            var inner := layoutOf(member)
+            if (!packed)
+            {
+                offset = (offset + inner.align - 1) / inner.align * inner.align
+                align = align.max(inner.align)
+            }
+            offsets.push(offset)
+            offset += inner.size
+        }
+        return { size: packed ? offset : (offset + align - 1) / align * align, align: align, offsets: offsets }
+    }
+}

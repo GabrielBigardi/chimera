@@ -1,0 +1,12 @@
+-1 1 -2 1
+102 Red, not green
+1 1 -1 [1, 2, 3]
+-1 1 0
+true false [Small, Large]
+-1 1 false
+Blue
+1 1 -1
+false [High, Low]
+true -1
+true 1
+true -1 70

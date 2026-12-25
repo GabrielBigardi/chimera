@@ -1,0 +1,778 @@
+/// What functions and interface values take into tasks and top-level variables (17.4). Their types don't say
+/// what's in them, so each one that gets there is followed back to where it was made: a function to what it
+/// captures, an interface value to the type it was made from. A parameter leads on to the function's callers.
+/// This looks at finished copies of generic functions, where every type and nearly every call is known.
+import access
+import { changesReceiver } from access
+import { Binder } from binder
+import { Bound, BoundArm, BoundBuiltin, BoundCall, BoundStatement } from bound
+import builtins
+import checks
+import conversions
+import errors
+import { TableEntry } from generics
+import names
+import patterns
+import places
+import { Span } from source
+import stored
+import { BindError, FunctionId, ModuleId, TypeId, VariableId } from symbols
+
+/// Something that a variable or a task is given: a value, or what a call does to a `mut` argument.
+struct Given
+{
+    owner: FunctionId
+    value: Bound
+    changer: BoundCall? = null
+    index: int = 0
+}
+
+/// A call whose result is being followed into the function it calls, so its parameters are what this call gave.
+class Frame
+{
+    number: int
+    function: FunctionId
+    /// Null for a function that a built-in method calls, whose parameters are in `givenTo`.
+    arguments: Bound?[]?
+    /// Where the call is.
+    owner: FunctionId
+    span: Span
+    outer: Frame?
+}
+
+/// How a value gets to a task or a top-level variable: the last function that was given it on the way, and the
+/// parameter it was given as.
+struct Route
+{
+    isKept: bool
+    through: FunctionId? = null
+    parameter: VariableId? = null
+}
+
+struct Arrival
+{
+    given: Given
+    isKept: bool
+}
+
+struct Use
+{
+    owner: FunctionId
+    span: Span
+}
+
+struct Caller
+{
+    owner: FunctionId
+    call: BoundCall
+}
+
+/// A function where it's named.
+struct NamedFunction
+{
+    id: FunctionId
+    span: Span
+}
+
+struct Followed
+{
+    variable: VariableId
+    /// The number of the call it's in, or 0.
+    frame: int
+}
+
+struct Place
+{
+    module: ModuleId
+    span: Span
+}
+
+enum Refusal
+{
+    /// A value that can't be sent.
+    Value
+    /// A function that uses one.
+    Function
+    /// What's in it can't be seen.
+    Unknown
+    /// A function that sends what it's given, used as a value.
+    Passes
+}
+
+export extension Binder
+{
+    checkSent(): void or BindError
+    {
+        for (id in declaredFunctions)
+        {
+            var held := functionOf(id).localVariable
+            if (held != null && !localFunctions.containsKey(held)) { localFunctions[held] = id }
+        }
+        var tracer := Tracer(binder: this)
+        for (id in declaredFunctions) { tracer.findGiven(id) }
+        tracer.followAll()
+        stopAtProblems()
+    }
+}
+
+/// Whether a built-in keeps a function it's given, instead of calling it.
+function keeps(call: BoundBuiltin): bool => call.name == "array.filled" || changesReceiver(call.name)
+
+function frameOf(frame: Frame?, id: FunctionId): Frame?
+{
+    mut var found := frame
+    while (found != null && found.function != id) { found = found.outer }
+    return found
+}
+
+class Tracer
+{
+    binder: Binder
+    mut givenTo: Map<VariableId, Given[]> = [:]
+    mut callsOf: Map<FunctionId, Caller[]> = [:]
+    mut usedAsValues: Map<FunctionId, Use[]> = [:]
+    mut arrivals: Arrival[] = []
+    mut hiding: Map<TypeId, bool> = [:]
+    mut followed: Set<Followed> = []
+    /// Where something was refused. The same value can be sent more than once, which is one mistake.
+    mut refused: Set<Place> = []
+    mut frames: int = 0
+
+    followAll()
+    {
+        for (arrival in arrivals)
+        {
+            followed = []
+            var given := arrival.given
+            var route := Route(isKept: arrival.isKept)
+            // Outside generic functions this was already checked as the call was bound.
+            if (!arrival.isKept && !canSend(given.value.type))
+            {
+                refuse(given.owner, given.value.span, null, "a `{binder.display(given.value.type)}`", route, .Value)
+                continue
+            }
+            followGiven(given, null, route)
+        }
+    }
+
+    canSend(type: TypeId): bool
+    {
+        mut var visited: Set<TypeId> = []
+        return binder.isSendable(type, mut visited)
+    }
+
+    /// Whether values of the type can have a function or an interface value in them. An object can too, but
+    /// only shared ones can be sent, and what those hold is up to them (14.6).
+    hides(type: TypeId): bool
+    {
+        var known := hiding[type]
+        if (known != null) { return known }
+        mut var visited: Set<TypeId> = []
+        var found := hidesAny(type, mut visited)
+        hiding[type] = found
+        return found
+    }
+
+    hidesAny(type: TypeId, mut visited: Set<TypeId>): bool
+    {
+        if (visited.contains(type))
+        {
+            return false
+        }
+        visited.add(type)
+        var kind := binder.kindOf(type)
+        if (kind == .Function || kind == .Interface)
+        {
+            return true
+        }
+        for (part in binder.partsOf(type))
+        {
+            if (hidesAny(part, mut visited))
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Finding what's given
+
+    /// Finds what a function gives to variables, tasks and other functions, as far as that can hide something.
+    findGiven(owner: FunctionId)
+    {
+        var symbol := binder.functionOf(owner)
+        var body := symbol.body
+        if (body == null) { return }
+        mut var statements: BoundStatement[] = []
+        binder.collectStatements(body, mut statements)
+        for (statement in statements)
+        {
+            switch (statement.form)
+            {
+                .Variable(id, initializer) => give(id, initializer, owner)
+                .Destructure(ids, initializer) =>
+                {
+                    for (id in ids)
+                    {
+                        give(id, initializer, owner)
+                    }
+                }
+                .For(loop) =>
+                {
+                    give(loop.variable, loop.collection, owner)
+                    for (id in loop.parts ?? [])
+                    {
+                        give(id, loop.collection, owner)
+                    }
+                }
+                .Switch(subject, arms) => giveArms(subject, arms, owner)
+                .Assignment(place, _, value) => change(place, { owner: owner, value: value })
+                _ => { }
+            }
+        }
+        mut var nodes: Bound[] = []
+        binder.collectBlock(body, mut nodes)
+        for (value in symbol.defaults)
+        {
+            if (value != null) { binder.collectNodes(value, mut nodes) }
+        }
+        findIn(nodes, owner)
+    }
+
+    findIn(nodes: Bound[], owner: FunctionId)
+    {
+        // Functions that are called, or given to a built-in method that calls them, by where they're written.
+        mut var called: Set<NamedFunction> = []
+        mut var named: NamedFunction[] = []
+        for (node in nodes)
+        {
+            switch (node.form)
+            {
+                .Switch(subject, arms) => giveArms(subject, arms, owner)
+                .Is(value, pattern) =>
+                {
+                    for (id in binder.patternVariables(pattern))
+                    {
+                        give(id, value, owner)
+                    }
+                }
+                .Spawn(spawned) =>
+                {
+                    if (spawned.form is .Call(call))
+                    {
+                        for (argument in call.arguments)
+                        {
+                            if (argument != null)
+                            {
+                                arrivals.push({ given: Given(owner: owner, value: argument), isKept: false })
+                            }
+                        }
+                        arrivals.push({ given: Given(owner: owner, value: call.callee), isKept: false })
+                    }
+                }
+                .Call(call) =>
+                {
+                    var callee := functionNamed(call.callee)
+                    if (callee != null)
+                    {
+                        called.add({ id: callee, span: call.callee.span })
+                    }
+                    for (target in targets(call))
+                    {
+                        callsOf[target] = (callsOf[target] ?? []) + [{ owner: owner, call: call }]
+                    }
+                    for (item in binder.mutArguments(call))
+                    {
+                        change(item.argument, { owner: owner, value: item.argument, changer: call, index: item.index })
+                    }
+                }
+                .Builtin(call) =>
+                {
+                    var receiver := call.receiver
+                    if (receiver != null && changesReceiver(call.name))
+                    {
+                        for (argument in call.arguments)
+                        {
+                            change(receiver, { owner: owner, value: argument })
+                        }
+                    }
+                    if (!keeps(call))
+                    {
+                        for (argument in call.arguments)
+                        {
+                            var id := functionNamed(argument)
+                            if (id != null)
+                            {
+                                called.add({ id: id, span: argument.span })
+                            }
+                        }
+                        giveCallbacks(call, owner)
+                    }
+                }
+                .Function(id, _) => named.push({ id: id, span: node.span })
+                .Variable(_) =>
+                {
+                    var id := functionNamed(node)
+                    if (id != null)
+                    {
+                        named.push({ id: id, span: node.span })
+                    }
+                }
+                _ => { }
+            }
+        }
+        for (item in named)
+        {
+            if (!called.contains(item))
+            {
+                usedAsValues[item.id] = (usedAsValues[item.id] ?? []) + [{ owner: owner, span: item.span }]
+            }
+        }
+    }
+
+    /// A built-in method calls a function with what the list has in it, or with what it returned before.
+    giveCallbacks(call: BoundBuiltin, owner: FunctionId)
+    {
+        mut var ids: FunctionId[] = []
+        mut var values: Bound[] = []
+        var receiver := call.receiver
+        if (receiver != null) { values.push(receiver) }
+        for (argument in call.arguments)
+        {
+            var id := functionNamed(argument)
+            if (id != null) { ids.push(id) }
+            if (binder.kindOf(argument.type) != .Function) { values.push(argument) }
+        }
+        for (id in ids)
+        {
+            for (parameter in binder.functionOf(id).parameters)
+            {
+                for (value in values) { give(parameter, value, owner) }
+                for (other in ids)
+                {
+                    for (value in returned(other)) { give(parameter, value, other) }
+                }
+            }
+        }
+    }
+
+    give(id: VariableId?, value: Bound, owner: FunctionId)
+    {
+        if (id != null)
+        {
+            put(id, { owner: owner, value: value })
+        }
+    }
+
+    giveArms(subject: Bound, arms: BoundArm[], owner: FunctionId)
+    {
+        for (arm in arms)
+        {
+            for (id in arm.variables) { give(id, subject, owner) }
+        }
+    }
+
+    put(id: VariableId, given: Given)
+    {
+        if (hides(binder.variableOf(id).type) && hides(given.value.type))
+        {
+            givenTo[id] = (givenTo[id] ?? []) + [given]
+        }
+    }
+
+    change(place: Bound, given: Given)
+    {
+        var root := binder.rootVariable(place)
+        if (root == null || !hides(given.value.type)) { return }
+        if (binder.variableOf(root).isGlobal) { arrivals.push({ given: given, isKept: true }) }
+        else
+        {
+            put(root, given)
+        }
+    }
+
+    functionNamed(value: Bound): FunctionId?
+    {
+        if (value.form is .Function(id, _)) { return id }
+        return binder.localFunction(value)
+    }
+
+    returned(id: FunctionId): Bound[]
+    {
+        var body := binder.functionOf(id).body
+        mut var values: Bound[] = []
+        if (body == null)
+        {
+            return values
+        }
+        mut var statements: BoundStatement[] = []
+        binder.collectStatements(body, mut statements)
+        for (statement in statements)
+        {
+            if (statement.form is .Return(value) && value != null)
+            {
+                values.push(value)
+            }
+        }
+        return values
+    }
+
+    /// The functions that a call can run, if they're known. Through an interface that's what the types that are
+    /// ever used as one have for the member.
+    targets(call: BoundCall): FunctionId[]
+    {
+        mut var found: FunctionId[] = []
+        if (!call.dispatch)
+        {
+            var target := binder.knownTarget(call)
+            if (target != null) { found.push(target) }
+            return found
+        }
+        for (entry in implementations(call))
+        {
+            var method := entry.method
+            if (method != null && binder.functionOf(method).body != null && !found.contains(method)) { found.push(method) }
+        }
+        return found
+    }
+
+    implementations(call: BoundCall): TableEntry[]
+    {
+        mut var entries: TableEntry[] = []
+        var direct := call.direct
+        var owner := direct == null ? null : binder.functionOf(direct).ownerType
+        if (owner == null)
+        {
+            return entries
+        }
+        var contract := binder.rootOf(owner)
+        var index := binder.info(contract).methods.values.findIndex(id => id == direct)
+        if (index == null)
+        {
+            return entries
+        }
+        for (table in binder.tables.values)
+        {
+            if (binder.rootOf(table.contract) == contract)
+            {
+                entries.push(table.entries[index])
+            }
+        }
+        return entries
+    }
+
+    // Following it back
+
+    followGiven(given: Given, frame: Frame?, route: Route)
+    {
+        var changer := given.changer
+        if (changer == null)
+        {
+            follow(given.value, given.owner, frame, route)
+            return
+        }
+        // What the function puts in its `mut` parameter.
+        var found := targets(changer)
+        if (found.isEmpty) { unknown(given.value.type, given.value.span, given.owner, frame, route) }
+        for (target in found)
+        {
+            if (frameOf(frame, target) != null)
+            {
+                followArguments(changer, given.owner, frame, route)
+                continue
+            }
+            var inner := enter(target, changer.arguments, given.owner, given.value.span, frame)
+            for (inside in givenTo[binder.functionOf(target).parameters[given.index]] ?? []) { followGiven(inside, inner, route) }
+        }
+    }
+
+    enter(id: FunctionId, arguments: Bound?[]?, owner: FunctionId, span: Span, outer: Frame?): Frame
+    {
+        frames += 1
+        return Frame(number: frames, function: id, arguments: arguments, owner: owner, span: span, outer: outer)
+    }
+
+    follow(value: Bound, owner: FunctionId, frame: Frame?, route: Route)
+    {
+        if (!hides(value.type))
+        {
+            return
+        }
+        switch (value.form)
+        {
+            .Constant(_) => { }
+            .Default => { }
+            .Throw(_) => { }
+            .Function(id, _) => followCaptures(id, value.span, owner, frame, route)
+            .Variable(id) => followVariable(id, value.span, owner, frame, route)
+            .Conversion(inner, _) =>
+            {
+                if (hidesType(inner.type, value.type) && !canSend(inner.type))
+                {
+                    refuse(owner, value.span, frame, "a `{binder.display(inner.type)}`", route, .Value)
+                }
+                else
+                {
+                    follow(inner, owner, frame, route)
+                }
+            }
+            .Unwrap(inner) => follow(inner, owner, frame, route)
+            .Field(receiver, _) =>
+            {
+                // What's in an object can have been put there anywhere.
+                if (binder.kindOf(receiver.type) == .Class)
+                {
+                    unknown(value.type, value.span, owner, frame, route)
+                }
+                else
+                {
+                    follow(receiver, owner, frame, route)
+                }
+            }
+            .Index(receiver, _) => follow(receiver, owner, frame, route)
+            .MapEntry(receiver, _) => follow(receiver, owner, frame, route)
+            .OptionalAccess(_, access) => follow(access, owner, frame, route)
+            .Conditional(_, then, otherwise) => followEach([then, otherwise], owner, frame, route)
+            .Binary(left, _, right) => followEach([left, right], owner, frame, route)
+            .Switch(_, arms) =>
+            {
+                for (arm in arms)
+                {
+                    var result := arm.value
+                    if (result != null)
+                    {
+                        follow(result, owner, frame, route)
+                    }
+                }
+            }
+            .Aggregate(values, _) => followEach(values, owner, frame, route)
+            .Enum(_, values, _) => followEach(values, owner, frame, route)
+            .With(inner, changes) => followEach([inner] + changes.map(change => change.value), owner, frame, route)
+            .Builtin(call) => followBuiltin(call, value, owner, frame, route)
+            .Call(call) => followResult(call, value, owner, frame, route)
+            _ => unknown(value.type, value.span, owner, frame, route)
+        }
+    }
+
+    followEach(values: Bound[], owner: FunctionId, frame: Frame?, route: Route)
+    {
+        for (value in values) { follow(value, owner, frame, route) }
+    }
+
+    /// Whether a conversion makes an interface value, whose type doesn't say what it was made from.
+    hidesType(from: TypeId, to: TypeId): bool => binder.kindOf(withoutNull(to)) == .Interface && binder.kindOf(withoutNull(from)) != .Interface
+
+    withoutNull(type: TypeId): TypeId => binder.kindOf(type) == .Optional ? binder.info(type).element ?? type : type
+
+    followBuiltin(call: BoundBuiltin, value: Bound, owner: FunctionId, frame: Frame?, route: Route)
+    {
+        var receiver := call.receiver
+        if (receiver != null)
+        {
+            follow(receiver, owner, frame, route)
+        }
+        for (argument in call.arguments)
+        {
+            if (binder.kindOf(argument.type) != .Function || keeps(call))
+            {
+                follow(argument, owner, frame, route)
+            }
+        }
+        if (keeps(call))
+        {
+            return
+        }
+        for (argument in call.arguments)
+        {
+            if (binder.kindOf(argument.type) != .Function)
+            {
+                continue
+            }
+            // `map` gives what the function returns.
+            var id := functionNamed(argument)
+            if (id == null)
+            {
+                unknown(value.type, value.span, owner, frame, route)
+                continue
+            }
+            if (frameOf(frame, id) != null)
+            {
+                continue
+            }
+            for (result in returned(id))
+            {
+                follow(result, id, enter(id, null, owner, value.span, frame), route)
+            }
+        }
+    }
+
+    followCaptures(id: FunctionId, span: Span, owner: FunctionId, frame: Frame?, route: Route)
+    {
+        for (captured in binder.functionOf(id).captures)
+        {
+            var original := binder.variableOf(captured.original)
+            if (!canSend(original.type))
+            {
+                refuse(owner, span, frame, "this function uses `{original.name}`, a `{binder.display(original.type)}`, so it", route, .Function)
+            }
+            else if (hides(original.type)) { followVariable(captured.original, span, owner, frame, route) }
+        }
+    }
+
+    followVariable(id: VariableId, span: Span, owner: FunctionId, frame: Frame?, route: Route)
+    {
+        var origin := binder.parameterOrigin(id)
+        var symbol := binder.variableOf(origin)
+        // What a top-level variable is given was checked on its way there.
+        if (symbol.isGlobal)
+        {
+            return
+        }
+        // A lambda's copy is of a variable in a function around it.
+        var home := symbol.owner ?? owner
+        var place := home == owner ? frame : frameOf(frame, home)
+        var key: Followed = { variable: origin, frame: place?.number ?? 0 }
+        if (followed.contains(key))
+        {
+            return
+        }
+        followed.add(key)
+        var local := binder.localFunctions[origin]
+        if (local != null)
+        {
+            followCaptures(local, span, home, place, route)
+            return
+        }
+        var given := givenTo[origin] ?? []
+        for (item in given)
+        {
+            followGiven(item, item.owner == home ? place : frameOf(place, item.owner), route)
+        }
+        if (symbol.isParameter)
+        {
+            followParameter(origin, span, home, place, owner, frame, route)
+        }
+        else if (given.isEmpty)
+        {
+            unknown(symbol.type, span, owner, frame, route)
+        }
+    }
+
+    followParameter(origin: VariableId, span: Span, home: FunctionId, place: Frame?, owner: FunctionId, frame: Frame?, route: Route)
+    {
+        var symbol := binder.functionOf(home)
+        var index := symbol.parameters.findIndex(id => id == origin) ?? 0
+        var arguments := place?.arguments
+        if (place != null && arguments != null)
+        {
+            followArgument(arguments[index], home, index, place.owner, place.outer, place, route)
+            return
+        }
+        var uses := usedAsValues[home] ?? []
+        if (symbol.lambda != null && !uses.isEmpty)
+        {
+            unknown(binder.variableOf(origin).type, span, owner, frame, route)
+            return
+        }
+        var next := route with { through: home, parameter: origin }
+        for (use in uses)
+        {
+            refuse(use.owner, use.span, null, "`{binder.displayNameOf(home)}` can't be used as a function value, because whoever calls it can't know that what it's given", next, .Passes)
+        }
+        for (caller in callsOf[home] ?? []) { followArgument(caller.call.arguments[index], home, index, caller.owner, null, null, next) }
+    }
+
+    /// One left out is the parameter's default, which the function works out itself.
+    followArgument(argument: Bound?, target: FunctionId, index: int, caller: FunctionId, outer: Frame?, own: Frame?, route: Route)
+    {
+        if (argument != null)
+        {
+            follow(argument, caller, outer, route)
+            return
+        }
+        var symbol := binder.functionOf(target)
+        var position := index - (symbol.parameters.length - symbol.defaults.length)
+        var value := position < 0 ? null : symbol.defaults[position]
+        if (value != null)
+        {
+            follow(value, target, own, route)
+        }
+    }
+
+    followResult(call: BoundCall, value: Bound, owner: FunctionId, frame: Frame?, route: Route)
+    {
+        var found := targets(call)
+        var hasFields := call.dispatch && implementations(call).any(entry => entry.method == null)
+        var receiver := call.arguments.isEmpty ? null : call.arguments[0]
+        if (hasFields && receiver != null) { follow(receiver, owner, frame, route) }
+        if (found.isEmpty && !hasFields) { unknown(value.type, value.span, owner, frame, route) }
+        for (target in found)
+        {
+            if (frameOf(frame, target) != null)
+            {
+                followArguments(call, owner, frame, route)
+                continue
+            }
+            for (result in returned(target)) { follow(result, target, enter(target, call.arguments, owner, value.span, frame), route) }
+        }
+    }
+
+    /// A function that calls itself can give back anything it's given.
+    followArguments(call: BoundCall, owner: FunctionId, frame: Frame?, route: Route)
+    {
+        for (argument in call.arguments)
+        {
+            if (argument != null)
+            {
+                follow(argument, owner, frame, route)
+            }
+        }
+    }
+
+    unknown(type: TypeId, span: Span, owner: FunctionId, frame: Frame?, route: Route)
+    {
+        var what := binder.functionIn(type) != null ? "what this function uses isn't known here, so it" : "what's in this `{binder.display(type)}` isn't known here, so it"
+        refuse(owner, span, frame, what, route, .Unknown)
+    }
+
+    /// Reports what can't be sent where it's written, or where the function was called that made it.
+    refuse(owner: FunctionId, span: Span, frame: Frame?, what: string, route: Route, refusal: Refusal)
+    {
+        mut var user := owner
+        mut var place := span
+        mut var around := frame
+        while (around != null)
+        {
+            user = around.owner
+            place = around.span
+            around = around.outer
+        }
+        var module := binder.functionOf(user).module
+        var key: Place = { module: module, span: place }
+        // What the library does with functions of its own can't be changed by who uses it.
+        if (binder.moduleOf(module).isStandard || refused.contains(key)) { return }
+        refused.add(key)
+        binder.module = module
+        var goal := route.isKept ? "kept in a top-level `mut var`, where other tasks could use it" : "sent to another task"
+        var help := switch (refusal)
+        {
+            .Passes => "call it by its name, or write a function that does"
+            .Unknown => "send a function or an object straight from where it's made, or make it in the task"
+            _ => "use a `shared class`, or copy the data into a struct"
+        }
+        var message := refusal == .Passes ? "{what} is {goal}" : "{what} can't be {goal}{describe(route)}"
+        binder.record(binder.error(place, message, help, route.isKept ? "CHI0035" : "CHI0017"))
+    }
+
+    describe(route: Route): string
+    {
+        var through := route.through
+        var parameter := route.parameter
+        if (through == null || parameter == null)
+        {
+            return ""
+        }
+        var symbol := binder.variableOf(parameter)
+        return ", which `{binder.displayNameOf(through)}` does{symbol.isThis ? "" : " with `{symbol.name}`"}"
+    }
+}

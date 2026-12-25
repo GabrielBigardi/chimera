@@ -68,8 +68,14 @@ page 2
 page 3
 ```
 
-The pages finish in reverse order, but the results come out in the order they were awaited. A
-`Task` can't be returned or stored anywhere that outlives the function.
+The pages finish in reverse order, but the results come out in the order they were awaited.
+
+A `Task` can be kept in a list, as here, or in a struct, tuple or enum. It can't be returned or stored
+anywhere that outlives the function, so a class can't have one in a field, and a value that holds one
+can't be used as an interface value.
+
+A lambda waits for its tasks too, so `pages.map(page => spawn fetch(page))` would fetch the pages one
+after another. The compiler refuses it: start the tasks in a loop, as above.
 
 ## Errors in tasks
 
@@ -111,6 +117,12 @@ function main()
 page 1
 failed: NotFound(page: 2)
 ```
+
+If nothing awaits a task that failed, its error is thrown when the function that spawned it ends. So
+put the `await` in the `try`, not only the `spawn`.
+
+A function can also await a task that it's given. The task's errors then come out of the call, so a
+`catch` around `waitFor(bad)` works just the same.
 
 ## Channels
 
@@ -255,7 +267,9 @@ function main()
 2
 ```
 
-A plain `class` can't be passed to a task at all; the compiler says so.
+A plain `class` can't be passed to a task at all; the compiler says so. That goes for a function that uses
+one, too, and for an object used through an interface. A handler for `http.Server.serve` runs in a task for
+each connection, for example, so what it counts belongs in a `shared class`.
 
 ## How tasks run
 

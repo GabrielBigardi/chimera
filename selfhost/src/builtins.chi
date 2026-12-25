@@ -1,0 +1,985 @@
+/// Functions and methods that are part of the language: `print`, a list's `map`, and so on (21).
+import { Binder } from binder
+import { Bound, BoundBlock, BoundStatement, Constant } from bound
+import calls
+import constants
+import conversions
+import { made } from conversions
+import expressions
+import names
+import { Span } from source
+import { BindError, TypeId } from symbols
+import syntax
+
+/// What a built-in method takes and gives.
+struct Shape
+{
+    names: string[] = []
+    /// Null for an argument of any type.
+    types: TypeId?[] = []
+    result: TypeId
+    defaults: Bound?[] = []
+}
+
+/// The list methods that a range has too.
+function isRangeMember(name: string): bool => switch (name)
+{
+    "toList" or "map" or "filter" or "reduce" or "contains" or "any" or "all" or "count" or "find" or "sum" or "min" or "max" or "reversed" or "join" => true
+    _ => false
+}
+
+/// The parameters in the order their arguments are written, and those left out after them.
+function writtenOrder(names: string[], arguments: syntax.ArgumentSyntax[]): int[]
+{
+    mut var order: int[] = []
+    for (argument, i in arguments)
+    {
+        var name := argument.name
+        order.push(name == null ? i : names.indexOf(name) ?? -1)
+    }
+    for (i in 0..<names.length)
+    {
+        if (!order.contains(i))
+        {
+            order.push(i)
+        }
+    }
+    return order
+}
+
+export extension Binder
+{
+    builtinNode(
+        name: string,
+        receiver: Bound?,
+        arguments: Bound[],
+        result: TypeId,
+        span: Span,
+        order: int[] = [],
+        typeArgument: TypeId? = null,
+    ): Bound =>
+        made(
+            .Builtin(
+                { name: name,
+                    receiver: receiver,
+                    arguments: arguments,
+                    order: order,
+                    typeArgument: typeArgument },
+            ),
+            result,
+            span,
+        )
+
+    textNode(text: string, span: Span): Bound =>
+        made(.Constant(Constant(type: types.text, value: .Text(text))), types.text, span)
+
+    nullNode(type: TypeId, span: Span): Bound =>
+        made(.Constant(Constant(type: type, value: .Null)), type, span)
+
+    /// `() => ?`: an action whose result is worked out from its body.
+    actionType: TypeId => types.callable([], [], types.bottom, [])
+
+    bindBuiltin(
+        name: string,
+        arguments: syntax.ArgumentSyntax[],
+        span: Span,
+        expected: TypeId?,
+    ): Bound or BindError
+    {
+        switch (name)
+        {
+            "print" or "printError" =>
+            {
+                var values := builtinArguments(["value"], [null], arguments, span)
+                requirePrintable(values[0].type, values[0].span)
+                return builtinNode(name, null, values, types.nothing, span)
+            }
+            "panic" => return builtinNode(
+                name,
+                null,
+                builtinArguments(["message"], [types.text], arguments, span),
+                types.bottom,
+                span,
+            )
+            "assert" =>
+            {
+                var values := builtinArguments(
+                    ["condition", "message"],
+                    [types.boolean, types.text],
+                    arguments,
+                    span,
+                    [null, textNode("assertion failed", span)],
+                )
+                return builtinNode(
+                    name,
+                    null,
+                    values,
+                    types.nothing,
+                    span,
+                    writtenOrder(["condition", "message"], arguments),
+                )
+            }
+            "assertEqual" => return bindAssertEqual(arguments, span)
+            "assertThrows" => return bindAssertThrows(arguments, span)
+            "sizeOf" or "alignOf" => return bindSizeOf(name, arguments, span)
+            "capture" => return bindCapture(arguments, span)
+            "char.fromCode" => return builtinNode(
+                name,
+                null,
+                builtinArguments(["code"], [types.integer], arguments, span),
+                types.optional(types.character),
+                span,
+            )
+            "string.fromUtf8" or "string.fromUtf8Lossy" =>
+            {
+                var bytes := builtinArguments(["bytes"], [types.list(types.byte)], arguments, span)
+                return builtinNode(
+                    name,
+                    null,
+                    bytes,
+                    name == "string.fromUtf8" ? types.optional(types.text) : types.text,
+                    span,
+                )
+            }
+            "int.parse" or "float.parse" =>
+            {
+                var values := builtinArguments(["text"], [types.text], arguments, span)
+                return builtinNode(
+                    name,
+                    null,
+                    values,
+                    expected ?? types.optional(name == "int.parse" ? types.integer : types.real),
+                    span,
+                )
+            }
+            _ => throw error(
+                span,
+                "built-in function `{name}` isn't available",
+                "check the imported module and function name",
+            )
+        }
+    }
+
+    bindAssertEqual(arguments: syntax.ArgumentSyntax[], span: Span): Bound or BindError
+    {
+        if (arguments.length != 2) { throw error(
+            span,
+            "`assertEqual` needs two values",
+            "pass actual and expected values",
+        ) }
+        var indexes := mapArguments(["actual", "expected"], arguments)
+        var first := bindExpression(arguments[0].value)
+        var second := bindExpression(arguments[1].value, first.type)
+        var type := commonType(first.type, second.type, span)
+        requireEquality(type, span)
+        var a := convert(first, type, first.span)
+        var b := convert(second, type, second.span)
+        return builtinNode(
+            "assertEqual",
+            null,
+            indexes[0] == 0 ? [a, b] : [b, a],
+            types.nothing,
+            span,
+            indexes,
+        )
+    }
+
+    bindAssertThrows(arguments: syntax.ArgumentSyntax[], span: Span): Bound or BindError
+    {
+        if (arguments.length != 2)
+        {
+            throw error(
+                span,
+                "`assertThrows` needs an expected error and an action",
+                "pass an error value and a zero-argument function",
+            )
+        }
+        var indexes := mapArguments(["expected", "action"], arguments)
+        var first := bindExpression(arguments[0].value, indexes[0] == 1 ? actionType : null)
+        var second := bindExpression(arguments[1].value, indexes[1] == 1 ? actionType : null)
+        var values := indexes[0] == 0 ? [first, second] : [second, first]
+        if (!info(values[0].type).isError)
+        {
+            throw error(
+                span,
+                "the expected value must implement `Error`",
+                "pass the error that the action should throw",
+            )
+        }
+        checkAction(values[1], span)
+        return builtinNode("assertThrows", null, values, types.nothing, span, indexes)
+    }
+
+    checkAction(action: Bound, span: Span): void or BindError
+    {
+        if (kindOf(action.type) != .Function || !info(action.type).elements.isEmpty)
+        {
+            throw error(
+                span,
+                "the action must be a zero-argument function",
+                "wrap the call in `() => call()`",
+            )
+        }
+    }
+
+    bindSizeOf(name: string, arguments: syntax.ArgumentSyntax[], span: Span): Bound or BindError
+    {
+        if (arguments.length != 1 || arguments[0].name != null || arguments[0].mutable)
+        {
+            throw error(span, "`{name}` takes one type", "write `{name}(TypeName)`")
+        }
+        var place := arguments[0].span
+        var type := resolveType(typeFrom(arguments[0].value))
+        requireValueType(type, place)
+        if (kindOf(type) == .TypeParameter || kindOf(type) == .Interface)
+        {
+            throw error(place, "`{name}` needs a concrete type", "use a concrete type")
+        }
+        return builtinNode(name, null, [], types.integer, span, typeArgument: type)
+    }
+
+    /// The type an argument names, as in `sizeOf(Point[4])`.
+    typeFrom(expression: syntax.Expression): syntax.TypeSyntax or BindError
+    {
+        switch (expression.form)
+        {
+            .Name(name) => return syntax.TypeSyntax(form: .Named(name, []), span: expression.span)
+            .Member(member) =>
+            {
+                var receiver := member.receiver
+                if (receiver != null && typeFrom(receiver).form is .Named(outer, _))
+                {
+                    return syntax.TypeSyntax(
+                        form: .Named("{outer}.{member.name}", []),
+                        span: expression.span,
+                    )
+                }
+            }
+            .Index(receiver, index) =>
+            {
+                if (index.form is .Literal(.Integer(length)))
+                {
+                    return syntax.TypeSyntax(
+                        form: .Array(typeFrom(receiver), length.magnitude as int),
+                        span: expression.span,
+                    )
+                }
+            }
+            _ => { }
+        }
+        throw error(expression.span, "this argument must be a type", "write a type name")
+    }
+
+    bindCapture(arguments: syntax.ArgumentSyntax[], span: Span): Bound or BindError
+    {
+        if (arguments.length != 1 ||
+            arguments[0]
+            .mutable) { throw error(
+                span,
+                "`capture` takes one function",
+                "write `capture(() => call())`",
+            ) }
+        var action := bindExpression(arguments[0].value, actionType)
+        checkAction(action, span)
+        var result := info(action.type).result ?? types.nothing
+        if (kindOf(result) == .Void || kindOf(result) == .Never)
+        {
+            throw error(
+                span,
+                "`capture` needs an action that produces a value",
+                "return a value from the action",
+            )
+        }
+        var outcome := standardType("std.prelude", "Outcome")
+        if (outcome == null) { throw error(
+            span,
+            "the standard library's `Outcome` type is unavailable",
+            "rebuild the compiler with its standard library",
+        ) }
+        return builtinNode(
+            "capture",
+            null,
+            [action],
+            instantiate(outcome, [result, capturedError(action)]),
+            span,
+        )
+    }
+
+    standardType(key: string, name: string): TypeId?
+    {
+        var owner := modules.find(module => module.key == key)
+        if (owner != null && owner.members[name] is .Type(type, _)) { return type }
+        return null
+    }
+
+    /// `capture` names the single error type its action can throw when every call in it declares its
+    /// errors (16.10); otherwise the failure holds any `Error`. Inferred error sets aren't known yet.
+    capturedError(action: Bound): TypeId
+    {
+        mut var nodes: Bound[] = []
+        mut var body: BoundBlock? = null
+        if (action.form is .Function(id, _))
+        {
+            body = functionOf(id).body
+        }
+        if (body == null)
+        {
+            collectNodes(action, mut nodes)
+        }
+        else
+        {
+            collectBlock(body, mut nodes)
+        }
+        mut var errors: Set<TypeId> = []
+        for (node in nodes)
+        {
+            switch (node.form)
+            {
+                .Throw(value) => errors.add(value.type)
+                .Spawn(_) => return types.anyError
+                .Await(_) => return types.anyError
+                .Builtin(builtin) when builtin.name == "json.decode" =>
+                {
+                    var failure := standardType("std.json", "JsonError")
+                    if (failure != null)
+                    {
+                        errors.add(failure)
+                    }
+                }
+                .Call(call) =>
+                {
+                    var direct := call.direct
+                    if (direct == null)
+                    {
+                        for (failure in info(call.callee.type).errors)
+                        {
+                            errors.add(failure)
+                        }
+                        continue
+                    }
+                    var target := functionOf(direct)
+                    var contract := target.contract
+                    var declared := target.declaration
+                    if (contract == null)
+                    {
+                        if (target.body != null || declared?.body != null ||
+                            declared?.expressionBody != null || target.lambda != null)
+                        {
+                            return types.anyError
+                        }
+                        continue
+                    }
+                    for (failure in contract)
+                    {
+                        errors.add(failure)
+                    }
+                }
+                _ => { }
+            }
+        }
+        if (errors.length == 1)
+        {
+            for (failure in errors)
+            {
+                return failure
+            }
+        }
+        return types.anyError
+    }
+
+    /// Every expression in a block, without those in functions nested in it.
+    collectBlock(block: BoundBlock, mut found: Bound[])
+    {
+        for (statement in block.statements) { collectStatement(statement, mut found) }
+    }
+
+    collectStatement(statement: BoundStatement, mut found: Bound[])
+    {
+        switch (statement.form)
+        {
+            .Block(block) => collectBlock(block, mut found)
+            .Variable(_, initializer) => collectNodes(initializer, mut found)
+            .Destructure(_, initializer) => collectNodes(initializer, mut found)
+            .Expression(expression) => collectNodes(expression, mut found)
+            .Assignment(place, _, value) =>
+            {
+                collectNodes(place, mut found)
+                collectNodes(value, mut found)
+            }
+            .Return(value) => collectNodes(value, mut found)
+            .Return(_) => { }
+            .If(branch) =>
+            {
+                var otherwise := branch.otherwise
+                collectNodes(branch.condition, mut found)
+                collectBlock(branch.then, mut found)
+                if (otherwise != null)
+                {
+                    collectStatement(otherwise, mut found)
+                }
+            }
+            .While(loop) =>
+            {
+                collectNodes(loop.condition, mut found)
+                collectBlock(loop.body, mut found)
+            }
+            .For(loop) =>
+            {
+                collectNodes(loop.collection, mut found)
+                collectBlock(loop.body, mut found)
+            }
+            .Try(guarded) =>
+            {
+                var cleanup := guarded.cleanup
+                collectBlock(guarded.body, mut found)
+                for (handler in guarded.catches)
+                {
+                    collectBlock(handler.body, mut found)
+                }
+                if (cleanup != null)
+                {
+                    collectBlock(cleanup, mut found)
+                }
+            }
+            .Switch(subject, arms) =>
+            {
+                collectNodes(subject, mut found)
+                for (arm in arms)
+                {
+                    var guard := arm.guard
+                    var body := arm.body
+                    if (guard != null)
+                    {
+                        collectNodes(guard, mut found)
+                    }
+                    if (body != null)
+                    {
+                        collectStatement(body, mut found)
+                    }
+                }
+            }
+            .Lock(body) => collectBlock(body, mut found)
+            .Function(_, _) => { }
+            .Jump(_) => { }
+        }
+    }
+
+    collectNodes(expression: Bound, mut found: Bound[])
+    {
+        found.push(expression)
+        for (part in partsOfNode(expression)) { collectNodes(part, mut found) }
+    }
+
+    /// The expressions right inside another.
+    partsOfNode(expression: Bound): Bound[]
+    {
+        switch (expression.form)
+        {
+            .Constant(_) => return []
+            .Variable(_) => return []
+            .Function(_, _) => return []
+            .Default => return []
+            .Conversion(value, _) => return [value]
+            .Unary(_, operand) => return [operand]
+            .Binary(left, _, right) => return [left, right]
+            .Conditional(condition, then, otherwise) => return [condition, then, otherwise]
+            .Field(receiver, _) => return [receiver]
+            .Index(receiver, index) => return [receiver, index]
+            .MapEntry(receiver, key) => return [receiver, key]
+            .Unwrap(value) => return [value]
+            .OptionalAccess(receiver, access) => return [receiver, access]
+            .Interpolation(parts) => return parts
+            .Aggregate(values, _) => return values
+            .Enum(_, values, _) => return values
+            .New(values, _) => return values
+            .Throw(value) => return [value]
+            .Is(value, _) => return [value]
+            .With(value, changes) => return [value] + changes.map(change => change.value)
+            .Spawn(call) => return [call]
+            .Await(task) => return [task]
+            .Builtin(call) =>
+            {
+                var receiver := call.receiver
+                return receiver == null ? call.arguments : [receiver] + call.arguments
+            }
+            .Call(call) =>
+            {
+                mut var parts := [call.callee]
+                for (argument in call.arguments)
+                {
+                    if (argument != null)
+                    {
+                        parts.push(argument)
+                    }
+                }
+                return parts
+            }
+            .Switch(subject, arms) =>
+            {
+                mut var parts := [subject]
+                for (arm in arms)
+                {
+                    var guard := arm.guard
+                    var value := arm.value
+                    if (guard != null)
+                    {
+                        parts.push(guard)
+                    }
+                    if (value != null)
+                    {
+                        parts.push(value)
+                    }
+                }
+                return parts
+            }
+        }
+    }
+
+    builtinArguments(
+        names: string[],
+        wanted: TypeId?[],
+        arguments: syntax.ArgumentSyntax[],
+        span: Span,
+        defaults: Bound?[] = [],
+    ): Bound[] or BindError
+    {
+        var indexes := mapArguments(names, arguments)
+        mut var found: Map<int, Bound> = [:]
+        for (argument, i in arguments)
+        {
+            if (argument.mutable) { throw error(
+                argument.span,
+                "this function takes a copied value",
+                "remove `mut`",
+            ) }
+            var type := wanted[indexes[i]]
+            mut var value := bindExpression(argument.value, type)
+            if (type != null)
+            {
+                if (kindOf(type) == .Function) { checkFunctionShape(value.type, type, value.span) }
+                else
+                {
+                    value = convert(value, type, value.span)
+                }
+            }
+            found[indexes[i]] = value
+        }
+        mut var result: Bound[] = []
+        for (name, i in names)
+        {
+            var value := found[i] ?? defaults.get(i)
+            if (value == null) { throw error(
+                span,
+                "missing required argument `{name}`",
+                "provide the argument",
+            ) }
+            result.push(value)
+        }
+        return result
+    }
+
+    // Methods
+
+    bindMethod(
+        receiver: Bound,
+        name: string,
+        arguments: syntax.ArgumentSyntax[],
+        span: Span,
+    ): Bound or BindError
+    {
+        var type := info(receiver.type)
+        var element := type.element ?? types.nothing
+        switch (name)
+        {
+            "toString" =>
+            {
+                requirePrintable(receiver.type, span)
+                if (!arguments.isEmpty)
+                {
+                    throw error(span, "`toString` takes no arguments", "remove the arguments")
+                }
+                return builtinNode("toString", receiver, [], types.text, span)
+            }
+            "toJson" =>
+            {
+                requireJson(receiver.type, span)
+                if (!arguments.isEmpty)
+                {
+                    throw error(span, "`toJson` takes no arguments", "remove the arguments")
+                }
+                return builtinNode("json.encode", receiver, [], types.text, span)
+            }
+            _ => { }
+        }
+        switch (type.kind)
+        {
+            .Map => return callShape(
+                "map.{name}",
+                receiver,
+                mapMethod(receiver.type, name, span),
+                arguments,
+                span,
+            )
+            .Set => return callShape(
+                "set.{name}",
+                receiver,
+                setMethod(receiver.type, name, span),
+                arguments,
+                span,
+            )
+            .String => return callShape(
+                "string.{name}",
+                receiver,
+                stringMethod(name, span),
+                arguments,
+                span,
+            )
+            .List => return bindListMethod(receiver, element, name, arguments, span)
+            .Character =>
+            {
+                if (name == "toUpper" || name == "toLower")
+                {
+                    return builtinNode(
+                        "char.{name}",
+                        receiver,
+                        builtinArguments([], [], arguments, span),
+                        types.character,
+                        span,
+                    )
+                }
+            }
+            // A range's list methods work on the list of its integers (21.2).
+            .Range =>
+            {
+                var integers := builtinNode(
+                    "range.toList",
+                    receiver,
+                    [],
+                    types.list(types.integer),
+                    span,
+                )
+                if (name == "toList")
+                {
+                    builtinArguments([], [], arguments, span)
+                    return integers
+                }
+                if (isRangeMember(name))
+                {
+                    return bindMethod(integers, name, arguments, span)
+                }
+            }
+            .Integer or .Float =>
+            {
+                var isFloat := type.kind == .Float
+                switch (name)
+                {
+                    "abs" => return builtinNode(
+                        "number.abs",
+                        receiver,
+                        builtinArguments([], [], arguments, span),
+                        receiver.type,
+                        span,
+                    )
+                    "min" or "max" => return builtinNode(
+                        "number.{name}",
+                        receiver,
+                        builtinArguments(["other"], [receiver.type], arguments, span),
+                        receiver.type,
+                        span,
+                    )
+                    "format" =>
+                    {
+                        var values := builtinArguments(
+                            [isFloat ? "decimals" : "radix"],
+                            [types.integer],
+                            arguments,
+                            span,
+                        )
+                        return builtinNode(
+                            isFloat ? "float.format" : "int.format",
+                            receiver,
+                            values,
+                            types.text,
+                            span,
+                        )
+                    }
+                    _ => { }
+                }
+            }
+            _ => { }
+        }
+        throw errorAbout(
+            receiver.type,
+            span,
+            "`{display(receiver.type)}` has no method `{name}`",
+            "check the method name",
+        )
+    }
+
+    callShape(
+        name: string,
+        receiver: Bound,
+        shape: Shape,
+        arguments: syntax.ArgumentSyntax[],
+        span: Span,
+    ): Bound or BindError
+    {
+        var values := builtinArguments(shape.names, shape.types, arguments, span, shape.defaults)
+        return builtinNode(
+            name,
+            receiver,
+            values,
+            shape.result,
+            span,
+            writtenOrder(shape.names, arguments),
+        )
+    }
+
+    mapMethod(type: TypeId, name: string, span: Span): Shape or BindError
+    {
+        var key := info(type).elements[0]
+        var value := info(type).elements[1]
+        switch (name)
+        {
+            "get" or "remove" => return Shape(
+                names: ["key"],
+                types: [key],
+                result: types.maybe(value),
+            )
+            "containsKey" => return Shape(names: ["key"], types: [key], result: types.boolean)
+            "clear" => return Shape(result: types.nothing)
+            _ => throw error(
+                span,
+                "map has no method `{name}`",
+                "use a map method listed in section 21.2",
+            )
+        }
+    }
+
+    setMethod(type: TypeId, name: string, span: Span): Shape or BindError
+    {
+        var element := info(type).element
+        switch (name)
+        {
+            "contains" or "remove" => return Shape(
+                names: ["value"],
+                types: [element],
+                result: types.boolean,
+            )
+            "add" => return Shape(names: ["value"], types: [element], result: types.nothing)
+            "clear" => return Shape(result: types.nothing)
+            "union" or "intersection" or "difference" => return Shape(
+                names: ["other"],
+                types: [type],
+                result: type,
+            )
+            _ => throw error(
+                span,
+                "set has no method `{name}`",
+                "use a set method listed in section 21.2",
+            )
+        }
+    }
+
+    stringMethod(name: string, span: Span): Shape or BindError
+    {
+        var text := types.text
+        var maybeInt := types.optional(types.integer)
+        switch (name)
+        {
+            "trim" or "trimStart" or "trimEnd" or "toLower" or "toUpper" => return Shape(result: text)
+            "contains" or "startsWith" or "endsWith" => return Shape(
+                names: ["text"],
+                types: [text],
+                result: types.boolean,
+            )
+            "indexOf" => return Shape(names: ["text"], types: [text], result: maybeInt)
+            "slice" => return Shape(
+                names: ["from", "to"],
+                types: [types.integer, maybeInt],
+                result: text,
+                defaults: [null, nullNode(maybeInt, span)],
+            )
+            "split" => return Shape(names: ["separator"], types: [text], result: types.list(text))
+            "replace" => return Shape(names: ["old", "new"], types: [text, text], result: text)
+            "repeat" => return Shape(names: ["count"], types: [types.integer], result: text)
+            "padStart" or "padEnd" => return Shape(
+                names: ["width", "fill"],
+                types: [types.integer, text],
+                result: text,
+                defaults: [null, textNode(" ", span)],
+            )
+            "chars" => return Shape(result: types.list(types.character))
+            "bytes" => return Shape(result: types.list(types.byte))
+            _ => throw error(
+                span,
+                "string has no method `{name}`",
+                "use a string method listed in section 21.2",
+            )
+        }
+    }
+
+    bindListMethod(
+        receiver: Bound,
+        element: TypeId,
+        name: string,
+        arguments: syntax.ArgumentSyntax[],
+        span: Span,
+    ): Bound or BindError
+    {
+        if (name == "reduce")
+        {
+            return bindReduce(receiver, element, arguments, span)
+        }
+        var shape := listMethod(receiver.type, element, name, span)
+        // Like `string.slice`; `list[a..<b]` is the same with a range.
+        var bound := callShape(
+            name == "slice" ? "list.part" : "list.{name}",
+            receiver,
+            shape,
+            arguments,
+            span,
+        )
+        if ((name == "map" || name == "sortBy") && bound.form is .Builtin(call))
+        {
+            var result := info(call.arguments[0].type).result ?? types.nothing
+            if (name == "sortBy")
+            {
+                requireComparable(result, span)
+                return bound
+            }
+            requireValueType(result, span)
+            return bound with { type: types.list(result) }
+        }
+        return bound
+    }
+
+    listMethod(type: TypeId, element: TypeId, name: string, span: Span): Shape or BindError
+    {
+        var index := types.integer
+        var test := types.callable([element], [false], types.boolean, [])
+        var transform := types.callable([element], [false], types.bottom, [])
+        switch (name)
+        {
+            "push" => return Shape(names: ["value"], types: [element], result: types.nothing)
+            "append" => return Shape(names: ["items"], types: [type], result: types.nothing)
+            "pop" => return Shape(result: types.maybe(element))
+            "clear" => return Shape(result: types.nothing)
+            "insert" => return Shape(
+                names: ["at", "value"],
+                types: [index, element],
+                result: types.nothing,
+            )
+            "removeAt" => return Shape(names: ["index"], types: [index], result: element)
+            "get" => return Shape(names: ["index"], types: [index], result: types.maybe(element))
+            "slice" =>
+            {
+                var end := types.optional(index)
+                return Shape(
+                    names: ["from", "to"],
+                    types: [index, end],
+                    result: type,
+                    defaults: [null, nullNode(end, span)],
+                )
+            }
+            "contains" or "indexOf" =>
+            {
+                requireEquality(element, span)
+                return Shape(
+                    names: ["value"],
+                    types: [element],
+                    result: name == "contains" ? types.boolean : types.optional(index),
+                )
+            }
+            "filter" => return Shape(names: ["test"], types: [test], result: type)
+            "find" => return Shape(names: ["test"], types: [test], result: types.maybe(element))
+            "findIndex" => return Shape(
+                names: ["test"],
+                types: [test],
+                result: types.optional(index),
+            )
+            "count" => return Shape(names: ["test"], types: [test], result: index)
+            "any" or "all" => return Shape(names: ["test"], types: [test], result: types.boolean)
+            "flatten" =>
+            {
+                if (kindOf(element) != .List)
+                {
+                    throw error(
+                        span,
+                        "`flatten` needs a list of lists",
+                        "use it on a value such as `string[][]`",
+                    )
+                }
+                return Shape(result: element)
+            }
+            "map" => return Shape(names: ["transform"], types: [transform], result: types.bottom)
+            "reversed" => return Shape(result: type)
+            "sorted" =>
+            {
+                requireComparable(element, span)
+                return Shape(result: type)
+            }
+            "sortBy" =>
+            {
+                var ascending := made(.Constant(truth(false)), types.boolean, span)
+                return Shape(
+                    names: ["key", "descending"],
+                    types: [transform, types.boolean],
+                    result: type,
+                    defaults: [null, ascending],
+                )
+            }
+            "join" =>
+            {
+                if (element != types.text)
+                {
+                    throw error(
+                        span,
+                        "`join` requires a list of strings",
+                        "map the values to strings first",
+                    )
+                }
+                return Shape(names: ["separator"], types: [types.text], result: types.text)
+            }
+            "sum" =>
+            {
+                if (!info(element).isNumeric)
+                {
+                    throw error(span, "`sum` requires numeric elements", "use a list of numbers")
+                }
+                return Shape(result: element)
+            }
+            "min" or "max" =>
+            {
+                requireComparable(element, span)
+                return Shape(result: types.optional(element))
+            }
+            _ => throw error(
+                span,
+                "list has no method `{name}`",
+                "use a list method listed in section 21.2",
+            )
+        }
+    }
+
+    bindReduce(
+        receiver: Bound,
+        element: TypeId,
+        arguments: syntax.ArgumentSyntax[],
+        span: Span,
+    ): Bound or BindError
+    {
+        if (arguments.length != 2) { throw error(
+            span,
+            "`reduce` needs an initial value and a combining function",
+            "pass both arguments",
+        ) }
+        var indexes := mapArguments(["initial", "combine"], arguments)
+        var first := indexes.indexOf(0) ?? 0
+        var initial := bindExpression(arguments[first].value)
+        var wanted := types.callable([initial.type, element], [false, false], initial.type, [])
+        var combine := bindExpression(arguments[1 - first].value, wanted)
+        checkFunctionShape(combine.type, wanted, span)
+        return builtinNode("list.reduce", receiver, [initial, combine], initial.type, span, indexes)
+    }
+}

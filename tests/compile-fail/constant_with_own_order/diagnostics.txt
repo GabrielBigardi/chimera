@@ -1,0 +1,8 @@
+main.chi:16:12: error CHI0007: `<` calls the `compareTo` of `Level`, so this isn't a constant
+   16 | var low := Level.Low < Level.High
+      |            ^^^^^
+  help: assign runtime values inside a function; top-level values must be constant
+main.chi:17:15: error CHI0007: `>=` calls the `compareTo` of `Level`, so this isn't a constant
+   17 | var text := "{Level.Low >= Level.High}"
+      |               ^^^^^
+  help: assign runtime values inside a function; top-level values must be constant

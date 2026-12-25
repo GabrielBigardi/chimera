@@ -1,0 +1,381 @@
+/// Tasks that a function was given. What they throw is up to the function that spawned them, so it comes
+/// out of the call that was given them, as it does for functions passed to be called (16.9, 17.5). And tasks
+/// that it spawns: what they throw comes out where they're awaited, or once the function ends.
+import access
+import { changesReceiver } from access
+import { Binder } from binder
+import { Bound, BoundStatement } from bound
+import builtins
+import conversions
+import errors
+import { Thrown } from errors
+import places
+import { Span } from source
+import stored
+import { BindError, FunctionId, TypeId } from symbols
+
+export extension Binder
+{
+    /// Finds out about the function whose code is to be looked at: what the calls it spawns throw, its
+    /// parameters whose errors come out of those calls, and its parameters that hold tasks. A task never
+    /// leaves the function that spawned it except as an argument (17.3), so every task in the function was
+    /// spawned there or came in through a parameter.
+    lookAt(id: FunctionId?)
+    {
+        spawnErrors = []
+        spawnParameters = []
+        taskParameters = []
+        if (id == null) { return }
+        var symbol := functionOf(id)
+        var body := symbol.body
+        for (parameter in symbol.parameters)
+        {
+            if (holdsTask(variableOf(parameter).type)) { taskParameters.add(parameter) }
+        }
+        if (body == null) { return }
+        mut var nodes: Bound[] = []
+        collectBlock(body, mut nodes)
+        // A default is worked out by the function itself, so the tasks it spawns are the function's too.
+        for (value in symbol.defaults)
+        {
+            if (value != null) { collectNodes(value, mut nodes) }
+        }
+        var thrown := spawnedErrors(nodes)
+        spawnErrors = thrown.errors
+        spawnParameters = thrown.parameters
+    }
+
+    /// What the spawned calls among some nodes throw where their tasks are awaited, or once the function
+    /// ends. With `await spawn f()` nothing else can happen to the task, so it's a call like any other.
+    spawnedErrors(nodes: Bound[]): Thrown
+    {
+        mut var thrown := Thrown()
+        for (node, i in nodes)
+        {
+            // What an `await` waits for comes right after it.
+            if (node.form is .Spawn(spawned) && !(i > 0 && nodes[i - 1].form is .Await(_)) &&
+                spawned.form is .Call(call))
+            {
+                collectCallErrors(call, mut thrown)
+            }
+        }
+        return thrown
+    }
+
+    holdsTask(type: TypeId): bool
+    {
+        var known := holdingTasks[type]
+        if (known != null) { return known }
+        mut var visited: Set<TypeId> = []
+        var holds := containsTask(type, mut visited)
+        holdingTasks[type] = holds
+        return holds
+    }
+
+    /// What awaiting any of the function's tasks can throw.
+    collectTaskErrors(mut thrown: Thrown)
+    {
+        thrown.errors = thrown.errors.union(spawnErrors)
+        thrown.parameters = thrown.parameters.union(taskParameters)
+    }
+
+    /// Whether a call of a function value can await a task that the call gives it.
+    awaitsGivenTask(value: Bound): bool
+    {
+        mut var known := localFunction(value)
+        if (value.form is .Function(id, _)) { known = id }
+        if (known != null)
+        {
+            var symbol := functionOf(known)
+            return symbol.parameters.any(parameter => symbol.errorParameters.contains(parameter) && holdsTask(variableOf(parameter).type))
+        }
+        var callable := functionIn(value.type)
+        return callable != null && info(callable).elements.any(element => holdsTask(element))
+    }
+
+    /// A field's default is bound on its own, but the function that makes the value works it out, so the tasks
+    /// that it spawns are the function's.
+    keepSpawned(value: Bound)
+    {
+        var caller := enclosing
+        if (caller == null)
+        {
+            return
+        }
+        mut var nodes: Bound[] = []
+        collectNodes(value, mut nodes)
+        if (nodes.any(node => node.form is .Spawn(_)))
+        {
+            functionOf(caller).spawns = true
+        }
+    }
+
+    /// Whether values of the type can be used after the function that made them is done, even if it doesn't
+    /// return them: an object by all who refer to it, and an error by whoever catches it.
+    outlivesFunctions(type: TypeId): bool => kindOf(type) == .Class || info(type).isError
+
+    /// Fields that hold a task because of a type argument, as in `Node<Task<int>>`, can't be in a class or an
+    /// error either.
+    checkTaskKeeper(type: TypeId, span: Span): void or BindError
+    {
+        mut var visited: Set<TypeId> = []
+        var keeper := taskKeeper(type, mut visited)
+        if (keeper != null)
+        {
+            throw taskOutlives(
+                span,
+                "stored in `{display(keeper)}`, which is {kindOf(keeper) == .Class ? "a class" : "an error"}",
+            )
+        }
+    }
+
+    /// The class or error with a field for a task that a value of the type can have in it, if any. Fields
+    /// are only looked at in types with type arguments, since `checkTaskFields` has seen the others.
+    taskKeeper(type: TypeId, mut visited: Set<TypeId>): TypeId?
+    {
+        if (visited.contains(type)) { return null }
+        visited.add(type)
+        var item := info(type)
+        mut var fields: TypeId[] = []
+        if (item.definition != null) { fields = fieldTypes(type) }
+        if (outlivesFunctions(type) && fields.any(field => holdsTask(field))) { return type }
+        for (part in [item.element, item.result])
+        {
+            var keeper := part == null ? null : taskKeeper(part, mut visited)
+            if (keeper != null) { return keeper }
+        }
+        for (part in item.elements + fields)
+        {
+            var keeper := taskKeeper(part, mut visited)
+            if (keeper != null) { return keeper }
+        }
+        return null
+    }
+
+    fieldTypes(type: TypeId): TypeId[] =>
+        info(type)
+        .fields.map(field => field.type) + info(type)
+        .cases.map(choice => choice.fields.map(field => field.type))
+        .flatten()
+
+    /// The fields that a class or an error is declared with can't hold tasks (17.3).
+    checkTaskFields(type: TypeId): void or BindError
+    {
+        if (!outlivesFunctions(type))
+        {
+            return
+        }
+        for (field in info(type).fields + info(type).cases.map(choice => choice.fields).flatten())
+        {
+            requireLocalTask(
+                field.type,
+                field.syntax?.span ?? Span(start: 0, length: 0),
+                kindOf(type) == .Class ? "stored in a class" : "stored in an error",
+            )
+        }
+    }
+
+    /// That no task leaves the function that spawned it except as an argument (17.3). What functions throw is
+    /// worked out from that, so this comes first.
+    checkTasks(): void or BindError
+    {
+        for (id in declaredFunctions)
+        {
+            var symbol := functionOf(id)
+            if (symbol.body == null || moduleOf(symbol.module).isStandard) { continue }
+            module = symbol.module
+            checkReturnedTasks(id)
+            checkTaskPlaces(id)
+            checkLentTasks(id)
+        }
+    }
+
+    /// A lambda can return a task that it was given, as in `tasks.filter(...)`. One that it spawned is always done
+    /// by then, since the lambda waits for it, so `names.map(name => spawn load(name))` would run the calls one
+    /// by one.
+    checkReturnedTasks(id: FunctionId): void or BindError
+    {
+        var symbol := functionOf(id)
+        var body := symbol.body
+        if (body == null || symbol.test != null || !holdsTask(symbol.returnType))
+        {
+            return
+        }
+        if (symbol.lambda == null)
+        {
+            throw taskOutlives(symbol.span, "returned")
+        }
+        if (!symbol.spawns)
+        {
+            return
+        }
+        mut var statements: BoundStatement[] = []
+        collectStatements(body, mut statements)
+        for (statement in statements)
+        {
+            if (statement.form is .Return(value) && value != null && holdsSpawned(value))
+            {
+                throw error(value.span, "a lambda can't return a task that it spawned, because it waits for the task first, so the calls would run one after another",
+                    "spawn the calls in a loop, as in `for (item in items) \{ tasks.push(spawn work(item)) \}`, or `await` the task in the lambda", "CHI0018")
+            }
+        }
+    }
+
+    /// Lambdas, objects, errors and interface values that would take a task out of a function. In a copy of
+    /// a generic function, types that said nothing of a task can hold one.
+    checkTaskPlaces(id: FunctionId): void or BindError
+    {
+        var symbol := functionOf(id)
+        var body := symbol.body
+        for (captured in symbol.captures)
+        {
+            var original := variableOf(captured.original)
+            if (holdsTask(original.type))
+            {
+                throw error(symbol.span, "a lambda can't capture task `{original.name}`, because the task could outlive the function that started it",
+                    "await the task first, and capture its result", "CHI0018")
+            }
+        }
+        mut var nodes: Bound[] = []
+        if (body != null)
+        {
+            collectBlock(body, mut nodes)
+        }
+        for (value in symbol.defaults)
+        {
+            if (value != null)
+            {
+                collectNodes(value, mut nodes)
+            }
+        }
+        for (node in nodes)
+        {
+            checkTaskKeeper(node.type, node.span)
+            if (node.form is .Conversion(value, _))
+            {
+                // An interface value can be returned or kept, and nothing in its type says that it holds a task.
+                var contract := kindOf(node.type) == .Optional ? info(node.type).element ??
+                    node.type : node.type
+                if (kindOf(contract) == .Interface && holdsTask(value.type))
+                {
+                    throw error(node.span, "a `{display(value.type)}` {kindOf(value.type) == .Task ? "is" : "can hold"} a task, so it can't be used as a `{display(contract)}`, which could outlive the function that started the task",
+                        "use it as it is, and call only members that its own type has, or `await` the task first", "CHI0018")
+                }
+            }
+        }
+    }
+
+    checkTasksInCopies(): void or BindError
+    {
+        for (id in declaredFunctions)
+        {
+            if (functionOf(id).body != null && isCopy(id))
+            {
+                module = functionOf(id).module
+                checkTaskPlaces(id)
+            }
+        }
+    }
+
+    isCopy(id: FunctionId): bool
+    {
+        var parent := functionOf(id).parent
+        return !functionOf(id).typeArguments.isEmpty || parent != null && isCopy(parent)
+    }
+
+    /// A task that a function spawned can't go into a `mut` parameter, whose value the caller still has when
+    /// the function is done (17.3). Tasks that the function was given can.
+    checkLentTasks(id: FunctionId): void or BindError
+    {
+        var symbol := functionOf(id)
+        var body := symbol.body
+        if (body == null || !symbol.spawns)
+        {
+            return
+        }
+        mut var statements: BoundStatement[] = []
+        mut var nodes: Bound[] = []
+        collectStatements(body, mut statements)
+        collectBlock(body, mut nodes)
+        for (statement in statements)
+        {
+            if (statement.form is .Assignment(place, _, value))
+            {
+                checkLent(place, [value], statement.span)
+            }
+        }
+        for (node in nodes)
+        {
+            switch (node.form)
+            {
+                .Builtin(call) =>
+                {
+                    var receiver := call.receiver
+                    if (receiver != null && changesReceiver(call.name))
+                    {
+                        checkLent(receiver, call.arguments, node.span)
+                    }
+                }
+                .Call(call) =>
+                {
+                    for (item in mutArguments(call))
+                    {
+                        mut var others: Bound[] = []
+                        for (argument, i in call.arguments)
+                        {
+                            if (argument != null && i != item.index)
+                            {
+                                others.push(argument)
+                            }
+                        }
+                        checkLent(item.argument, others, node.span)
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+
+    checkLent(place: Bound, values: Bound[], span: Span): void or BindError
+    {
+        var root := rootVariable(place)
+        if (root == null || !variableOf(root).isParameter || !variableOf(root).mutable ||
+            !holdsTask(place.type)) { return }
+        if (values.any(value => holdsSpawned(value)))
+        {
+            requireLocalTask(
+                place.type,
+                span,
+                "kept in `{variableOf(root).name}`, which the caller passed",
+            )
+        }
+    }
+
+    /// Whether a value can hold a task that didn't come from the caller. Local variables count as if they did, but
+    /// not a task that's awaited on the spot, which leaves only its result.
+    holdsSpawned(value: Bound): bool
+    {
+        if (!holdsTask(value.type))
+        {
+            return false
+        }
+        mut var nodes: Bound[] = []
+        collectNodes(value, mut nodes)
+        for (node, i in nodes)
+        {
+            // What an `await` waits for comes right after it.
+            if (i > 0 && nodes[i - 1].form is .Await(_))
+            {
+                continue
+            }
+            switch (node.form)
+            {
+                .Spawn(_) => return true
+                .Variable(id) when !variableOf(id).isParameter &&
+                    holdsTask(node.type) => return true
+                _ => { }
+            }
+        }
+        return false
+    }
+}

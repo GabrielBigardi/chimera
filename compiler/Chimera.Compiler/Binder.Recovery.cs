@@ -23,8 +23,16 @@ public sealed partial class Binder
 
     private CompilationException Silent() => new(new("CHI0099", default, "an earlier error", ""), module.Syntax.Source) { Silent = true };
 
+    // An error that says what a type lacks, which isn't known when the type has an error of its own.
+    private CompilationException ErrorAbout(TypeSymbol type, SourceSpan span, string message, string help, string code = "CHI0099") =>
+        HasPoison(type) ? Silent() : Error(span, message, help, code);
+
+    // How many statements and declarations have failed, with a report or silently.
+    private int failures;
+
     private void Record(CompilationException error)
     {
+        failures++;
         if (error.Silent) { return; }
         foreach (var found in error.Errors)
         {
@@ -33,11 +41,24 @@ public sealed partial class Binder
         }
     }
 
+    // What puts the binder back to what it's binding now, after an error somewhere inside it.
+    private Action Checkpoint()
+    {
+        var saved = (scope, module, function, unsafeDepth, lockDepth, Narrowed: new HashSet<(VariableSymbol Root, string Path)>(narrowed), Loops: loops.ToArray());
+        return () =>
+        {
+            (scope, module, function, unsafeDepth, lockDepth) = (saved.scope, saved.module, saved.function, saved.unsafeDepth, saved.lockDepth);
+            narrowed = saved.Narrowed;
+            loops.Clear();
+            loops.AddRange(saved.Loops);
+        };
+    }
+
     // Runs `action`; on an error, records it, puts the binder's state back and calls `failed`.
     private bool Recover(Action action, Action? failed = null)
     {
         if (speculation > 0) { action(); return true; }
-        var saved = (scope, module, function, unsafeDepth, lockDepth, Narrowed: new HashSet<(VariableSymbol Root, string Path)>(narrowed), Loops: loops.ToArray());
+        var goBack = Checkpoint();
         try
         {
             action();
@@ -45,10 +66,7 @@ public sealed partial class Binder
         }
         catch (CompilationException error)
         {
-            (scope, module, function, unsafeDepth, lockDepth) = (saved.scope, saved.module, saved.function, saved.unsafeDepth, saved.lockDepth);
-            narrowed = saved.Narrowed;
-            loops.Clear();
-            loops.AddRange(saved.Loops);
+            goBack();
             Record(error);
             failed?.Invoke();
             return false;

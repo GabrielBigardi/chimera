@@ -62,7 +62,9 @@ internal sealed partial class NativeEmitter
             default: throw new InvalidOperationException("unsupported native pattern");
         }
     }
-    private string ArmCondition(BoundArm arm, Value subject)
+    // The guard of a `switch` statement's arm is a step of its own (17.6), like the subject before
+    // it; those of a `switch` expression are part of the statement the expression is in.
+    private string ArmCondition(BoundArm arm, Value subject, bool statement)
     {
         var match = "false";
         foreach (var pattern in arm.Patterns)
@@ -74,7 +76,13 @@ internal sealed partial class NativeEmitter
         if (arm.Guard is not null)
         {
             var previous = match;
-            match = BranchValue(previous, Types.Bool, () => EmitExpression(arm.Guard), () => new("false", Types.Bool)).Ir;
+            match = BranchValue(previous, Types.Bool, () =>
+            {
+                Value guard = null!;
+                if (statement) { Protected([arm.Guard], () => guard = EmitExpression(arm.Guard)); }
+                else { guard = EmitExpression(arm.Guard); }
+                return guard;
+            }, () => new("false", Types.Bool)).Ir;
         }
         return match;
     }
@@ -111,7 +119,7 @@ internal sealed partial class NativeEmitter
             current.Scopes.Add([]);
             foreach (var variable in arm.Variables) { AllocateLocal(variable); }
             var body = table?[index] ?? F.Fresh("arm.body"); var next = table?[index + 1] ?? F.Fresh("arm.next");
-            if (table is null) { F.Branch(ArmCondition(arm, subject), body, next); F.Mark(body); }
+            if (table is null) { F.Branch(ArmCondition(arm, subject, statement: false), body, next); F.Mark(body); }
             else if (index == 0) { F.Mark(body); }
             var value = EmitExpression(arm.Value!);
             if (!F.Dead)
@@ -145,7 +153,7 @@ internal sealed partial class NativeEmitter
             current.Scopes.Add([]);
             foreach (var variable in arm.Variables) { AllocateLocal(variable); }
             var body = table?[index] ?? F.Fresh("arm.body"); var next = table?[index + 1] ?? F.Fresh("arm.next");
-            if (table is null) { F.Branch(ArmCondition(arm, subject), body, next); F.Mark(body); }
+            if (table is null) { F.Branch(ArmCondition(arm, subject, statement: true), body, next); F.Mark(body); }
             else if (index == 0) { F.Mark(body); }
             EmitStatement(arm.Body!);
             if (!F.Dead) { CleanupScopes(current.Scopes.Count - 1); reachable = true; F.Branch(end); }

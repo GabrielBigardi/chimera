@@ -1,0 +1,251 @@
+/// Patterns, and the `switch` statements and expressions that use them.
+import { Bound, BoundArm, BoundPattern } from bound
+import llvm.arithmetic
+import { Place, Value } from llvm.code
+import llvm.constants
+import { Emitter } from llvm.emitter
+import llvm.evaluation
+import llvm.helpers
+import llvm.layouts
+import llvm.memory
+import llvm.placing
+import llvm.running
+import { TypeId } from symbols
+
+export extension Emitter
+{
+    /// Whether a value matches a pattern, after which the variables it binds are set.
+    matches(pattern: BoundPattern, value: Value): string
+    {
+        if (kindOf(value.type) == .Optional)
+        {
+            var flag := hasValue(value.code, value.type)
+            if (pattern.form is .Literal(constant) &&
+                constant.value is .Null) { return out.value("xor i1 {flag}, true") }
+            if (isAny(pattern)) { return "true" }
+            return choose(
+                flag,
+                types.boolean,
+                () => truth(matches(
+                    pattern,
+                    Value(code: unwrapped(value.code, value.type), type: elementOf(value.type)),
+                )),
+                () => truth("false"),
+            ).code
+        }
+        switch (pattern.form)
+        {
+            .Binding(variable) =>
+            {
+                retain(value.code, value.type)
+                store(placeOfVariable(variable), own(value.code, value.type))
+                return "true"
+            }
+            .Binding(_) => return "true"
+            .Literal(constant) => return equal(value.code, this.constant(constant), value.type)
+            .Range(start, end, inclusive) =>
+            {
+                var first := compare(value.code, constant(start), value.type, ">=")
+                var last := compare(value.code, constant(end), value.type, inclusive ? "<=" : "<")
+                return out.value("and i1 {first}, {last}")
+            }
+            .Case(choice, fields) =>
+            {
+                var tag := out.value("extractvalue {llvm(value.type)} {value.code}, 0")
+                return choose(
+                    out.value("icmp eq i32 {tag}, {choice.tag}"),
+                    types.boolean,
+                    () => truth(fields.isEmpty ? "true" : matchesMembers(
+                        fields,
+                        load(Place(
+                            code: payloadAddress(value.code, value.type),
+                            type: payloadOf(choice),
+                        )),
+                        payloadOf(choice),
+                    )),
+                    () => truth("false"),
+                ).code
+            }
+            .Tuple(elements) => return matchesMembers(elements, value.code, value.type)
+        }
+    }
+
+    /// Whether a pattern matches anything without binding it, as `_` does.
+    isAny(pattern: BoundPattern): bool => switch (pattern.form)
+    {
+        .Binding(null) => true
+        _ => false
+    }
+
+    matchesMembers(patterns: BoundPattern[], code: string, type: TypeId): string
+    {
+        mut var result := "true"
+        for (pattern, i in patterns)
+        {
+            var member := out.value("extractvalue {llvm(type)} {code}, {i}")
+            result = out.value("and i1 {result}, {matches(pattern, Value(code: member, type: info(type).elements[i]))}")
+        }
+        return result
+    }
+
+    /// Whether an arm is the one to run. The guard of a `switch` statement's arm is a step of its own (17.6), like the
+    /// subject before it; those of a `switch` expression are part of the statement the expression is in.
+    matchesArm(arm: BoundArm, subject: Value, isStatement: bool): string
+    {
+        mut var match := "false"
+        for (pattern in arm.patterns)
+        {
+            match = choose(
+                match,
+                types.boolean,
+                () => truth("true"),
+                () => truth(matches(pattern, subject)),
+            )
+                .code
+        }
+        var guard := arm.guard
+        if (guard == null)
+        {
+            return match
+        }
+        var condition := guard
+        return choose(
+            match,
+            types.boolean,
+            () => isStatement ? evaluateLocked(condition) : evaluate(condition),
+            () => truth("false"),
+        )
+            .code
+    }
+
+    /// Labels for the arms when every pattern is an integer or `_`: one LLVM switch then goes straight to the right arm.
+    /// LLVM rebuilds only parts of such a switch from tests made one after another.
+    switchTable(arms: BoundArm[], subject: Value): string[]?
+    {
+        if (kindOf(subject.type) != .Integer || out.isDead) { return null }
+        if (arms.any(arm => arm.guard != null || !arm.patterns.all(pattern => isAny(pattern) || pattern.form is .Literal(_)))) { return null }
+        var labels := arms.map(_ => out.fresh("arm.body"))
+        mut var targets: Map<string, string> = [:]
+        mut var otherwise: string? = null
+        for (arm, i in arms)
+        {
+            if (otherwise != null) { break }
+            for (pattern in arm.patterns)
+            {
+                if (pattern.form is .Literal(value))
+                {
+                    var written := constant(value)
+                    if (!targets.containsKey(written)) { targets[written] = labels[i] }
+                }
+            }
+            if (arm.patterns.any(pattern => isAny(pattern))) { otherwise = labels[i] }
+        }
+        var missing := out.fresh("arm.missing")
+        var type := llvm(subject.type)
+        mut var written: string[] = []
+        for ((value, label) in targets) { written.push("{type} {value}, label %{label}") }
+        out.emit("switch {type} {subject.code}, label %{otherwise ?? missing} [ {written.join(" ")} ]")
+        return labels + [missing]
+    }
+
+    /// Goes on in an arm's body when it matches; returns the label of what follows it.
+    enterArm(arm: BoundArm, index: int, subject: Value, table: string[]?, isStatement: bool): string
+    {
+        current.scopes.push([])
+        for (variable in arm.variables)
+        {
+            allocate(variable)
+        }
+        if (table != null)
+        {
+            if (index == 0)
+            {
+                out.mark(table[0])
+            }
+            return table[index + 1]
+        }
+        var body := out.fresh("arm.body")
+        var next := out.fresh("arm.next")
+        out.branch(matchesArm(arm, subject, isStatement), body, next)
+        out.mark(body)
+        return next
+    }
+
+    /// Ends the arms of a `switch`, which one of them always matches.
+    endSwitch(end: string, isReachable: bool)
+    {
+        trap("exhaustive switch reached no arm")
+        out.mark(end)
+        if (!isReachable) { out.emit("unreachable") }
+    }
+
+    evaluateSwitch(value: Bound, arms: BoundArm[], type: TypeId): Value
+    {
+        var subject := evaluate(value)
+        var slot := hasNoValue(type) ? null : out.slot(llvm(type))
+        if (slot != null && needsRelease(type))
+        {
+            current.temporaries.push(Place(code: slot, type: type))
+        }
+        var end := out.fresh("switch.end")
+        mut var isReachable := false
+        var table := switchTable(arms, subject)
+        for (arm, i in arms)
+        {
+            var next := enterArm(arm, i, subject, table, isStatement: false)
+            var result := arm.value
+            var given := result == null ? empty(type) : evaluate(result)
+            if (!out.isDead)
+            {
+                if (slot != null)
+                {
+                    out.emit("store {llvm(type)} {take(given)}, ptr {slot}")
+                }
+                cleanUpScopes(current.scopes.length - 1)
+                isReachable = true
+                out.jump(end)
+            }
+            out.mark(next)
+            leaveScope()
+        }
+        endSwitch(end, isReachable)
+        if (!isReachable)
+        {
+            return empty(type)
+        }
+        release(subject)
+        if (slot == null)
+        {
+            return empty(type)
+        }
+        return Value(
+            code: load(Place(code: slot, type: type)),
+            type: type,
+            owner: needsRelease(type) ? slot : null,
+        )
+    }
+
+    runSwitch(value: Bound, arms: BoundArm[])
+    {
+        var subject := evaluateLocked(value)
+        var end := out.fresh("switch.end")
+        mut var isReachable := false
+        var table := switchTable(arms, subject)
+        for (arm, i in arms)
+        {
+            var next := enterArm(arm, i, subject, table, isStatement: true)
+            var body := arm.body
+            if (body != null) { run(body) }
+            if (!out.isDead)
+            {
+                cleanUpScopes(current.scopes.length - 1)
+                isReachable = true
+                out.jump(end)
+            }
+            out.mark(next)
+            leaveScope()
+        }
+        endSwitch(end, isReachable)
+        release(subject)
+    }
+}

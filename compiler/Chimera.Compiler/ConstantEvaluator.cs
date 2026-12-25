@@ -6,15 +6,15 @@ namespace Chimera.Compiler;
 
 internal static class ConstantEvaluator
 {
-    public static ConstantValue Evaluate(BoundExpression expression, Func<SourceSpan, string, CompilationException> error)
+    public static ConstantValue Evaluate(BoundExpression expression, Binder binder, Func<SourceSpan, string, CompilationException> error)
     {
-        try { return EvaluateCore(expression, error); }
+        try { return EvaluateCore(expression, binder, error); }
         catch (Exception failure) when (failure is OverflowException or DivideByZeroException or InvalidCastException)
         { throw error(expression.Span, "this constant expression would trap"); }
     }
-    private static ConstantValue EvaluateCore(BoundExpression expression, Func<SourceSpan, string, CompilationException> error)
+    private static ConstantValue EvaluateCore(BoundExpression expression, Binder binder, Func<SourceSpan, string, CompilationException> error)
     {
-        ConstantValue Eval(BoundExpression value) => Evaluate(value, error);
+        ConstantValue Eval(BoundExpression value) => Evaluate(value, binder, error);
         switch (expression)
         {
             case BoundConstant constant: return constant.Constant;
@@ -43,11 +43,15 @@ internal static class ConstantEvaluator
                 if (binary.Operator == "||" && (bool)left.Value!) { return new(Types.Bool, true); }
                 if (binary.Operator == "??") { return left.Value is ConstantValue present ? Convert(present, binary.Type) : Eval(binary.Right); }
                 var right = Eval(binary.Right);
+                // No object is a constant, so references are constants only when they're null.
+                if (binary.Operator is "===" or "!==") { return new(Types.Bool, left.Value is null && right.Value is null == (binary.Operator == "===")); }
                 if (binary.Operator is "==" or "!=") { var equal = Equal(left, right); return new(Types.Bool, binary.Operator == "==" ? equal : !equal); }
                 if (binary.Operator is "&&" or "||") { return new(Types.Bool, (bool)right.Value!); }
                 if (binary.Operator == "+" && left.Type == Types.String) { return new(Types.String, (string)left.Value! + (string)right.Value!); }
                 if (binary.Operator is "<" or ">" or "<=" or ">=")
                 {
+                    if (binder.OrderMember(left.Type) is not null)
+                    { throw error(binary.Span, $"`{binary.Operator}` calls the `compareTo` of `{Types.Display(left.Type)}`, so this isn't a constant"); }
                     if (left.Value is double firstValue && double.IsNaN(firstValue) || right.Value is double secondValue && double.IsNaN(secondValue))
                     { return new(Types.Bool, false); }
                     var compare = Compare(left, right);
@@ -91,24 +95,32 @@ internal static class ConstantEvaluator
         }
         if (target.Kind == TypeKind.Float)
         {
-            var number = value.Value is BigInteger integer ? (double)integer : (double)value.Value!;
+            if (value.Value is BigInteger integer) { return new(target, Nearest(integer, target.Bits)); }
+            var number = (double)value.Value!;
             var converted = target.Bits == 32 ? (double)(float)number : number;
             if (double.IsFinite(number) && double.IsInfinity(converted)) { throw new OverflowException(); }
             return new(target, converted);
         }
         if (target.Kind == TypeKind.Integer)
         {
-            BigInteger integer;
+            BigInteger whole;
             if (value.Value is double floating)
             {
                 if (!double.IsFinite(floating)) { throw new OverflowException(); }
-                integer = new BigInteger(floating);
+                whole = new BigInteger(floating);
             }
-            else { integer = (BigInteger)value.Value!; }
-            return new(target, Check(integer, target));
+            else { whole = (BigInteger)value.Value!; }
+            return new(target, Check(whole, target));
         }
         if (value.Type.Kind == TypeKind.Never) { return new(target, null); }
         throw new InvalidCastException();
+    }
+    // The floating-point number nearest to an integer, as running code gives. .NET's own conversion of a
+    // BigInteger cuts off what doesn't fit instead.
+    public static double Nearest(BigInteger value, int bits)
+    {
+        var digits = value.ToString(CultureInfo.InvariantCulture);
+        return bits == 32 ? float.Parse(digits, CultureInfo.InvariantCulture) : double.Parse(digits, CultureInfo.InvariantCulture);
     }
     private static BigInteger Check(BigInteger value, TypeSymbol type)
     {

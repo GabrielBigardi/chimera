@@ -1,0 +1,676 @@
+/// Places: what can be assigned to, changed, or passed as `mut`. Also what null checks prove about
+/// them, and until when.
+import { Binder } from binder
+import { Bound, BoundArm, BoundBlock, BoundPattern, BoundStatement, Change, Narrowing, Path } from bound
+import bodies
+import builtins
+import conversions
+import { made } from conversions
+import expressions
+import names
+import signatures
+import { Source, Span } from source
+import { BindError, FieldSymbol, TypeId, VariableId, VariableSymbol } from symbols
+import syntax
+
+/// The line that declares the variable whose name is at `start`, with `mut` before its `var`, which
+/// `export` or `static` can come before.
+function changeableLine(source: Source, start: int): string
+{
+    var first := source.lineStart(start)
+    mut var word := start
+    while (word > first && source.slice(word, word + 3) != "var")
+    {
+        word -= 1
+    }
+    return (source.slice(first, word) + "mut " + source.slice(word, source.lineEnd(start))).trim()
+}
+
+export extension Binder
+{
+    bindPlace(expression: syntax.Expression): Bound or BindError
+    {
+        switch (expression.form)
+        {
+            .Name(name) =>
+            {
+                var place := namedPlace(name, expression.span)
+                if (place != null)
+                {
+                    return place
+                }
+            }
+            .Member(member) =>
+            {
+                var receiver := member.receiver
+                if (receiver != null)
+                {
+                    var place := memberPlace(expression, receiver, member.name)
+                    if (place != null)
+                    {
+                        return place
+                    }
+                }
+            }
+            .Index(receiver, index) =>
+            {
+                mut var indexed := bindPlace(receiver)
+                if (kindOf(indexed.type) == .Optional && isNarrowed(indexed))
+                {
+                    indexed = unwrapped(indexed)
+                }
+                checkNotOptional(indexed)
+                var place := indexPlace(indexed, index, expression.span)
+                if (place != null)
+                {
+                    return place
+                }
+            }
+            .Unary(operator, operand) when operator == "*" =>
+            {
+                requireUnsafe(expression.span, "writing through a pointer")
+                return dereferenced(bindExpression(operand), expression.span)
+            }
+            _ => { }
+        }
+        throw error(
+            expression.span,
+            "this expression isn't an assignable place",
+            "assign to a variable, field or list element",
+        )
+    }
+
+    dereferenced(pointer: Bound, span: Span): Bound or BindError
+    {
+        if (isNullablePointer(pointer.type)) { checkNotOptional(pointer) }
+        var element := info(pointer.type).element
+        if (kindOf(pointer.type) != .Pointer ||
+            element == null) { throw error(
+                span,
+                "only pointers can be dereferenced",
+                "use a pointer value",
+            ) }
+        return made(.Unary("*", pointer), element, span)
+    }
+
+    variableNode(id: VariableId, span: Span): Bound =>
+        made(.Variable(id), variableOf(id).type, span)
+
+    namedPlace(name: string, span: Span): Bound? or BindError
+    {
+        switch (resolveSymbol(name, span))
+        {
+            .Variable(id) =>
+            {
+                var variable := variableOf(id)
+                if (variable.isGlobal)
+                {
+                    ensureGlobal(id)
+                }
+                var owner := variable.ownerType
+                if (owner != null)
+                {
+                    checkPrivate(variable.isPrivate, owner, span, variable.name)
+                }
+                return variableNode(capture(id), span)
+            }
+            .ThisMember(member, self) =>
+            {
+                var receiver := variableNode(capture(self), span)
+                var field := fieldOf(receiver.type, member)
+                return field == null ? null : made(.Field(receiver, field), field.type, span)
+            }
+            _ => return null
+        }
+    }
+
+    /// A struct's or class's field.
+    fieldOf(type: TypeId, name: string): FieldSymbol?
+    {
+        var kind := kindOf(type)
+        return kind == .Struct ||
+            kind == .Class ? info(type).fields.find(field => field.name == name) : null
+    }
+
+    memberPlace(
+        expression: syntax.Expression,
+        receiver: syntax.Expression,
+        name: string,
+    ): Bound? or BindError
+    {
+        var span := expression.span
+        if (resolveQualified(receiver, name, span) is .Variable(id))
+        {
+            ensureGlobal(id)
+            return variableNode(id, span)
+        }
+        var staticType := resolveTypeValue(receiver)
+        if (staticType != null && findStatic(staticType, name) is .Variable(id))
+        {
+            ensureGlobal(id)
+            checkPrivate(variableOf(id).isPrivate, staticType, span, variableOf(id).name)
+            return variableNode(id, span)
+        }
+        mut var place := objectPlace(receiver)
+        if (kindOf(place.type) == .Optional && isNarrowed(place)) { place = unwrapped(place) }
+        checkNotOptional(place)
+        var field := fieldOf(place.type, name)
+        if (field != null)
+        {
+            checkPrivate(field.isPrivate, place.type, span, field.name)
+            return made(.Field(place, field), field.type, span)
+        }
+        return labeledElement(place, name, span)
+    }
+
+    /// The element of a tuple with this label, or null.
+    labeledElement(tuple: Bound, name: string, span: Span): Bound?
+    {
+        var type := info(tuple.type)
+        if (type.kind != .Tuple) { return null }
+        for (label, i in type.labels)
+        {
+            if (label == name) { return tupleElement(tuple, name, i, span) }
+        }
+        return null
+    }
+
+    tupleElement(tuple: Bound, name: string, index: int, span: Span): Bound
+    {
+        var type := info(tuple.type).elements[index]
+        return made(.Field(tuple, FieldSymbol(name: name, type: type, index: index)), type, span)
+    }
+
+    /// The place that holds a field to change, or any expression that gives an object: its fields can
+    /// change wherever the reference to it comes from.
+    objectPlace(receiver: syntax.Expression): Bound or BindError
+    {
+        var before := state
+        mut var notPlace: BindError? = null
+        speculation += 1
+        try
+        {
+            var place := bindPlace(receiver)
+            speculation -= 1
+            return place
+        }
+        catch (error: BindError)
+        {
+            speculation -= 1
+            restore(before)
+            notPlace = error
+        }
+        var value := bindExpression(receiver)
+        if (kindOf(elementIfOptional(value.type)) != .Class && notPlace != null) { throw notPlace }
+        return value
+    }
+
+    indexPlace(place: Bound, index: syntax.Expression, span: Span): Bound? or BindError
+    {
+        var type := info(place.type)
+        var element := type.element
+        if ((type.kind == .List || type.kind == .Array) && element != null)
+        {
+            return made(
+                .Index(place, convert(bindExpression(index, types.integer), types.integer, span)),
+                element,
+                span,
+            )
+        }
+        if (type.kind == .Map)
+        {
+            var key := convert(
+                bindExpression(index, type.elements[0]),
+                type.elements[0],
+                index.span,
+            )
+            return made(.MapEntry(place, key), type.elements[1], span)
+        }
+        if (type.kind == .Pointer && element != null)
+        {
+            requireUnsafe(span, "writing through a pointer")
+            markUsed(place)
+            var offset := convert(bindExpression(index, types.integer), types.integer, span)
+            return made(
+                .Unary("*", made(.Binary(place, "+", offset), place.type, span)),
+                element,
+                span,
+            )
+        }
+        return null
+    }
+
+    unwrapped(value: Bound): Bound =>
+        made(.Unwrap(value), info(value.type).element ?? value.type, value.span)
+
+    // Where a place is
+
+    /// Null for places in class objects and behind pointers, which have no variable of their own.
+    pathOf(place: Bound): Path?
+    {
+        mut var steps: int[] = []
+        mut var current := place
+        while (true)
+        {
+            switch (current.form)
+            {
+                .Variable(id) => return Path(root: id, steps: steps.reversed())
+                .Field(receiver, field) =>
+                {
+                    if (kindOf(receiver.type) == .Class)
+                    {
+                        return null
+                    }
+                    steps.push(field.index)
+                    current = receiver
+                }
+                .Index(receiver, _) =>
+                {
+                    steps.push(-1)
+                    current = receiver
+                }
+                .MapEntry(receiver, _) =>
+                {
+                    steps.push(-1)
+                    current = receiver
+                }
+                .Unwrap(value) => current = value
+                _ => return null
+            }
+        }
+    }
+
+    rootVariable(place: Bound): VariableId? => pathOf(place)?.root
+
+    /// Marks the variable a place is in, or is reached through, as used (CHI0302).
+    markUsed(place: Bound)
+    {
+        switch (place.form)
+        {
+            .Variable(id) => variableOf(id).used = true
+            .Field(receiver, _) => markUsed(receiver)
+            .Index(receiver, _) => markUsed(receiver)
+            .MapEntry(receiver, _) => markUsed(receiver)
+            .Unwrap(value) => markUsed(value)
+            _ => { }
+        }
+    }
+
+    /// `isMethod` is for a method that changes what it's called on, whose errors say so.
+    requireMutable(place: Bound, span: Span, isMethod: bool): void or BindError
+    {
+        mut var item := place
+        mut var isPlace := true
+        while (isPlace)
+        {
+            switch (item.form)
+            {
+                .Field(receiver, field) =>
+                {
+                    if (kindOf(receiver.type) == .Class)
+                    {
+                        // Changing an object through a variable uses that variable.
+                        markUsed(receiver)
+                        if (field.syntax?.mutable ?? false)
+                        {
+                            return
+                        }
+                        throw error(span, "field `{field.name}` can't be changed because it isn't declared `mut`",
+                            "declare it as `mut {field.name}: {display(field.type)}` in the class", isMethod ? "CHI0003" : "CHI0002")
+                    }
+                    item = receiver
+                }
+                .Unary(operator, _) when operator == "*" => return
+                .Index(receiver, _) => item = receiver
+                .MapEntry(receiver, _) => item = receiver
+                .Unwrap(value) => item = value
+                _ => isPlace = false
+            }
+        }
+        var root := rootVariable(place)
+        if (root == null)
+        {
+            throw error(
+                span,
+                "this operation needs a mutable place",
+                "use a `mut var`",
+                isMethod ? "CHI0003" : "CHI0002",
+            )
+        }
+        var variable := variableOf(root)
+        variable.used = true
+        if (!variable.mutable)
+        {
+            throw notMutable(variable, span, isMethod)
+        }
+    }
+
+    notMutable(variable: VariableSymbol, span: Span, isMethod: bool): BindError
+    {
+        var name := variable.name
+        mut var message := "`{name}` can't be changed because it was declared with `var`"
+        mut var help := ""
+        if (variable.isThis)
+        {
+            message = "`this` can't be changed because the method isn't `mut`"
+            help = "mark the method `mut`, as in `mut increment()`, and call it on a mutable value"
+        }
+        else if (variable.isCaptured)
+        {
+            message = "`{name}` is a captured copy and can't be changed"
+            help = "return a new value; captures are immutable snapshots taken when the function is created"
+        }
+        else if (variable.isParameter)
+        {
+            message = "`{name}` can't be changed because parameters are immutable"
+            help = "use a `mut` parameter with `mut` at the call site"
+        }
+        else
+        {
+            var declaration := variable.declaration
+            var line := declaration == null ? "mut var {name} := 0" : changeableLine(
+                moduleOf(variable.module).source,
+                declaration.span.start,
+            )
+            help = isMethod ? "declare it as `{line}` to add items" : "declare it as `{line}` if it needs to change"
+        }
+        return error(
+            Span(start: span.start, length: name.byteLength),
+            message,
+            help,
+            isMethod ? "CHI0003" : "CHI0002",
+        )
+    }
+
+    // What null checks prove
+
+    /// Class fields are never narrowed: another task could change them (7.12).
+    narrowedPlace(value: Bound): Narrowing?
+    {
+        switch (value.form)
+        {
+            .Variable(id) => return Narrowing(root: id, path: "")
+            .Field(receiver, field) =>
+            {
+                if (kindOf(receiver.type) == .Class)
+                {
+                    return null
+                }
+                var outer := narrowedPlace(receiver)
+                return outer == null ? null : Narrowing(
+                    root: outer.root,
+                    path: "{outer.path}.{field.index}",
+                )
+            }
+            _ => return null
+        }
+    }
+
+    isNarrowed(value: Bound): bool
+    {
+        var place := narrowedPlace(value)
+        return place != null && narrowed.contains(place)
+    }
+
+    forgetPlaces(test: (Narrowing) => bool)
+    {
+        mut var kept: Set<Narrowing> = []
+        for (place in narrowed)
+        {
+            if (!test(place))
+            {
+                kept.add(place)
+            }
+        }
+        narrowed = kept
+    }
+
+    /// What changes when `place` does, or null when null checks prove nothing about it. `inside` is for
+    /// when only what's in it can change.
+    changeOf(place: Bound, inside: bool): Change?
+    {
+        switch (place.form)
+        {
+            .Variable(id) => return Change(root: id, path: "", inside: inside)
+            .Field(receiver, field) =>
+            {
+                if (kindOf(receiver.type) == .Class)
+                {
+                    return null
+                }
+                var outer := changeOf(receiver, false)
+                if (outer == null || outer.inside)
+                {
+                    return outer
+                }
+                return Change(root: outer.root, path: "{outer.path}.{field.index}", inside: inside)
+            }
+            .Index(receiver, _) => return changeOf(receiver, true)
+            .MapEntry(receiver, _) => return changeOf(receiver, true)
+            .Unwrap(value) => return changeOf(value, true)
+            _ => return null
+        }
+    }
+
+    /// Forgets what null checks proved about a place that changes.
+    invalidateNarrowing(place: Bound, inside: bool = false)
+    {
+        var change := changeOf(place, inside)
+        if (change == null) { return }
+        changes.push(change)
+        forgetChange(change)
+    }
+
+    forgetChange(change: Change) => forgetPlaces(proved => change.affects(proved))
+
+    forgetMutable() => forgetPlaces(place => variableOf(place.root).mutable)
+
+    /// Learns what holds when `condition` is `truth`, except about variables that it changes itself.
+    applyNarrowing(condition: Bound, truth: bool)
+    {
+        learn(condition, truth)
+        for (change in changesIn(condition))
+        {
+            forgetChange(change)
+        }
+    }
+
+    learn(condition: Bound, truth: bool)
+    {
+        switch (condition.form)
+        {
+            .Unary(operator, operand) when operator == "!" => learn(operand, !truth)
+            .Is(value, pattern) when truth =>
+            {
+                for (id in patternVariables(pattern))
+                {
+                    narrowed.add(Narrowing(root: id, path: "#bind"))
+                }
+                if (!matchesNull(pattern))
+                {
+                    learnNotNull(value)
+                }
+            }
+            .Binary(left, operator, right) =>
+            {
+                if (operator == "&&" && truth || operator == "||" && !truth)
+                {
+                    learn(left, truth)
+                    learn(right, truth)
+                }
+                if ((operator == "==" || operator == "!=") && truth == (operator == "!="))
+                {
+                    var first := withoutConversion(left)
+                    var second := withoutConversion(right)
+                    if (isNull(second))
+                    {
+                        learnNotNull(first)
+                    }
+                    else if (isNull(first))
+                    {
+                        learnNotNull(second)
+                    }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    learnNotNull(value: Bound)
+    {
+        var place := narrowedPlace(value)
+        if (kindOf(value.type) != .Optional || place == null) { return }
+        var root := variableOf(place.root)
+        if (!root.isGlobal || !root.mutable) { narrowed.add(place) }
+    }
+
+    withoutConversion(value: Bound): Bound
+    {
+        if (value.form is .Conversion(inner, _))
+        {
+            return inner
+        }
+        return value
+    }
+
+    isNull(value: Bound): bool => value.form is .Constant(constant) && constant.value is .Null
+
+    matchesNull(pattern: BoundPattern): bool =>
+        pattern.form is .Literal(constant) && constant.value is .Null
+
+    patternVariables(pattern: BoundPattern): VariableId[]
+    {
+        switch (pattern.form)
+        {
+            .Binding(variable) => return [variable]
+            .Case(_, fields) => return fields.map(field => patternVariables(field)).flatten()
+            .Tuple(elements) => return elements.map(element => patternVariables(element)).flatten()
+            _ => return []
+        }
+    }
+
+    /// What working out `expression` may change.
+    changesIn(expression: Bound): Change[]
+    {
+        mut var nodes: Bound[] = []
+        mut var found: Change[] = []
+        collectNodes(expression, mut nodes)
+        for (node in nodes)
+        {
+            switch (node.form)
+            {
+                .Unary(operator, operand) when operator == "&" =>
+                {
+                    var change := changeOf(operand, false)
+                    if (change != null && variableOf(change.root).mutable)
+                    {
+                        found.push(change)
+                    }
+                }
+                .Call(call) =>
+                {
+                    var direct := call.direct
+                    var hasThis := direct != null && functionOf(direct).hasThis
+                    var mutable := info(call.callee.type).mutableParameters
+                    for (argument, i in call.arguments)
+                    {
+                        var change: Change? = argument == null ||
+                            !mutable[i] ? null : changeOf(argument, i == 0 && hasThis)
+                        if (change != null)
+                        {
+                            found.push(change)
+                        }
+                    }
+                }
+                _ => { }
+            }
+        }
+        return found
+    }
+
+    // How statements end
+
+    /// Whether the code after a statement never runs.
+    terminates(statement: BoundStatement): bool
+    {
+        switch (statement.form)
+        {
+            .Return(_) => return true
+            .Jump(_) => return true
+            .Expression(expression) => return kindOf(expression.type) == .Never
+            .Block(block) => return blockTerminates(block)
+            .Lock(body) => return blockTerminates(body)
+            .If(branch) =>
+            {
+                var otherwise := branch.otherwise
+                return otherwise != null && blockTerminates(branch.then) && terminates(otherwise)
+            }
+            .Try(guarded) =>
+            {
+                var cleanup := guarded.cleanup
+                if (cleanup != null && blockTerminates(cleanup))
+                {
+                    return true
+                }
+                return blockTerminates(guarded.body) &&
+                    guarded.catches.all(handler => blockTerminates(handler.body))
+            }
+            .Switch(_, arms) => return arms.all(arm => armTerminates(arm))
+            // `while (true)` with no `break` in it never ends.
+            .While(loop) =>
+            {
+                return loop.condition.form is .Constant(constant) &&
+                    constant.value is .Boolean(true) && !blockBreaks(loop.body)
+            }
+            _ => return false
+        }
+    }
+
+    armTerminates(arm: BoundArm): bool
+    {
+        var body := arm.body
+        return body != null && terminates(body)
+    }
+
+    blockTerminates(block: BoundBlock): bool =>
+        block.statements.any(statement => terminates(statement))
+
+    breaks(statement: BoundStatement): bool
+    {
+        switch (statement.form)
+        {
+            .Jump(jump) => return jump.isBreak
+            .Block(block) => return blockBreaks(block)
+            .Lock(body) => return blockBreaks(body)
+            .If(branch) =>
+            {
+                var otherwise := branch.otherwise
+                return blockBreaks(branch.then) || otherwise != null && breaks(otherwise)
+            }
+            .While(loop) => return blockBreaks(loop.body)
+            .For(loop) => return blockBreaks(loop.body)
+            .Try(guarded) =>
+            {
+                var cleanup := guarded.cleanup
+                return blockBreaks(guarded.body) ||
+                    guarded.catches.any(handler => blockBreaks(handler.body)) || cleanup != null &&
+                    blockBreaks(cleanup)
+            }
+            .Switch(_, arms) =>
+            {
+                for (arm in arms)
+                {
+                    var body := arm.body
+                    if (body != null && breaks(body))
+                    {
+                        return true
+                    }
+                }
+                return false
+            }
+            _ => return false
+        }
+    }
+
+    blockBreaks(block: BoundBlock): bool => block.statements.any(statement => breaks(statement))
+}

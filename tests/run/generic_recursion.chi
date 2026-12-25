@@ -1,0 +1,25 @@
+// A generic function can call itself with other types than its own, as long as that ends (15.4).
+function describe<T>(value: T, deep: bool): string
+{
+    if (deep)
+    {
+        return "[" + describe("inner {value}", false) + "]"
+    }
+    return "{value}"
+}
+
+struct Pair<A, B>
+{
+    first: A
+    second: B
+
+    swapped(): Pair<B, A> => Pair(first: second, second: first)
+    label(again: bool): string => again ? swapped().label(false) : "{first} {second}"
+}
+
+function main()
+{
+    print(describe(3, true))
+    print(describe("text", true))
+    print(Pair(first: 1, second: "b").label(true))
+}

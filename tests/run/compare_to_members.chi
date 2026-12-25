@@ -1,0 +1,96 @@
+// Only a `compareTo` that takes another value of the type and returns `int` decides how its values are ordered (13.6).
+// Built-in values can have one for something else, and are ordered without it.
+extension int impl Comparable<string>
+{
+    compareTo(other: string): int => this - other.length
+}
+
+enum Size
+{
+    Small
+    Large
+
+    compareTo(other: string): int => 100 + other.length
+}
+
+enum Color
+{
+    Red
+    Blue
+
+    compareTo(other: string): string => "{this}, not {other}"
+}
+
+// This one is ordered from its last case to its first.
+enum Rank
+{
+    Low
+    High
+
+    compareTo(other: Rank): int
+    {
+        if (this == other) { return 0 }
+        return this == Rank.High ? -1 : 1
+    }
+}
+
+enum Step
+{
+    First
+    Last
+
+    static compareTo(left: Step, right: Step): int => left == right ? 0 : 50
+}
+
+enum Light
+{
+    Off
+    On
+
+    mut compareTo(other: Light): int
+    {
+        this = other
+        return 60
+    }
+}
+
+enum Door
+{
+    Open
+    Closed
+
+    compareTo(other: Door, slack: int = 0): int => other == Door.Open ? 70 : slack
+}
+
+function order<T impl Comparable<T>>(first: T, second: T): int => first.compareTo(second)
+
+function later<T impl Comparable<T>>(first: T, second: T): int =>
+    await spawn first.compareTo(second)
+
+function against<T impl Comparable<string>>(value: T, text: string): int => value.compareTo(text)
+
+function main()
+{
+    // For the types it's for, a member is used as always.
+    var length: Comparable<string> = 3
+    print("{3.compareTo("four")} {length.compareTo("no")} {against(3, "three")} {against("b", "a")}")
+    print("{Size.Small.compareTo("ab")} {Color.Red.compareTo("green")}")
+
+    var three: Comparable<int> = 3
+    print("{three.compareTo(2)} {order(3, 2)} {later(2, 3)} {[3, 1, 2].sorted()}")
+    var small: Comparable<Size> = Size.Small
+    print("{small.compareTo(.Large)} {order(Size.Large, Size.Small)} {later(Size.Small, Size.Small)}")
+    print("{Size.Small < Size.Large} {Size.Small >= Size.Large} {[Size.Large, Size.Small].sorted()}")
+    var red: Comparable<Color> = Color.Red
+    print("{red.compareTo(.Blue)} {order(Color.Blue, Color.Red)} {Color.Red > Color.Blue}")
+    print([Color.Red, Color.Blue].max() ?? Color.Red)
+
+    var low: Comparable<Rank> = Rank.Low
+    print("{low.compareTo(.High)} {order(Rank.Low, Rank.High)} {later(Rank.High, Rank.Low)}")
+    print("{Rank.Low < Rank.High} {[Rank.Low, Rank.High].sorted()}")
+
+    // These aren't called on a value, can change it, or take more than the other one.
+    print("{Step.First < Step.Last} {order(Step.First, Step.Last)}")
+    print("{Light.Off < Light.On} {order(Light.On, Light.Off)}")
+    print("{Door.Closed > Door.Open} {order(Door.Open, Door.Closed)} {Door.Closed.compareTo(.Open)}")
+}

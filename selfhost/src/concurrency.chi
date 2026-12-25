@@ -1,0 +1,423 @@
+/// Checks for tasks and protected top-level variables (17.3 to 17.6).
+import access
+import { changesReceiver } from access
+import { Binder } from binder
+import { Bound, BoundBlock, BoundStatement } from bound
+import builtins
+import places
+import { Span } from source
+import { BindError, FunctionId, TypeId, VariableId } from symbols
+
+/// Whether one of the runtime's functions can wait for something outside the program.
+function isWaiting(name: string): bool => switch (name)
+{
+    "chi_time_sleep" or "chi_fs_read" or "chi_fs_write" or "chi_fs_append" or "chi_fs_delete" or "chi_fs_exists" or "chi_io_read_line" => true
+    "chi_file_open" or "chi_file_read_line" or "chi_file_write" or "chi_fs_list" or "chi_fs_create_directory" or "chi_fs_delete_directory" => true
+    "chi_fs_rename" or "chi_fs_copy" or "chi_process_run" or "chi_http_request" or "chi_fs_read_bytes" or "chi_fs_write_bytes" => true
+    "chi_fs_append_bytes" or "chi_net_connect" or "chi_net_listen" or "chi_net_accept" or "chi_net_read" or "chi_net_read_line" => true
+    "chi_net_write" or "chi_net_udp" or "chi_net_send_to" or "chi_net_receive_from" or "chi_net_connect_tls" => true
+    "chi_child_write" or "chi_child_read" or "chi_child_read_line" or "chi_child_wait" => true
+    _ => false
+}
+
+/// What's known of protected variables at some point in a function.
+struct Protected
+{
+    /// The line where each was last read without being changed.
+    reads: Map<VariableId, int> = [:]
+    /// Those already warned about.
+    warned: Set<VariableId> = []
+}
+
+/// Part of a step: an expression, with the place that a statement assigns it to, if any.
+struct StepPart
+{
+    expression: Bound
+    place: Bound? = null
+    operator: string = ""
+    span: Span
+}
+
+/// The protected variables that part of a step uses.
+struct ProtectedUses
+{
+    read: Set<VariableId>
+    written: Set<VariableId>
+}
+
+export extension Binder
+{
+    checkConcurrency(): void or BindError
+    {
+        findWaiting()
+        for (id in declaredFunctions)
+        {
+            var symbol := functionOf(id)
+            var body := symbol.body
+            if (body == null || moduleOf(symbol.module).isStandard) { continue }
+            module = symbol.module
+            mut var known := Protected()
+            scanBlock(body, mut known, false)
+        }
+    }
+
+    findWaiting()
+    {
+        mut var bodies: (id: FunctionId, awaits: bool, targets: FunctionId[])[] = []
+        for (id in declaredFunctions)
+        {
+            var symbol := functionOf(id)
+            var body := symbol.body
+            if (isWaiting(symbol.intrinsic ?? ""))
+            {
+                waiting.add(id)
+            }
+            if (body == null)
+            {
+                continue
+            }
+            mut var nodes: Bound[] = []
+            mut var targets: FunctionId[] = []
+            collectBlock(body, mut nodes)
+            for (node in callsAmong(nodes))
+            {
+                var direct := node.call.direct
+                if (direct != null)
+                {
+                    targets.push(direct)
+                }
+            }
+            bodies.push((id: id, awaits: hasAwait(nodes), targets: targets))
+        }
+        mut var changed := true
+        while (changed)
+        {
+            changed = false
+            for (body in bodies)
+            {
+                if (waiting.contains(body.id) || !body.awaits && !body.targets.any(target => waiting.contains(target)))
+                {
+                    continue
+                }
+                waiting.add(body.id)
+                changed = true
+            }
+        }
+    }
+
+    hasAwait(nodes: Bound[]): bool => nodes.any(node => node.form is .Await(_))
+
+    /// Whether a step with these nodes takes the global lock, in a program with tasks.
+    usesProtected(nodes: Bound[]): bool => nodes.any(node => node.form is .Variable(id) && isProtected(id))
+
+    /// Whether a block is `(a, b) = value`, which keeps the tuple in a hidden variable (6.10).
+    isTupleAssignment(block: BoundBlock): bool =>
+        block.locals.length == 1 && variableOf(block.locals[0]).name == "(tuple)" && block.statements.first?.form is .Variable(_, _)
+
+    /// The parts of a tuple assignment that is one step, as nothing gives the lock back before the last place
+    /// is assigned. If a place awaits, the value and each place are steps of their own, and this is `null`.
+    tupleStep(block: BoundBlock): StepPart[]?
+    {
+        if (!isTupleAssignment(block)) { return null }
+        mut var parts: StepPart[] = []
+        for (statement in block.statements)
+        {
+            switch (statement.form)
+            {
+                .Variable(_, initializer) => parts.push(StepPart(expression: initializer, span: statement.span))
+                .Assignment(place, operator, value) =>
+                {
+                    mut var nodes: Bound[] = []
+                    collectNodes(place, mut nodes)
+                    if (hasAwait(nodes))
+                    {
+                        return null
+                    }
+                    parts.push(StepPart(expression: value, place: place, operator: operator, span: statement.span))
+                }
+                _ => { }
+            }
+        }
+        return parts
+    }
+
+    warn(span: Span, message: string, help: string, code: string)
+    {
+        for (problem in error(span, message, help, code).problems)
+        {
+            // An expression can be bound twice, as when its type decides a type argument, but its warnings are
+            // given once.
+            if (!warnings.any(known => known.module == problem.module && known.diagnostic.span == span && known.diagnostic.message == message)) { warnings.push(problem) }
+        }
+    }
+
+    scanBlock(block: BoundBlock, mut known: Protected, isLocked: bool): void or BindError
+    {
+        for (statement in block.statements)
+        {
+            scan(statement, mut known, isLocked)
+        }
+    }
+
+    scan(statement: BoundStatement, mut known: Protected, isLocked: bool): void or BindError
+    {
+        var span := statement.span
+        switch (statement.form)
+        {
+            .Block(block) =>
+            {
+                var parts := tupleStep(block)
+                if (parts != null)
+                {
+                    noteStep(parts, mut known, isLocked)
+                }
+                else
+                {
+                    scanBlock(block, mut known, isLocked)
+                }
+            }
+            .Lock(body) =>
+            {
+                mut var nodes: Bound[] = []
+                collectBlock(body, mut nodes)
+                warnWaiting(nodes, "can wait while this `lock` is held, which stalls every task that needs it", "move the call that waits outside the `lock` block")
+                mut var inside := Protected(warned: known.warned)
+                scanBlock(body, mut inside, true)
+            }
+            .If(branch) =>
+            {
+                var otherwise := branch.otherwise
+                noteProtected(branch.condition, null, "", mut known, isLocked, span)
+                scanBlock(branch.then, mut known, isLocked)
+                if (otherwise != null)
+                {
+                    scan(otherwise, mut known, isLocked)
+                }
+            }
+            .While(loop) =>
+            {
+                noteProtected(loop.condition, null, "", mut known, isLocked, span)
+                scanBlock(loop.body, mut known, isLocked)
+            }
+            .For(loop) =>
+            {
+                noteProtected(loop.collection, null, "", mut known, isLocked, span)
+                scanBlock(loop.body, mut known, isLocked)
+            }
+            .Try(guarded) =>
+            {
+                var cleanup := guarded.cleanup
+                scanBlock(guarded.body, mut known, isLocked)
+                for (handler in guarded.catches)
+                {
+                    scanBlock(handler.body, mut known, isLocked)
+                }
+                if (cleanup != null)
+                {
+                    scanBlock(cleanup, mut known, isLocked)
+                }
+            }
+            .Switch(subject, arms) =>
+            {
+                noteProtected(subject, null, "", mut known, isLocked, span)
+                for (arm in arms)
+                {
+                    var guard := arm.guard
+                    var body := arm.body
+                    if (guard != null)
+                    {
+                        noteProtected(guard, null, "", mut known, isLocked, guard.span)
+                    }
+                    if (body != null)
+                    {
+                        scan(body, mut known, isLocked)
+                    }
+                }
+            }
+            .Assignment(place, operator, value) => noteProtected(value, place, operator, mut known, isLocked, span)
+            .Variable(_, initializer) => noteProtected(initializer, null, "", mut known, isLocked, span)
+            .Destructure(_, initializer) => noteProtected(initializer, null, "", mut known, isLocked, span)
+            .Expression(expression) => noteProtected(expression, null, "", mut known, isLocked, span)
+            .Return(value) => noteProtected(value, null, "", mut known, isLocked, span)
+            _ => { }
+        }
+    }
+
+    warnWaiting(nodes: Bound[], message: string, help: string)
+    {
+        for (node in callsAmong(nodes))
+        {
+            var direct := node.call.direct
+            if (direct != null && waiting.contains(direct)) { warn(node.span, "`{functionOf(direct).name}` {message}", help, "CHI0303") }
+        }
+    }
+
+    isProtected(id: VariableId): bool => variableOf(id).isGlobal && variableOf(id).mutable
+
+    /// Notes which protected variables an expression reads and changes, and `place`, when a statement assigns
+    /// the expression to it.
+    noteProtected(expression: Bound, place: Bound?, operator: string, mut known: Protected, isLocked: bool, span: Span): void or BindError =>
+        noteStep([StepPart(expression: expression, place: place, operator: operator, span: span)], mut known, isLocked)
+
+    /// Notes which protected variables one step reads and changes, which no other task can come between (17.6).
+    noteStep(parts: StepPart[], mut known: Protected, isLocked: bool): void or BindError
+    {
+        mut var read: Map<VariableId, int> = [:]
+        mut var written: Set<VariableId> = []
+        // Whatever uses a protected variable first takes the lock, except that all of a tuple assignment's places
+        // are assigned under it if any of them needs it.
+        var using := parts.map(part => usesProtected(nodesOfPart(part)))
+        for (part, i in parts)
+        {
+            var uses := checkPart(part, mut known, using[0] || i > 0 && using.contains(true), isLocked)
+            for (id in uses.read)
+            {
+                if (!read.containsKey(id))
+                {
+                    read[id] = current.source.lineNumber(part.span.start)
+                }
+            }
+            for (id in uses.written)
+            {
+                written.add(id)
+            }
+        }
+        for ((id, line) in read)
+        {
+            if (!written.contains(id) && !known.reads.containsKey(id))
+            {
+                known.reads[id] = line
+            }
+        }
+    }
+
+    /// An assignment finds its place as part of the step, too.
+    nodesOfPart(part: StepPart): Bound[]
+    {
+        var place := part.place
+        mut var nodes: Bound[] = []
+        if (place != null)
+        {
+            collectNodes(place, mut nodes)
+        }
+        collectNodes(part.expression, mut nodes)
+        return nodes
+    }
+
+    /// Checks part of a step, given what the steps before it read, and returns the protected variables it uses.
+    /// `holds` is whether the step has the lock by then, and `isLocked` whether a `lock` block around it does.
+    checkPart(part: StepPart, mut known: Protected, holds: bool, isLocked: bool): ProtectedUses or BindError
+    {
+        var place := part.place
+        var span := part.span
+        mut var value: Bound[] = []
+        mut var read: Set<VariableId> = []
+        mut var written: Set<VariableId> = []
+        collectNodes(part.expression, mut value)
+        collectProtected(value, mut read, mut written)
+        if (place != null)
+        {
+            var root := rootVariable(place)
+            if (root != null && isProtected(root))
+            {
+                written.add(root)
+                if (part.operator != "=")
+                {
+                    read.add(root)
+                }
+            }
+            mut var around: Bound[] = []
+            collectAround(place, mut around)
+            collectProtected(around, mut read, mut written)
+        }
+        var nodes := nodesOfPart(part)
+        if (holds && hasAwait(nodes))
+        {
+            throw error(span, "this statement waits for a task while it uses a protected variable", "move the `await` into its own statement", "CHI0019")
+        }
+        var uses := ProtectedUses(read: read, written: written)
+        if (isLocked)
+        {
+            return uses
+        }
+        if (holds)
+        {
+            warnWaiting(nodes, "can wait while this statement holds the lock of a protected variable", "split the statement so the waiting call runs on its own line")
+        }
+        var source := current.source
+        for (id in written)
+        {
+            var line := known.reads[id]
+            if (line == null || known.warned.contains(id))
+            {
+                continue
+            }
+            known.warned.add(id)
+            var start := place?.span?.start ?? span.start
+            var name := variableOf(id).name
+            warn(Span(start: start, length: name.byteLength), "`{name}` is checked on line {line} and changed on line {source.lineNumber(start)}, and another task could change it in between",
+                "put both inside `lock ({name})`", "CHI0304")
+        }
+        return uses
+    }
+
+    /// The nodes of a place, without the variable that it's in.
+    collectAround(place: Bound, mut found: Bound[])
+    {
+        switch (place.form)
+        {
+            .Field(receiver, _) => collectAround(receiver, mut found)
+            .Unwrap(value) => collectAround(value, mut found)
+            .Index(receiver, index) =>
+            {
+                collectAround(receiver, mut found)
+                collectNodes(index, mut found)
+            }
+            .MapEntry(receiver, key) =>
+            {
+                collectAround(receiver, mut found)
+                collectNodes(key, mut found)
+            }
+            .Variable(_) => { }
+            _ => collectNodes(place, mut found)
+        }
+    }
+
+    collectProtected(nodes: Bound[], mut read: Set<VariableId>, mut written: Set<VariableId>)
+    {
+        for (node in nodes)
+        {
+            switch (node.form)
+            {
+                .Variable(id) =>
+                {
+                    if (isProtected(id))
+                    {
+                        read.add(id)
+                    }
+                }
+                .Builtin(call) =>
+                {
+                    var receiver := call.receiver
+                    var root := receiver != null && changesReceiver(call.name) ? rootVariable(receiver) : null
+                    if (root != null && isProtected(root))
+                    {
+                        written.add(root)
+                    }
+                }
+                .Call(call) =>
+                {
+                    for (item in mutArguments(call))
+                    {
+                        var root := rootVariable(item.argument)
+                        if (root != null && isProtected(root))
+                        {
+                            written.add(root)
+                        }
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+}

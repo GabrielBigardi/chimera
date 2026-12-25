@@ -1,0 +1,463 @@
+/// Working out values while compiling, for top-level variables, patterns and enums' raw values.
+import { Binder } from binder
+import { Bound, Constant, ConstantValue } from bound
+import signatures
+import { Span } from source
+import { BindError, TypeId } from symbols
+import syntax
+import { TypeInfo } from types
+
+/// The largest value of an unsigned type of `bits` bits.
+function top(bits: int): u64 => 18446744073709551615 >> (64 - bits as u64)
+
+/// Whether an integer type holds a value.
+export function fits(value: syntax.Whole, type: TypeInfo): bool
+{
+    var highest := top(type.bits)
+    if (value.large)
+    {
+        return false
+    }
+    if (value.negative)
+    {
+        return value.magnitude == 0 || !type.unsigned && value.magnitude <= highest / 2 + 1
+    }
+    return value.magnitude <= (type.unsigned ? highest : highest / 2)
+}
+
+/// A value's lowest 64 bits, in two's complement.
+function bits(value: syntax.Whole): u64 => value.negative ? 0 &- value.magnitude : value.magnitude
+
+/// The value an integer type has for its lowest bits.
+function wrapped(bits: u64, type: TypeInfo): syntax.Whole
+{
+    var highest := top(type.bits)
+    var low := bits & highest
+    return !type.unsigned &&
+        low > highest / 2 ? syntax.Whole(negative: true, magnitude: highest - low + 1) : syntax.Whole(magnitude: low)
+}
+
+function whole(negative: bool, magnitude: u64): syntax.Whole =>
+    syntax.Whole(negative: negative && magnitude > 0, magnitude: magnitude)
+
+/// The exact sum, `large` when it doesn't fit 64 bits and a sign.
+function sum(a: syntax.Whole, b: syntax.Whole): syntax.Whole
+{
+    if (a.negative == b.negative)
+    {
+        if (a.magnitude > 18446744073709551615 - b.magnitude)
+        {
+            return syntax.Whole(negative: a.negative, large: true)
+        }
+        return whole(a.negative, a.magnitude + b.magnitude)
+    }
+    return a.magnitude >= b.magnitude ? whole(a.negative, a.magnitude - b.magnitude) : whole(b.negative, b.magnitude - a.magnitude)
+}
+
+function product(a: syntax.Whole, b: syntax.Whole): syntax.Whole
+{
+    var negative := a.negative != b.negative
+    if (a.magnitude > 0 && b.magnitude > 18446744073709551615 / a.magnitude)
+    {
+        return syntax.Whole(negative: negative, large: true)
+    }
+    return whole(negative, a.magnitude * b.magnitude)
+}
+
+/// Rounds down, as shifting a negative number does.
+function shifted(value: syntax.Whole, by: u64): syntax.Whole =>
+    value.negative ? whole(true, ((value.magnitude - 1) >> by) + 1) : whole(false, value.magnitude >> by)
+
+function isLess(a: syntax.Whole, b: syntax.Whole): bool
+{
+    if (a.negative != b.negative)
+    {
+        return a.negative
+    }
+    return a.negative ? a.magnitude > b.magnitude : a.magnitude < b.magnitude
+}
+
+/// The floating-point number nearest to an integer.
+export function nearest(value: syntax.Whole, bits: int): float
+{
+    var size := bits == 32 ? value.magnitude as f32 as float : value.magnitude as float
+    return value.negative ? -size : size
+}
+
+/// Whether an `f32` holds `value` without becoming infinite, when it isn't already.
+export function fitsF32(value: float): bool => isSmall(value) || value.abs() > 1.7976931348623157e308 || value != value
+
+/// Whether rounding `value` to an `f32` gives a finite number.
+function isSmall(value: float): bool => value.abs() < 3.4028235677973366e38
+
+/// `value` rounded to what a type of `bits` bits holds.
+export function rounded(value: float, bits: int): float => bits == 32 && isSmall(value) ? value as f32 as float : value
+
+function quoted(text: string): string
+{
+    var escaped := text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t").replace("\0", "\\0")
+    return "\"{escaped}\""
+}
+
+export extension Binder
+{
+    /// The value of an expression that must be constant. `help` and `code` are for the error when it isn't.
+    evaluate(value: Bound, help: string, code: string = "CHI0099"): Constant or BindError
+    {
+        switch (value.form)
+        {
+            .Constant(constant) => return constant
+            .Variable(id) =>
+            {
+                var variable := variableOf(id)
+                if (variable.isGlobal && !variable.mutable)
+                {
+                    var known := variable.constant
+                    if (known == null)
+                    {
+                        throw error(value.span, "constant initializer contains a cycle", help, code)
+                    }
+                    return known
+                }
+            }
+            .Conversion(inner, _) => return converted(evaluate(inner, help, code), value.type, value.span, help, code)
+            .Unary(operator, operand) => return evaluateUnary(value, operator, evaluate(operand, help, code), help, code)
+            .Binary(left, operator, right) => return evaluateBinary(value, left, operator, right, help, code)
+            .Conditional(condition, then, otherwise) =>
+            {
+                return evaluate(evaluate(condition, help, code).value is .Boolean(true) ? then : otherwise, help, code)
+            }
+            .Interpolation(parts) =>
+            {
+                mut var text := ""
+                for (part in parts)
+                {
+                    text += format(evaluate(part, help, code), false)
+                }
+                return Constant(type: types.text, value: .Text(text))
+            }
+            .Aggregate(values, _) => return Constant(type: value.type, value: .Several(evaluateAll(values, help, code)))
+            .Enum(choice, values, _) =>
+            {
+                return Constant(type: value.type, value: .Case(choice.name, choice.tag, evaluateAll(values, help, code)))
+            }
+            _ => { }
+        }
+        throw error(value.span, "a top-level initializer must be a compile-time constant; calls and mutable variables aren't allowed", help, code)
+    }
+
+    evaluateAll(values: Bound[], help: string, code: string): Constant[] or BindError
+    {
+        mut var result: Constant[] = []
+        for (value in values) { result.push(evaluate(value, help, code)) }
+        return result
+    }
+
+    wouldTrap(span: Span, help: string, code: string): BindError => error(span, "this constant expression would trap", help, code)
+
+    evaluateUnary(whole: Bound, operator: string, operand: Constant, help: string, code: string): Constant or BindError
+    {
+        var type := info(operand.type)
+        switch (operand.value)
+        {
+            .Boolean(truth) when operator == "!" => return Constant(type: whole.type, value: .Boolean(!truth))
+            .Float(number) when operator == "-" => return Constant(type: whole.type, value: .Float(-number))
+            .Integer(number) when operator == "-" => return checked(number.negated, whole.type, whole.span, help, code)
+            .Integer(number) when operator == "~" =>
+            {
+                return Constant(type: whole.type, value: .Integer(wrapped(~bits(number), type)))
+            }
+            _ when operator == "+" => return Constant(type: whole.type, value: operand.value)
+            _ => throw error(whole.span, "this unary expression isn't a constant", help, code)
+        }
+    }
+
+    wholeOf(constant: Constant): syntax.Whole
+    {
+        if (constant.value is .Integer(value)) { return value }
+        return syntax.Whole()
+    }
+
+    checked(value: syntax.Whole, type: TypeId, span: Span, help: string, code: string): Constant or BindError
+    {
+        if (!fits(value, info(type)))
+        {
+            throw wouldTrap(span, help, code)
+        }
+        return Constant(type: type, value: .Integer(value))
+    }
+
+    evaluateBinary(whole: Bound, first: Bound, operator: string, second: Bound, help: string, code: string): Constant or BindError
+    {
+        var left := evaluate(first, help, code)
+        if (operator == "&&" && left.value is .Boolean(false)) { return truth(false) }
+        if (operator == "||" && left.value is .Boolean(true)) { return truth(true) }
+        if (operator == "??")
+        {
+            if (left.value is .Present(present)) { return converted(present, whole.type, whole.span, help, code) }
+            return evaluate(second, help, code)
+        }
+        var right := evaluate(second, help, code)
+        switch (operator)
+        {
+            // No object is a constant, so references are constants only when they're null.
+            "===" or "!==" => return truth((left.value is .Null && right.value is .Null) == (operator == "==="))
+            "==" => return truth(isEqual(left, right))
+            "!=" => return truth(!isEqual(left, right))
+            "&&" or "||" => return truth(right.value is .Boolean(true))
+            "<" or ">" or "<=" or ">=" =>
+            {
+                if (orderMember(left.type) != null)
+                {
+                    throw error(whole.span, "`{operator}` calls the `compareTo` of `{display(left.type)}`, so this isn't a constant", help, code)
+                }
+                return truth(isOrderedAs(left, operator, right))
+            }
+            _ => { }
+        }
+        if (left.value is .Text(a) && right.value is .Text(b)) { return Constant(type: types.text, value: .Text(a + b)) }
+        if (left.value is .Float(x) && right.value is .Float(y))
+        {
+            var result: float? = switch (operator)
+            {
+                "+" => x + y
+                "-" => x - y
+                "*" => x * y
+                "/" => x / y
+                "%" => x % y
+                _ => null
+            }
+            if (result == null) { throw error(whole.span, "invalid floating-point operation", help, code) }
+            var bits := info(whole.type).bits
+            var number := bits == 32 && !fitsF32(result) ? result * 1.7976931348623157e308 : rounded(result, bits)
+            return Constant(type: whole.type, value: .Float(number))
+        }
+        if (left.value is .Integer(m) && right.value is .Integer(n))
+        {
+            return evaluateWhole(whole, m, operator, n, info(left.type), help, code)
+        }
+        throw wouldTrap(whole.span, help, code)
+    }
+
+    truth(value: bool): Constant => Constant(type: types.boolean, value: .Boolean(value))
+
+    evaluateWhole(
+        whole: Bound,
+        a: syntax.Whole,
+        operator: string,
+        b: syntax.Whole,
+        type: TypeInfo,
+        help: string,
+        code: string,
+    ): Constant or BindError
+    {
+        var overflows := b.magnitude == 0 || !type.unsigned && a.negative && a.magnitude == top(type.bits) / 2 + 1 && b.negative && b.magnitude == 1
+        if (operator == "/" || operator == "%")
+        {
+            if (overflows)
+            {
+                throw wouldTrap(whole.span, help, code)
+            }
+        }
+        if (operator == "<<" || operator == ">>")
+        {
+            if (b.negative || b.magnitude >= type.bits as u64)
+            {
+                throw wouldTrap(whole.span, help, code)
+            }
+        }
+        var exact: syntax.Whole? = switch (operator)
+        {
+            "+" => sum(a, b)
+            "-" => sum(a, b.negated)
+            "*" => product(a, b)
+            "/" => syntax.Whole(negative: a.negative != b.negative && a.magnitude >= b.magnitude, magnitude: a.magnitude / b.magnitude)
+            "%" => syntax.Whole(negative: a.negative && a.magnitude % b.magnitude > 0, magnitude: a.magnitude % b.magnitude)
+            _ => null
+        }
+        if (exact != null)
+        {
+            return checked(exact, whole.type, whole.span, help, code)
+        }
+        var wrapping: u64? = switch (operator)
+        {
+            "&+" => bits(a) &+ bits(b)
+            "&-" => bits(a) &- bits(b)
+            "&*" => bits(a) &* bits(b)
+            "&" => bits(a) & bits(b)
+            "|" => bits(a) | bits(b)
+            "^" => bits(a) ^ bits(b)
+            "<<" => bits(a) << b.magnitude
+            ">>" => bits(shifted(a, b.magnitude))
+            _ => null
+        }
+        if (wrapping == null)
+        {
+            throw error(whole.span, "this expression isn't a supported compile-time constant", help, code)
+        }
+        return Constant(type: whole.type, value: .Integer(wrapped(wrapping, info(whole.type))))
+    }
+
+    converted(value: Constant, target: TypeId, span: Span, help: string, code: string): Constant or BindError
+    {
+        if (types.same(value.type, target)) { return value }
+        var type := info(target)
+        if (type.kind == .Optional)
+        {
+            if (value.value is .Null) { return Constant(type: target, value: .Null) }
+            mut var inner := value
+            if (value.value is .Present(present)) { inner = present }
+            return Constant(type: target, value: .Present(converted(inner, type.element ?? target, span, help, code)))
+        }
+        switch (value.value)
+        {
+            .Integer(number) when type.kind == .Integer => return checked(number, target, span, help, code)
+            .Integer(number) when type.kind == .Float =>
+            {
+                return Constant(type: target, value: .Float(nearest(number, type.bits)))
+            }
+            .Float(number) when type.kind == .Float =>
+            {
+                if (type.bits == 32 && !fitsF32(number))
+                {
+                    throw wouldTrap(span, help, code)
+                }
+                return Constant(type: target, value: .Float(rounded(number, type.bits)))
+            }
+            .Float(number) when type.kind == .Integer =>
+            {
+                // NaN isn't less than anything.
+                if (!(number.abs() < 18446744073709551616.0))
+                {
+                    throw wouldTrap(span, help, code)
+                }
+                return checked(syntax.Whole(negative: number <= -1.0, magnitude: number.abs() as u64), target, span, help, code)
+            }
+            _ => throw wouldTrap(span, help, code)
+        }
+    }
+
+    isEqual(left: Constant, right: Constant): bool
+    {
+        switch (left.value)
+        {
+            .Null => return right.value is .Null
+            .Text(a) => return right.value is .Text(b) && a == b
+            .Boolean(a) => return right.value is .Boolean(b) && a == b
+            .Integer(a) => return right.value is .Integer(b) && a == b
+            .Float(a) => return right.value is .Float(b) && a == b
+            .Present(a) => return right.value is .Present(b) && isEqual(a, b)
+            .Several(a) => return right.value is .Several(b) && areEqual(a, b)
+            .Case(a, _, some) => return right.value is .Case(b, _, others) && a == b && areEqual(some, others)
+        }
+    }
+
+    areEqual(left: Constant[], right: Constant[]): bool
+    {
+        if (left.length != right.length)
+        {
+            return false
+        }
+        for (value, i in left)
+        {
+            if (!isEqual(value, right[i]))
+            {
+                return false
+            }
+        }
+        return true
+    }
+
+    isOrderedAs(left: Constant, operator: string, right: Constant): bool
+    {
+        switch (left.value)
+        {
+            .Integer(a) => return right.value is .Integer(b) && compares(isLess(a, b), isLess(b, a), operator)
+            .Float(a) => return right.value is .Float(b) && a == a && b == b && compares(a < b, b < a, operator)
+            .Text(a) => return right.value is .Text(b) && compares(a < b, b < a, operator)
+            .Case(_, a, _) => return right.value is .Case(_, b, _) && compares(a < b, b < a, operator)
+            _ => return false
+        }
+    }
+
+    compares(isBefore: bool, isAfter: bool, operator: string): bool => switch (operator)
+    {
+        "<" => isBefore
+        ">" => isAfter
+        "<=" => !isAfter
+        _ => !isBefore
+    }
+
+    /// A constant as text, as a program would print it.
+    format(constant: Constant, nested: bool): string
+    {
+        switch (constant.value)
+        {
+            .Null => return "null"
+            .Present(inner) => return format(inner, nested)
+            .Text(text) => return nested ? quoted(text) : text
+            .Boolean(truth) => return "{truth}"
+            .Integer(number) =>
+            {
+                if (constant.type == types.character)
+                {
+                    return "{char.fromCode(number.magnitude as int) ?? ' '}"
+                }
+                return (number.negative ? "-" : "") + "{number.magnitude}"
+            }
+            .Float(number) => return info(constant.type).bits == 32 && isSmall(number) ? "{number as f32}" : "{number}"
+            .Case(name, tag, fields) =>
+            {
+                if (fields.isEmpty)
+                {
+                    return name
+                }
+                return "{name}({labeled(info(constant.type).cases[tag].fields.map(field => field.name), fields)})"
+            }
+            .Several(values) => return formatSeveral(constant.type, values)
+        }
+    }
+
+    labeled(names: string[], values: Constant[]): string
+    {
+        mut var parts: string[] = []
+        for (value, i in values) { parts.push("{names[i]}: {format(value, true)}") }
+        return parts.join(", ")
+    }
+
+    formatSeveral(type: TypeId, values: Constant[]): string
+    {
+        var texts := values.map(value => format(value, true))
+        switch (kindOf(type))
+        {
+            .Set =>
+            {
+                mut var distinct: string[] = []
+                for (text in texts)
+                {
+                    if (!distinct.contains(text))
+                    {
+                        distinct.push(text)
+                    }
+                }
+                return "[{distinct.join(", ")}]"
+            }
+            .Map =>
+            {
+                if (texts.isEmpty)
+                {
+                    return "[:]"
+                }
+                mut var entries: Map<string, string> = [:]
+                for (i in 0..<texts.length / 2)
+                {
+                    entries[texts[2 * i]] = texts[2 * i + 1]
+                }
+                return "[{entries.keys.map(key => "{key}: {entries[key] ?? ""}").join(", ")}]"
+            }
+            .Tuple => return "({texts.join(", ")})"
+            .Struct => return "{types.declaredName(type)}({labeled(info(type).fields.map(field => field.name), values)})"
+            _ => return "[{texts.join(", ")}]"
+        }
+    }
+}

@@ -1,0 +1,333 @@
+/// Errors: throwing and catching them, and the code that runs however a block is left. A function leaves an error it
+/// throws in the place its caller gave it, so a caller checks that place after each call that can throw.
+import { Bound, BoundBlock, BoundTry } from bound
+import builtins
+import { Cleanup, Handler, Place, Value } from llvm.code
+import llvm.constants
+import llvm.debugging
+import { Emitter } from llvm.emitter
+import llvm.evaluation
+import llvm.formatting
+import llvm.functions
+import llvm.helpers
+import llvm.layouts
+import llvm.memory
+import llvm.placing
+import llvm.running
+import llvm.runtime
+import llvm.tasks
+import { Span } from source
+import stored
+import { FunctionId, TypeId } from symbols
+
+export extension Emitter
+{
+    // Throwing
+
+    emitThrow(thrown: Bound, span: Span): Value
+    {
+        var value := evaluate(thrown)
+        var error := kindOf(value.type) == .Error ? take(value) : boxError(value)
+        leavesError()
+        out.emit("store ptr {error}, ptr {current.error}")
+        addFrame(error, span, isThrown: true)
+        propagate()
+        return empty(types.bottom)
+    }
+
+    /// An error value as an `Error`, with its message.
+    boxError(value: Value): string
+    {
+        var message := asText(value, errorName: true)
+        var payload := runtime(
+            "ptr",
+            "chi_alloc",
+            ["i64 {bytesOf(value.type)}", "ptr {destroyHelper(value.type)}"],
+        )
+        var data := runtime("ptr", "chi_data", ["ptr {payload}"])
+        out.emit("store {llvm(value.type)} {take(value)}, ptr {data}")
+        return runtime(
+            "ptr",
+            "chi_error_new",
+            ["i64 {info(value.type).number}", "ptr {payload}", "ptr {take(message)}"],
+        )
+    }
+
+    /// After a call that can throw: passes its error on, if it left one.
+    checkError(span: Span)
+    {
+        leavesError()
+        var error := out.value("load ptr, ptr {current.error}")
+        var failed := out.fresh("call.failed")
+        var ready := out.fresh("call.ready")
+        out.branch(out.value("icmp ne ptr {error}, null"), failed, ready)
+        out.mark(failed)
+        addFrame(error, span, isThrown: false)
+        propagate()
+        out.mark(ready)
+    }
+
+    /// Notes a place that an error came through, for the trace that debug builds print.
+    addFrame(error: string, span: Span, isThrown: bool)
+    {
+        var id := current.symbol
+        if (isRelease || id == null) { return }
+        var symbol := functionOf(id)
+        var position := positionOf(symbol.module, span)
+        runtime("void", "chi_error_frame", [
+            "ptr {error}",
+            "ptr {text(binder.moduleOf(symbol.module).source.path)}",
+            "i64 {position.line}",
+            "i64 {position.column}",
+            "ptr {text(symbol.test?.name ?? binder.displayNameOf(id))}",
+            "i32 {isThrown ? 1 : 0}",
+        ])
+    }
+
+    /// Goes where the error in the function's place for one is handled: a `catch` around, or the caller.
+    propagate()
+    {
+        var handler := current.handlers.last
+        runCleanups(handler?.cleanups ?? 0)
+        if (out.isDead)
+        {
+            return
+        }
+        if (handler != null)
+        {
+            cleanUpScopes(handler.scopes)
+            cleanUpTemporaries(handler.temporaries)
+            out.jump(handler.label)
+            return
+        }
+        cleanUp()
+        var symbol := current.symbol
+        leaveFunction(symbol != null && kindOf(functionOf(symbol).returnType) == .Void ? null : "zeroinitializer")
+    }
+
+    // Code that runs however a block is left
+
+    /// Runs the cleanups from `depth` on, the last ones first. Each runs as the code around its block does, without
+    /// the cleanups and handlers inside it, and keeps an error that's being passed on.
+    runCleanups(depth: int)
+    {
+        var cleanups := current.cleanups
+        var handlers := current.handlers
+        mut var i := cleanups.length - 1
+        while (i >= depth)
+        {
+            current.cleanups = cleanups.slice(0, to: i)
+            current.handlers = handlers.slice(0, to: cleanups[i].handlers.min(handlers.length))
+            var pending := own(out.value("load ptr, ptr {current.error}"), types.anyError)
+            out.emit("store ptr null, ptr {current.error}")
+            var body := cleanups[i].body
+            if (body == null) { runUnlock() } else
+            {
+                runBlock(body)
+            }
+            if (out.isDead) { break }
+            out.emit("store ptr {take(pending)}, ptr {current.error}")
+            i -= 1
+        }
+        current.cleanups = cleanups
+        current.handlers = handlers
+    }
+
+    emitTry(guarded: BoundTry)
+    {
+        var dispatch := out.fresh("catch.dispatch")
+        var end := out.fresh("try.end")
+        var depth := current.cleanups.length
+        var cleanup := guarded.cleanup
+        if (cleanup != null)
+        {
+            current.cleanups.push(Cleanup(
+                body: cleanup,
+                handlers: current.handlers.length,
+                scopes: current.scopes.length - 1,
+            ))
+        }
+        current.handlers.push(Handler(
+            label: dispatch,
+            scopes: current.scopes.length,
+            cleanups: current.cleanups.length,
+            temporaries: current.temporaries.length,
+        ))
+        runBlock(guarded.body)
+        current.handlers.pop()
+        mut var isReachable := leaveTry(depth, end)
+        out.mark(dispatch)
+        var error := own(out.value("load ptr, ptr {current.error}"), types.anyError)
+        out.emit("store ptr null, ptr {current.error}")
+        for (handler in guarded.catches)
+        {
+            var body := out.fresh("catch.body")
+            var next := out.fresh("catch.next")
+            out.branch(isErrorOf(error, handler.type), body, next)
+            out.mark(body)
+            var variable := handler.variable
+            runBlock(handler.body, () =>
+            {
+                if (variable != null)
+                {
+                    store(placeOfVariable(variable), caught(error, handler.type))
+                }
+            })
+            if (!out.isDead)
+            {
+                release(error)
+                if (leaveTry(depth, end))
+                {
+                    isReachable = true
+                }
+            }
+            out.mark(next)
+        }
+        out.emit("store ptr {take(error)}, ptr {current.error}")
+        runCleanups(depth)
+        if (!out.isDead)
+        {
+            // The error goes on from outside the `try`, whose cleanup has run.
+            var cleanups := current.cleanups
+            current.cleanups = cleanups.slice(0, to: depth)
+            propagate()
+            current.cleanups = cleanups
+        }
+        current.cleanups = current.cleanups.slice(0, to: depth)
+        out.mark(end)
+        if (!isReachable)
+        {
+            out.emit("unreachable")
+        }
+    }
+
+    /// Leaves a `try` or a `catch` normally, running the cleanup; returns whether the code gets that far.
+    leaveTry(depth: int, end: string): bool
+    {
+        if (out.isDead) { return false }
+        runCleanups(depth)
+        if (out.isDead) { return false }
+        out.jump(end)
+        return true
+    }
+
+    isErrorOf(error: Value, type: TypeId): string
+    {
+        if (kindOf(type) == .Error)
+        {
+            return "true"
+        }
+        var number := runtime("i64", "chi_error_type", ["ptr {error.code}"])
+        return out.value("icmp eq i64 {number}, {info(type).number}")
+    }
+
+    /// The value that a `catch` gives its variable.
+    caught(error: Value, type: TypeId): Value
+    {
+        if (kindOf(type) == .Error)
+        {
+            retain(error.code, types.anyError)
+            return own(error.code, types.anyError)
+        }
+        return read(Place(
+            code: runtime("ptr", "chi_error_payload", ["ptr {error.code}"]),
+            type: type,
+        ))
+    }
+
+    // Functions that can't throw
+
+    /// Whether a call of a function needs a check after it. This is worked out from the code emitted rather than from
+    /// the errors inferred for users (`errors`), which don't follow every function value: any call whose target isn't
+    /// known here counts as one that can throw. Only release builds use it: debug builds compile each module on its
+    /// own, and what a function in one can throw mustn't change the code of another.
+    canThrow(id: FunctionId): bool
+    {
+        var known := neverThrow
+        if (known != null)
+        {
+            return !known.contains(id)
+        }
+        var found := findNeverThrowing()
+        neverThrow = found
+        return !found.contains(id)
+    }
+
+    findNeverThrowing(): Set<FunctionId>
+    {
+        mut var result: Set<FunctionId> = []
+        mut var callers: Map<FunctionId, FunctionId[]> = [:]
+        for (id in binder.declaredFunctions)
+        {
+            var symbol := functionOf(id)
+            var body := symbol.body
+            if (body == null)
+            {
+                // Extern and intrinsic functions get no place to leave an error in.
+                if (symbol.externName != null || symbol.intrinsic != null) { result.add(id) }
+                continue
+            }
+            if (symbol.spawns) { continue }
+            mut var nodes: Bound[] = []
+            binder.collectBlock(body, mut nodes)
+            for (value in symbol.defaults)
+            {
+                if (value != null) { binder.collectNodes(value, mut nodes) }
+            }
+            if (nodes.any(node => canLeaveError(node))) { continue }
+            result.add(id)
+            for (node in nodes)
+            {
+                var target := node.form is .Call(call) ? call.direct : null
+                if (target == null) { continue }
+                var known := callers[target] ?? []
+                if (!known.contains(id)) { callers[target] = known + [id] }
+            }
+        }
+        // A function that calls one that can throw can throw too.
+        mut var pending := callers.keys.filter(id => functionOf(id).externName == null && functionOf(id).intrinsic == null && !result.contains(id))
+        while (true)
+        {
+            var target := pending.pop()
+            if (target == null) { return result }
+            for (caller in callers[target] ?? [])
+            {
+                if (result.remove(caller)) { pending.push(caller) }
+            }
+        }
+        return result
+    }
+
+    /// Whether an expression itself can leave an error, other than by calling a known function.
+    canLeaveError(node: Bound): bool
+    {
+        switch (node.form)
+        {
+            .Throw(_) => return true
+            .Await(_) => return true
+            .Spawn(_) => return true
+            .Call(call) => return call.direct == null || call.dispatch
+            .Builtin(call) => return call.name == "json.decode" ||
+                call.arguments.any(argument => holdsFunction(argument.type))
+            _ => return false
+        }
+    }
+
+    /// Whether a type is a function's, or a list's or optional's of functions.
+    holdsFunction(type: TypeId): bool
+    {
+        var element := info(type).element
+        return kindOf(type) == .Function || element != null && kindOf(element) == .Function
+    }
+
+    /// Every place that leaves an error calls this. If `findNeverThrowing` missed one, callers would go on as if
+    /// nothing had been thrown, so the compiler stops instead of building such a program.
+    leavesError()
+    {
+        var symbol := current.symbol
+        if (isRelease && symbol != null && !canThrow(symbol))
+        {
+            panic("`{binder.displayNameOf(symbol)}` can throw, but its callers were told it can't")
+        }
+    }
+}

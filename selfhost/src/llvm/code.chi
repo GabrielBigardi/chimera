@@ -1,0 +1,285 @@
+/// The text of LLVM functions while they're written, and what the emitter keeps about each.
+import { Bound, BoundBlock } from bound
+import { Span } from source
+import { BindError, FunctionId, TypeId, VariableId } from symbols
+
+/// A value in generated code: an LLVM operand, such as `%v3` or `true`. One with an owner holds references
+/// of its own, in the slot that `owner` names, which are released with it unless something takes them.
+export struct Value
+{
+    code: string
+    type: TypeId
+    owner: string? = null
+
+    /// The same value, whose references are someone else's.
+    borrowed: Value => this with { owner: null }
+}
+
+/// Where a value is stored: its address.
+export struct Place
+{
+    code: string
+    type: TypeId
+}
+
+/// How to find a place, which can take code that has to run first.
+export struct Finder
+{
+    find: () => Place or BindError
+}
+
+/// Looks up a node of the typed tree among those of the same function. Two nodes there have the same key
+/// only when they're copies of one: nodes with the same source and type have different forms.
+export struct NodeKey
+{
+    span: Span
+    type: TypeId
+    form: string
+}
+
+export function keyOf(node: Bound): NodeKey =>
+    NodeKey(span: node.span, type: node.type, form: switch (node.form)
+{
+    .Variable(id) => "variable {id.index}"
+    .Field(_, field) => "field {field.index}"
+    .Unwrap(_) => "unwrap"
+    .Index(_, _) => "index"
+    .MapEntry(_, _) => "entry"
+    .Conversion(_, _) => "conversion"
+    .Unary(operator, _) => operator
+    .Binary(_, operator, _) => "binary {operator}"
+    .Call(_) => "call"
+    .Builtin(call) => call.name
+    .Constant(_) => "constant"
+    .OptionalAccess(_, _) => "access"
+    .Aggregate(_, _) => "aggregate"
+    .New(_, _) => "new"
+    .Conditional(_, _, _) => "conditional"
+    .Switch(_, _) => "switch"
+    _ => "other"
+})
+
+/// The text of one LLVM function.
+export class Code
+{
+    name: string
+    result: string
+    parameters: string
+    mut names: int = 0
+    mut allocations: string[] = []
+    mut instructions: string[] = []
+    mut scratches: Map<string, string> = [:]
+    /// Whether the last instruction left the block, so that nothing after it runs until the next label.
+    mut isDead: bool = false
+    /// The debug information of the function, and of the place in the source that's being emitted.
+    mut subprogram: int? = null
+    mut location: int? = null
+
+    fresh(prefix: string = "v"): string
+    {
+        names += 1
+        return "{prefix}{names - 1}"
+    }
+
+    /// Emits an instruction with a result, and returns that.
+    value(instruction: string): string
+    {
+        var name := "%" + fresh()
+        emit("{name} = {instruction}")
+        return name
+    }
+
+    emit(instruction: string)
+    {
+        if (isDead) { return }
+        var at := location
+        instructions.push(at == null ? "  {instruction}" : "  {instruction}, !dbg !{at}")
+        if (instruction.startsWith("ret ") || instruction == "unreachable" ||
+            instruction.startsWith("br ")) { isDead = true }
+    }
+
+    /// Memory for a value of an LLVM type, for as long as the function runs, empty at first.
+    slot(type: string): string
+    {
+        var slot := "%" + fresh("slot")
+        allocations.push("  {slot} = alloca {type}")
+        allocations.push("  store {type} zeroinitializer, ptr {slot}")
+        return slot
+    }
+
+    /// A slot for a value that's only needed until the next call returns, shared by every use of that type
+    /// in the function.
+    scratch(type: string): string
+    {
+        var existing := scratches[type]
+        if (existing != null) { return existing }
+        var slot := "%" + fresh("scratch")
+        allocations.push("  {slot} = alloca {type}")
+        scratches[type] = slot
+        return slot
+    }
+
+    mark(label: string)
+    {
+        instructions.push("{label}:")
+        isDead = false
+    }
+
+    /// A debug declaration, at the function's entry or at the current point.
+    declare(instruction: string, atEntry: bool)
+    {
+        if (atEntry) { allocations.push("  " + instruction) }
+        else if (!isDead) { instructions.push("  " + instruction) }
+    }
+
+    jump(label: string)
+    {
+        emit("br label %{label}")
+    }
+
+    branch(
+        condition: string,
+        then: string,
+        otherwise: string,
+    ) { emit("br i1 {condition}, label %{then}, label %{otherwise}") }
+
+    text(): string
+    {
+        var described := subprogram
+        var debug := described == null ? "" : " !dbg !{described}"
+        return "define {result} {quoted(name)}({parameters}){debug} \{\nentry:\n{allocations.join("\n")}\n  br label %start\nstart:\n{instructions.join("\n")}\n\}\n"
+    }
+}
+
+/// The labels of a loop that `break` and `continue` go to, and how many scopes are around it.
+export struct LoopLabels
+{
+    name: string?
+    end: string
+    next: string
+    scopes: int
+}
+
+/// Where an error goes that's thrown inside a `try`, and what's around the `try`.
+export struct Handler
+{
+    label: string
+    scopes: int
+    cleanups: int
+    temporaries: int
+}
+
+/// Code that runs however a block is left: a `finally`, or, without a body, releasing the lock of the
+/// protected variables.
+export struct Cleanup
+{
+    body: BoundBlock?
+    handlers: int
+    scopes: int
+}
+
+/// A list that a loop reads straight from its elements (`loops`).
+export struct CachedList
+{
+    list: string
+    length: string
+    data: string
+}
+
+/// A list held while one of its elements is a call's `mut` argument: where the list is kept, and the list
+/// itself. A list in a list has one of these for each.
+export struct HeldList
+{
+    slot: string
+    list: string
+    element: TypeId
+}
+
+export class HeldLists
+{
+    mut lists: HeldList[] = []
+}
+
+/// What's known while a function is emitted.
+export class Context
+{
+    /// Null for a function that isn't the program's, such as a helper of a type.
+    symbol: FunctionId? = null
+    out: Code
+    /// Where the function leaves an error it throws.
+    error: string
+    mut scopeMarker: string? = null
+    mut sharedThis: string? = null
+    mut places: Map<VariableId, Place> = [:]
+    mut scopes: Place[][] = [[]]
+    /// The slots of the running statements' values.
+    mut temporaries: Place[] = []
+    /// Temporaries a pointer points into (`cString`, `pointer`), which stay until the function returns.
+    mut kept: Set<string> = []
+    mut cachedLists: Map<VariableId, CachedList> = [:]
+    /// While the unchecked copy of a versioned loop is emitted: the element accesses that the check before
+    /// the loop found always inside their lists, and the sums in their indexes that can't overflow.
+    mut inRange: Set<NodeKey>? = null
+    mut noOverflow: Set<NodeKey>? = null
+    /// Values kept until the places in them are done with.
+    mut anchors: Value[] = []
+    /// Set while finding a `mut` argument's place: the lists held to reach it.
+    mut held: HeldLists? = null
+    mut loops: LoopLabels[] = []
+    mut handlers: Handler[] = []
+    mut cleanups: Cleanup[] = []
+    mut overrides: Map<NodeKey, Value> = [:]
+    /// Set while a place is found again after other code ran, which may have made an optional null.
+    mut placeMayBeNull: bool = false
+    mut placeOverrides: Map<NodeKey, Finder> = [:]
+}
+
+/// Text as it can stand between the quotes of an LLVM name.
+export function escaped(text: string): string
+{
+    var bytes := text.bytes()
+    if (bytes.all(byte => isPlain(byte)))
+    {
+        return text
+    }
+    mut var parts: string[] = []
+    for (byte in bytes)
+    {
+        parts.push(isPlain(byte) ? string.fromUtf8Lossy([byte]) : "\\{hex(byte)}")
+    }
+    return parts.join("")
+}
+
+/// Whether a byte stands for itself: a printable ASCII character but `"` and `\`.
+function isPlain(byte: u8): bool => byte >= 32 && byte <= 126 && byte != 34 && byte != 92
+
+/// The name of a function or global, as LLVM writes it.
+export function quoted(name: string): string => "@\"{escaped(name)}\""
+
+var hexDigits := ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+
+/// A byte as two hexadecimal digits.
+export function hex(byte: u8): string =>
+    hexDigits[(byte >> 4) as int] + hexDigits[(byte & 15) as int]
+
+/// A float as LLVM writes it exactly: the bits of a 64-bit one.
+export function floatConstant(value: float): string
+{
+    mut var digits := ""
+    mut var rest := bitsOf(value)
+    for (_ in 0..<8)
+    {
+        digits = hex((rest & 255) as u8) + digits
+        rest = rest >> 8
+    }
+    return "0x" + digits
+}
+
+function bitsOf(value: float): u64
+{
+    unsafe
+    {
+        mut var stored := value
+        return *(&stored as u64*)
+    }
+}

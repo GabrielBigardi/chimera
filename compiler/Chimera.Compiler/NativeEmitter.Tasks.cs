@@ -4,20 +4,31 @@ namespace Chimera.Compiler;
 // time and switches only when a task waits, so reference counts need no atomic operations.
 internal sealed partial class NativeEmitter
 {
-    private readonly List<(BoundCall Call, string Name, TypeSymbol? Arguments, bool[] Present, bool Closure)> spawnThunks = [];
+    // Without a call, the only argument is the result.
+    private readonly List<(BoundCall? Call, string Name, TypeSymbol? Arguments, bool[] Present, bool Closure)> spawnThunks = [];
     private int emittedSpawns;
     private static readonly BoundBlock UnlockBlock = new([new BoundUnlock(default)], [], default);
 
     private Value EmitSpawn(BoundSpawn spawn)
     {
-        var call = spawn.Call;
-        var closure = call.Direct is null || call.Callee is not BoundFunction;
+        var call = spawn.Call as BoundCall;
+        var closure = call is not null && (call.Direct is null || call.Callee is not BoundFunction);
         var values = new List<Value>();
-        if (closure) { values.Add(EmitExpression(call.Callee)); }
-        var arguments = new Value?[call.Arguments.Count];
-        foreach (var index in call.EvaluationOrder) { arguments[index] = EmitExpression(call.Arguments[index]!); }
-        values.AddRange(arguments.Where(argument => argument is not null)!);
-        var present = call.Arguments.Select(argument => argument is not null).ToArray();
+        bool[] present = [];
+        if (call is null)
+        {
+            // A comparison of built-in values can't wait or throw, so nobody can tell that it's done here
+            // and that the task only gives the result.
+            values.Add(EmitExpression(spawn.Call));
+        }
+        else
+        {
+            if (closure) { values.Add(EmitExpression(call.Callee)); }
+            var arguments = new Value?[call.Arguments.Count];
+            foreach (var index in call.EvaluationOrder) { arguments[index] = EmitExpression(call.Arguments[index]!); }
+            values.AddRange(arguments.Where(argument => argument is not null)!);
+            present = call.Arguments.Select(argument => argument is not null).ToArray();
+        }
         TypeSymbol? tuple = values.Count == 0 ? null : Types.Tuple(values.Select(value => value.Type).ToArray());
         var block = "null";
         if (tuple is not null)
@@ -29,7 +40,7 @@ internal sealed partial class NativeEmitter
         }
         var name = "chi.spawn." + spawnThunks.Count;
         spawnThunks.Add((call, name, tuple, present, closure));
-        var result = call.Type is { Kind: TypeKind.Void or TypeKind.Never } ? null : call.Type;
+        var result = spawn.Call.Type is { Kind: TypeKind.Void or TypeKind.Never } ? null : spawn.Call.Type;
         var task = RawCall("ptr", "chi_task_spawn", "ptr " + Global(name), "ptr " + block, "i64 " + (result is null ? "0" : Size(result)), "ptr " + (result is null ? "null" : ReleaseHelper(result)));
         return Own(task, spawn.Type);
     }
@@ -48,7 +59,18 @@ internal sealed partial class NativeEmitter
                 var data = F.Value($"load {T(tuple)}, ptr {RawCall("ptr", "chi_data", "ptr " + block)}");
                 for (var index = 0; index < tuple.Elements.Count; index++) { values.Add(F.Value($"extractvalue {T(tuple)} {data}, {index}")); }
             }
+            if (call is null)
+            {
+                // The task keeps its arguments too, so the result needs a reference of its own.
+                var type = tuple!.Elements[0];
+                RetainRaw(values[0], type);
+                F.Emit($"store {T(type)} {values[0]}, ptr {RawCall("ptr", "chi_task_result", "ptr %task")}");
+                F.Emit("ret void");
+                functions.Add(F.ToString());
+                continue;
+            }
             var position = 0;
+            var dispatches = Dispatches(call);
             string code;
             string environment;
             if (closure)
@@ -57,15 +79,15 @@ internal sealed partial class NativeEmitter
                 code = F.Value($"extractvalue {{ ptr, ptr }} {callee}, 0");
                 environment = F.Value($"extractvalue {{ ptr, ptr }} {callee}, 1");
             }
+            else if (dispatches) { (environment, code) = TableFunction(values[position++], call.Direct!); }
             else { code = Global(call.Direct!.LinkName); environment = "null"; }
             var calleeType = call.Callee.Type;
             var arguments = new List<string> { "ptr " + environment, "ptr " + slot };
-            for (var index = 0; index < present.Length; index++)
+            // A table's functions have the box in place of the receiver.
+            for (var index = dispatches ? 1 : 0; index < present.Length; index++)
             {
-                var type = call.Arguments[index]?.Type ?? calleeType.Elements[index];
-                arguments.Add($"{T(calleeType.Elements[index])} {(present[index] ? values[position++] : "zeroinitializer")}");
+                arguments.Add($"{(dispatches ? ArgumentType(call, index) : T(calleeType.Elements[index]))} {(present[index] ? values[position++] : "zeroinitializer")}");
                 arguments.Add("i1 " + (present[index] ? "true" : "false"));
-                _ = type;
             }
             var instruction = $"call {T(call.Type)} {code}({string.Join(", ", arguments)})";
             var output = call.Type is { Kind: TypeKind.Void or TypeKind.Never } ? null : F.Value(instruction);
@@ -105,9 +127,8 @@ internal sealed partial class NativeEmitter
     // Each statement that touches a protected variable runs as one step (17.6).
     private void Protected(IEnumerable<BoundExpression> expressions, Action body)
     {
-        if (!unit.Concurrent || !expressions.SelectMany(Binder.Nodes).Any(node => node is BoundVariable { Variable: { Global: true, Mutable: true } }))
-        { body(); return; }
-        Locked(body);
+        if (unit.Concurrent && Binder.UsesProtected(expressions.SelectMany(Binder.Nodes))) { Locked(body); }
+        else { body(); }
     }
     private void Locked(Action body)
     {

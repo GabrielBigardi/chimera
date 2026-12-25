@@ -1,0 +1,1033 @@
+/// Calls: which function is meant, matching arguments to parameters, and working out type arguments.
+import { Binder } from binder
+import { Bound, BoundCall, Path } from bound
+import bodies
+import builtins
+import conversions
+import { made } from conversions
+import expressions
+import { isNumericLiteral } from expressions
+import names
+import patterns
+import places
+import signatures
+import { Span } from source
+import { BindError, FieldSymbol, FunctionId, Symbol, TypeId } from symbols
+import syntax
+import tasks
+
+/// Places for the arguments of a call, before any is known.
+function noValues(count: int): Bound?[]
+{
+    mut var values: Bound?[] = []
+    for (_ in 0..<count)
+    {
+        values.push(null)
+    }
+    return values
+}
+
+export extension Binder
+{
+    bindCall(callee: syntax.Expression, arguments: syntax.ArgumentSyntax[], span: Span, expected: TypeId?): Bound or BindError
+    {
+        switch (callee.form)
+        {
+            .TypeArguments(target, written) => return bindExplicitCall(target, written, arguments, span, expected)
+            .Name(name) =>
+            {
+                var bound := bindNamedCall(name, callee, arguments, span, expected)
+                if (bound != null)
+                {
+                    return bound
+                }
+            }
+            .Member(node) =>
+            {
+                var member := resolveQualified(node.receiver, node.name, callee.span)
+                if (member is .Builtin(builtin))
+                {
+                    return bindBuiltin(builtin, arguments, span, expected)
+                }
+                if (member is .Function(id) && !functionOf(id).hasThis && functionOf(id).kind != .Property)
+                {
+                    return bindDirectCall(id, null, arguments, span, expected, [:], false)
+                }
+            }
+            _ => { }
+        }
+        var type := resolveTypeValue(callee)
+        if (type != null && (kindOf(type) == .Struct || kindOf(type) == .Class)) { return constructType(type, arguments, span, expected) }
+        if (callee.form is .Member(node))
+        {
+            var bound := bindMemberCall(callee, node.receiver, node.name, node.optional, arguments, span, expected)
+            if (bound != null) { return bound }
+        }
+        var value := bindExpression(callee)
+        if (value.form is .Function(id, _)) { return bindDirectCall(id, null, arguments, span, expected, [:], false) }
+        return bindValueCall(value, arguments, span)
+    }
+
+    bindNamedCall(name: string, callee: syntax.Expression, arguments: syntax.ArgumentSyntax[], span: Span, expected: TypeId?): Bound? or BindError
+    {
+        switch (resolveSymbol(name, callee.span))
+        {
+            .Builtin(builtin) => return bindBuiltin(builtin, arguments, span, expected)
+            .Function(id) =>
+            {
+                var target := functionOf(id)
+                if (target.hasThis)
+                {
+                    return null
+                }
+                if (target.localVariable == null)
+                {
+                    return target.kind == .Property ? null : bindDirectCall(id, null, arguments, span, expected, [:], false)
+                }
+                // A local function is called through its closure, with its own parameter names and defaults (10.4).
+                return target.typeParameters.isEmpty ? bindLocalCall(id, bindExpression(callee), arguments, span) : null
+            }
+            .ThisMember(member, self) =>
+            {
+                var itself := syntax.Expression(form: .Name("this"), span: callee.span)
+                return bindReceiverCall(bindVariable(self, callee.span), itself, member, arguments, span, expected)
+            }
+            _ => return null
+        }
+    }
+
+    bindMemberCall(
+        callee: syntax.Expression,
+        receiver: syntax.Expression?,
+        name: string,
+        isOptional: bool,
+        arguments: syntax.ArgumentSyntax[],
+        span: Span,
+        expected: TypeId?,
+    ): Bound? or BindError
+    {
+        var type := receiver == null ? expected : resolveTypeValue(receiver)
+        if (type != null)
+        {
+            if (kindOf(type) == .Enum && info(type).cases.any(choice => choice.name == name))
+            {
+                if (info(type).isGeneric && receiver != null) { return bindGenericCase(type, name, arguments, span, expected) }
+                var choice := findCase(type, name, span)
+                var bound := bindFieldArguments(choice.fields, arguments, span, null)
+                return made(.Enum(choice, bound.values, bound.order), type, span)
+            }
+            if (receiver != null || findStatic(type, name) != null || kindOf(type) == .Array && name == "filled")
+            {
+                return bindStaticCall(type, name, callee.span, arguments, span, expected)
+            }
+        }
+        if (receiver == null) { throw needsType(name, callee.span) }
+        if (resolveQualified(receiver, name, callee.span) != null) { return null }
+        var value := bindExpression(receiver)
+        if (isOptional) { return bindOptionalCall(value, receiver, name, arguments, span, expected) }
+        checkNotOptional(value, "{name}()")
+        // A field that holds a function is called like one, as in `renderer.link(target)`.
+        var field := fieldOf(value.type, name)
+        if (field != null && kindOf(field.type) == .Function && findMethod(value.type, name) == null)
+        {
+            return bindValueCall(bindValueMember(value, name, callee.span), arguments, span)
+        }
+        return bindReceiverCall(value, receiver, name, arguments, span, expected)
+    }
+
+    needsType(name: string, span: Span): BindError =>
+        error(span, "a leading-dot member needs an expected type", "write its full name, such as `Priority.{name}`", "CHI0027")
+
+    bindOptionalCall(
+        value: Bound,
+        written: syntax.Expression,
+        name: string,
+        arguments: syntax.ArgumentSyntax[],
+        span: Span,
+        expected: TypeId?,
+    ): Bound or BindError
+    {
+        var element := info(value.type).element
+        if (kindOf(value.type) != .Optional || element == null)
+        {
+            throw error(span, "`?.` requires an optional receiver", "use a non-optional call with `.`")
+        }
+        mut var receiver := value
+        if (isMutatingCall(element, name))
+        {
+            receiver = bindPlace(written)
+            requireMutable(receiver, written.span, true)
+        }
+        var result := bindReceiverCall(unwrapped(receiver), null, name, arguments, span, expected)
+        return optionalAccess(receiver, result, span)
+    }
+
+    optionalAccess(receiver: Bound, result: Bound, span: Span): Bound =>
+        made(.OptionalAccess(receiver, result), result.type == types.nothing ? result.type : types.maybe(result.type), span)
+
+    /// Whether a method changes what it's called on.
+    isMutatingCall(type: TypeId, name: string): bool
+    {
+        var changes := switch (kindOf(type))
+        {
+            .List => ["push", "append", "pop", "insert", "removeAt", "clear"].contains(name)
+            .Map => ["remove", "clear", "set"].contains(name)
+            .Set => ["add", "remove", "clear"].contains(name)
+            _ => false
+        }
+        if (changes) { return true }
+        var method := findMethod(type, name)
+        return method != null && functionOf(method).mutating
+    }
+
+    // Arguments
+
+    /// Each argument's parameter, by its name or its place.
+    mapArguments(names: string[], arguments: syntax.ArgumentSyntax[]): int[] or BindError
+    {
+        mut var result: int[] = []
+        mut var isNamed := false
+        for (argument, i in arguments)
+        {
+            var name := argument.name
+            isNamed = isNamed || name != null
+            if (name == null && isNamed)
+            {
+                throw error(argument.span, "positional arguments must come before named arguments", "put positional arguments first")
+            }
+            var parameter := name == null ? i : names.indexOf(name) ?? -1
+            if (parameter < 0 || parameter >= names.length)
+            {
+                throw error(argument.span, "this argument has no matching parameter", "check the parameter name and number of arguments")
+            }
+            if (result.contains(parameter))
+            {
+                throw error(argument.span, "parameter `{names[parameter]}` is supplied more than once", "pass each parameter once")
+            }
+            result.push(parameter)
+        }
+        return result
+    }
+
+    /// `places` are those the call's earlier `mut` arguments change.
+    bindArgument(argument: syntax.ArgumentSyntax, type: TypeId, mutable: bool, name: string, mut places: Path[]): Bound or BindError
+    {
+        if (mutable != argument.mutable)
+        {
+            if (mutable) { throw error(argument.span, "parameter `{name}` needs `mut` at the call", "add `mut` before the argument", "CHI0022") }
+            throw error(argument.span, "this parameter doesn't take a mutable argument", "remove `mut`")
+        }
+        if (!mutable)
+        {
+            var value := bindExpression(argument.value, type)
+            if (kindOf(value.type) == .Function && kindOf(type) == .Function)
+            {
+                checkFunctionShape(value.type, type, argument.span)
+                return value
+            }
+            return convert(value, type, argument.span)
+        }
+        var place := bindPlace(argument.value)
+        requireMutable(place, argument.span, false)
+        if (!types.same(place.type, type))
+        {
+            throw error(argument.span, "a mutable argument must have exactly the parameter's type", "use a variable of the declared parameter type", "CHI0021")
+        }
+        // Two `mut` arguments of one call can't share memory, but distinct fields of one variable
+        // don't, so `mut point.x, mut point.y` can be passed together (10.2).
+        var known := pathOf(place)
+        if (known == null) { return place }
+        var path: Path = known
+        var overlapped := places.find(earlier => earlier.overlaps(path))
+        if (overlapped != null)
+        {
+            var method := overlapped.changedBy
+            if (method != null)
+            {
+                throw error(argument.span, "this `mut` argument is part of the value `{method}` changes", "pass a variable that isn't in the value the method is called on", "CHI0022")
+            }
+            throw error(argument.span, "this `mut` argument overlaps an earlier one in the call", "pass distinct variables, or distinct fields of one", "CHI0022")
+        }
+        places.push(path)
+        invalidateNarrowing(place)
+        return place
+    }
+
+    // Calls of values
+
+    /// A call of a function value: a variable, a parameter, or a field that holds a function.
+    bindValueCall(callee: Bound, arguments: syntax.ArgumentSyntax[], span: Span): Bound or BindError
+    {
+        if (kindOf(callee.type) != .Function)
+        {
+            throw error(span, "this value isn't callable", "call a function or constructor")
+        }
+        var names := numbered(callee.type)
+        var bound := bindValueArguments(callee, names, arguments)
+        for (value, i in bound.values)
+        {
+            if (value == null)
+            {
+                throw missingArgument(names[i], span)
+            }
+        }
+        return callNode(callee, bound.values, bound.order, span)
+    }
+
+    numbered(type: TypeId): string[] => (0..<info(type).elements.length).map(i => "argument{i + 1}")
+
+    missingArgument(name: string, span: Span): BindError => error(span, "missing required argument `{name}`", "provide this argument")
+
+    callNode(callee: Bound, values: Bound?[], order: int[], span: Span): Bound =>
+        made(.Call(BoundCall(callee: callee, direct: null, arguments: values, order: order)), info(callee.type).result ?? types.nothing, span)
+
+    bindValueArguments(callee: Bound, names: string[], arguments: syntax.ArgumentSyntax[]): (values: Bound?[], order: int[]) or BindError
+    {
+        var type := info(callee.type)
+        var order := mapArguments(names, arguments)
+        mut var values := noValues(names.length)
+        mut var places: Path[] = []
+        for (argument, i in arguments)
+        {
+            var index := order[i]
+            values[index] = bindArgument(argument, type.elements[index], type.mutableParameters[index], names[index], mut places)
+        }
+        return (values: values, order: order)
+    }
+
+    bindLocalCall(id: FunctionId, callee: Bound, arguments: syntax.ArgumentSyntax[], span: Span): Bound or BindError
+    {
+        var local := functionOf(id)
+        var names := parametersOf(local).map(parameter => parameter.name)
+        var bound := bindValueArguments(callee, names, arguments)
+        // A parameter left out takes its default, which the function evaluates itself.
+        for (value, i in bound.values)
+        {
+            if (value == null && (i >= local.defaults.length || local.defaults[i] == null))
+            {
+                throw missingArgument(names[i], span)
+            }
+        }
+        return callNode(callee, bound.values, bound.order, span)
+    }
+
+    bindStoredCall(callee: Bound, arguments: syntax.ArgumentSyntax[], span: Span): Bound or BindError
+    {
+        var bound := bindValueArguments(callee, numbered(callee.type), arguments)
+        if (bound.values.any(value => value == null)) { throw error(span, "a stored function value needs every argument", "pass each argument") }
+        return callNode(callee, bound.values, bound.order, span)
+    }
+
+    // Calls of functions
+
+    /// Calls a function or method whose declaration is known: named arguments, defaults and inference
+    /// of type arguments all apply. `known` are the type arguments that are known already.
+    bindDirectCall(
+        id: FunctionId,
+        receiver: Bound?,
+        arguments: syntax.ArgumentSyntax[],
+        span: Span,
+        expected: TypeId?,
+        known: Map<TypeId, TypeId>,
+        dispatch: bool,
+    ): Bound or BindError
+    {
+        var target := functionOf(id)
+        if (isPoisonedFunction(id))
+        {
+            throw silent
+        }
+        checkUsable(id, span)
+        mut var map := known
+        var offset := target.hasThis ? 1 : 0
+        var parameters := parametersOf(target).slice(offset)
+        var names := parameters.map(parameter => parameter.name)
+        var indexes := mapArguments(names, arguments)
+        mut var values := noValues(names.length)
+        // A mutating method changes the value it's called on, so its `mut` arguments can't be in it.
+        mut var places: Path[] = []
+        if (target.mutating && receiver != null)
+        {
+            var path := pathOf(receiver)
+            if (path != null)
+            {
+                places.push(path with { changedBy: target.name })
+            }
+        }
+        var inferred := target.typeParameters.filter(parameter => !known.containsKey(parameter))
+        if (!inferred.isEmpty && target.parent != null)
+        {
+            throw error(span, "local functions can't be generic", "move the function to the top level")
+        }
+        // The type arguments the expected result fixes, such as `T` = `f32` for `var x: f32[] =
+        // filled(n, 0.0)`. Numeric literals take their types from them, as literals adapt to the type
+        // expected elsewhere; other arguments decide the type arguments themselves.
+        mut var fromResult := map
+        if (!inferred.isEmpty && expected != null)
+        {
+            unify(target.returnType, expected, inferred, mut fromResult)
+        }
+        // Arguments that don't need inferred types come first, so lambdas see concrete parameter types.
+        mut var pending := (0..<arguments.length).toList()
+        for (round in 0..<2)
+        {
+            mut var later: int[] = []
+            for (i in pending)
+            {
+                var index := indexes[i]
+                var argument := arguments[i]
+                var parameter := parameters[index]
+                mut var type := substitute(parameter.type, map)
+                if (round == 0 && argument.value.form is .Lambda(_) && needsInputs(type, inferred, map))
+                {
+                    later.push(i)
+                    continue
+                }
+                if (!inferred.isEmpty && !parameter.mutable)
+                {
+                    var hint := hintFor(type, argument.value, inferred, map, fromResult)
+                    var value := bindExpression(argument.value, hint)
+                    unify(parameter.type, value.type, inferred, mut map)
+                    type = substitute(parameter.type, map)
+                    if (mentions(type, inferred, map))
+                    {
+                        values[index] = value
+                    }
+                    else if (kindOf(value.type) == .Function && kindOf(type) == .Function)
+                    {
+                        checkFunctionShape(value.type, type, argument.span)
+                        values[index] = value
+                    }
+                    else
+                    {
+                        if (argument.mutable)
+                        {
+                            throw error(argument.span, "this parameter doesn't take a mutable argument", "remove `mut`")
+                        }
+                        values[index] = convert(value, type, argument.span)
+                    }
+                    continue
+                }
+                if (parameter.mutable && argument.mutable && mentions(type, inferred, map))
+                {
+                    // A mutable argument's own type fixes the type arguments it mentions.
+                    unify(parameter.type, bindPlace(argument.value).type, inferred, mut map)
+                    type = substitute(parameter.type, map)
+                }
+                values[index] = bindArgument(argument, type, parameter.mutable, names[index], mut places)
+            }
+            pending = later
+        }
+        if (!inferred.isEmpty && expected != null)
+        {
+            unify(target.returnType, expected, inferred, mut map)
+        }
+        for (parameter in inferred)
+        {
+            var argument := map[parameter]
+            if (argument == null)
+            {
+                throw error(span, "the type argument `{info(parameter).name}` of `{target.name}` can't be inferred", "pass arguments that determine it, or annotate the variable")
+            }
+            checkTypeArgument(parameter, argument, map, span)
+        }
+        for (value, i in values)
+        {
+            var type := substitute(parameters[i].type, map)
+            if (value == null)
+            {
+                var written := target.declaration?.parameters?.get(i)
+                if (target.defaults.get(i + offset) == null && written?.default == null)
+                {
+                    throw missingArgument(names[i], span)
+                }
+                continue
+            }
+            if (mentions(value.type, inferred, [:]) || types.same(value.type, type) || parameters[i].mutable)
+            {
+                continue
+            }
+            if (kindOf(value.type) == .Function && kindOf(type) == .Function)
+            {
+                checkFunctionShape(value.type, type, arguments[indexes.indexOf(i) ?? 0].span)
+            }
+            else
+            {
+                values[i] = convert(value, type, value.span)
+            }
+        }
+        if (target.externName != null)
+        {
+            for (value, i in values)
+            {
+                if (value == null || kindOf(parameters[i].type) != .Function)
+                {
+                    continue
+                }
+                var position := indexes.indexOf(i)
+                requireCallback(value, position == null ? span : arguments[position].span)
+            }
+        }
+        var typeArguments := typeParametersOf(id).map(parameter => map[parameter] ?? parameter)
+        var callee := made(.Function(id, typeArguments), functionType(id), span)
+        mut var all: Bound?[] = []
+        if (receiver != null)
+        {
+            all.push(receiver)
+        }
+        var call := BoundCall(
+            callee: callee,
+            direct: id,
+            arguments: all + values,
+            order: receiver == null ? indexes.map(index => index + offset) : [0] + indexes.map(index => index + offset),
+            typeArguments: typeArguments,
+            dispatch: dispatch,
+        )
+        return made(.Call(call), substitute(target.returnType, map), span)
+    }
+
+    /// Whether the code here may call a function.
+    checkUsable(id: FunctionId, span: Span): void or BindError
+    {
+        var target := functionOf(id)
+        var owner := target.ownerType
+        if (owner != null && !target.hasThis) { checkPrivate(target.isPrivate, owner, span, target.name) }
+        if (target.externName != null) { requireUnsafe(span, "calling a C function") }
+        // Everything in std.c reads or writes memory the compiler can't check.
+        else if (moduleOf(target.module).key == "std.c" && current.key != "std.c") { requireUnsafe(span, "calling `c.{target.name}`") }
+    }
+
+    requireCallback(value: Bound, span: Span): void or BindError
+    {
+        var id := callbackFunction(value)
+        if (id == null)
+        {
+            throw error(span, "a C callback must be a function, written by name or as a lambda", "pass the function itself rather than a variable that holds one")
+        }
+        var callback := functionOf(id)
+        if (!callback.captures.isEmpty)
+        {
+            throw error(span, "a C callback can't capture values, and this one uses `{variableOf(callback.captures[0].original).name}`",
+                "pass state through the C function's user-data pointer, or use a top-level variable")
+        }
+        if (isGeneric(callback) || callback.hasThis)
+        {
+            throw error(span, "a C callback must be a plain function", "use a top-level function or a lambda")
+        }
+        callbacks.push({ id: id, span: span, module: module })
+    }
+
+    callbackFunction(value: Bound): FunctionId?
+    {
+        switch (value.form)
+        {
+            .Conversion(inner, _) => return callbackFunction(inner)
+            .Function(id, _) => return id
+            _ => return null
+        }
+    }
+
+    // Type arguments
+
+    /// The type parameters a call of a function fills in: its type's and its own.
+    typeParametersOf(id: FunctionId): TypeId[]
+    {
+        var target := functionOf(id)
+        var owner := target.ownerType
+        return owner == null ? target.typeParameters : info(owner).typeParameters + target.typeParameters
+    }
+
+    /// Whether a type mentions one of `parameters` that isn't known yet.
+    mentions(type: TypeId, parameters: TypeId[], known: Map<TypeId, TypeId>): bool
+    {
+        if (parameters.isEmpty) { return false }
+        var item := info(type)
+        if (item.kind == .TypeParameter) { return parameters.contains(type) && !known.containsKey(type) }
+        var element := item.element ?? item.result
+        return element != null && mentions(element, parameters, known) || item.elements.any(part => mentions(part, parameters, known)) ||
+            item.arguments.any(part => mentions(part, parameters, known))
+    }
+
+    /// Whether a lambda has to wait, because what it takes isn't known yet.
+    needsInputs(type: TypeId, parameters: TypeId[], known: Map<TypeId, TypeId>): bool
+    {
+        var item := info(type)
+        if (item.kind == .Function && !item.elements.isEmpty)
+        {
+            return item.elements.any(part => mentions(part, parameters, known))
+        }
+        return mentions(type, parameters, known)
+    }
+
+    /// The type to expect of an argument while its parameter's isn't fully known. A lambda whose result
+    /// is still unknown has it worked out from its body.
+    hintFor(type: TypeId, argument: syntax.Expression, parameters: TypeId[], known: Map<TypeId, TypeId>, fromResult: Map<TypeId, TypeId>): TypeId?
+    {
+        if (!mentions(type, parameters, known)) { return type }
+        var item := info(type)
+        if (item.kind == .Function && !item.elements.any(part => mentions(part, parameters, known)))
+        {
+            var result := item.result ?? types.nothing
+            return types.callable(item.elements, item.mutableParameters, mentions(result, parameters, known) ? types.bottom : result, item.errors)
+        }
+        var fixed := substitute(type, fromResult)
+        return isNumericLiteral(argument) && info(fixed).isNumeric ? fixed : null
+    }
+
+    /// Learns the type parameters in `pattern` from the type that stands in its place.
+    unify(pattern: TypeId, actual: TypeId, parameters: TypeId[], mut known: Map<TypeId, TypeId>)
+    {
+        var from := info(pattern)
+        var to := info(actual)
+        if (to.kind == .Never || actual == types.absent)
+        {
+            return
+        }
+        if (from.kind == .TypeParameter)
+        {
+            if (parameters.contains(pattern) && !known.containsKey(pattern))
+            {
+                known[pattern] = actual
+            }
+            return
+        }
+        var element := from.element
+        var other := to.element
+        if (from.kind == .Optional && element != null)
+        {
+            unify(element, to.kind == .Optional && other != null ? other : actual, parameters, mut known)
+            return
+        }
+        if (from.kind != to.kind)
+        {
+            return
+        }
+        if (element != null && other != null)
+        {
+            unify(element, other, parameters, mut known)
+        }
+        for (i in 0..<from.elements.length.min(to.elements.length))
+        {
+            unify(from.elements[i], to.elements[i], parameters, mut known)
+        }
+        var result := from.result
+        var given := to.result
+        if (result != null && given != null)
+        {
+            unify(result, given, parameters, mut known)
+        }
+        var definition := to.definition
+        if (definition == null)
+        {
+            return
+        }
+        if (from.definition == definition)
+        {
+            for (i in 0..<from.arguments.length)
+            {
+                unify(from.arguments[i], to.arguments[i], parameters, mut known)
+            }
+        }
+        else if (definition == pattern)
+        {
+            for (i in 0..<from.typeParameters.length)
+            {
+                unify(from.typeParameters[i], to.arguments[i], parameters, mut known)
+            }
+        }
+    }
+
+    argumentsOf(type: TypeId): Map<TypeId, TypeId>
+    {
+        var definition := info(type).definition
+        return definition == null ? [:] : substitution(info(definition).typeParameters, info(type).arguments)
+    }
+
+    // Methods
+
+    /// `written` is the receiver's expression, when a method may change what it names.
+    bindReceiverCall(
+        value: Bound,
+        written: syntax.Expression?,
+        name: string,
+        arguments: syntax.ArgumentSyntax[],
+        span: Span,
+        expected: TypeId?,
+    ): Bound or BindError
+    {
+        mut var receiver := value
+        var isUnwrapped := receiver.form is .Unwrap(_)
+        var id := findMethod(receiver.type, name)
+        if (id != null)
+        {
+            var method := functionOf(id)
+            if (method.kind == .Property) { throw error(span, "`{name}` is a property", "use it without parentheses: `.{name}`") }
+            if (method.mutating && kindOf(receiver.type) == .Interface)
+            {
+                throw error(span, "`{name}` changes its value, so it can't be called through the interface `{display(receiver.type)}`",
+                    "use the concrete type, or a generic type parameter constrained by the interface")
+            }
+            // Through `?.` there's nothing written here: the caller has checked the receiver already.
+            if (method.mutating && written == null && !isUnwrapped)
+            {
+                throw error(span, "`{name}` changes its value, so it needs a mutable receiver", "call it on a `mut var`", "CHI0003")
+            }
+            if (method.mutating && written != null)
+            {
+                receiver = bindPlace(written)
+                requireMutable(receiver, written.span, true)
+                if (kindOf(receiver.type) == .Optional) { receiver = unwrapped(receiver) }
+            }
+            var call := bindMethodCall(receiver, id, arguments, span, expected)
+            if (method.mutating) { invalidateNarrowing(receiver, inside: true) }
+            return call
+        }
+        var kind := kindOf(receiver.type)
+        if ((kind == .List || kind == .Map || kind == .Set) && written != null && isMutatingCall(receiver.type, name))
+        {
+            var place := bindPlace(written)
+            requireMutable(place, written.span, true)
+            receiver = kindOf(place.type) == .Optional ? unwrapped(place) : place
+        }
+        return bindMethod(receiver, name, arguments, span)
+    }
+
+    bindMethodCall(value: Bound, id: FunctionId, arguments: syntax.ArgumentSyntax[], span: Span, expected: TypeId?): Bound or BindError
+    {
+        var method := functionOf(id)
+        var type := value.type
+        var owner := method.ownerType ?? type
+        checkPrivate(method.isPrivate, owner, span, method.name)
+        if (kindOf(owner) != .Interface)
+        {
+            return bindDirectCall(id, value, arguments, span, expected, argumentsOf(type), false)
+        }
+        var contract := kindOf(type) == .Interface ? type : contractOf(type, owner)
+        mut var map: Map<TypeId, TypeId> = contract == null ? [:] : argumentsOf(contract)
+        map[owner] = type
+        var dispatch := kindOf(type) == .Interface || kindOf(type) == .TypeParameter
+        var receiver := dispatch || contract == null ? value : made(.Conversion(value, false), contract, value.span)
+        return bindDirectCall(id, receiver, arguments, span, expected, map, dispatch)
+    }
+
+    /// The form of an interface that a type implements, such as `Iterator<int>` for `Iterator`.
+    contractOf(type: TypeId, definition: TypeId): TypeId?
+    {
+        var item := info(type)
+        var contracts := item.kind == .TypeParameter ? item.constraints : item.interfaces + interfacesFromExtensions(rootOf(type))
+        return contracts.find(contract => rootOf(contract) == definition)
+    }
+
+    /// A method or property: the type's own and its interfaces' defaults, a type parameter's
+    /// constraints', then those of the extensions that apply here.
+    findMethod(type: TypeId, name: string): FunctionId?
+    {
+        if (kindOf(type) == .TypeParameter)
+        {
+            for (constraint in info(type).constraints)
+            {
+                var required := info(rootOf(constraint)).methods[name]
+                if (required != null) { return required }
+            }
+            return null
+        }
+        var root := rootOf(type)
+        var own := info(root).methods[name]
+        if (own != null) { return own }
+        for (id in visibleExtensions)
+        {
+            var extended := extensionOf(id)
+            var target := extended.target
+            var method := extended.methods[name]
+            if (method == null || target == null || target != root && !types.same(target, type)) { continue }
+            markImportUsed(extended.module)
+            return method
+        }
+        return null
+    }
+
+    // Static functions and constructors
+
+    bindStaticCall(type: TypeId, name: string, place: Span, arguments: syntax.ArgumentSyntax[], span: Span, expected: TypeId?): Bound or BindError
+    {
+        var found := findStatic(type, name)
+        if (found != null)
+        {
+            if (found is .Function(id) && functionOf(id).kind != .Property)
+            {
+                return bindDirectCall(id, null, arguments, span, expected, argumentsOf(type), false)
+            }
+            var value := bindStaticValue(type, found, place)
+            if (kindOf(value.type) != .Function)
+            {
+                throw error(span, "this static member isn't callable", "remove the parentheses")
+            }
+            return bindStoredCall(value, arguments, span)
+        }
+        var item := info(type)
+        var raw := item.rawType
+        if (type == types.character && name == "fromCode")
+        {
+            return bindBuiltin("char.fromCode", arguments, span, expected)
+        }
+        if (type == types.text && (name == "fromUtf8" || name == "fromUtf8Lossy"))
+        {
+            return bindBuiltin("string.{name}", arguments, span, expected)
+        }
+        if (item.isNumeric && name == "parse")
+        {
+            if (type != types.integer && type != types.real)
+            {
+                throw error(span, "parse is provided on int and float", "parse the value, then use a checked numeric conversion")
+            }
+            return bindBuiltin(item.kind == .Integer ? "int.parse" : "float.parse", arguments, span, types.optional(type))
+        }
+        if (item.kind == .Enum && raw != null && name == "fromRaw")
+        {
+            var values := builtinArguments(["value"], [raw], arguments, span)
+            return builtinNode("enum.fromRaw", null, values, types.optional(type), span, typeArgument: type)
+        }
+        if ((item.kind == .Struct || item.kind == .Enum) && name == "fromJson")
+        {
+            var values := builtinArguments(["text"], [types.text], arguments, span)
+            requireJson(type, span)
+            mut var visited: Set<TypeId> = []
+            prepareJsonDefaults(type, mut visited)
+            return builtinNode("json.decode", null, values, type, span, typeArgument: type)
+        }
+        if (item.kind == .Array && name == "filled")
+        {
+            return builtinNode("array.filled", null, builtinArguments(["value"], [item.element], arguments, span), type, span)
+        }
+        throw error(span, "`{display(type)}` has no static function `{name}`", "check the function name")
+    }
+
+    /// `f<int>(x)` and `Stack<int>()`: the written type arguments replace inference for those parameters.
+    bindExplicitCall(
+        target: syntax.Expression,
+        written: syntax.TypeSyntax[],
+        arguments: syntax.ArgumentSyntax[],
+        span: Span,
+        expected: TypeId?,
+    ): Bound or BindError
+    {
+        var chosen := written.map(type => resolveType(type))
+        var type := resolveTypeValue(target)
+        if (type != null && (kindOf(type) == .Struct || kindOf(type) == .Class))
+        {
+            var definition := rootOf(type)
+            var count := info(definition).typeParameters.length
+            if (count != chosen.length) { throw wrongCount(info(definition).name, count, chosen.length, span) }
+            return constructType(definition, arguments, span, instantiate(definition, chosen))
+        }
+        mut var symbol: Symbol? = null
+        if (target.form is .Name(name)) { symbol = resolveSymbol(name, target.span) }
+        if (target.form is .Member(node)) { symbol = resolveQualified(node.receiver, node.name, target.span) }
+        if (symbol is .Function(id))
+        {
+            var callable := functionOf(id)
+            var parameters := callable.typeParameters
+            if (!callable.hasThis && callable.localVariable == null && callable.kind != .Property && !parameters.isEmpty)
+            {
+                if (parameters.length != chosen.length) { throw wrongCount(callable.name, parameters.length, chosen.length, span) }
+                var map := substitution(parameters, chosen)
+                for (parameter, i in parameters) { checkTypeArgument(parameter, chosen[i], map, span) }
+                return bindDirectCall(id, null, arguments, span, expected, map, false)
+            }
+        }
+        throw error(span, "only generic functions and generic types take type arguments", "remove the type arguments", "CHI0033")
+    }
+
+    wrongCount(name: string, count: int, given: int, span: Span): BindError =>
+        error(span, "`{name}` takes {count} type argument{names.plural(count)}, not {given}", "write one type for each type parameter", "CHI0033")
+
+    /// A case of a generic enum, whose type arguments come from its values.
+    bindGenericCase(definition: TypeId, name: string, arguments: syntax.ArgumentSyntax[], span: Span, expected: TypeId?): Bound or BindError
+    {
+        var parameters := info(definition).typeParameters
+        mut var map: Map<TypeId, TypeId> = expected != null && info(expected).definition == definition ? argumentsOf(expected) : [:]
+        var choice := findCase(definition, name, span)
+        var indexes := mapArguments(choice.fields.map(field => field.name), arguments)
+        mut var bound: Bound[] = []
+        for (argument, i in arguments)
+        {
+            var type := choice.fields[indexes[i]].type
+            var value := bindExpression(argument.value, mentions(type, parameters, map) ? null : substitute(type, map))
+            unify(type, value.type, parameters, mut map)
+            bound.push(value)
+        }
+        var instance := instantiateInferred(definition, map, span)
+        var own := findCase(instance, name, span)
+        if (indexes.length != own.fields.length)
+        {
+            throw error(span, "this enum case needs all of its associated values", "pass every value")
+        }
+        mut var values := bound
+        for (value, i in bound)
+        {
+            values[indexes[i]] = convert(value, own.fields[indexes[i]].type, arguments[i].span)
+        }
+        return made(.Enum(own, values, indexes), instance, span)
+    }
+
+    instantiateInferred(definition: TypeId, map: Map<TypeId, TypeId>, span: Span): TypeId or BindError
+    {
+        mut var chosen: TypeId[] = []
+        for (parameter in info(definition).typeParameters)
+        {
+            var argument := map[parameter]
+            if (argument == null)
+            {
+                throw error(span, "the type argument `{info(parameter).name}` of `{display(definition)}` can't be inferred", "annotate the variable with the full type")
+            }
+            checkTypeArgument(parameter, argument, map, span)
+            chosen.push(argument)
+        }
+        return instantiate(definition, chosen)
+    }
+
+    constructType(written: TypeId, arguments: syntax.ArgumentSyntax[], span: Span, expected: TypeId? = null): Bound or BindError
+    {
+        mut var type := written
+        if (info(written).isGeneric)
+        {
+            type = expected != null && info(expected).definition == written ? expected : inferInstance(written, arguments, span)
+        }
+        var custom := info(rootOf(type)).ownConstructor
+        if (custom != null)
+        {
+            return bindDirectCall(custom, null, arguments, span, null, argumentsOf(type), false)
+        }
+        var bound := bindFieldArguments(info(type).fields, arguments, span, type)
+        return made(kindOf(type) == .Class ? .New(bound.values, bound.order) : .Aggregate(bound.values, bound.order), type, span)
+    }
+
+    /// A generic type with the type arguments its constructor's arguments call for.
+    inferInstance(definition: TypeId, arguments: syntax.ArgumentSyntax[], span: Span): TypeId or BindError
+    {
+        var parameters := info(definition).typeParameters
+        var custom := info(definition).ownConstructor
+        var inputs := custom == null ? info(definition).fields.map(field => (name: field.name, type: field.type)) :
+            parametersOf(functionOf(custom)).map(parameter => (name: parameter.name, type: parameter.type))
+        var indexes := mapArguments(inputs.map(input => input.name), arguments)
+        mut var map: Map<TypeId, TypeId> = [:]
+        for (argument, i in arguments)
+        {
+            var type := inputs[indexes[i]].type
+            var probe := bindExpression(argument.value, mentions(type, parameters, map) ? null : substitute(type, map))
+            unify(type, probe.type, parameters, mut map)
+        }
+        return instantiateInferred(definition, map, span)
+    }
+
+    /// The values of a type's or an enum case's fields, and the order to work them out in. `owner` is
+    /// the type, whose optional fields can be left out; it's null for a case.
+    bindFieldArguments(fields: FieldSymbol[], arguments: syntax.ArgumentSyntax[], span: Span, owner: TypeId?): (values: Bound[], order: int[]) or BindError
+    {
+        var indexes := mapArguments(fields.map(field => field.name), arguments)
+        mut var found: Map<int, Bound> = [:]
+        for (argument, i in arguments)
+        {
+            if (argument.mutable)
+            {
+                throw error(argument.span, "constructors take copied values", "remove `mut`")
+            }
+            var field := fields[indexes[i]]
+            if (owner != null)
+            {
+                checkPrivate(field.isPrivate, owner, argument.span, field.name)
+            }
+            found[indexes[i]] = convert(bindExpression(argument.value, field.type), field.type, argument.span)
+        }
+        mut var order := indexes
+        mut var values: Bound[] = []
+        for (field, i in fields)
+        {
+            var value := found[i]
+            if (value != null)
+            {
+                values.push(value)
+                continue
+            }
+            var written := field.syntax?.default
+            // Only a struct's or class's fields can have a default.
+            if (written != null && owner != null)
+            {
+                values.push(bindFieldDefault(field, written, owner))
+                keepSpawned(values[i])
+            }
+            else if (owner != null && kindOf(field.type) == .Optional)
+            {
+                values.push(nullNode(field.type, span))
+            }
+            else
+            {
+                throw error(span, "this value is missing required field `{field.name}`", "supply `{field.name}: value`", "CHI0024")
+            }
+            order.push(i)
+        }
+        return (values: values, order: order)
+    }
+
+    /// A field's default, which means what it does where its type is declared.
+    bindFieldDefault(field: FieldSymbol, written: syntax.Expression, owner: TypeId): Bound or BindError
+    {
+        var before := state
+        scope = null
+        module = info(owner).module ?? module
+        enclosing = null
+        narrowed = []
+        enterTypes(info(rootOf(owner)).typeParameters)
+        var value := convert(bindExpression(written, field.type), field.type, written.span)
+        restore(before)
+        return value
+    }
+
+    /// Fields missing from JSON take their declared defaults when those can't fail (11.9).
+    prepareJsonDefaults(type: TypeId, mut visited: Set<TypeId>): void or BindError
+    {
+        if (visited.contains(type)) { return }
+        visited.add(type)
+        if (kindOf(type) != .Struct)
+        {
+            if (kindOf(type) != .Class)
+            {
+                for (part in partsOf(type)) { prepareJsonDefaults(part, mut visited) }
+            }
+            return
+        }
+        for (field in info(type).fields)
+        {
+            prepareJsonDefaults(field.type, mut visited)
+            var written := field.syntax?.default
+            if (written == null || info(type).jsonDefaults.containsKey(field.name)) { continue }
+            var value := bindFieldDefault(field, written, type)
+            if (cannotFail(value)) { info(type).jsonDefaults[field.name] = value }
+        }
+    }
+
+    /// Whether an expression throws nothing and calls no function of the program's.
+    cannotFail(value: Bound): bool
+    {
+        mut var nodes: Bound[] = []
+        collectNodes(value, mut nodes)
+        for (node in nodes)
+        {
+            var fails := switch (node.form)
+            {
+                .Call(_) => true
+                .Spawn(_) => true
+                .Await(_) => true
+                .Throw(_) => true
+                .Builtin(builtin) => builtin.name == "json.decode"
+                .Function(id, _) => !(functionOf(id).contract ?? []).isEmpty
+                _ => false
+            }
+            if (fails)
+            {
+                return false
+            }
+        }
+        return true
+    }
+}

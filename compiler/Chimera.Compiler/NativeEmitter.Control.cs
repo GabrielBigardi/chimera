@@ -33,10 +33,12 @@ internal sealed partial class NativeEmitter
     {
         switch (statement)
         {
+            case BoundBlock assignment when Binder.IsTupleAssignment(assignment): EmitTupleAssignment(assignment); break;
             case BoundBlock block: EmitBlock(block); break;
             case BoundDestructure destructure:
             {
-                var value = EmitExpression(destructure.Initializer);
+                Value value = null!;
+                Protected([destructure.Initializer], () => value = EmitExpression(destructure.Initializer));
                 for (var index = 0; index < destructure.Variables.Count; index++)
                 {
                     if (destructure.Variables[index] is not { } variable) { continue; }
@@ -98,6 +100,20 @@ internal sealed partial class NativeEmitter
             case BoundSwitchStatement switched: EmitSwitchStatement(switched); break;
             default: throw new InvalidOperationException("unsupported native statement");
         }
+    }
+    // `(a, b) = value` is one statement, though it runs as a block that keeps the tuple in a hidden
+    // variable (6.10), so it takes the lock once: from the value on when that uses protected
+    // variables, and otherwise for assigning the places, because the value may wait for tasks that
+    // need the lock. Places that `await`, which mustn't hold it (CHI0019), are assigned one by one.
+    private void EmitTupleAssignment(BoundBlock assignment)
+    {
+        var value = assignment.Statements[0];
+        var places = new BoundBlock(assignment.Statements.Skip(1).ToArray(), [], assignment.Span);
+        var parts = Binder.StatementNodes(places).ToArray();
+        if (parts.Any(part => part is BoundAwait)) { EmitBlock(assignment); }
+        else if (Binder.UsesProtected(Binder.StatementNodes(value))) { Locked(() => EmitBlock(assignment)); }
+        else if (Binder.UsesProtected(parts)) { EmitBlock(assignment with { Statements = [value, new BoundLock(places, assignment.Span)] }); }
+        else { EmitBlock(assignment); }
     }
     private void EmitAssignment(BoundAssignment assignment)
     {
@@ -234,7 +250,8 @@ internal sealed partial class NativeEmitter
         var check = F.Fresh("while.check"); var body = F.Fresh("while.body"); var end = F.Fresh("while.end");
         F.Branch(loop.IsDoWhile ? body : check);
         F.Mark(check);
-        var condition = EmitExpression(loop.Condition);
+        Value condition = null!;
+        Protected([loop.Condition], () => condition = EmitExpression(loop.Condition));
         if (!F.Dead) { F.Branch(condition.Ir, body, end); }
         F.Mark(body);
         current.Loops.Add(new(loop.Label, end, check, current.Scopes.Count));
@@ -250,11 +267,19 @@ internal sealed partial class NativeEmitter
         else { EmitForLoop(loop); }
         ForgetLoopLists(cached);
     }
+    // Only reading the collection is a step that holds the lock (17.6): the loop goes through the
+    // value it read, whatever happens to the variable, so its body runs without the lock.
+    private Value LoopCollection(BoundFor loop)
+    {
+        Value collection = null!;
+        Protected([loop.Collection], () => collection = EmitExpression(loop.Collection));
+        return collection;
+    }
     // `evaluated` is the collection when the caller worked it out already: a range, which needs
     // no cleanup, so two copies of a loop can share it (EmitVersionedLoop).
     private void EmitForLoop(BoundFor loop, Value? evaluated = null)
     {
-        var collection = evaluated ?? EmitExpression(loop.Collection);
+        var collection = evaluated ?? LoopCollection(loop);
         var snapshot = F.Slot(T(collection.Type));
         F.Emit($"store {T(collection.Type)} {Take(collection)}, ptr {snapshot}");
         current.Scopes.Add([new(snapshot, collection.Type)]);

@@ -1,0 +1,173 @@
+// Where the errors of tasks come out: of the call that awaits a task it was given, and of the function
+// that spawned it, if nobody awaited it (17.5).
+enum Fault impl Error
+{
+    Missing(name: string)
+}
+
+enum Snag impl Error
+{
+    Stuck
+}
+
+function find(name: string): int or Fault
+{
+    if (name == "lost")
+    {
+        throw .Missing(name)
+    }
+    return name.length
+}
+
+function waitFor(task: Task<int>): int => await task
+
+/// The contract is for the errors of this function. The task's come in addition.
+function waitOrGiveUp(task: Task<int>, patience: int): int or Snag
+{
+    if (patience == 0)
+    {
+        throw .Stuck
+    }
+    return waitFor(task)
+}
+
+function total(tasks: Task<int>[]): int
+{
+    mut var sum := 0
+    for (task in tasks)
+    {
+        sum += await task
+    }
+    return sum
+}
+
+/// Which errors a task has isn't known here, so any can be caught.
+function orLength(task: Task<int>): int
+{
+    try
+    {
+        return await task
+    }
+    catch (error: Fault)
+    {
+        return error.message.length
+    }
+}
+
+function quiet(task: Task<int>): int
+{
+    try
+    {
+        return await task
+    }
+    catch
+    {
+        return -1
+    }
+}
+
+interface Waiter
+{
+    wait(task: Task<int>): int
+}
+
+struct Twice impl Waiter
+{
+    wait(task: Task<int>): int => waitFor(task) + await task
+}
+
+function attempt(name: string, patience: int)
+{
+    var task := spawn find(name)
+    defer print("  finally {quiet(task)}")
+    try
+    {
+        print("{name}: {waitOrGiveUp(task, patience)}")
+    }
+    catch (error: Fault)
+    {
+        print("{name}: {error}")
+    }
+    catch (error: Snag)
+    {
+        print("{name}: gave up, {error}")
+    }
+}
+
+function several(names: string[], waiter: Waiter)
+{
+    var tasks := [spawn find(names[0]), spawn find(names[1])]
+    try
+    {
+        print("total {total(tasks)}")
+    }
+    catch (error: Fault)
+    {
+        print("no total: {error}")
+    }
+    try
+    {
+        print("each {tasks.map(waitFor)}")
+    }
+    catch (error: Fault)
+    {
+        print("not each: {error}")
+    }
+    try
+    {
+        print("last twice {waiter.wait(tasks[1])}")
+    }
+    catch (error: Fault)
+    {
+        print("not twice: {error}")
+    }
+    print("lengths {tasks.map(task => orLength(task))}")
+}
+
+/// Both tasks fail. The first error is caught at its `await`, so the second task is never awaited, and its
+/// error is thrown when this function ends.
+function both()
+{
+    try
+    {
+        var first := spawn find("lost")
+        var second := spawn find("lost")
+        print("sum {(await first) + (await second)}")
+    }
+    catch (error: Fault)
+    {
+        print("one failed: {error}")
+    }
+    print("both isn't done yet")
+}
+
+/// Awaiting on the spot leaves nothing for later.
+function onTheSpot()
+{
+    try
+    {
+        print("length {await spawn find("lost")}")
+    }
+    catch
+    {
+        print("caught on the spot")
+    }
+}
+
+function main()
+{
+    defer onTheSpot()
+    try
+    {
+        both()
+    }
+    catch (error: Fault)
+    {
+        print("the other failed: {error}")
+    }
+    attempt("here", patience: 1)
+    attempt("lost", patience: 1)
+    attempt("here", patience: 0)
+    several(["one", "three"], Twice())
+    several(["one", "lost"], Twice())
+}

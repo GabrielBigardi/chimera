@@ -1,0 +1,86 @@
+/// A source file's text, places in it, and the problems found there.
+
+/// A stretch of the source, in bytes.
+export struct Span
+{
+    start: int
+    length: int
+
+    end: int => start + length
+}
+
+export struct Diagnostic
+{
+    code: string
+    span: Span
+    message: string
+    help: string
+}
+
+/// Thrown where the source can't be read further. The parser records it and goes on.
+export struct SyntaxError impl Error
+{
+    diagnostic: Diagnostic
+
+    message: string => diagnostic.message
+}
+
+export function syntaxError(
+    span: Span,
+    message: string,
+    help: string,
+    code: string = "CHI0099",
+): SyntaxError =>
+    SyntaxError(diagnostic: Diagnostic(code: code, span: span, message: message, help: help))
+
+/// The text of a file, with its line breaks as `\n`.
+export struct Source
+{
+    path: string
+    text: string
+    bytes: u8[]
+
+    /// The byte at `index`, or 0 past the end.
+    at(index: int): u8 => index < bytes.length ? bytes[index] : 0
+
+    slice(from: int, to: int): string => string.fromUtf8Lossy(bytes[from..<to])
+
+    /// The number of the line that `index` is in, from 1.
+    lineNumber(index: int): int
+    {
+        mut var line := 1
+        for (i in 0..<index.min(bytes.length))
+        {
+            if (bytes[i] == 0x0A) { line += 1 }
+        }
+        return line
+    }
+
+    /// Where the line that `index` is in starts.
+    lineStart(index: int): int
+    {
+        mut var start := index
+        while (start > 0 && bytes[start - 1] != 0x0A)
+        {
+            start -= 1
+        }
+        return start
+    }
+
+    /// The next line break at or after `index`, or the end of the text.
+    lineEnd(index: int): int
+    {
+        mut var end := index
+        while (end < bytes.length && bytes[end] != 0x0A)
+        {
+            end += 1
+        }
+        return end
+    }
+}
+
+export function source(path: string, text: string): Source
+{
+    var unified := text.replace("\r\n", "\n")
+    return Source(path: path, text: unified, bytes: unified.bytes())
+}

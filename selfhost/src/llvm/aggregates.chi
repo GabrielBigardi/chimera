@@ -1,0 +1,110 @@
+/// Lists, tuples, structs and enum cases made from their parts, and values that are there before any is given.
+import { Bound } from bound
+import { Value } from llvm.code
+import llvm.constants
+import { Emitter } from llvm.emitter
+import llvm.evaluation
+import llvm.helpers
+import llvm.layouts
+import llvm.lists
+import llvm.maps
+import llvm.memory
+import llvm.runtime
+import llvm.tasks
+import { EnumCaseSymbol, TypeId } from symbols
+
+export extension Emitter
+{
+    /// Evaluates expressions in the order that they're written, which can differ from that of what they're for.
+    evaluateInOrder(nodes: Bound[], order: int[]): Value[]
+    {
+        if (order.isEmpty) { return nodes.map(node => evaluate(node)) }
+        mut var values: Value[] = nodes.map(node => empty(node.type))
+        for (i in order) { values[i] = evaluate(nodes[i]) }
+        return values
+    }
+
+    emitAggregate(nodes: Bound[], order: int[], type: TypeId): Value
+    {
+        var kind := kindOf(type)
+        if (kind == .Map || kind == .Set)
+        {
+            return mapLiteral(nodes, type)
+        }
+        var values := evaluateInOrder(nodes, order)
+        if (kind != .List)
+        {
+            return own(gathered(values, type), type)
+        }
+        var list := newList(type)
+        var slot := list.owner ?? list.code
+        for (value in values)
+        {
+            runtime("void", "chi_list_push", ["ptr {slot}", "ptr {addressOf(value)}"])
+            release(value)
+        }
+        return list with { code: out.value("load ptr, ptr {slot}") }
+    }
+
+    emitCase(choice: EnumCaseSymbol, nodes: Bound[], order: int[], type: TypeId): Value
+    {
+        var values := evaluateInOrder(nodes, order)
+        mut var payload := "null"
+        if (!values.isEmpty)
+        {
+            var fields := payloadOf(choice)
+            payload = runtime(
+                "ptr",
+                "chi_alloc",
+                ["i64 {bytesOf(fields)}", "ptr {destroyHelper(fields)}"],
+            )
+            var data := runtime("ptr", "chi_data", ["ptr {payload}"])
+            var body := gathered(values, fields)
+            out.emit("store {llvm(fields)} {body}, ptr {data}")
+        }
+        return enumValue(type, choice, payload)
+    }
+
+    enumValue(type: TypeId, choice: EnumCaseSymbol, payload: string): Value
+    {
+        var tagged := out.value("insertvalue {llvm(type)} zeroinitializer, i32 {choice.tag}, 0")
+        return own(out.value("insertvalue {llvm(type)} {tagged}, ptr {payload}, 1"), type)
+    }
+
+    /// A case with one field, which has its value already.
+    caseOf(type: TypeId, choice: EnumCaseSymbol, field: Value): Value
+    {
+        var fields := payloadOf(choice)
+        var payload := runtime(
+            "ptr",
+            "chi_alloc",
+            ["i64 {bytesOf(fields)}", "ptr {destroyHelper(fields)}"],
+        )
+        var body := out.value("insertvalue {llvm(fields)} zeroinitializer, {llvm(field.type)} {take(field)}, 0")
+        var data := runtime("ptr", "chi_data", ["ptr {payload}"])
+        out.emit("store {llvm(fields)} {body}, ptr {data}")
+        return enumValue(type, choice, payload)
+    }
+
+    /// What a field holds until a constructor assigns it.
+    defaultValue(type: TypeId): Value
+    {
+        switch (kindOf(type))
+        {
+            .String => return Value(code: text(""), type: type)
+            .List => return newList(type)
+            .Map or .Set => return own(newMap(type), type)
+            .Struct or .Tuple =>
+            {
+                mut var result := "zeroinitializer"
+                for (member, i in memberTypes(type))
+                {
+                    result = out.value("insertvalue {llvm(type)} {result}, {llvm(member)} {take(defaultValue(member))}, {i}")
+                }
+                return own(result, type)
+            }
+            .Array => return filledArray(defaultValue(elementOf(type)), type)
+            _ => return empty(type)
+        }
+    }
+}

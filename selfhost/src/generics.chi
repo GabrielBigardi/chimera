@@ -1,0 +1,683 @@
+/// Generic functions are checked once against their constraints, then copied for each combination of type
+/// arguments they're used with (15.3, 15.4). Calls through constraints become direct calls, and values that
+/// are stored as interfaces get tables of the functions to call.
+import { Binder } from binder
+import bodies
+import {
+    Bound, BoundArm, BoundBlock, BoundCall, BoundForm, BoundPattern, BoundStatement, BoundStatementForm, BoundTry, Constant,
+} from bound
+
+import calls
+import { made } from conversions
+import names
+import patterns
+import places
+import sending
+import signatures
+import { Span } from source
+import tasks
+import { BindError, Captured, EnumCaseSymbol, FieldSymbol, FunctionId, FunctionSymbol, TypeId, VariableId, VariableSymbol } from symbols
+
+/// Which functions run when an interface's members are used on a value of a type (13.4).
+export struct Table
+{
+    type: TypeId
+    contract: TypeId
+    entries: TableEntry[]
+}
+
+/// A copy whose body is still to be made.
+export struct UnfinishedCopy
+{
+    copier: Copier
+    from: FunctionId
+    to: FunctionId
+}
+
+/// One member's function, or the field that stands in for a property. Values that are compared without a function of
+/// their own, such as numbers, have neither for `compareTo` (13.6).
+export struct TableEntry
+{
+    method: FunctionId?
+    field: FieldSymbol?
+}
+
+export extension Binder
+{
+    /// Replaces the generic functions with the copies that the rest of the program needs.
+    copyGenerics(): void or BindError
+    {
+        var all := declaredFunctions
+        for (id in all)
+        {
+            var parent := functionOf(id).parent
+            if (parent != null) { nestedIn[parent] = (nestedIn[parent] ?? []) + [id] }
+        }
+        var roots := all.filter(id => !isGenericInside(id) && !functionOf(id).isAbstract && functionOf(id).body != null)
+        declaredFunctions = all.filter(id => !isTemplate(id))
+        for (id in roots)
+        {
+            var symbol := functionOf(id)
+            var copier := Copier(binder: this, replaced: [:])
+            var body := symbol.body
+            if (body != null) { symbol.body = copier.block(body) }
+            for (value, i in symbol.defaults)
+            {
+                if (value != null) { symbol.defaults[i] = copier.expression(value) }
+            }
+        }
+        checkTasksInCopies()
+        checkSent()
+    }
+
+    /// Whether a function isn't one to generate code for, but only what its copies are made from.
+    isTemplate(id: FunctionId): bool
+    {
+        var symbol := functionOf(id)
+        return isGenericInside(id) || symbol.isAbstract || symbol.body == null && symbol.externName == null && symbol.intrinsic == null
+    }
+
+    /// Whether a function or one around it has type parameters.
+    isGenericInside(id: FunctionId): bool
+    {
+        var symbol := functionOf(id)
+        var parent := symbol.parent
+        return isGeneric(symbol) || parent != null && isGenericInside(parent)
+    }
+
+    /// The copy of a generic function for these type arguments, made once.
+    specialize(id: FunctionId, arguments: TypeId[]): FunctionId or BindError
+    {
+        var definition := functionOf(id)
+        var parameters := typeParametersOf(id)
+        if (parameters.isEmpty) { return id }
+        var key := "{definition.linkName}#{types.identities(arguments)}"
+        var existing := copies[key]
+        if (existing != null) { return existing }
+        // A function that calls itself with ever larger types would need infinitely many copies.
+        if (copies.length > 5000 || arguments.map(argument => parts(argument)).sum() > 200)
+        {
+            module = definition.module
+            throw error(definition.span, "generic instantiation doesn't terminate", "avoid generic recursion that creates ever larger types")
+        }
+        var replaced := substitution(parameters, arguments)
+        var owner := definition.ownerType
+        var copy := addFunction(FunctionSymbol(
+            name: definition.name,
+            module: definition.module,
+            declaration: definition.declaration,
+            lambda: definition.lambda,
+            lambdaSpan: definition.lambdaSpan,
+            test: definition.test,
+            ownerType: owner == null ? null : substitute(owner, replaced),
+            extension: definition.extension,
+            kind: definition.kind,
+            isStatic: definition.isStatic,
+            mutating: definition.mutating,
+            definition: id,
+            typeArguments: arguments,
+            linkName: "{definition.linkName}<{listed(arguments)}>",
+            returnType: types.nothing,
+        ))
+        copies[key] = copy
+        var copier := Copier(binder: this, replaced: replaced)
+        copier.copySignature(id, copy)
+        declaredFunctions.push(copy)
+        unfinished.push({ copier: copier, from: id, to: copy })
+        finishCopies()
+        return copy
+    }
+
+    /// Makes the bodies of the copies there are so far. Making one can need others, which wait in
+    /// `unfinished` instead of being made within it, so that a long chain of them doesn't use up the stack.
+    finishCopies(): void or BindError
+    {
+        if (isCopying)
+        {
+            return
+        }
+        isCopying = true
+        mut var next := 0
+        while (next < unfinished.length)
+        {
+            var item := unfinished[next]
+            next += 1
+            item.copier.finish(item.from, item.to)
+        }
+        unfinished = []
+        isCopying = false
+    }
+
+    /// Type arguments as link names have them.
+    listed(arguments: TypeId[]): string => arguments.map(argument => display(argument)).join(",")
+
+    /// The function that implements `name` for a concrete type, copied when the type is generic.
+    memberFor(type: TypeId, name: string): FunctionId? or BindError
+    {
+        var root := rootOf(type)
+        mut var found := info(root).methods[name]
+        if (found == null)
+        {
+            for (extended in modules.map(module => module.extensions).flatten())
+            {
+                var target := extensionOf(extended).target
+                var method := extensionOf(extended).methods[name]
+                if (found == null && method != null && target != null && types.same(target, root)) { found = method }
+            }
+        }
+        if (found == null || functionOf(found).isAbstract) { return null }
+        var symbol := functionOf(found)
+        var owner := symbol.ownerType
+        if (owner != null && kindOf(owner) == .Interface && kindOf(type) != .Interface) { return isGenericInside(found) ? null : found }
+        if (!isGenericInside(found)) { return found }
+        return symbol.typeParameters.isEmpty ? specialize(found, info(type).arguments) : null
+    }
+
+    /// The member `compareTo` that decides how a type's values are ordered, as a function to call: copied when the type
+    /// is generic.
+    orderOf(type: TypeId): FunctionId? or BindError
+    {
+        var member := orderMember(type)
+        if (member == null)
+        {
+            return null
+        }
+        return isGenericInside(member) ? specialize(member, info(type).arguments) : member
+    }
+
+    /// The function that a type has for a member of an interface with these type arguments.
+    implementationOf(type: TypeId, required: FunctionId, arguments: TypeId[]): FunctionId? or BindError
+    {
+        var requirement := functionOf(required)
+        var isOrder := requirement.ownerType == builtinInterfaces["Comparable"] && types.same(arguments[0], type)
+        return isOrder ? orderOf(type) : memberFor(type, requirement.name)
+    }
+
+    /// The table for a concrete type that's stored as an interface.
+    tableFor(type: TypeId, contract: TypeId): Table or BindError
+    {
+        var key := "{types.identity(type)}|{types.identity(contract)}"
+        var existing := tables[key]
+        if (existing != null)
+        {
+            return existing
+        }
+        mut var entries: TableEntry[] = []
+        for (required in info(rootOf(contract)).methods.values)
+        {
+            var requirement := functionOf(required)
+            var method := implementationOf(type, required, info(contract).arguments)
+            var field := info(type).fields.find(field => field.name == requirement.name)
+            if (method != null)
+            {
+                entries.push({ method: method, field: null })
+            }
+            else
+            {
+                entries.push({ method: field == null && !requirement.isAbstract ? required : null, field: field })
+            }
+        }
+        var table: Table = { type: type, contract: contract, entries: entries }
+        tables[key] = table
+        return table
+    }
+
+    /// The type that an interface member's parameter has for a value stored as `contract`.
+    parameterType(parameter: VariableId, contract: TypeId): TypeId
+    {
+        var type := variableOf(parameter).type
+        var definition := info(contract).definition
+        return definition == null ? type : substitute(
+            type,
+            substitution(info(definition).typeParameters, info(contract).arguments),
+        )
+    }
+}
+
+/// Copies trees with types in place of type parameters. With none to replace, it still turns calls of generic
+/// functions into calls of their copies.
+export class Copier
+{
+    binder: Binder
+    replaced: Map<TypeId, TypeId>
+    /// The copies of the variables and functions inside what's copied.
+    mut variables: Map<VariableId, VariableId> = [:]
+    mut functions: Map<FunctionId, FunctionId> = [:]
+
+    /// Whether there's nothing to replace, so that variables stay the same ones.
+    isPlain: bool => replaced.isEmpty
+
+    type(id: TypeId): TypeId => binder.substitute(id, replaced)
+
+    variable(id: VariableId): VariableId
+    {
+        var from := binder.variableOf(id)
+        if (isPlain || from.isGlobal) { return id }
+        var existing := variables[id]
+        if (existing != null) { return existing }
+        var owner := from.owner
+        var copy := binder.addVariable(VariableSymbol(
+            name: from.name,
+            type: type(from.type),
+            mutable: from.mutable,
+            span: from.span,
+            module: from.module,
+            owner: owner == null ? null : functions[owner] ?? owner,
+            declaration: from.declaration,
+            isParameter: from.isParameter,
+            isThis: from.isThis,
+            isCaptured: from.isCaptured,
+            used: true,
+        ))
+        variables[id] = copy
+        return copy
+    }
+
+    optionalVariable(id: VariableId?): VariableId? => id == null ? null : variable(id)
+
+    copySignature(from: FunctionId, to: FunctionId)
+    {
+        functions[from] = to
+        var definition := binder.functionOf(from)
+        var copy := binder.functionOf(to)
+        copy.parameters = definition.parameters.map(parameter => variable(parameter))
+        copy.thisVariable = optionalVariable(definition.thisVariable)
+        copy.returnType = type(definition.returnType)
+        var contract := definition.contract
+        copy.contract = contract == null ? null : contract.map(failure => type(failure))
+        for (failure in definition.errors)
+        {
+            copy.errors.add(type(failure))
+        }
+        for (parameter in definition.errorParameters)
+        {
+            copy.errorParameters.add(variable(parameter))
+        }
+        copy.spawns = definition.spawns
+    }
+
+    copyDefaults(from: FunctionId, to: FunctionId)
+    {
+        binder.functionOf(to).defaults = binder.functionOf(from).defaults.map(value => optional(value))
+    }
+
+    /// Everything of a copy but its signature.
+    finish(from: FunctionId, to: FunctionId)
+    {
+        var body := binder.functionOf(from).body
+        copyDefaults(from, to)
+        copyNested(from, to)
+        if (body != null) { binder.functionOf(to).body = block(body) }
+    }
+
+    /// Lambdas and local functions inside a generic function are copied with it.
+    copyNested(from: FunctionId, to: FunctionId)
+    {
+        var nested := binder.nestedIn[from] ?? []
+        for (id in nested)
+        {
+            var child := binder.functionOf(id)
+            var copy := binder.addFunction(FunctionSymbol(
+                name: child.name,
+                module: child.module,
+                parent: to,
+                declaration: child.declaration,
+                lambda: child.lambda,
+                lambdaSpan: child.lambdaSpan,
+                kind: child.kind,
+                linkName: "{child.linkName}<{binder.listed(binder.functionOf(to).typeArguments)}>",
+                returnType: binder.types.nothing,
+            ))
+            functions[id] = copy
+            binder.functionOf(copy).localVariable = optionalVariable(child.localVariable)
+        }
+        for (id in nested)
+        {
+            var child := binder.functionOf(id)
+            var copy := functions[id] ?? id
+            for (captured in child.captures)
+            {
+                binder.functionOf(copy).captures.push(Captured(original: variable(captured.original), copy: variable(captured.copy)))
+            }
+            var body := child.body
+            copySignature(id, copy)
+            copyDefaults(id, copy)
+            binder.declaredFunctions.push(copy)
+            copyNested(id, copy)
+            if (body != null)
+            {
+                binder.functionOf(copy).body = block(body)
+            }
+        }
+    }
+
+    /// The function to call for `id`: its copy, when it's generic and the types are known.
+    callable(id: FunctionId, typeArguments: TypeId[]): FunctionId
+    {
+        // A copy calls itself only for the same type arguments; for others it needs another copy.
+        var copy := functions[id]
+        if (copy != null && (typeArguments.isEmpty || binder.functionOf(copy).definition == null)) { return copy }
+        if (typeArguments.isEmpty || !binder.isGenericInside(id)) { return id }
+        var arguments := typeArguments.map(argument => type(argument))
+        return arguments.any(argument => hasParameter(argument)) ? id : binder.specialize(id, arguments)
+    }
+
+    hasParameter(id: TypeId): bool
+    {
+        var item := binder.info(id)
+        var element := item.element ?? item.result
+        return item.kind == .TypeParameter || element != null && hasParameter(element) || item.elements.any(part => hasParameter(part)) || item.arguments.any(part => hasParameter(part))
+    }
+
+    // Expressions
+
+    optional(value: Bound?): Bound? => value == null ? null : expression(value)
+
+    each(values: Bound[]): Bound[] => values.map(value => expression(value))
+
+    elementOf(value: Bound): TypeId => binder.info(value.type).element ?? value.type
+
+    /// A copy of a node: most keep their form and have the type that takes the old one's place.
+    expression(node: Bound): Bound
+    {
+        var span := node.span
+        switch (node.form)
+        {
+            .Constant(constant) => return made(.Constant(constantFor(constant)), type(node.type), span)
+            .Variable(id) =>
+            {
+                var own := variable(id)
+                return isPlain ? node : binder.variableNode(own, span)
+            }
+            .Function(id, arguments) =>
+            {
+                var target := callable(id, arguments)
+                return target == id && isPlain ? node : functionNode(target, span)
+            }
+            .Conversion(inner, isChecked) => return conversion(expression(inner), type(node.type), isChecked, span)
+            .Field(receiver, field) =>
+            {
+                var value := expression(receiver)
+                var own := fieldFor(value, field)
+                return made(.Field(value, own), own.type, span)
+            }
+            .Index(receiver, index) =>
+            {
+                var value := expression(receiver)
+                return made(.Index(value, expression(index)), elementOf(value), span)
+            }
+            .MapEntry(receiver, key) =>
+            {
+                var value := expression(receiver)
+                return made(.MapEntry(value, expression(key)), binder.info(value.type).elements[1], span)
+            }
+            .Unwrap(inner) =>
+            {
+                var value := expression(inner)
+                return made(.Unwrap(value), elementOf(value), span)
+            }
+            .Call(call) => return callFor(call, node)
+            .Enum(choice, values, order) =>
+            {
+                var own := type(node.type)
+                return made(.Enum(caseFor(own, choice), each(values), order), own, span)
+            }
+            .New(values, order) =>
+            {
+                var own := type(node.type)
+                copyDestructor(own)
+                return made(.New(each(values), order), own, span)
+            }
+            .With(inner, changes) =>
+            {
+                var value := expression(inner)
+                var fields := binder.info(value.type).fields
+                return made(.With(value, changes.map(change => change with { field: isPlain ? change.field : fields[change.field.index], value: expression(change.value) })), value.type, span)
+            }
+            .Await(inner) =>
+            {
+                var task := expression(inner)
+                return made(.Await(task), elementOf(task), span)
+            }
+            _ => return made(formFor(node), type(node.type), span)
+        }
+    }
+
+    /// The other forms, which have nothing to look up but the nodes in them.
+    formFor(node: Bound): BoundForm
+    {
+        switch (node.form)
+        {
+            .Unary(operator, operand) => return .Unary(operator, expression(operand))
+            .Binary(left, operator, right) => return .Binary(expression(left), operator, expression(right))
+            .Conditional(condition, then, otherwise) => return .Conditional(expression(condition), expression(then), expression(otherwise))
+            .OptionalAccess(receiver, access) => return .OptionalAccess(expression(receiver), expression(access))
+            .Builtin(call) =>
+            {
+                var typeArgument := call.typeArgument
+                var receiver := optional(call.receiver)
+                var arguments := each(call.arguments)
+                return .Builtin(call with { receiver: receiver, arguments: arguments, typeArgument: typeArgument == null ? null : type(typeArgument) })
+            }
+            .Interpolation(parts) => return .Interpolation(each(parts))
+            .Aggregate(values, order) => return .Aggregate(each(values), order)
+            .Throw(value) => return .Throw(expression(value))
+            .Switch(subject, arms) => return .Switch(expression(subject), arms.map(arm => armFor(arm)))
+            .Is(value, pattern) => return .Is(expression(value), patternFor(pattern))
+            .Spawn(call) => return .Spawn(expression(call))
+            _ => return node.form
+        }
+    }
+
+    functionNode(id: FunctionId, span: Span): Bound => made(.Function(id, []), binder.functionType(id), span)
+
+    conversion(value: Bound, target: TypeId, isChecked: bool, span: Span): Bound
+    {
+        if (binder.types.same(value.type, target))
+        {
+            return value
+        }
+        if (binder.kindOf(target) == .Interface && binder.kindOf(value.type) != .Interface)
+        {
+            binder.tableFor(value.type, target)
+        }
+        return made(.Conversion(value, isChecked), target, span)
+    }
+
+    constantFor(constant: Constant): Constant
+    {
+        if (isPlain)
+        {
+            return constant
+        }
+        if (constant.value is .Present(inner))
+        {
+            return Constant(type: type(constant.type), value: .Present(constantFor(inner)))
+        }
+        return constant with { type: type(constant.type) }
+    }
+
+    fieldFor(receiver: Bound, field: FieldSymbol): FieldSymbol
+    {
+        if (isPlain)
+        {
+            return field
+        }
+        var owner := binder.info(receiver.type)
+        return owner.kind == .Tuple ? FieldSymbol(name: field.name, type: owner.elements[field.index], index: field.index) : owner.fields[field.index]
+    }
+
+    caseFor(owner: TypeId, choice: EnumCaseSymbol): EnumCaseSymbol => isPlain ? choice : binder.info(owner).cases[choice.tag]
+
+    /// A generic class's destructor is copied with the first object that's made.
+    copyDestructor(owner: TypeId)
+    {
+        var item := binder.info(owner)
+        var definition := item.definition
+        if (item.kind != .Class || definition == null || item.ownDestructor != null)
+        {
+            return
+        }
+        var own := binder.info(definition).ownDestructor
+        if (own != null)
+        {
+            item.ownDestructor = binder.specialize(own, item.arguments)
+        }
+    }
+
+    callFor(call: BoundCall, node: Bound): Bound
+    {
+        var result := type(node.type)
+        mut var arguments := call.arguments.map(argument => optional(argument))
+        var direct := call.direct
+        if (direct == null || call.dispatch && !isConcrete(arguments))
+        {
+            // An interface value's table has the function to call, so the interface's own member, which has no code, isn't
+            // copied.
+            var callee := direct == null ? expression(call.callee) : functionNode(direct, call.callee.span)
+            return made(.Call(call with { callee: callee, arguments: arguments, typeArguments: [] }), result, node.span)
+        }
+        if (!call.dispatch)
+        {
+            var target := callable(direct, call.typeArguments)
+            var callee := call.callee.form is .Function(_, _) ? functionNode(target, call.callee.span) : expression(call.callee)
+            return made(.Call(call with { callee: callee, direct: target, arguments: arguments, typeArguments: [] }), result, node.span)
+        }
+        // A constraint's member on a concrete type calls that type's own directly.
+        var receiver := arguments[0]
+        if (receiver == null)
+        {
+            return node
+        }
+        var required := binder.functionOf(direct)
+        var target := binder.implementationOf(receiver.type, direct, call.typeArguments.map(argument => type(argument)))
+        if (target == null)
+        {
+            var field := binder.info(receiver.type).fields.find(field => field.name == required.name)
+            if (field != null)
+            {
+                return made(.Field(receiver, field), field.type, node.span)
+            }
+            var other := arguments.get(1)
+            if (required.name == "compareTo" && required.ownerType == binder.builtinInterfaces["Comparable"] && other != null)
+            {
+                return made(.Builtin({ name: "compare", receiver: receiver, arguments: [other] }), binder.types.integer, node.span)
+            }
+        }
+        var chosen := target ?? direct
+        var owner := binder.functionOf(chosen).ownerType
+        if (owner != null && binder.kindOf(owner) == .Interface)
+        {
+            binder.tableFor(receiver.type, owner)
+            arguments[0] = made(.Conversion(receiver, false), owner, receiver.span)
+        }
+        var plain := BoundCall(callee: functionNode(chosen, call.callee.span), direct: chosen, arguments: arguments, order: call.order)
+        return made(.Call(plain), result, node.span)
+    }
+
+    /// Whether the type of a call's receiver is known, so that what runs is too.
+    isConcrete(arguments: Bound?[]): bool
+    {
+        if (arguments.isEmpty)
+        {
+            return false
+        }
+        var receiver := arguments[0]
+        return receiver != null && binder.kindOf(receiver.type) != .Interface && binder.kindOf(receiver.type) != .TypeParameter
+    }
+
+    // Patterns and statements
+
+    armFor(arm: BoundArm): BoundArm
+    {
+        var body := arm.body
+        var patterns := arm.patterns.map(pattern => patternFor(pattern))
+        var guard := optional(arm.guard)
+        var value := optional(arm.value)
+        return BoundArm(
+            patterns: patterns,
+            guard: guard,
+            value: value,
+            body: body == null ? null : statement(body),
+            variables: arm.variables.map(id => variable(id)),
+            span: arm.span,
+        )
+    }
+
+    patternFor(pattern: BoundPattern): BoundPattern
+    {
+        var own := type(pattern.type)
+        switch (pattern.form)
+        {
+            .Binding(id) => return BoundPattern(form: .Binding(variable(id)), type: own, span: pattern.span)
+            .Binding(_) => return pattern with { type: own }
+            .Literal(constant) => return BoundPattern(form: .Literal(constantFor(constant)), type: own, span: pattern.span)
+            .Range(start, end, inclusive) => return BoundPattern(form: .Range(constantFor(start), constantFor(end), inclusive), type: own, span: pattern.span)
+            .Case(choice, fields) => return BoundPattern(form: .Case(caseFor(own, choice), fields.map(field => patternFor(field))), type: own, span: pattern.span)
+            .Tuple(elements) => return BoundPattern(form: .Tuple(elements.map(element => patternFor(element))), type: own, span: pattern.span)
+        }
+    }
+
+    block(from: BoundBlock): BoundBlock
+    {
+        var statements := from.statements.map(item => statement(item))
+        return BoundBlock(statements: statements, locals: from.locals.map(id => variable(id)), span: from.span)
+    }
+
+    statement(from: BoundStatement): BoundStatement => BoundStatement(form: stepFor(from), span: from.span)
+
+    stepFor(from: BoundStatement): BoundStatementForm
+    {
+        switch (from.form)
+        {
+            .Block(inner) => return .Block(block(inner))
+            .Variable(id, initializer) => return .Variable(variable(id), expression(initializer))
+            .Destructure(ids, initializer) => return .Destructure(ids.map(id => optionalVariable(id)), expression(initializer))
+            .Function(id, local) => return .Function(variable(id), functions[local] ?? local)
+            .Expression(value) => return .Expression(expression(value))
+            .Assignment(place, operator, value) => return .Assignment(expression(place), operator, expression(value))
+            .Return(value) => return .Return(expression(value))
+            .Return(_) => return from.form
+            .If(branch) =>
+            {
+                var otherwise := branch.otherwise
+                var condition := expression(branch.condition)
+                var then := block(branch.then)
+                return .If({ condition: condition, then: then, otherwise: otherwise == null ? null : statement(otherwise) })
+            }
+            .While(loop) =>
+            {
+                var condition := expression(loop.condition)
+                return .While(loop with { condition: condition, body: block(loop.body) })
+            }
+            .For(loop) =>
+            {
+                var parts := loop.parts
+                var own := variable(loop.variable)
+                var index := optionalVariable(loop.index)
+                var collection := expression(loop.collection)
+                var body := block(loop.body)
+                return .For({
+                    variable: own,
+                    index: index,
+                    collection: collection,
+                    body: body,
+                    label: loop.label,
+                    parts: parts == null ? null : parts.map(id => optionalVariable(id)),
+                })
+            }
+            .Lock(body) => return .Lock(block(body))
+            .Jump(_) => return from.form
+            .Try(guarded) => return .Try(tryFor(guarded))
+            .Switch(subject, arms) => return .Switch(expression(subject), arms.map(arm => armFor(arm)))
+        }
+    }
+
+    tryFor(guarded: BoundTry): BoundTry
+    {
+        var cleanup := guarded.cleanup
+        var body := block(guarded.body)
+        var catches := guarded.catches.map(handler => handler with { variable: optionalVariable(handler.variable), type: type(handler.type), body: block(handler.body) })
+        return { body: body, catches: catches, cleanup: cleanup == null ? null : block(cleanup) }
+    }
+}

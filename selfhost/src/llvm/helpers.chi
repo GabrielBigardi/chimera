@@ -1,0 +1,288 @@
+/// Functions that retain, release, free, compare and hash whole values of a type. They're emitted once for each type
+/// that needs them, after the program's own functions.
+import { Place, Value, quoted } from llvm.code
+import { Emitter } from llvm.emitter
+import llvm.layouts
+import llvm.maps
+import llvm.memory
+import llvm.runtime
+import { TypeId } from symbols
+
+export extension Emitter
+{
+    helperId(type: TypeId): int
+    {
+        var key := typeKey(type)
+        var existing := helperIds[key]
+        if (existing != null) { return existing }
+        var id := helpers.length
+        helperIds[key] = id
+        helpers.push({ type: type, id: id })
+        return id
+    }
+
+    retainHelper(type: TypeId): string =>
+        needsRelease(type) ? quoted("chi.retain.{helperId(type)}") : "null"
+    releaseHelper(type: TypeId): string =>
+        needsRelease(type) ? quoted("chi.release.{helperId(type)}") : "null"
+    destroyHelper(type: TypeId): string =>
+        needsRelease(type) ? quoted("chi.destroy.{helperId(type)}") : "null"
+
+    emitHelpers(type: TypeId, id: int)
+    {
+        for (operation in ["retain", "release"])
+        {
+            begin("chi.{operation}.{id}", "void", "ptr %address")
+            changeCountsAt("%address", type, retaining: operation == "retain")
+            out.emit("ret void")
+            finish()
+        }
+        begin("chi.destroy.{id}", "void", "ptr %object")
+        var data := runtime("ptr", "chi_data", ["ptr %object"])
+        out.emit("call void {quoted("chi.release.{id}")}(ptr {data})")
+        out.emit("ret void")
+        finish()
+        begin("chi.equal.{id}", "i1", "ptr %left, ptr %right")
+        var first := out.value("load {llvm(type)}, ptr %left")
+        var second := out.value("load {llvm(type)}, ptr %right")
+        out.emit("ret i1 {equalParts(first, second, type)}")
+        finish()
+    }
+
+    /// Counts the references in the value stored at `address`.
+    changeCountsAt(address: string, type: TypeId, retaining: bool)
+    {
+        if (!needsRelease(type)) { return }
+        var operation := retaining ? "chi_retain" : "chi_release"
+        if (isReference(type) || isNullable(type))
+        {
+            runtime("void", operation, ["ptr {out.value("load ptr, ptr {address}")}"])
+            return
+        }
+        switch (kindOf(type))
+        {
+            .Enum or .Function or .Interface =>
+            {
+                var field := memberAddress(address, type, kindOf(type) == .Interface ? 0 : 1)
+                runtime("void", operation, ["ptr {out.value("load ptr, ptr {field}")}"])
+            }
+            .Array => eachArrayElement(
+                address,
+                type,
+                element => out.emit("call void {countHelper(elementOf(type), retaining)}(ptr {element})"),
+            )
+            .Optional =>
+            {
+                var flag := memberAddress(address, type, 0)
+                var present := out.value("load i1, ptr {flag}")
+                var yes := out.fresh("present")
+                var end := out.fresh("optional")
+                out.branch(present, yes, end)
+                out.mark(yes)
+                var element := memberAddress(address, type, 1)
+                out.emit("call void {countHelper(elementOf(type), retaining)}(ptr {element})")
+                out.jump(end)
+                out.mark(end)
+            }
+            _ =>
+            {
+                for (member, i in memberTypes(type))
+                {
+                    if (!needsRelease(member))
+                    {
+                        continue
+                    }
+                    var field := memberAddress(address, type, i)
+                    out.emit("call void {countHelper(member, retaining)}(ptr {field})")
+                }
+            }
+        }
+    }
+
+    countHelper(type: TypeId, retaining: bool): string =>
+        retaining ? retainHelper(type) : releaseHelper(type)
+
+    memberAddress(address: string, type: TypeId, index: int): string =>
+        out.value("getelementptr {llvm(type)}, ptr {address}, i32 0, i32 {index}")
+
+    // Equality
+
+    /// Whether two values are equal: an instruction for simple ones, and a call of the type's helper for others.
+    equal(left: string, right: string, type: TypeId): string
+    {
+        switch (kindOf(type))
+        {
+            .Null => return "true"
+            .Boolean or .Integer or .Character => return out.value("icmp eq {llvm(type)} {left}, {right}")
+            .Pointer or .Class => return out.value("icmp eq ptr {left}, {right}")
+            .Float => return out.value("fcmp oeq {llvm(type)} {left}, {right}")
+            _ => { }
+        }
+        var first := out.slot(llvm(type))
+        var second := out.slot(llvm(type))
+        out.emit("store {llvm(type)} {left}, ptr {first}")
+        out.emit("store {llvm(type)} {right}, ptr {second}")
+        return out.value("call i1 {quoted("chi.equal.{helperId(type)}")}(ptr {first}, ptr {second})")
+    }
+
+    /// Compares two values part by part.
+    equalParts(left: string, right: string, type: TypeId): string
+    {
+        switch (kindOf(type))
+        {
+            .Boolean or .Integer or .Character or .Float or .Pointer or .Class => return equal(
+                left,
+                right,
+                type,
+            )
+            .String =>
+            {
+                var result := runtime("i32", "chi_string_compare", ["ptr {left}", "ptr {right}"])
+                return out.value("icmp eq i32 {result}, 0")
+            }
+            .Null => return "true"
+            .Optional => return equalOptionals(left, right, type)
+            .Enum => return equalEnums(left, right, type)
+            .List => return equalLists(left, right, type)
+            .Map or .Set => return equalMaps(left, right, type)
+            .Array =>
+            {
+                mut var result := "true"
+                for (i in 0..<info(type).length)
+                {
+                    result = equalMember(result, left, right, type, elementOf(type), i)
+                }
+                return result
+            }
+            .Struct or .Tuple =>
+            {
+                mut var result := "true"
+                for (member, i in memberTypes(type))
+                {
+                    result = equalMember(result, left, right, type, member, i)
+                }
+                return result
+            }
+            _ => return "false"
+        }
+    }
+
+    equalMember(
+        before: string,
+        left: string,
+        right: string,
+        type: TypeId,
+        member: TypeId,
+        index: int,
+    ): string
+    {
+        var first := out.value("extractvalue {llvm(type)} {left}, {index}")
+        var second := out.value("extractvalue {llvm(type)} {right}, {index}")
+        return out.value("and i1 {before}, {equal(first, second, member)}")
+    }
+
+    equalOptionals(left: string, right: string, type: TypeId): string
+    {
+        var first := hasValue(left, type)
+        var second := hasValue(right, type)
+        return choose(
+            out.value("icmp eq i1 {first}, {second}"),
+            types.boolean,
+            () => choose(
+                first,
+                types.boolean,
+                () => truth(equal(unwrapped(left, type), unwrapped(right, type), elementOf(type))),
+                () => truth("true"),
+            ),
+            () => truth("false"),
+        ).code
+    }
+
+    equalEnums(left: string, right: string, type: TypeId): string
+    {
+        var first := out.value("extractvalue {llvm(type)} {left}, 0")
+        var second := out.value("extractvalue {llvm(type)} {right}, 0")
+        return choose(
+            out.value("icmp eq i32 {first}, {second}"),
+            types.boolean,
+            () => truth(equalPayloads(first, left, right, type)),
+            () => truth("false"),
+        ).code
+    }
+
+    equalPayloads(tag: string, left: string, right: string, type: TypeId): string
+    {
+        var result := out.slot("i1")
+        out.emit("store i1 true, ptr {result}")
+        var end := out.fresh("enum.equal")
+        for (choice in info(type).cases)
+        {
+            if (choice.fields.isEmpty) { continue }
+            var compare := out.fresh("case")
+            var next := out.fresh("next")
+            out.branch(out.value("icmp eq i32 {tag}, {choice.tag}"), compare, next)
+            out.mark(compare)
+            var first := payloadAddress(left, type)
+            var second := payloadAddress(right, type)
+            var payload := payloadOf(choice)
+            var a := out.value("load {llvm(payload)}, ptr {first}")
+            var b := out.value("load {llvm(payload)}, ptr {second}")
+            out.emit("store i1 {equal(a, b, payload)}, ptr {result}")
+            out.jump(end)
+            out.mark(next)
+        }
+        out.jump(end)
+        out.mark(end)
+        return out.value("load i1, ptr {result}")
+    }
+
+    /// Where the fields of an enum's case are.
+    payloadAddress(code: string, type: TypeId): string =>
+        runtime("ptr", "chi_data", ["ptr {out.value("extractvalue {llvm(type)} {code}, 1")}"])
+
+    equalLists(left: string, right: string, type: TypeId): string
+    {
+        var length := runtime("i64", "chi_list_length", ["ptr {left}"])
+        var otherLength := runtime("i64", "chi_list_length", ["ptr {right}"])
+        return choose(
+            out.value("icmp eq i64 {length}, {otherLength}"),
+            types.boolean,
+            () => truth(equalElements(length, left, right, elementOf(type))),
+            () => truth("false"),
+        ).code
+    }
+
+    equalElements(length: string, left: string, right: string, element: TypeId): string
+    {
+        var index := out.slot("i64")
+        var result := out.slot("i1")
+        out.emit("store i1 true, ptr {result}")
+        var check := out.fresh("check")
+        var body := out.fresh("element")
+        var end := out.fresh("list.equal")
+        out.jump(check)
+        out.mark(check)
+        var at := out.value("load i64, ptr {index}")
+        out.branch(out.value("icmp slt i64 {at}, {length}"), body, end)
+        out.mark(body)
+        var first := runtime("ptr", "chi_list_at", ["ptr {left}", "i64 {at}"])
+        var second := runtime("ptr", "chi_list_at", ["ptr {right}", "i64 {at}"])
+        var a := out.value("load {llvm(element)}, ptr {first}")
+        var b := out.value("load {llvm(element)}, ptr {second}")
+        var same := equal(a, b, element)
+        out.emit("store i1 {same}, ptr {result}")
+        var next := out.fresh("increment")
+        out.branch(same, next, end)
+        out.mark(next)
+        advance(index, at, check)
+        out.mark(end)
+        return out.value("load i1, ptr {result}")
+    }
+
+    /// Ends a pass of a loop: adds one to its index and goes back to its check.
+    advance(index: string, at: string, check: string)
+    {
+        out.emit("store i64 {out.value("add i64 {at}, 1")}, ptr {index}")
+        out.jump(check)
+    }
+}

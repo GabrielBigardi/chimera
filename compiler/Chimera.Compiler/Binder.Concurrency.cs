@@ -19,12 +19,6 @@ public sealed partial class Binder
         foreach (var callable in Functions.Where(callable => callable.Body is not null && !callable.Module.Syntax.Standard).ToArray())
         {
             module = callable.Module;
-            if (callable.Lambda is null && callable.Test is null) { RequireLocalTask(callable.ReturnType, callable.Span, "returned"); }
-            foreach (var (original, _) in callable.Captures)
-            {
-                if (ContainsTask(original.Type, []))
-                { throw Error(callable.Span, $"a lambda can't capture task `{original.Name}`, because the task could outlive the function that started it", "await the task first, and capture its result", "CHI0018"); }
-            }
             var reads = new Dictionary<VariableSymbol, int>(ReferenceEqualityComparer.Instance);
             var warned = new HashSet<VariableSymbol>(ReferenceEqualityComparer.Instance);
             ScanProtected(callable.Body!, reads, warned, false);
@@ -50,12 +44,18 @@ public sealed partial class Binder
     {
         switch (statement)
         {
+            // One step, as nothing gives the lock back before the last place is assigned. If a place awaits,
+            // the value and each place are steps of their own (NativeEmitter.EmitTupleAssignment).
+            case BoundBlock assignment when IsTupleAssignment(assignment) && !assignment.Statements.Skip(1).Any(Awaits):
+                RecordStep([.. assignment.Statements.Select(part => part is BoundAssignment place ? (place.Value, place, place.Span)
+                    : (((BoundVariableStatement)part).Initializer, (BoundAssignment?)null, part.Span))], reads, warned, locked);
+                return;
             case BoundBlock block: foreach (var child in block.Statements) { ScanProtected(child, reads, warned, locked); } return;
             case BoundLock guarded:
                 foreach (var call in Calls(guarded.Body).Where(call => call.Direct is { } target && waiting.Contains(target)))
                 {
-                    Diagnostics.Add(new(new("CHI0303", call.Span, $"`{call.Direct!.Name}` can wait while this `lock` is held, which stalls every task that needs it",
-                        "move the call that waits outside the `lock` block"), module.Syntax.Source));
+                    Warn(module.Syntax.Source, "CHI0303", call.Span, $"`{call.Direct!.Name}` can wait while this `lock` is held, which stalls every task that needs it",
+                        "move the call that waits outside the `lock` block");
                 }
                 ScanProtected(guarded.Body, [], warned, true);
                 return;
@@ -79,7 +79,11 @@ public sealed partial class Binder
                 return;
             case BoundSwitchStatement switched:
                 Record(switched.Subject, null, reads, warned, locked, switched.Span);
-                foreach (var arm in switched.Arms.Where(arm => arm.Body is not null)) { ScanProtected(arm.Body!, reads, warned, locked); }
+                foreach (var arm in switched.Arms)
+                {
+                    if (arm.Guard is not null) { Record(arm.Guard, null, reads, warned, locked, arm.Guard.Span); }
+                    if (arm.Body is not null) { ScanProtected(arm.Body, reads, warned, locked); }
+                }
                 return;
             case BoundAssignment assignment:
                 Record(assignment.Value, assignment, reads, warned, locked, assignment.Span);
@@ -91,7 +95,38 @@ public sealed partial class Binder
         }
     }
 
-    private void Record(BoundExpression expression, BoundAssignment? assignment, Dictionary<VariableSymbol, int> reads, HashSet<VariableSymbol> warned, bool locked, SourceSpan span)
+    private void Record(BoundExpression expression, BoundAssignment? assignment, Dictionary<VariableSymbol, int> reads, HashSet<VariableSymbol> warned, bool locked, SourceSpan span) =>
+        RecordStep([(expression, assignment, span)], reads, warned, locked);
+
+    // Notes what one step reads and changes, which no other task can come between (17.6). Each part is an
+    // expression, with the assignment it's the value of, if any.
+    private void RecordStep(IReadOnlyList<(BoundExpression Expression, BoundAssignment? Assignment, SourceSpan Span)> parts, Dictionary<VariableSymbol, int> reads, HashSet<VariableSymbol> warned, bool locked)
+    {
+        var checkedOn = new Dictionary<VariableSymbol, int>(ReferenceEqualityComparer.Instance);
+        var changed = new HashSet<VariableSymbol>(ReferenceEqualityComparer.Instance);
+        // Whatever uses a protected variable first takes the lock, except that all of a tuple assignment's places
+        // are assigned under it if any of them needs it (NativeEmitter.EmitTupleAssignment).
+        var uses = parts.Select(part => UsesProtected(PartNodes(part.Expression, part.Assignment))).ToArray();
+        for (var index = 0; index < parts.Count; index++)
+        {
+            var (expression, assignment, span) = parts[index];
+            var (read, written) = CheckPart(expression, assignment, reads, warned, uses[0] || index > 0 && uses.Contains(true), locked, span);
+            foreach (var variable in read) { checkedOn.TryAdd(variable, module.Syntax.Source.GetLine(span).Line); }
+            changed.UnionWith(written);
+        }
+        foreach (var (variable, line) in checkedOn)
+        {
+            if (!changed.Contains(variable)) { reads.TryAdd(variable, line); }
+        }
+    }
+
+    // An assignment finds its place as part of the step, too.
+    private static IEnumerable<BoundExpression> PartNodes(BoundExpression expression, BoundAssignment? assignment) => assignment is null ? Nodes(expression) : StatementNodes(assignment);
+
+    // Checks part of a step, given what the steps before it read, and returns the protected variables it uses.
+    // `holds` is whether the step has the lock by then, and `locked` whether a `lock` block around it does.
+    private (HashSet<VariableSymbol> Read, HashSet<VariableSymbol> Written) CheckPart(BoundExpression expression, BoundAssignment? assignment, Dictionary<VariableSymbol, int> reads,
+        HashSet<VariableSymbol> warned, bool holds, bool locked, SourceSpan span)
     {
         var read = new HashSet<VariableSymbol>(ReferenceEqualityComparer.Instance);
         var written = new HashSet<VariableSymbol>(ReferenceEqualityComparer.Instance);
@@ -107,34 +142,32 @@ public sealed partial class Binder
             }
             CollectProtected(assignment.Place, read, written, skipRoot: true);
         }
-        if ((read.Count > 0 || written.Count > 0) && Awaits(expression))
+        var nodes = PartNodes(expression, assignment);
+        if (holds && nodes.Any(node => node is BoundAwait))
         {
             throw Error(span, "this statement waits for a task while it uses a protected variable", "move the `await` into its own statement", "CHI0019");
         }
-        if ((read.Count > 0 || written.Count > 0) && !locked)
+        if (holds && !locked)
         {
-            foreach (var call in Calls(expression).Where(call => call.Direct is { } callee && waiting.Contains(callee)))
+            foreach (var call in nodes.OfType<BoundCall>().Where(call => call.Direct is { } callee && waiting.Contains(callee)))
             {
-                Diagnostics.Add(new(new("CHI0303", call.Span, $"`{call.Direct!.Name}` can wait while this statement holds the lock of a protected variable",
-                    "split the statement so the waiting call runs on its own line"), module.Syntax.Source));
+                Warn(module.Syntax.Source, "CHI0303", call.Span, $"`{call.Direct!.Name}` can wait while this statement holds the lock of a protected variable",
+                    "split the statement so the waiting call runs on its own line");
             }
         }
-        if (locked) { return; }
+        if (locked) { return (read, written); }
         foreach (var variable in written)
         {
             if (reads.TryGetValue(variable, out var line) && warned.Add(variable))
             {
                 var place = assignment?.Place.Span ?? span;
                 var changed = module.Syntax.Source.GetLine(place).Line;
-                Diagnostics.Add(new(new("CHI0304", new(place.Start, variable.Name.Length),
+                Warn(module.Syntax.Source, "CHI0304", new(place.Start, variable.Name.Length),
                     $"`{variable.Name}` is checked on line {line} and changed on line {changed}, and another task could change it in between",
-                    $"put both inside `lock ({variable.Name})`"), module.Syntax.Source));
+                    $"put both inside `lock ({variable.Name})`");
             }
         }
-        foreach (var variable in read)
-        {
-            if (!written.Contains(variable) && !reads.ContainsKey(variable)) { reads[variable] = module.Syntax.Source.GetLine(span).Line; }
-        }
+        return (read, written);
     }
 
     private static void CollectProtected(BoundExpression expression, HashSet<VariableSymbol> read, HashSet<VariableSymbol> written, bool skipRoot = false)
@@ -162,8 +195,11 @@ public sealed partial class Binder
         BoundUnwrap unwrap => RootNode(unwrap.Value), _ => place
     };
 
+    // `(a, b) = value`, which runs as a block that keeps the tuple in a hidden variable (6.10).
+    internal static bool IsTupleAssignment(BoundBlock block) => block is { Locals: [{ Name: "(tuple)" }], Statements: [BoundVariableStatement, ..] };
+    // Whether a step with these nodes takes the global lock, in a program with tasks.
+    internal static bool UsesProtected(IEnumerable<BoundExpression> nodes) => nodes.Any(node => node is BoundVariable { Variable: { Global: true, Mutable: true } });
     private static bool Awaits(BoundStatement statement) => StatementNodes(statement).Any(node => node is BoundAwait);
-    private static bool Awaits(BoundExpression expression) => Nodes(expression).Any(node => node is BoundAwait);
     private static IEnumerable<BoundCall> Calls(BoundStatement statement) => StatementNodes(statement).OfType<BoundCall>();
     private static IEnumerable<BoundCall> Calls(BoundExpression expression) => Nodes(expression).OfType<BoundCall>();
 

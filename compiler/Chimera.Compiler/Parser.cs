@@ -828,12 +828,14 @@ public sealed class Parser
         return expression;
     }
 
-    private Expression ParseExpression(int minimum = 0)
+    // A `guard` ends at its switch arm's `=>`, so it isn't a lambda even where it looks like one, as
+    // in `x when ready => ...`.
+    private Expression ParseExpression(int minimum = 0, bool guard = false)
     {
         if (++recursion > 256) { throw Error(Current.Span, "expression nesting is too deep", "split it into smaller expressions"); }
         if (expressionNesting > 0) { SkipLines(); }
         Expression left;
-        if (minimum == 0 && IsLambda()) { left = ParseLambda(); }
+        if (minimum == 0 && !guard && IsLambda()) { left = ParseLambda(); }
         else if (Current.Text is "-" or "!" or "~" or "+" or "await" or "spawn" or "&" or "*")
         {
             var op = Take();
@@ -870,7 +872,7 @@ public sealed class Parser
             var then = ParseExpression();
             Expect(":");
             SkipLines();
-            left = new ConditionalExpression(left, then, ParseExpression(), left.Span);
+            left = new ConditionalExpression(left, then, ParseExpression(guard: guard), left.Span);
         }
         recursion--;
         return left;
@@ -1125,7 +1127,7 @@ public sealed class Parser
             var start = Current.Span;
             var patterns = new List<PatternSyntax> { ParsePattern() };
             while (Match("or")) { patterns.Add(ParsePattern()); }
-            var guard = Match("when") ? ParseExpression() : null;
+            var guard = Match("when") ? ParseExpression(guard: true) : null;
             Expect("=>");
             SkipLines();
             Expression? value = null;

@@ -1,0 +1,389 @@
+/// Values as text, for `toString()`, `print` and text with values in it.
+import { Place, Value, quoted } from llvm.code
+import llvm.constants
+import llvm.converting
+import llvm.debugging
+import { Emitter } from llvm.emitter
+import llvm.helpers
+import llvm.layouts
+import { addressPair } from llvm.layouts
+import llvm.lists
+import llvm.maps
+import llvm.memory
+import llvm.objects
+import { Formatter } from llvm.queues
+import llvm.runtime
+import { Span } from source
+import { EnumCaseSymbol, TypeId } from symbols
+
+export extension Emitter
+{
+    /// A value's text. Inside another value, text has quotes; as an error's message, a case has its enum's name.
+    asText(value: Value, nested: bool = false, errorName: bool = false): Value
+    {
+        var type := value.type
+        if (errorName)
+        {
+            var message := replacement(type, "message", 0)
+            if (message != null && functionOf(message).kind == .Property &&
+                functionOf(message)
+                .returnType == types.text) { return callMember(message, value, []) }
+        }
+        var custom := replacement(type, "toString", 0)
+        if (custom != null && !errorName &&
+            functionOf(custom).returnType == types.text) { return callMember(custom, value, []) }
+        switch (kindOf(type))
+        {
+            .Interface =>
+            {
+                var box := out.value("extractvalue {addressPair} {value.code}, 0")
+                var table := out.value("extractvalue {addressPair} {value.code}, 1")
+                var format := out.value("load ptr, ptr {table}")
+                return own(out.value("call ptr {format}(ptr {box})"), types.text)
+            }
+            .List or .Struct or .Tuple or .Enum or .Optional or .Map or .Set or .Array or .Class => { }
+            _ => return writeText(value, nested, errorName)
+        }
+        // Each type made of others has a function that writes it.
+        var key := "{typeKey(type)}:{nested}:{errorName}"
+        var name := formatterNames[key] ?? "chi.format.{formatterNames.length}"
+        if (!formatterNames.containsKey(key))
+        {
+            formatterNames[key] = name
+            formatters.push({ type: type, nested: nested, errorName: errorName, name: name })
+        }
+        return own(out.value("call ptr {quoted(name)}({llvm(type)} {value.code})"), types.text)
+    }
+
+    emitFormatter(formatter: Formatter)
+    {
+        begin(formatter.name, "ptr", "{llvm(formatter.type)} %value")
+        var written := writeText(
+            Value(code: "%value", type: formatter.type),
+            formatter.nested,
+            formatter.errorName,
+        )
+        var result := take(written)
+        cleanUp()
+        out.emit("ret ptr {result}")
+        finish()
+    }
+
+    /// A piece of text that's known.
+    literal(value: string): Value => own(text(value), types.text)
+
+    writeText(value: Value, nested: bool, errorName: bool): Value
+    {
+        var type := value.type
+        var item := info(type)
+        switch (item.kind)
+        {
+            .Null => return literal("null")
+            // `print` refuses these, but they can be inside a value behind an interface, in an object's field, or
+            // what a type parameter stands for.
+            .Function => return literal("<function>")
+            .Task => return literal("<task>")
+            .Range => return literal("<range>")
+            .String =>
+            {
+                if (nested)
+                {
+                    return own(runtime("ptr", "chi_string_quote", ["ptr {value.code}"]), types.text)
+                }
+                retain(value.code, type)
+                return own(value.code, type)
+            }
+            .Boolean => return own(
+                runtime(
+                    "ptr",
+                    "chi_bool_string",
+                    ["i32 {out.value("zext i1 {value.code} to i32")}"],
+                ),
+                types.text,
+            )
+            .Character => return own(
+                runtime("ptr", "chi_char_string", ["i32 {value.code}"]),
+                types.text,
+            )
+            .Integer => return own(
+                runtime(
+                    "ptr",
+                    item.unsigned ? "chi_uint_string" : "chi_int_string",
+                    ["i64 {wide(value)}"],
+                ),
+                types.text,
+            )
+            .Float => return own(
+                runtime("ptr", "chi_float_string", ["double {wide(value)}", "i32 {item.bits}"]),
+                types.text,
+            )
+            .Error => return own(
+                runtime("ptr", "chi_error_message", ["ptr {value.code}"]),
+                types.text,
+            )
+            .Pointer => return own(
+                runtime("ptr", "chi_pointer_string", ["ptr {value.code}"]),
+                types.text,
+            )
+            .Optional =>
+            {
+                var flag := hasValue(value.code, type)
+                return choose(
+                    flag,
+                    types.text,
+                    () => asText(
+                        Value(code: unwrapped(value.code, type), type: elementOf(type)),
+                        nested,
+                        errorName,
+                    ),
+                    () => literal("null"),
+                )
+            }
+            .Map or .Set => return writeMap(value)
+            .List => return writeList(value)
+            .Array =>
+            {
+                mut var members: TypeId[] = []
+                for (_ in 0..<item.length)
+                {
+                    members.push(elementOf(type))
+                }
+                return append(
+                    writeMembers(literal("["), value.code, type, members, []),
+                    literal("]"),
+                )
+            }
+            .Tuple => return append(
+                writeMembers(literal("("), value.code, type, item.elements, []),
+                literal(")"),
+            )
+            .Struct =>
+            {
+                var names := item.fields.map(field => field.name)
+                return append(
+                    writeMembers(
+                        literal("{types.declaredName(item.definition ?? type)}("),
+                        value.code,
+                        type,
+                        memberTypes(type),
+                        names,
+                    ),
+                    literal(")"),
+                )
+            }
+            .Class => return writeObject(value)
+            .Enum => return writeCase(value, errorName)
+            _ => panic("`{types.display(type)}` can't be written as text")
+        }
+    }
+
+    /// A number as one of 64 bits, which the runtime takes.
+    wide(value: Value): string
+    {
+        var item := info(value.type)
+        if (item.bits == 64) { return value.code }
+        if (item.kind == .Float) { return out.value("fpext float {value.code} to double") }
+        return out.value("{item.unsigned ? "zext" : "sext"} {llvm(value.type)} {value.code} to i64")
+    }
+
+    /// Adds the parts of a value to `start`, with their names if they have any.
+    writeMembers(
+        start: Value,
+        code: string,
+        type: TypeId,
+        members: TypeId[],
+        names: string[],
+    ): Value
+    {
+        mut var result := start
+        for (member, i in members)
+        {
+            if (i > 0)
+            {
+                result = append(result, literal(", "))
+            }
+            if (!names.isEmpty)
+            {
+                result = append(result, literal("{names[i]}: "))
+            }
+            var part := out.value("extractvalue {llvm(type)} {code}, {i}")
+            result = append(result, asText(Value(code: part, type: member), nested: true))
+        }
+        return result
+    }
+
+    writeObject(value: Value): Value
+    {
+        var type := value.type
+        var entered := runtime("i32", "chi_format_enter", ["ptr {value.code}"])
+        return choose(out.value("icmp ne i32 {entered}, 0"), types.text, () =>
+        {
+            mut var result := literal("{types.declaredName(info(type).definition ?? type)}(")
+            for (field, i in info(type).fields)
+            {
+                if (i > 0)
+                {
+                    result = append(result, literal(", "))
+                }
+                result = append(result, literal("{field.name}: "))
+                if (field.isWeak)
+                {
+                    result = append(result, literal("<weak>"))
+                    continue
+                }
+                var stored := load(Place(code: fieldAddress(value.code, type, i), type: field.type))
+                result = append(result, asText(Value(code: stored, type: field.type), nested: true))
+            }
+            runtime("void", "chi_format_leave", ["ptr {value.code}"])
+            return append(result, literal(")"))
+        }, () => literal("<cycle>"))
+    }
+
+    writeCase(value: Value, errorName: bool): Value
+    {
+        var type := value.type
+        var slot := out.slot("ptr")
+        current.temporaries.push(Place(code: slot, type: types.text))
+        var tag := out.value("extractvalue {llvm(type)} {value.code}, 0")
+        var end := out.fresh("enum.text")
+        for (choice in info(type).cases)
+        {
+            var body := out.fresh("case.text")
+            var next := out.fresh("next.case")
+            out.branch(out.value("icmp eq i32 {tag}, {choice.tag}"), body, next)
+            out.mark(body)
+            var name := (errorName ? "{types.declaredName(info(type).definition ?? type)}." : "") + choice.name
+            mut var result := literal(choice.fields.isEmpty ? name : "{name}(")
+            if (!choice.fields.isEmpty)
+            {
+                var payload := payloadOf(choice)
+                var data := load(Place(code: payloadAddress(value.code, type), type: payload))
+                result = writeMembers(
+                    result,
+                    data,
+                    payload,
+                    info(payload).elements,
+                    choice.fields.map(field => field.name),
+                )
+                result = append(result, literal(")"))
+            }
+            out.emit("store ptr {take(result)}, ptr {slot}")
+            out.jump(end)
+            out.mark(next)
+        }
+        trap("invalid enum tag")
+        out.mark(end)
+        return Value(code: out.value("load ptr, ptr {slot}"), type: types.text, owner: slot)
+    }
+
+    writeList(value: Value): Value
+    {
+        var element := elementOf(value.type)
+        var start := literal("[")
+        var slot := out.slot("ptr")
+        out.emit("store ptr {take(start)}, ptr {slot}")
+        current.temporaries.push(Place(code: slot, type: types.text))
+        var index := out.slot("i64")
+        out.emit("store i64 0, ptr {index}")
+        var length := listLength(value)
+        loopFrom(index, length, out.fresh("format.check"), out.fresh("format.item"), out.fresh("format.end"), at =>
+        {
+            var before := separated(slot, at, ", ")
+            var address := runtime("ptr", "chi_list_at", ["ptr {value.code}", "i64 {at}"])
+            var item := Value(code: load(Place(code: address, type: element)), type: element)
+            var result := append(before, asText(item, nested: true))
+            out.emit("store ptr {take(result)}, ptr {slot}")
+        })
+        return append(
+            Value(code: out.value("load ptr, ptr {slot}"), type: types.text, owner: slot),
+            literal("]"),
+        )
+    }
+
+    writeMap(value: Value): Value
+    {
+        var type := value.type
+        var key := keyTypeOf(type)
+        var held := valueTypeOf(type)
+        var slot := textSlot("[")
+        var index := out.slot("i64")
+        out.emit("store i64 0, ptr {index}")
+        var length := mapLength(value.code)
+        loopFrom(index, length, out.fresh("map.text.check"), out.fresh("map.text.item"), out.fresh("map.text.end"), at =>
+        {
+            var before := separated(slot, at, ", ")
+            var keyPlace := Place(
+                code: runtime("ptr", "chi_map_key_at", ["ptr {value.code}", "i64 {at}"]),
+                type: key,
+            )
+            mut var result := append(
+                before,
+                asText(Value(code: load(keyPlace), type: key), nested: true),
+            )
+            if (held != null)
+            {
+                result = append(result, literal(": "))
+                var place := Place(
+                    code: runtime("ptr", "chi_map_value_at", ["ptr {value.code}", "i64 {at}"]),
+                    type: held,
+                )
+                result = append(result, asText(Value(code: load(place), type: held), nested: true))
+            }
+            out.emit("store ptr {take(result)}, ptr {slot}")
+        })
+        var closing := held == null ? literal("]") :
+            choose(
+                out.value("icmp eq i64 {length}, 0"),
+                types.text,
+                () => literal(":]"),
+                () => literal("]"),
+            )
+        return append(
+            Value(code: out.value("load ptr, ptr {slot}"), type: types.text, owner: slot),
+            closing,
+        )
+    }
+
+    /// A slot that text is built in, starting with `start`.
+    textSlot(start: string): string
+    {
+        var slot := out.slot("ptr")
+        out.emit("store ptr {take(literal(start))}, ptr {slot}")
+        current.temporaries.push(Place(code: slot, type: types.text))
+        return slot
+    }
+
+    /// The text so far, with a separator after it unless this is the first item.
+    separated(slot: string, at: string, separator: string): Value
+    {
+        var before := Value(code: out.value("load ptr, ptr {slot}"), type: types.text, owner: slot)
+        return choose(
+            out.value("icmp sgt i64 {at}, 0"),
+            types.text,
+            () => append(before, literal(separator)),
+            () => own(take(before), types.text),
+        )
+    }
+
+    /// Appends in place when `left` is the only reference to its text, so text built a piece at a time, such as `toJson()` of
+    /// a long list, takes time in proportion to its length.
+    append(left: Value, right: Value): Value
+    {
+        if (left.owner == null) { retain(left.code, types.text) }
+        var joined := runtime("ptr", "chi_string_append", ["ptr {take(left)}", "ptr {right.code}"])
+        release(right)
+        return own(joined, types.text)
+    }
+
+    /// Ends the program because an assertion failed, saying where.
+    failAssertion(span: Span, message: Value)
+    {
+        var id := current.symbol
+        var module := id == null ? binder.module : functionOf(id).module
+        var position := positionOf(module, span)
+        var place := "{binder.moduleOf(module).source.path}:{position.line}:{position.column}: "
+        var whole := append(literal(place), message)
+        runtime("void", "chi_trap_string", ["ptr {whole.code}"])
+        out.emit("unreachable")
+    }
+}

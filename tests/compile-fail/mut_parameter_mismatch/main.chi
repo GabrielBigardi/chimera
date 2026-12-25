@@ -1,0 +1,39 @@
+interface Filler<T>
+{
+    fill(mut target: T, by: T)
+    name(prefix: string): string
+}
+
+struct Plain impl Filler<int>
+{
+    fill(target: int, by: int) { print(target + by) }
+    name(prefix: string): string => prefix
+}
+
+shared class Both impl Filler<int>
+{
+    fill(mut target: int, mut by: int) { target += by }
+    name(prefix: string): string => prefix
+}
+
+struct Right impl Filler<string>
+{
+    fill(mut target: string, by: string) { target += by }
+    name(prefix: string): string => prefix
+}
+
+struct Version impl Comparable<Version>
+{
+    major: int
+    compareTo(mut other: Version): int => major - other.major
+}
+
+extension Right impl Comparable<Right>
+{
+    compareTo(mut other: Right): int => 0
+}
+
+function main()
+{
+    print(Version(major: 1) < Version(major: 2))
+}

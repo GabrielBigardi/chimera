@@ -1,0 +1,45 @@
+// A function can be given where an optional one is expected, with or without the errors that its type
+// declares (6.11).
+enum Fault impl Error
+{
+    Missing
+}
+
+struct Hooks
+{
+    before: (() => void)? = null
+    load: ((int) => int or Fault)? = null
+}
+
+function risky(n: int): int or Fault => n > 2 ? throw Fault.Missing : n * 10
+
+function run(hooks: Hooks, n: int): int or Fault
+{
+    var before := hooks.before
+    if (before != null)
+    {
+        before()
+    }
+    var load := hooks.load
+    return load == null ? n : load(n)
+}
+
+function main()
+{
+    var offset := 5
+    print(run(Hooks(), 1))
+    print(run(Hooks(load: n => n + offset), 1))
+    print(run(Hooks(before: () => print("before"), load: risky), 2))
+    mut var load: ((int) => int or Fault)? = n => risky(n)
+    print(load != null)
+    try
+    {
+        print(run(Hooks(load: load), 3))
+    }
+    catch (fault: Fault)
+    {
+        print("caught {fault}")
+    }
+    load = null
+    print(run(Hooks(load: load), 3))
+}

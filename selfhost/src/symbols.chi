@@ -1,0 +1,207 @@
+/// What names stand for: modules, functions, variables, types and their members. Symbols refer to
+/// each other by number, as places in the tables of a `Binder`, because reference counting would
+/// never free objects that point at each other.
+import { Bound, BoundBlock, Constant } from bound
+import { Diagnostic, Source, Span } from source
+import syntax
+
+export struct ModuleId
+{
+    index: int
+}
+
+export struct TypeId
+{
+    index: int
+}
+
+export struct FunctionId
+{
+    index: int
+}
+
+export struct VariableId
+{
+    index: int
+}
+
+export struct ExtensionId
+{
+    index: int
+}
+
+/// What a name in the source stands for.
+export enum Symbol
+{
+    /// A type's name, which differs from the type's own for std.c's C types, such as `long` for i64.
+    Type(type: TypeId, name: string)
+    Function(function: FunctionId)
+    Variable(variable: VariableId)
+    /// An imported module, by the name it has here, or the module around by its own.
+    Module(module: ModuleId, name: string)
+    /// A function that's always there, such as `print`.
+    Builtin(name: string)
+    /// A field, property or method of `this`, named without it.
+    ThisMember(name: string, self: VariableId)
+    /// A name whose declaration failed. Using it fails without another report.
+    Poison
+}
+
+export struct FieldSymbol
+{
+    name: string
+    type: TypeId
+    /// Null for a tuple's element.
+    syntax: syntax.FieldSyntax? = null
+    /// Its place among the fields.
+    index: int
+
+    isPrivate: bool => syntax?.isPrivate ?? false
+    isWeak: bool => syntax?.isWeak ?? false
+}
+
+export struct EnumCaseSymbol
+{
+    name: string
+    fields: FieldSymbol[]
+    /// Its place among the cases.
+    tag: int
+    rawValue: syntax.Whole = syntax.Whole()
+}
+
+/// A source file as it was parsed, and what it declares and imports.
+export class ModuleSymbol
+{
+    /// Its name inside its package, such as `shapes.circle`.
+    name: string
+    /// Its name among all the modules of a program.
+    key: string
+    source: Source
+    syntax: syntax.ModuleSyntax
+    /// Whether it's part of the standard library.
+    isStandard: bool = false
+    mut members: Map<string, Symbol> = [:]
+    mut imports: Map<string, Symbol> = [:]
+    mut usedImports: Set<string> = []
+    mut extensions: ExtensionId[] = []
+    /// How many lambdas and local functions it has, which numbers their link names. Counting them
+    /// per module keeps a module's code the same when other modules change.
+    mut localFunctions: int = 0
+}
+
+export class FunctionSymbol
+{
+    name: string
+    module: ModuleId
+    /// The function it's written in, if any.
+    parent: FunctionId? = null
+    /// Null for a lambda, a test, and `Comparable`'s `compareTo`, which isn't written anywhere.
+    declaration: syntax.FunctionDeclaration? = null
+    lambda: syntax.LambdaExpression? = null
+    lambdaSpan: Span = Span(start: 0, length: 0)
+    /// The generic function that this is a copy of, and the types it's for.
+    definition: FunctionId? = null
+    typeArguments: TypeId[] = []
+    test: syntax.TestDeclaration? = null
+    ownerType: TypeId? = null
+    extension: ExtensionId? = null
+    kind: syntax.FunctionKind = .Function
+    isStatic: bool = false
+    mutating: bool = false
+    /// An interface's method without a body.
+    isAbstract: bool = false
+    mut linkName: string
+    mut typeParameters: TypeId[] = []
+    /// With `this` first in a method.
+    mut parameters: VariableId[] = []
+    /// Each parameter's default, once its body is bound.
+    mut defaults: Bound?[] = []
+    mut returnType: TypeId
+    /// The errors it's declared with, or null when they're inferred.
+    mut contract: TypeId[]? = null
+    mut externName: string? = null
+    mut exportName: string? = null
+    mut intrinsic: string? = null
+    mut isModuleProperty: bool = false
+    mut poisoned: bool = false
+    /// The variables of functions around it that it uses, and its own copies of them.
+    mut captures: Captured[] = []
+    /// The object a constructor is building.
+    mut thisVariable: VariableId? = null
+    /// The variable that holds a local function's closure.
+    mut localVariable: VariableId? = null
+    mut spawns: bool = false
+    /// The errors its code was found to throw, and the parameters whose errors come out of it too.
+    mut errors: Set<TypeId> = []
+    mut errorParameters: Set<VariableId> = []
+    mut body: BoundBlock? = null
+
+    isPrivate: bool => declaration?.isPrivate ?? false
+    span: Span => declaration?.span ?? test?.span ?? lambdaSpan
+    hasThis: bool => !isStatic && (kind == .Method || kind == .Property || kind == .Destructor)
+}
+
+export struct Captured
+{
+    original: VariableId
+    copy: VariableId
+}
+
+/// A variable: top-level, static, local, or a parameter.
+export class VariableSymbol
+{
+    name: string
+    /// Void for a top-level variable until its value is bound.
+    mut type: TypeId
+    mutable: bool = false
+    span: Span
+    module: ModuleId
+    /// The function it's in, or null for a top-level or static one.
+    owner: FunctionId? = null
+    declaration: syntax.VariableDeclaration? = null
+    isGlobal: bool = false
+    isParameter: bool = false
+    isThis: bool = false
+    /// Whether it's a function's copy of a variable outside it.
+    isCaptured: bool = false
+    exported: bool = false
+    /// The type a static variable is in.
+    ownerType: TypeId? = null
+    /// The C symbol `@export("name")` gives it.
+    exportName: string? = null
+    linkName: string? = null
+    mut initializer: Bound? = null
+    mut constant: Constant? = null
+    mut used: bool = false
+    mut poisoned: bool = false
+
+    isPrivate: bool => declaration?.isPrivate ?? false
+}
+
+export class ExtensionSymbol
+{
+    declaration: syntax.ExtensionDeclaration
+    module: ModuleId
+    mut target: TypeId? = null
+    mut methods: Map<string, FunctionId> = [:]
+    mut statics: Map<string, Symbol> = [:]
+    mut interfaces: TypeId[] = []
+    mut typeParameters: TypeId[] = []
+}
+
+/// A problem and the module it's in.
+export struct Located
+{
+    module: ModuleId
+    diagnostic: Diagnostic
+}
+
+/// Thrown where a declaration can't be bound further. The binder records its problems and goes on
+/// with the next. It's silent when it only follows from an earlier one.
+export struct BindError impl Error
+{
+    problems: Located[]
+    isSilent: bool = false
+
+    message: string => problems.isEmpty ? "an earlier error" : problems[0].diagnostic.message
+}

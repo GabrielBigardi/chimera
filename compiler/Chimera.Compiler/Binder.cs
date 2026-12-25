@@ -62,6 +62,17 @@ public sealed partial class Binder
 
     public void Bind(bool requireMain, bool includeTests)
     {
+        BindSignatures();
+        BindBodies(requireMain, includeTests);
+    }
+
+    // The errors found so far, in the order they were found.
+    public IReadOnlyList<DiagnosticWithSource> Problems => errors;
+
+    // Binds everything but the bodies of functions and the values of variables. The tests compare what
+    // this and the compiler written in Chimera (selfhost/) find.
+    public void BindSignatures()
+    {
         foreach (var item in Modules)
         {
             module = item;
@@ -71,7 +82,7 @@ public sealed partial class Binder
                 Recover(() => Declare(item, declaration), () => item.Members.TryAdd(declaration.Name, new PoisonSymbol(declaration.Name)));
             }
         }
-        BindDeclarations(requireMain, includeTests);
+        BindDeclarations();
     }
 
     private void Declare(ModuleSymbol item, Declaration declaration)
@@ -99,7 +110,7 @@ public sealed partial class Binder
         }
     }
 
-    private void BindDeclarations(bool requireMain, bool includeTests)
+    private void BindDeclarations()
     {
         BindImports();
         foreach (var type in DeclaredTypes.ToArray())
@@ -128,9 +139,10 @@ public sealed partial class Binder
         {
             foreach (var type in DeclaredTypes.ToArray().Where(type => !type.Poisoned && (applies?.Invoke(type) ?? true)))
             {
-                module = type.Module!;
+                (module, declaring) = (type.Module!, type);
                 Recover(() => pass(type), () => type.Poisoned = true);
             }
+            declaring = null;
         }
         void EachExtension(Action<ExtensionSymbol> pass)
         {
@@ -142,15 +154,23 @@ public sealed partial class Binder
         }
         EachType(BindTypeFields);
         fieldsReady = true;
-        foreach (var instance in instances.Values.ToArray()) { Recover(() => FillInstance(instance), () => instance.Poisoned = true); }
+        foreach (var instance in instances.Values.ToArray()) { Fill(instance); }
         EachType(BindInterfaces);
         EachType(DeclareMembers);
         EachExtension(DeclareExtension);
+        EachType(CheckTaskFields);
+        CheckDeclared();
         EachType(type => CheckRecursiveStruct(type, []), type => type.Kind == TypeKind.Struct);
         foreach (var callable in Functions.ToArray().Where(callable => callable.Declaration is not null && !Poisoned(callable)))
         { Recover(() => BindSignature(callable), () => callable.Poisoned = true); }
         EachType(CheckConformance);
         EachExtension(CheckExtensionConformance);
+    }
+
+    // Binds the values of variables and the bodies of functions. The compiler in Chimera goes this far
+    // too, so the tests compare what the two find.
+    public void BindFunctions(bool includeTests)
+    {
         foreach (var variable in Globals.ToArray()) { Recover(() => EnsureGlobal(variable)); }
         foreach (var callable in Functions.ToArray())
         {
@@ -172,8 +192,21 @@ public sealed partial class Binder
                 });
             }
         }
+    }
+
+    private void BindBodies(bool requireMain, bool includeTests)
+    {
+        BindFunctions(includeTests);
+        CheckProgram(requireMain);
+        Monomorphize();
+    }
+
+    // The checks that need the whole program: what functions throw, `mut` access, tasks and warnings.
+    public void CheckProgram(bool requireMain)
+    {
         // Error sets, concurrency and warnings need complete bodies, so they wait for a clean program.
         ThrowErrors();
+        CheckTasks();
         InferErrors();
         CheckCallbacks();
         CheckMutAccess();
@@ -194,7 +227,6 @@ public sealed partial class Binder
             throw Error(Main.Span, "\u0060main\u0060 must return \u0060void\u0060 or \u0060int\u0060 and accept either no parameters or \u0060args: string[]\u0060", "use a main signature from section 4.6");
         }
         ReportWarnings();
-        Monomorphize();
     }
 
     private TypeNameSymbol DeclareType(Declaration declaration, TypeKind kind, bool error)
@@ -345,9 +377,12 @@ public sealed partial class Binder
                     if (item.RawValue is not null)
                     {
                         var value = ConstantEvaluator.Evaluate(Convert(BindExpression(item.RawValue, type.RawType), type.RawType, item.RawValue.Span),
-                            (span, message) => Error(span, message, "use an integer constant"));
+                            this, (span, message) => Error(span, message, "use an integer constant"));
                         next = (System.Numerics.BigInteger)value.Value!;
                     }
+                    var limit = System.Numerics.BigInteger.One << (type.RawType.Bits - (type.RawType.Unsigned ? 0 : 1));
+                    if (next >= limit)
+                    { throw Error(item.Span, $"the raw value of `{item.Name}`, {next}, doesn't fit `{Display(type.RawType)}`", "write a smaller value, or give the enum a larger raw type"); }
                     if (!raws.Add(next)) { throw Error(item.Span, "two enum cases share a raw value", "give each case a distinct value", "CHI0032"); }
                     symbol.RawValue = next;
                     next++;
@@ -440,7 +475,7 @@ public sealed partial class Binder
 
     private void BindFunction(FunctionSymbol callable, Scope? parent)
     {
-        var errorsBefore = errors.Count;
+        var failuresBefore = failures;
         var previous = (scope, module, function, narrowed, LoopLabels: loops.ToArray(), unsafeDepth, lockDepth);
         scope = new(parent);
         module = callable.Module;
@@ -478,12 +513,12 @@ public sealed partial class Binder
         }
         if (callable.ReturnType == Types.Never) { callable.ReturnType = Types.Void; }
         // A statement that failed may have been the missing return, so only a clean body is checked.
-        if (callable.ReturnType == Types.NoReturn && errors.Count == errorsBefore && !Terminates(callable.Body!))
+        if (callable.ReturnType == Types.NoReturn && failures == failuresBefore && !Terminates(callable.Body!))
         {
             throw Error(callable.Span, $"\u0060{callable.Name}\u0060 is declared \u0060never\u0060, but it can reach its end",
                 "end every path with a call that doesn't return, a \u0060throw\u0060 or an endless loop", "CHI0023");
         }
-        if (callable.ReturnType != Types.Void && errors.Count == errorsBefore && !Terminates(callable.Body!))
+        if (callable.ReturnType != Types.Void && failures == failuresBefore && !Terminates(callable.Body!))
         {
             throw Error(callable.Span, $"\u0060{callable.Name}\u0060 can end without returning a \u0060{Display(callable.ReturnType)}\u0060",
                 "add a return on every path", "CHI0023");
@@ -516,7 +551,7 @@ public sealed partial class Binder
         { throw Error(declaration.Span, $"\u0060{Display(variable.Type)}\u0060 isn't a C type, so C can't use the variable", CTypeHelp(variable.Type)); }
         variable.Initializer = Convert(value, variable.Type, declaration.Span);
         variable.Constant = ConstantEvaluator.Evaluate(variable.Initializer,
-            (span, message) => Error(span, message, "assign runtime values inside a function; top-level values must be constant", "CHI0007"));
+            this, (span, message) => Error(span, message, "assign runtime values inside a function; top-level values must be constant", "CHI0007"));
         initializing.Remove(variable);
         (module, scope, function) = previous;
     }
@@ -547,7 +582,12 @@ public sealed partial class Binder
                 Recover(() => statements.Add(BindDefer(deferred, rest)), () => { });
                 break;
             }
-            Recover(() => statements.Add(BindStatement(statement)), () => PoisonNames(statement));
+            Recover(() => statements.Add(BindStatement(statement)), () =>
+            {
+                PoisonNames(statement);
+                // It ends the block even so, which null checks and a missing `return` depend on.
+                if (statement is ReturnStatement) { statements.Add(new BoundReturn(null, statement.Span)); }
+            });
         }
         return statements;
     }
@@ -645,7 +685,7 @@ public sealed partial class Binder
                     var label = index < value.Type.Labels.Count && value.Type.Labels[index] is { } named ? named : index.ToString(System.Globalization.CultureInfo.InvariantCulture);
                     var element = new BoundField(new BoundVariable(tuple, assignment.Span), new(label, value.Type.Elements[index], null, index), targets.Elements[index].Span);
                     statements.Add(new BoundAssignment(place, "=", Convert(element, place.Type, targets.Elements[index].Span), targets.Elements[index].Span));
-                    if (RootVariable(place) is { } root) { InvalidateNarrowing(root); }
+                    InvalidateNarrowing(place);
                 }
                 return new BoundBlock(statements, [tuple], assignment.Span);
             }
@@ -659,7 +699,7 @@ public sealed partial class Binder
                 if (assignment.Operator == "??=" && type.Kind != TypeKind.Optional)
                 { throw Error(assignment.Span, "\u0060??=\u0060 requires an optional variable", "use \u0060=\u0060 for a non-optional variable"); }
                 if (assignment.Operator != "=" && assignment.Operator != "??=") { CheckBinary(place, assignment.Operator[..^1], value, assignment.Span); }
-                if (RootVariable(place) is { } root) { InvalidateNarrowing(root); }
+                InvalidateNarrowing(place);
                 return new BoundAssignment(place, assignment.Operator, value, assignment.Span);
             }
             case ReturnStatement returned when function?.Kind == FunctionKind.Constructor:
@@ -698,7 +738,8 @@ public sealed partial class Binder
                 narrowed.RemoveWhere(place => place.Root.Mutable);
                 var condition = RequireBool(BindExpression(loop.Condition), loop.Condition.Span);
                 loops.Add(loop.Label);
-                ApplyNarrowing(condition, true);
+                // `do` runs its body once before the condition is asked.
+                if (!loop.IsDoWhile) { ApplyNarrowing(condition, true); }
                 var body = BindBlock(loop.Body);
                 loops.RemoveAt(loops.Count - 1);
                 narrowed.RemoveWhere(place => place.Root.Mutable);
@@ -738,6 +779,8 @@ public sealed partial class Binder
                 var index2 = loop.IndexName is null ? null : new VariableSymbol(loop.IndexName, Types.Int, false, loop.Span) { Owner = function, Module = module };
                 if (index2 is not null) { initial.Add(index2); }
                 loops.Add(loop.Label);
+                // The body runs again after what it changes.
+                narrowed.RemoveWhere(place => place.Root.Mutable);
                 var parent = scope;
                 scope = new(parent);
                 if (names is not null) { scope.Locals.Add(variable); }

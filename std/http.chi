@@ -168,7 +168,8 @@ export struct Server
     private connections: Connections
 
     /// Answers every request with what `handler` returns, serving each connection in a task of
-    /// its own, until `close()`. A handler can't throw: it answers errors with a response, such
+    /// its own, until `close()`. So `handler` can only use what can be sent to a task: values, and
+    /// objects of a `shared class`. A handler can't throw: it answers errors with a response, such
     /// as `http.text("...", status: 500)`.
     serve(handler: (Request) => Response)
     {

@@ -1,0 +1,121 @@
+/// Turns a checked program into LLVM's language: control flow with blocks and branches, and reference
+/// counts that are changed explicitly. LLVM checks and optimizes the result before it becomes machine code.
+///
+/// The emitter keeps what a program needs as it goes, such as helpers for the types it uses, and other
+/// modules extend it with each part:
+///
+/// - `code` holds a function's text while it's written, and `queues` what's still to be emitted;
+/// - `layouts` names types and lays them out, and `constants` writes values known while compiling;
+/// - `functions` emits the program, its functions and its entry, and `runtime` calls of the runtime;
+/// - `memory` keeps and releases references, and `helpers` retains, frees and compares whole values;
+/// - `evaluation`, `arithmetic`, `converting` and `aggregates` emit expressions, `calling` calls, and `placing`
+///   finds where values are stored;
+/// - `running`, `loops`, `failing` and `matching` emit statements, loops, errors and patterns, with `hoisting` to
+///   find the checks that a loop can do once;
+/// - `lists`, `maps`, `objects`, `tasks`, `builtins`, `formatting`, `encoding` and `decoding` emit what's built
+///   into the language, and `interop` calls to and from C;
+/// - `pending` emits the helpers that all of this turned out to need, and `collecting` keeps their inline
+///   reference counting within bounds;
+/// - `debugging` and `describing` tell debuggers about the source and its types.
+import { Binder } from binder
+import { Cleanup, Code, Context } from llvm.code
+import { ClassDestroy, Comparator, Formatter, SpawnThunk, TableToWrite, TypeHelper } from llvm.queues
+import { FunctionId, FunctionSymbol, ModuleId, TypeId, VariableId, VariableSymbol } from symbols
+import { Target } from target
+import { TypeInfo, TypeKind, Types } from types
+
+export class Emitter
+{
+    binder: Binder
+    /// Whether to emit a release build, with common paths inline and without debug information.
+    isRelease: bool
+    /// For `chi test`: the tests that the program can run, one chosen by its first argument.
+    tests: FunctionId[]? = null
+    mut current: Context = Context(
+        out: Code(name: "", result: "void", parameters: ""),
+        error: "null",
+    )
+
+    // The parts of the program so far
+    mut globals: string[] = []
+    mut functions: string[] = []
+    mut declarations: Map<string, string> = [:]
+    /// Numbers the constants that have no name of their own.
+    mut literalCount: int = 0
+    mut literals: Map<string, string> = [:]
+
+    // Types: how LLVM writes them, their keys, and the structs and objects to define
+    mut typeNames: Map<TypeId, string> = [:]
+    mut typeKeys: Map<TypeId, string> = [:]
+    mut releasing: Map<TypeId, bool> = [:]
+    mut structs: Map<string, TypeId> = [:]
+    mut objects: Map<string, TypeId> = [:]
+
+    // Functions the program needs, which are emitted after its own. Each queue has what's been asked for, in
+    // order, and how many are done.
+    mut helperIds: Map<string, int> = [:]
+    mut helpers: TypeHelper[] = []
+    mut helpersDone: int = 0
+    mut hashIds: Map<string, int> = [:]
+    mut hashes: TypeId[] = []
+    mut hashesDone: int = 0
+    mut formatterNames: Map<string, string> = [:]
+    mut formatters: Formatter[] = []
+    mut formattersDone: int = 0
+    mut comparatorNames: Map<string, string> = [:]
+    mut comparators: Comparator[] = []
+    mut comparatorsDone: int = 0
+    mut destroyNames: Map<string, string> = [:]
+    mut destroys: ClassDestroy[] = []
+    mut destroysDone: int = 0
+    mut tableNames: Map<string, string> = [:]
+    mut tablesToWrite: TableToWrite[] = []
+    mut tablesDone: int = 0
+    mut spawnThunks: SpawnThunk[] = []
+    mut spawnsDone: int = 0
+    mut encoderNames: Map<string, string> = [:]
+    mut encoders: TypeId[] = []
+    mut encodersDone: int = 0
+    mut decoderNames: Map<string, string> = [:]
+    mut decoders: TypeId[] = []
+    mut decodersDone: int = 0
+    /// The functions passed to C, by the names of their wrappers.
+    mut callbacks: Map<FunctionId, string> = [:]
+
+    /// Set while finding a place that an assignment stores into before any other code runs.
+    mut inertAssignment: bool = false
+    /// Functions that never leave an error for their caller, once a call needs to know.
+    mut neverThrow: Set<FunctionId>? = null
+
+    // Debug information
+    mut metadata: string[] = []
+    mut debugFiles: Map<ModuleId, int> = [:]
+    mut debugLocations: Map<string, int> = [:]
+    mut debugTypes: Map<string, int> = [:]
+    mut debugFlags: int[] = []
+    mut compileUnit: int = 0
+    mut subroutineType: int = 0
+    mut stringObject: int? = null
+    /// Where each line of a module starts.
+    mut lineStarts: Map<ModuleId, int[]> = [:]
+
+    out: Code => current.out
+    types: Types => binder.types
+    target: Target => binder.target
+    info(type: TypeId): TypeInfo => binder.types.infos[type.index]
+    kindOf(type: TypeId): TypeKind => binder.types.infos[type.index].kind
+    functionOf(id: FunctionId): FunctionSymbol => binder.functions[id.index]
+    variableOf(id: VariableId): VariableSymbol => binder.variables[id.index]
+
+    /// Starts a function that isn't one of the program's.
+    begin(name: string, result: string, parameters: string, error: string = "null")
+    {
+        current = Context(
+            out: Code(name: name, result: result, parameters: parameters),
+            error: error,
+        )
+    }
+
+    /// Adds the function that's being emitted to the program.
+    finish() { functions.push(out.text()) }
+}

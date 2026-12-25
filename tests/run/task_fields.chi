@@ -1,0 +1,129 @@
+// Structs, tuples and enums can hold tasks, as lists can. They're copied, so the tasks stay in the function
+// that started them (17.3).
+enum Fault impl Error
+{
+    Missing(name: string)
+}
+
+interface Waits
+{
+    wait(): int
+}
+
+struct Download impl Waits
+{
+    name: string
+    task: Task<int>
+
+    wait(): int => await task
+}
+
+struct Queue<T>
+{
+    items: T[] = []
+
+    mut push(item: T) { items.push(item) }
+
+    mut next(): T? => items.isEmpty ? null : items.removeAt(0)
+}
+
+/// A task that a default spawns is of the function that makes the value.
+struct Late
+{
+    task: Task<int> = spawn size("default")
+    twice: int = 2 * await spawn size("ab")
+}
+
+class Counter
+{
+    count: int = await spawn size("abc")
+    mut calls: int
+
+    constructor()
+    {
+        calls = 1
+    }
+}
+
+enum Job
+{
+    Idle
+    Running(name: string, task: Task<int>)
+}
+
+function size(name: string): int or Fault
+{
+    if (name == "lost")
+    {
+        throw Fault.Missing(name)
+    }
+    return name.length
+}
+
+/// What it awaits is the caller's, and so are the errors.
+function total(downloads: Download[]): int
+{
+    mut var sum := 0
+    for (download in downloads)
+    {
+        sum += download.wait()
+    }
+    return sum
+}
+
+/// A constraint uses the value as it is, without making an interface value of it.
+function waitFor<T impl Waits>(value: T): int => value.wait()
+
+function describe(job: Job): string => switch (job)
+{
+    .Running(name, task) => "{name} is {await task} long"
+    .Idle => "idle"
+}
+
+function main()
+{
+    var one: Download = { name: "one", task: spawn size("one") }
+    var three := one with { name: "three", task: spawn size("three") }
+    print(total([one, three]))
+    print(waitFor(three))
+
+    mut var queue := Queue<Task<int>>()
+    queue.push(spawn size("four"))
+    queue.push(spawn size("lost"))
+    while (true)
+    {
+        var task := queue.next()
+        if (task == null)
+        {
+            break
+        }
+        try
+        {
+            print(await task)
+        }
+        catch (error: Fault)
+        {
+            print(error)
+        }
+    }
+
+    var late := Late()
+    print(await late.task + late.twice)
+    print(Counter().count)
+
+    print(describe(.Running("seven", spawn size("seven"))))
+    print(describe(.Idle))
+
+    var named := [(name: "a", task: spawn size("a")), (name: "lost", task: spawn size("lost"))]
+    for (item in named)
+    {
+        try
+        {
+            print("{item.name}: {await item.task}")
+        }
+        catch (error: Fault)
+        {
+            print("{item.name}: {error}")
+        }
+    }
+}

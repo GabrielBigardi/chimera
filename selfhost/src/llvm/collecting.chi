@@ -1,0 +1,65 @@
+/// Keeps inline reference counting within bounds.
+import { Emitter } from llvm.emitter
+
+/// How many references a function counts inline at most.
+var inlineLimit := 128
+
+export extension Emitter
+{
+    /// Release builds count references inline (`runtime`), mostly inside the retain and release helpers of each type
+    /// (chi.retain.N, chi.release.N), which LLVM inlines into their callers. Every one adds a branch, and in a function with
+    /// hundreds of them that slows LLVM down far more than it speeds the program up. Such a function calls copies of the
+    /// helpers that call the runtime instead.
+    limitInlineCounting(functions: string[]): string[]
+    {
+        mut var result := functions.map(body => countsReferences(body) > inlineLimit ? callingRuntime(body) : body)
+        // The copies are internal, so LLVM drops those that nothing calls.
+        for (helper in functions)
+        {
+            if (!isCountingHelper(helper)) { continue }
+            result.push("define internal void " + callingRuntime(helper).slice("define void ".length))
+        }
+        return result
+    }
+
+    /// Whether a function is a retain or release helper: `define void @"chi.retain.3"(`.
+    isCountingHelper(text: string): bool =>
+        text.startsWith("define void @\"chi.retain.") ||
+        text.startsWith("define void @\"chi.release.")
+
+    /// The start of each name in the generated code that begins with `chi.`.
+    countsReferences(text: string): int
+    {
+        var pieces := text.split("@\"chi.")
+        return pieces.slice(1).count(piece => runtimeName(piece) != null)
+    }
+
+    callingRuntime(text: string): string
+    {
+        var pieces := text.split("@\"chi.")
+        mut var parts := [pieces[0]]
+        for (piece in pieces.slice(1)) { parts.push("@\"" + (runtimeName(piece) ?? "chi.{piece}")) }
+        return parts.join("")
+    }
+
+    /// What follows `@"chi.` in a call of the inline counting, or of a helper with it, as the call of the runtime or of the
+    /// helper's copy that replaces it; null for anything else.
+    runtimeName(piece: string): string?
+    {
+        for (name in ["chi_retain", "chi_release"])
+        {
+            if (piece.startsWith("fast.{name}\"(")) { return piece.slice("fast.".length) }
+        }
+        for (name in ["retain.", "release."])
+        {
+            if (!piece.startsWith(name)) { continue }
+            var rest := piece.slice(name.length)
+            var end := rest.indexOf("\"(") ?? 0
+            if (end > 0 &&
+                rest.slice(0, to: end)
+                .chars()
+                .all(character => character.isDigit)) { return "chi.{name}runtime.{rest}" }
+        }
+        return null
+    }
+}

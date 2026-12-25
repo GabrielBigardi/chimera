@@ -1,0 +1,21 @@
+// Types that nothing uses still have to be laid out, with the generic types in their fields.
+struct Box<T>
+{
+    value: T
+}
+
+struct Outer
+{
+    inner: Box<Box<int>>
+    names: Box<string>[2]
+}
+
+class Holder
+{
+    held: (Box<bool>, int)
+}
+
+function main()
+{
+    print("fine")
+}

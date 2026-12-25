@@ -1,0 +1,468 @@
+/// Which types values can become, and what operators and operations accept.
+import { Binder } from binder
+import { Bound, BoundForm } from bound
+import names
+import { Span } from source
+import { BindError, TypeId } from symbols
+import tasks
+
+export function made(form: BoundForm, type: TypeId, span: Span): Bound =>
+    Bound(form: form, type: type, span: span)
+
+export extension Binder
+{
+    /// An error that says what a type lacks, which isn't known when the type has an error of its own.
+    errorAbout(
+        type: TypeId,
+        span: Span,
+        message: string,
+        help: string,
+        code: string = "CHI0099",
+    ): BindError =>
+        hasPoison(type) ? silent : error(span, message, help, code)
+
+    convert(value: Bound, target: TypeId, span: Span): Bound or BindError
+    {
+        if (types.same(value.type, target)) { return value }
+        var from := kindOf(value.type)
+        var to := kindOf(target)
+        var element := info(target).element
+        if (to == .Interface && from != .Interface && implementsInterface(value.type, target))
+        {
+            if (from == .TypeParameter || target == builtinInterfaces["Equatable"] ||
+                target == builtinInterfaces["Hashable"])
+            {
+                throw error(
+                    span,
+                    "this value can't be stored as an interface value",
+                    "use a concrete type",
+                )
+            }
+            return made(.Conversion(value, false), target, span)
+        }
+        if (to == .Optional && element != null && kindOf(element) == .Interface &&
+            from != .Optional && from != .Null && from != .Interface &&
+            implementsInterface(value.type, element))
+        {
+            return made(.Conversion(convert(value, element, span), false), target, span)
+        }
+        if (target == types.anyError &&
+            info(value.type).isError) { return made(.Conversion(value, false), target, span) }
+        if (from == .Function && to == .Function)
+        {
+            checkFunctionShape(value.type, target, span)
+            return value
+        }
+        if (from == .Function && to == .Optional && element != null && kindOf(element) == .Function)
+        {
+            return made(.Conversion(convert(value, element, span), false), target, span)
+        }
+        if (!types.isLossless(value.type, target))
+        {
+            throw errorAbout(value.type, span, "`{display(value.type)}` can't convert automatically to `{display(target)}`",
+                "use compatible types, or an explicit checked numeric conversion with `as`", "CHI0021")
+        }
+        return made(.Conversion(value, false), target, span)
+    }
+
+    checkFunctionShape(actual: TypeId, expected: TypeId, span: Span): void or BindError
+    {
+        var a := info(actual)
+        var b := info(expected)
+        if (a.kind != .Function || !types.sameAll(a.elements, b.elements) ||
+            b.result != types.bottom && !types.sameOptional(a.result, b.result) ||
+            a.mutableParameters != b.mutableParameters)
+        {
+            throw error(
+                span,
+                "this function doesn't match the expected parameter and return types",
+                "use the expected function signature",
+                "CHI0021",
+            )
+        }
+    }
+
+    commonType(left: TypeId, right: TypeId, span: Span): TypeId or BindError
+    {
+        if (types.isLossless(left, right)) { return right }
+        if (types.isLossless(right, left)) { return left }
+        if (left == types.absent) { return types.optional(right) }
+        if (right == types.absent) { return types.optional(left) }
+        throw error(
+            span,
+            "values of type `{display(left)}` and `{display(right)}` aren't compatible",
+            "use the same type, or an explicit numeric conversion",
+            "CHI0021",
+        )
+    }
+
+    /// Whether `as` converts `from` to `to`: numbers, and lists and fixed-size arrays of them, element
+    /// by element (6.5).
+    isConvertible(from: TypeId, to: TypeId): bool
+    {
+        var a := info(from)
+        var b := info(to)
+        if (a.isNumeric && b.isNumeric)
+        {
+            return true
+        }
+        var x := a.element
+        var y := b.element
+        return a.kind == b.kind && (b.kind == .List || b.kind == .Array && a.length == b.length) &&
+            x != null && y != null && info(x).isNumeric && info(y).isNumeric
+    }
+
+    // Operators
+
+    /// `left operator right`, both converted to the type it works on.
+    paired(
+        left: Bound,
+        operator: string,
+        right: Bound,
+        type: TypeId,
+        result: TypeId,
+        span: Span,
+    ): Bound or BindError =>
+        made(
+            .Binary(convert(left, type, left.span), operator, convert(right, type, right.span)),
+            result,
+            span,
+        )
+
+    checkBinary(left: Bound, operator: string, right: Bound, span: Span): Bound or BindError
+    {
+        var a := kindOf(left.type)
+        var b := kindOf(right.type)
+        switch (operator)
+        {
+            "===" or "!==" => return checkIdentity(left, operator, right, span)
+            "..<" or "..=" => return paired(left, operator, right, types.integer, types.range, span)
+            _ => { }
+        }
+        if (a == .Pointer && (operator == "+" || operator == "-") && b == .Integer)
+        {
+            requireUnsafe(span, "pointer arithmetic")
+            return made(
+                .Binary(left, operator, convert(right, types.integer, right.span)),
+                left.type,
+                span,
+            )
+        }
+        if (operator == "+" && (a == .List || b == .List))
+        {
+            if (a != .List || b != .List)
+            {
+                throw error(
+                    span,
+                    "a list can only be added to another list",
+                    "add one element with `push`, or put it in a list: `items + [item]`",
+                )
+            }
+            var joined := commonType(left.type, right.type, span)
+            return paired(left, operator, right, joined, joined, span)
+        }
+        if (operator == "+" && (a == .String || b == .String))
+        {
+            if (a != .String || b != .String)
+            {
+                throw error(
+                    span,
+                    "a string can't be added to a non-string",
+                    "use interpolation, such as `\"total: \{count\}\"`",
+                    "CHI0020",
+                )
+            }
+            return made(.Binary(left, operator, right), types.text, span)
+        }
+        switch (operator)
+        {
+            "==" or "!=" => return checkEquality(left, operator, right, span)
+            "<" or ">" or "<=" or ">=" =>
+            {
+                var type := commonType(left.type, right.type, span)
+                requireComparable(type, span)
+                return paired(left, operator, right, type, types.boolean, span)
+            }
+            _ => { }
+        }
+        checkNotOptional(left)
+        checkNotOptional(right)
+        if (!info(left.type).isNumeric || !info(right.type).isNumeric)
+        {
+            throw error(
+                span,
+                "operator `{operator}` needs numeric operands",
+                "use compatible numeric values",
+            )
+        }
+        if (operator == "<<" || operator == ">>")
+        {
+            if (a != .Integer ||
+                b != .Integer) { throw error(
+                    span,
+                    "shifts require integers",
+                    "use integer operands",
+                ) }
+            return made(.Binary(left, operator, right), left.type, span)
+        }
+        var common := commonType(left.type, right.type, span)
+        if (kindOf(common) == .Float && ["&", "|", "^", "&+", "&-", "&*"].contains(operator))
+        {
+            throw error(
+                span,
+                "bitwise and wrapping operators require integers",
+                "use integer operands",
+            )
+        }
+        return paired(left, operator, right, common, common, span)
+    }
+
+    checkIdentity(left: Bound, operator: string, right: Bound, span: Span): Bound or BindError
+    {
+        var first := kindOf(elementIfOptional(left.type))
+        var second := kindOf(elementIfOptional(right.type))
+        if (first == .Class && (second == .Class || right.type == types.absent) ||
+            left.type == types.absent && second == .Class)
+        {
+            return paired(
+                left,
+                operator,
+                right,
+                commonType(left.type, right.type, span),
+                types.boolean,
+                span,
+            )
+        }
+        throw error(
+            span,
+            "`===` asks whether two references are the same object, so it needs class instances",
+            "compare values with `==`",
+            "CHI0016",
+        )
+    }
+
+    checkEquality(left: Bound, operator: string, right: Bound, span: Span): Bound or BindError
+    {
+        if (left.type == types.absent && isReference(right.type) || right.type == types.absent &&
+            isReference(left.type))
+        {
+            // Asking whether an optional is null never compares the values inside it. It can be asked
+            // again of one that a check has shown isn't.
+            var optional := types.maybe(left.type == types.absent ? right.type : left.type)
+            return paired(left, operator, right, optional, types.boolean, span)
+        }
+        var type := commonType(left.type, right.type, span)
+        var kind := kindOf(type)
+        if (kind == .Void || kind == .Function || kind == .Error || kind == .Range)
+        {
+            throw error(span, "these values don't support equality", "compare supported values")
+        }
+        if (kindOf(elementIfOptional(type)) == .Class)
+        {
+            throw error(
+                span,
+                "classes don't support `==`",
+                "use `===` to ask whether two references are the same object, or compare fields",
+            )
+        }
+        requireEquality(type, span)
+        return paired(left, operator, right, type, types.boolean, span)
+    }
+
+    /// Whether a type's values are `null` or a reference to something.
+    isReference(type: TypeId): bool => kindOf(type) == .Optional || kindOf(type) == .Class
+
+    elementIfOptional(type: TypeId): TypeId =>
+        kindOf(type) == .Optional ? info(type).element ?? type : type
+
+    // What operations need
+
+    requireBool(value: Bound, span: Span): Bound or BindError
+    {
+        if (value.type != types.boolean)
+        {
+            throw error(
+                span,
+                "a condition must be a `bool`",
+                "use an explicit comparison, such as `!items.isEmpty`",
+                "CHI0015",
+            )
+        }
+        return value
+    }
+
+    requirePrintable(type: TypeId, span: Span): void or BindError
+    {
+        mut var visited: Set<TypeId> = []
+        if (!supportsValues(type, true, mut visited))
+        {
+            throw error(
+                span,
+                "this value doesn't support `toString()`",
+                "print a value that supports text conversion",
+            )
+        }
+    }
+
+    requireEquality(type: TypeId, span: Span): void or BindError
+    {
+        if (!hasEquality(type))
+        {
+            throw error(
+                span,
+                "this value or one of its fields doesn't support equality",
+                "compare values whose elements and fields support equality",
+            )
+        }
+    }
+
+    requireComparable(type: TypeId, span: Span): void or BindError
+    {
+        if (isOrdered(type)) { return }
+        if (implementsInterface(
+            type,
+            instantiate(builtinInterface("Comparable"), [type]),
+        )) { return }
+        throw error(span, "type `{display(type)}` can't be ordered",
+            "compare numeric values, strings, characters, enum cases without data, or types that implement `Comparable`")
+    }
+
+    requireUnsafe(span: Span, operation: string): void or BindError
+    {
+        if (unsafeDepth == 0)
+        {
+            throw error(
+                span,
+                "{operation} requires an `unsafe` block",
+                "wrap the operation in `unsafe \{ \}`",
+                "CHI0031",
+            )
+        }
+    }
+
+    requireSendable(type: TypeId, span: Span): void or BindError
+    {
+        mut var visited: Set<TypeId> = []
+        if (!isSendable(type, mut visited))
+        {
+            throw error(
+                span,
+                "a `{display(type)}` can't be sent to another task",
+                "use a `shared class`, or copy the data into a struct",
+                "CHI0017",
+            )
+        }
+    }
+
+    isSendable(type: TypeId, mut visited: Set<TypeId>): bool
+    {
+        if (visited.contains(type))
+        {
+            return true
+        }
+        visited.add(type)
+        switch (kindOf(type))
+        {
+            .Class => return info(type).isShared
+            .Pointer or .Task => return false
+            _ => { }
+        }
+        for (part in partsOf(type))
+        {
+            if (!isSendable(part, mut visited))
+            {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Whether a value of the type can hold a task. Objects of classes and errors can't (17.3), which
+    /// `checkTaskFields` and `taskKeeper` make sure of.
+    containsTask(type: TypeId, mut visited: Set<TypeId>): bool
+    {
+        if (visited.contains(type) || outlivesFunctions(type)) { return false }
+        visited.add(type)
+        if (kindOf(type) == .Task) { return true }
+        for (part in partsOf(type))
+        {
+            if (containsTask(part, mut visited)) { return true }
+        }
+        return false
+    }
+
+    /// A task can't outlive the function that started it (17.3).
+    requireLocalTask(type: TypeId, span: Span, place: string): void or BindError
+    {
+        mut var visited: Set<TypeId> = []
+        if (containsTask(type, mut visited))
+        {
+            throw taskOutlives(span, place)
+        }
+    }
+
+    taskOutlives(span: Span, place: string): BindError => error(
+        span,
+        "a task can't be {place}, because it would outlive the function that started it",
+        "keep the task in a local variable and `await` it before returning",
+        "CHI0018",
+    )
+
+    requireJson(type: TypeId, span: Span): void or BindError
+    {
+        mut var visited: Set<TypeId> = []
+        if (!supportsJson(type, mut visited))
+        {
+            throw error(
+                span,
+                "`{display(type)}` can't be converted to JSON",
+                "use structs, enums, lists, sets, optionals, numbers, strings and maps with string keys",
+            )
+        }
+    }
+
+    supportsJson(type: TypeId, mut visited: Set<TypeId>): bool
+    {
+        if (visited.contains(type))
+        {
+            return true
+        }
+        visited.add(type)
+        switch (kindOf(type))
+        {
+            .Boolean or .Integer or .Float or .String or .Character => return true
+            .Map =>
+            {
+                if (info(type).elements[0] != types.text)
+                {
+                    return false
+                }
+            }
+            .Optional or .List or .Set or .Array or .Tuple or .Struct or .Enum => { }
+            _ => return false
+        }
+        for (part in partsOf(type))
+        {
+            if (!supportsJson(part, mut visited))
+            {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// `access` is what's used of the value, to show how with `?.`.
+    checkNotOptional(value: Bound, access: string? = null): void or BindError
+    {
+        if (kindOf(value.type) != .Optional) { return }
+        var name := switch (value.form)
+        {
+            .Variable(id) => variableOf(id).name
+            .Field(_, field) => field.name
+            _ => "this value"
+        }
+        var help := access == null ? "use `?.` or `??`, or check `if ({name} != null)` first" :
+            "use `{name}?.{access} ?? \"\"`, or check `if ({name} != null)` first"
+        throw error(value.span, "`{name}` might be `null`", help, "CHI0014")
+    }
+}

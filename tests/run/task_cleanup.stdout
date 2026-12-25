@@ -1,0 +1,37 @@
+1
+1
+<a><b><c>
+<d><b><c>
+nothing awaited
+caught Named(name: "caught")
+generic
+failing: Fault.Named(name: "default")
+unnoticed: Fault.Named(name: "unnoticed")
+halfway: Fault.Named(name: "second")
+lambda: Fault.Named(name: "lambda")
+names: Fault.Missing
+text: Fault.Missing
+maybe: Fault.Missing
+maybe null: Fault.Missing
+label: Fault.Missing
+pair: Fault.Missing
+shape: Fault.Missing
+  node 1 is gone
+node: Fault.Missing
+  failing is gone too
+constructor: Fault.Missing
+source: Fault.Missing
+action: Fault.Missing
+table: Fault.Missing
+number: Fault.Missing
+  leaving deferred 1
+deferred: Fault.Missing
+["fine 1"]
+fine: done
+mapped: Fault.Missing
+spawned: Fault.Missing
+loader <made>, <later>
+method: Fault.Missing
+interface: Fault.Missing
+shared: Fault.Missing
+2

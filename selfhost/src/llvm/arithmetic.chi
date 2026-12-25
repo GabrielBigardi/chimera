@@ -1,0 +1,301 @@
+/// Operators.
+import { Bound } from bound
+import generics
+import { Place, Value, keyOf } from llvm.code
+import { Emitter } from llvm.emitter
+import llvm.evaluation
+import llvm.helpers
+import llvm.layouts
+import llvm.memory
+import llvm.objects
+import llvm.placing
+import llvm.runtime
+import { TypeId } from symbols
+
+export extension Emitter
+{
+    evaluateUnary(operator: string, node: Bound, type: TypeId): Value
+    {
+        if (operator == "&") { return Value(code: placeOf(node).code, type: type) }
+        if (operator == "*") { return read(Place(code: evaluate(node).code, type: type)) }
+        var operand := evaluate(node)
+        switch (operator)
+        {
+            "+" => return operand
+            "!" => return truth(out.value("xor i1 {operand.code}, true"))
+            "~" => return Value(
+                code: out.value("xor {llvm(operand.type)} {operand.code}, -1"),
+                type: operand.type,
+            )
+            _ => { }
+        }
+        if (kindOf(operand.type) == .Float) { return Value(
+            code: out.value("fneg {llvm(operand.type)} {operand.code}"),
+            type: operand.type,
+        ) }
+        return Value(code: arithmetic("0", operand.code, operand.type, "-"), type: operand.type)
+    }
+
+    evaluateBinary(node: Bound, first: Bound, operator: string, second: Bound): Value
+    {
+        // Comparing needs no reference to an operand while nothing can run between reading it and comparing it: only a
+        // user's compareTo, which takes references of its own.
+        var isComparison := ["==", "!=", "===", "!==", "<", ">", "<=", ">="].contains(operator)
+        var left := (isComparison && isInert(second) ? borrow(first) : null) ?? evaluate(first)
+        if (operator == "&&")
+        {
+            return choose(left.code, types.boolean, () => evaluate(second), () => truth("false"))
+        }
+        if (operator == "||")
+        {
+            return choose(left.code, types.boolean, () => truth("true"), () => evaluate(second))
+        }
+        if (operator == "??")
+        {
+            return evaluateElse(left, second, node.type)
+        }
+        var right := (isComparison ? borrow(second) : null) ?? evaluate(second)
+        if (out.isDead)
+        {
+            return empty(node.type)
+        }
+        if (operator == "===" || operator == "!==")
+        {
+            var a := kindOf(left.type) == .Optional ? unwrapped(left.code, left.type) : left.code
+            var b := kindOf(right.type) == .Optional ? unwrapped(
+                right.code,
+                right.type,
+            ) : right.code
+            var result := out.value("icmp {operator == "===" ? "eq" : "ne"} ptr {a}, {b}")
+            release(left)
+            release(right)
+            return truth(result)
+        }
+        if (kindOf(node.type) == .Pointer)
+        {
+            var offset := operator == "-" ? out.value("sub i64 0, {right.code}") : right.code
+            return Value(
+                code: out.value("getelementptr {llvm(elementOf(node.type))}, ptr {left.code}, i64 {offset}"),
+                type: node.type,
+            )
+        }
+        var result := operate(node, first, left, operator, second, right)
+        release(left)
+        release(right)
+        return own(result, node.type)
+    }
+
+    /// `left ?? otherwise`.
+    evaluateElse(left: Value, otherwise: Bound, type: TypeId): Value
+    {
+        var element := elementOf(left.type)
+        var flag := hasValue(left.code, left.type)
+        var result := choose(flag, type, () =>
+        {
+            var value := unwrapped(left.code, left.type)
+            retain(value, element)
+            var inner := own(value, element)
+            return kindOf(type) == .Optional ? own(wrapped(take(inner), type), type) : inner
+        }, () => evaluate(otherwise))
+        release(left)
+        return result
+    }
+
+    operate(
+        node: Bound,
+        first: Bound,
+        left: Value,
+        operator: string,
+        second: Bound,
+        right: Value,
+    ): string
+    {
+        if (operator == "==" || operator == "!=")
+        {
+            if (kindOf(left.type) == .Optional && (isNullOrEmpty(first) || isNullOrEmpty(second)))
+            {
+                var flag := isNullOrEmpty(first) ? hasValue(
+                    right.code,
+                    right.type,
+                ) : hasValue(left.code, left.type)
+                return operator == "==" ? out.value("xor i1 {flag}, true") : flag
+            }
+            var same := equal(left.code, right.code, left.type)
+            return operator == "==" ? same : out.value("xor i1 {same}, true")
+        }
+        if (["<", ">", "<=", ">="].contains(operator)) { return compare(
+            left.code,
+            right.code,
+            left.type,
+            operator,
+        ) }
+        switch (kindOf(node.type))
+        {
+            .String => return runtime(
+                "ptr",
+                "chi_string_concat",
+                ["ptr {left.code}", "ptr {right.code}"],
+            )
+            .List => return runtime(
+                "ptr",
+                "chi_list_concat",
+                ["ptr {left.code}", "ptr {right.code}"],
+            )
+            .Range =>
+            {
+                var range := llvm(types.range)
+                var start := out.value("insertvalue {range} zeroinitializer, i64 {left.code}, 0")
+                var end := out.value("insertvalue {range} {start}, i64 {right.code}, 1")
+                return out.value("insertvalue {range} {end}, i1 {operator == "..="}, 2")
+            }
+            _ => { }
+        }
+        // A sum in an index that the check before a versioned loop found can't overflow (`loops`).
+        var exact := current.noOverflow
+        if (exact != null &&
+            exact.contains(keyOf(node))) { return out.value("{operator == "+" ? "add" : "sub"} nsw i64 {left.code}, {right.code}") }
+        return arithmetic(left.code, right.code, left.type, operator, right.type)
+    }
+
+    /// Whether an expression is `null`, converted or not.
+    isNullOrEmpty(node: Bound): bool =>
+        isNull(node) || node.form is .Conversion(value, _) && isNull(value)
+
+    arithmetic(
+        left: string,
+        right: string,
+        type: TypeId,
+        operator: string,
+        rightType: TypeId? = null,
+    ): string
+    {
+        var number := llvm(type)
+        var item := info(type)
+        if (item.kind == .Float)
+        {
+            var operation := switch (operator)
+            {
+                "+" => "fadd"
+                "-" => "fsub"
+                "*" => "fmul"
+                "/" => "fdiv"
+                _ => "frem"
+            }
+            return out.value("{operation} {number} {left}, {right}")
+        }
+        var sign := item.unsigned ? "u" : "s"
+        switch (operator)
+        {
+            "+" or "-" or "*" =>
+            {
+                var operation := operator == "+" ? "add" : operator == "-" ? "sub" : "mul"
+                var pairType := "\{ {number}, i1 \}"
+                var pair := runtime(
+                    pairType,
+                    "llvm.{sign}{operation}.with.overflow.i{item.bits}",
+                    ["{number} {left}", "{number} {right}"],
+                )
+                trapIf(out.value("extractvalue {pairType} {pair}, 1"), "integer overflow")
+                return out.value("extractvalue {pairType} {pair}, 0")
+            }
+            "/" or "%" =>
+            {
+                trapIf(out.value("icmp eq {number} {right}, 0"), "division by zero")
+                if (!item.unsigned)
+                {
+                    var isLowest := out.value("icmp eq {number} {left}, {lowest(item.bits)}")
+                    var isNegativeOne := out.value("icmp eq {number} {right}, -1")
+                    trapIf(
+                        out.value("and i1 {isLowest}, {isNegativeOne}"),
+                        "integer division overflow",
+                    )
+                }
+                return out.value("{sign}{operator == "/" ? "div" : "rem"} {number} {left}, {right}")
+            }
+            "<<" or ">>" =>
+            {
+                var amountType := rightType ?? type
+                var amountItem := info(amountType)
+                if (!amountItem.unsigned)
+                {
+                    trapIf(
+                        out.value("icmp slt {llvm(amountType)} {right}, 0"),
+                        "shift amount out of range",
+                    )
+                }
+                trapIf(
+                    out.value("icmp uge {llvm(amountType)} {right}, {item.bits}"),
+                    "shift amount out of range",
+                )
+                var amount := amountItem.bits == item.bits ? right :
+                    out.value("{amountItem.bits > item.bits ? "trunc" : "zext"} {llvm(amountType)} {right} to {number}")
+                return out.value("{operator == "<<" ? "shl" : item.unsigned ? "lshr" : "ashr"} {number} {left}, {amount}")
+            }
+            _ => { }
+        }
+        var operation := switch (operator)
+        {
+            "&+" => "add"
+            "&-" => "sub"
+            "&*" => "mul"
+            "&" => "and"
+            "|" => "or"
+            "^" => "xor"
+            _ => panic("no operator `{operator}` for integers")
+        }
+        return out.value("{operation} {number} {left}, {right}")
+    }
+
+    compare(left: string, right: string, type: TypeId, operator: string): string
+    {
+        var suffix := switch (operator)
+        {
+            "<" => "lt"
+            ">" => "gt"
+            "<=" => "le"
+            _ => "ge"
+        }
+        var custom := binder.orderOf(type)
+        if (custom != null)
+        {
+            var result := callMember(
+                custom,
+                Value(code: left, type: type),
+                [Value(code: right, type: type)],
+            )
+            return out.value("icmp s{suffix} i64 {result.code}, 0")
+        }
+        switch (kindOf(type))
+        {
+            .Float => return out.value("fcmp o{suffix} {llvm(type)} {left}, {right}")
+            .String =>
+            {
+                var compared := runtime("i32", "chi_string_compare", ["ptr {left}", "ptr {right}"])
+                return out.value("icmp s{suffix} i32 {compared}, 0")
+            }
+            .Enum =>
+            {
+                var first := out.value("extractvalue {llvm(type)} {left}, 0")
+                var second := out.value("extractvalue {llvm(type)} {right}, 0")
+                return out.value("icmp u{suffix} i32 {first}, {second}")
+            }
+            _ => return out.value("icmp {info(type).unsigned ? "u" : "s"}{suffix} {llvm(type)} {left}, {right}")
+        }
+    }
+
+    /// What `compareTo` returns: -1, 0 or 1, as an integer of the LLVM type `result`.
+    ordering(left: string, right: string, type: TypeId, result: string): string
+    {
+        var isLess := compare(left, right, type, "<")
+        var isGreater := compare(left, right, type, ">")
+        var rest := out.value("select i1 {isGreater}, {result} 1, {result} 0")
+        return out.value("select i1 {isLess}, {result} -1, {result} {rest}")
+    }
+}
+
+/// The least signed integer of `bits` bits, and the greatest.
+export function lowest(bits: int): string =>
+    bits == 64 ? "-9223372036854775808" : "-{1 << (bits - 1)}"
+
+export function highest(bits: int): string =>
+    bits == 64 ? "9223372036854775807" : "{(1 << (bits - 1)) - 1}"

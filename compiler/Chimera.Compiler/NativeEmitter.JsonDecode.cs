@@ -329,7 +329,7 @@ internal sealed partial class NativeEmitter
                 var present = F.Fresh("decode.present"); var absent = F.Fresh("decode.default");
                 F.Branch(F.Value($"load i1, ptr {seen[index]}"), present, absent);
                 F.Mark(absent);
-                Store(new(slots[index], fields[index].Type), EmitExpression(fallback));
+                Protected([fallback], () => Store(new(slots[index], fields[index].Type), EmitExpression(fallback)));
                 F.Branch(present);
                 F.Mark(present);
             }

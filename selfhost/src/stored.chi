@@ -1,0 +1,297 @@
+/// Functions that are kept as values. Nothing that calls one later can know what it throws except from its
+/// type, so the type must declare it (6.11, 16.4), and a `catch` for it would otherwise seem to have
+/// nothing to catch.
+import { Binder } from binder
+import { Bound, BoundBlock, BoundCall, BoundStatement } from bound
+import builtins
+import errors
+import names
+import { Thrown } from errors
+import { BindError, FunctionId, TypeId, VariableId } from symbols
+
+/// A function value going where its type is all that will be known of it.
+struct StoredFunction
+{
+    value: Bound
+    type: TypeId
+    owner: FunctionId
+    /// The function it's passed to and the parameter it's passed as, which matter only if that function
+    /// keeps it.
+    target: FunctionId? = null
+    parameter: VariableId? = null
+    /// For a call whose target isn't known, such as an interface's method, so neither is what it does
+    /// with it.
+    passed: bool = false
+}
+
+export extension Binder
+{
+    checkStoredFunctions(): void or BindError
+    {
+        mut var stored: StoredFunction[] = []
+        for (id in declaredFunctions) { findStored(id, mut stored) }
+        mut var changed := true
+        while (changed)
+        {
+            changed = false
+            for (item in stored)
+            {
+                if (!isKept(item) || declaredErrors(item).contains(types.anyError)) { continue }
+                mut var thrown := Thrown()
+                collectFunctionErrors(item.value, mut thrown)
+                for (parameter in thrown.parameters)
+                {
+                    if (keptParameters.contains(parameter) || !declaresNoErrors(variableOf(parameter).type)) { continue }
+                    keptParameters.add(parameter)
+                    changed = true
+                }
+            }
+        }
+        for (item in stored)
+        {
+            if (isKept(item)) { checkStored(item) }
+        }
+    }
+
+    checkStored(item: StoredFunction): void or BindError
+    {
+        var declared := declaredErrors(item)
+        mut var thrown := Thrown()
+        collectFunctionErrors(item.value, mut thrown)
+        if (declared.contains(types.anyError))
+        {
+            return
+        }
+        mut var extra: string[] = []
+        for (type in thrown.errors)
+        {
+            if (!declared.contains(type))
+            {
+                extra.push(display(type))
+            }
+        }
+        if (extra.isEmpty)
+        {
+            return
+        }
+        extra = extra.sorted()
+        var names := extra.map(name => "`{name}`").join(", ")
+        var contract := "or {extra.join(" or ")}"
+        module = functionOf(item.owner).module
+        var target := item.target
+        var parameter := item.parameter
+        if (target != null && parameter != null && declaresNoErrors(variableOf(parameter).type))
+        {
+            throw error(item.value.span,
+                "this function can throw {names}, but `{displayNameOf(target)}` keeps the one it's given, and the type of `{variableOf(parameter).name}` doesn't declare that",
+                "add `{contract}` to the parameter's type, or catch the error inside the function you pass", "CHI0026")
+        }
+        throw error(item.value.span, "this function can throw {names}, which the type it's {item.passed ? "passed" : "stored"} as doesn't declare",
+            "write a function type that ends in `{contract}`, or catch the error inside the function", "CHI0026")
+    }
+
+    /// Whether a type is a function's, or an optional one's, without errors.
+    declaresNoErrors(type: TypeId): bool
+    {
+        var callable := functionIn(type)
+        return callable != null && info(callable).errors.isEmpty
+    }
+
+    /// Whether a value is kept, not only called: a caller learns the errors of a function it passes to be
+    /// called, since they come out of the call, but not of one that's called later, by anyone.
+    isKept(item: StoredFunction): bool
+    {
+        var parameter := item.parameter
+        return parameter == null || !declaresNoErrors(variableOf(parameter).type) || keptParameters.contains(parameter)
+    }
+
+    declaredErrors(item: StoredFunction): TypeId[]
+    {
+        var callable := functionIn(item.type) ?? functionIn(item.value.type)
+        return callable == null ? [] : info(callable).errors
+    }
+
+    /// A function's name as messages show it.
+    displayNameOf(id: FunctionId): string
+    {
+        var symbol := functionOf(id)
+        var owner := symbol.ownerType
+        if (owner != null) { return "{display(owner)}.{symbol.declaration?.name ?? symbol.name}" }
+        return symbol.declaration?.name ?? symbol.test?.name ?? "lambda"
+    }
+
+    // Finding them
+
+    findStored(owner: FunctionId, mut stored: StoredFunction[])
+    {
+        var symbol := functionOf(owner)
+        var body := symbol.body
+        if (body == null)
+        {
+            return
+        }
+        for (value, i in symbol.defaults)
+        {
+            if (value == null)
+            {
+                continue
+            }
+            var parameter := symbol.parameters[i + symbol.parameters.length - symbol.defaults.length]
+            store(value, variableOf(parameter).type, owner, mut stored)
+            mut var nodes: Bound[] = []
+            collectNodes(value, mut nodes)
+            for (node in nodes)
+            {
+                findStoredIn(node, owner, mut stored)
+            }
+        }
+        mut var statements: BoundStatement[] = []
+        collectStatements(body, mut statements)
+        for (statement in statements)
+        {
+            switch (statement.form)
+            {
+                .Variable(id, initializer) => store(initializer, variableOf(id).type, owner, mut stored)
+                .Assignment(place, _, value) => store(value, place.type, owner, mut stored)
+                .Return(value) => store(value, symbol.returnType, owner, mut stored)
+                _ => { }
+            }
+        }
+        mut var nodes: Bound[] = []
+        collectBlock(body, mut nodes)
+        for (node in nodes)
+        {
+            findStoredIn(node, owner, mut stored)
+        }
+    }
+
+    store(value: Bound, type: TypeId, owner: FunctionId, mut stored: StoredFunction[])
+    {
+        if (functionIn(value.type) != null) { stored.push({ value: value, type: type, owner: owner }) }
+    }
+
+    storeEach(values: Bound[], wanted: TypeId[], owner: FunctionId, mut stored: StoredFunction[])
+    {
+        for (value, i in values)
+        {
+            store(value, wanted[i % wanted.length], owner, mut stored)
+        }
+    }
+
+    /// The function values that an expression keeps the parts of.
+    findStoredIn(node: Bound, owner: FunctionId, mut stored: StoredFunction[])
+    {
+        switch (node.form)
+        {
+            // A struct's fields, a tuple's elements, a map's keys and values, or a list's one type.
+            .Aggregate(values, _) => storeEach(values, kindOf(node.type) == .Tuple || kindOf(node.type) == .Map || kindOf(node.type) == .Struct ? partsOf(node.type) : [info(node.type).element ?? node.type], owner, mut stored)
+            .New(values, _) => storeEach(values, info(node.type).fields.map(field => field.type), owner, mut stored)
+            .Enum(choice, values, _) => storeEach(values, choice.fields.map(field => field.type), owner, mut stored)
+            .With(_, changes) =>
+            {
+                for (change in changes)
+                {
+                    store(change.value, change.field.type, owner, mut stored)
+                }
+            }
+            .Builtin(call) =>
+            {
+                var receiver := call.receiver
+                if ((call.name == "list.push" || call.name == "list.insert") && receiver != null)
+                {
+                    store(call.arguments[call.arguments.length - 1], info(receiver.type).element ?? receiver.type, owner, mut stored)
+                }
+                if (call.name == "array.filled")
+                {
+                    store(call.arguments[0], info(node.type).element ?? node.type, owner, mut stored)
+                }
+            }
+            .Call(call) => findPassed(call, owner, mut stored)
+            _ => { }
+        }
+    }
+
+    findPassed(call: BoundCall, owner: FunctionId, mut stored: StoredFunction[])
+    {
+        var direct := call.direct
+        // C can't take errors at all, which `checkCallbacks` reports.
+        if (direct != null && functionOf(direct).externName != null) { return }
+        // Which function runs is known, so whether it keeps the argument is too.
+        var target := direct == null || call.dispatch || functionOf(direct).isAbstract ? null : direct
+        for (argument, i in call.arguments)
+        {
+            if (argument == null || functionIn(argument.type) == null) { continue }
+            var parameter := target == null ? null : functionOf(target).parameters.get(i)
+            if (parameter == null)
+            {
+                var type := info(call.callee.type).elements.get(i) ?? argument.type
+                stored.push({ value: argument, type: type, owner: owner, passed: true })
+                continue
+            }
+            var type := variableOf(parameter).type
+            // A type parameter's value can only be kept, and its own type is what was inferred.
+            if (functionIn(type) == null) { stored.push({ value: argument, type: type, owner: owner }) }
+            else
+            {
+                stored.push({ value: argument, type: type, owner: owner, target: target, parameter: parameter })
+            }
+        }
+    }
+
+    /// Every statement in a block, without those in functions nested in it.
+    collectStatements(block: BoundBlock, mut found: BoundStatement[])
+    {
+        found.push(block.asStatement)
+        for (statement in block.statements) { collectNested(statement, mut found) }
+    }
+
+    collectNested(statement: BoundStatement, mut found: BoundStatement[])
+    {
+        if (statement.form is .Block(block))
+        {
+            collectStatements(block, mut found)
+            return
+        }
+        found.push(statement)
+        switch (statement.form)
+        {
+            .If(branch) =>
+            {
+                var otherwise := branch.otherwise
+                collectStatements(branch.then, mut found)
+                if (otherwise != null)
+                {
+                    collectNested(otherwise, mut found)
+                }
+            }
+            .While(loop) => collectStatements(loop.body, mut found)
+            .For(loop) => collectStatements(loop.body, mut found)
+            .Try(guarded) =>
+            {
+                var cleanup := guarded.cleanup
+                collectStatements(guarded.body, mut found)
+                for (handler in guarded.catches)
+                {
+                    collectStatements(handler.body, mut found)
+                }
+                if (cleanup != null)
+                {
+                    collectStatements(cleanup, mut found)
+                }
+            }
+            .Switch(_, arms) =>
+            {
+                for (arm in arms)
+                {
+                    var body := arm.body
+                    if (body != null)
+                    {
+                        collectNested(body, mut found)
+                    }
+                }
+            }
+            .Lock(body) => collectStatements(body, mut found)
+            _ => { }
+        }
+    }
+}

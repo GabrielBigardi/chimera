@@ -1,0 +1,1183 @@
+/// `chi fmt` (22.4): one canonical style. Braces that open a scope go on their own lines, four
+/// spaces per level, no semicolons at line ends, one space around binary operators and after
+/// commas, one blank line between top-level declarations, imports first and sorted. Comments and
+/// raw strings are kept as written. The result must lex to the same tokens as the input, so
+/// formatting can never change what a program means.
+import { Lexer, Token } from lexer
+import parser
+import { Diagnostic, source } from source
+import wrapping
+
+export enum FormatError impl Error
+{
+    /// Only valid source is formatted.
+    Invalid(errors: Diagnostic[])
+    /// The result would mean something else from the token `near` on.
+    Changed(near: string)
+
+    message: string => switch (this)
+    {
+        .Invalid(errors) => errors[0].message
+        .Changed(near) => "the formatter couldn't keep this file's meaning near `{near}`; it was left unchanged"
+    }
+}
+
+export function format(text: string): string or FormatError
+{
+    var original := text.replace("\r\n", "\n").replace("\t", "    ")
+    var errors := parser.parseModule(source("", original)).errors
+    if (!errors.isEmpty)
+    {
+        throw .Invalid(errors)
+    }
+    mut var formatted := layOut(scan(original))
+    // Wrapping long lines decides only where lines break; laying the result out again gives the
+    // new lines their canonical indentation, which can make another line too long.
+    for (_ in 0..<3)
+    {
+        var wrapped := wrapping.wrap(formatted)
+        if (wrapped == formatted)
+        {
+            break
+        }
+        var relaid := layOut(scan(wrapped))
+        if (relaid == formatted || !parser.parseModule(source("", relaid)).errors.isEmpty)
+        {
+            break
+        }
+        formatted = relaid
+    }
+    checkMeaning(original, formatted)
+    return formatted
+}
+
+// Checking that only the layout changed
+
+/// Formatting may only change layout: the lexer must see the same tokens, apart from line breaks,
+/// semicolons and trailing commas.
+function checkMeaning(original: string, formatted: string): void or FormatError
+{
+    // Where lines break matters too, so the result must still be valid.
+    var result := source("", formatted)
+    var errors := parser.parseModule(result).errors
+    if (!errors.isEmpty)
+    {
+        var place := errors[0].span.start
+        throw .Changed(result.slice(result.lineStart(place), result.lineEnd(place)).trim())
+    }
+    var before := meaning(original)
+    var after := meaning(formatted)
+    if (before == after)
+    {
+        return
+    }
+    mut var index := 0
+    while (index < before.length && index < after.length && before[index] == after[index])
+    {
+        index += 1
+    }
+    throw .Changed(index < before.length ? before[index] : "the end of the file")
+}
+
+/// What a file's tokens say, with its imports sorted, since formatting may reorder them. Empty when
+/// the text isn't tokens.
+function meaning(text: string): string[]
+{
+    var lexer := Lexer(source: source("", text))
+    var tokens := lexer.lex()
+    if (!lexer.errors.isEmpty)
+    {
+        return []
+    }
+    mut var imports: string[] = []
+    mut var start := 0
+    while (true)
+    {
+        while (endsLine(tokens[start]))
+        {
+            start += 1
+        }
+        if (tokens[start].text != "import")
+        {
+            break
+        }
+        mut var words: string[] = []
+        while (!endsLine(tokens[start]) && tokens[start].kind != .End)
+        {
+            words.push(tokens[start].text)
+            start += 1
+        }
+        imports.push(words.join(" "))
+    }
+    mut var result := imports.sorted()
+    mut var depth := 0
+    for (index in start..<tokens.length)
+    {
+        var token := tokens[index]
+        if (token.text == "(" || token.text == "[")
+        {
+            depth += 1
+        }
+        else if (token.text == ")" || token.text == "]")
+        {
+            depth -= 1
+        }
+        if (endsLine(token) || token.kind == .End)
+        {
+            continue
+        }
+        if (token.text == "," && isOptional(tokens, index, depth))
+        {
+            continue
+        }
+        result.push(spelling(token))
+    }
+    return result
+}
+
+function endsLine(token: Token): bool => token.kind == .Newline || token.kind == .Semicolon
+
+/// Whether formatting may drop the comma at `index`, or add it: the last one of a list, or any
+/// outside brackets, after a switch arm or enum case or in an object literal.
+function isOptional(tokens: Token[], index: int, depth: int): bool
+{
+    if (depth == 0)
+    {
+        return true
+    }
+    mut var next := index + 1
+    while (endsLine(tokens[next]))
+    {
+        next += 1
+    }
+    return tokens[next].text == ")" || tokens[next].text == "]" || tokens[next].text == "\}"
+}
+
+function spelling(token: Token): string
+{
+    var pieces := token.pieces
+    if (pieces == null)
+    {
+        return token.value ?? token.text
+    }
+    mut var result := ""
+    for (piece in pieces)
+    {
+        var tokens := piece.tokens
+        result += tokens == null ? piece.text ??
+            "" : "\{" + tokens.map(inner => inner.text).join(" ") + "\}"
+    }
+    return result
+}
+
+// Scanning
+
+enum Kind
+{
+    Word
+    Number
+    Text
+    Comment
+    Symbol
+    Newline
+}
+
+/// A token or comment as written, and whether there's a space before it.
+struct Piece
+{
+    kind: Kind
+    text: string
+    spaceBefore: bool
+}
+
+function isDigit(byte: u8): bool => byte >= 0x30 && byte <= 0x39
+
+function isLetter(byte: u8): bool => byte >= 0x41 && byte <= 0x5A || byte >= 0x61 && byte <= 0x7A
+
+function isWord(byte: u8): bool => isLetter(byte) || isDigit(byte) || byte == 0x5F
+
+function scan(text: string): Piece[]
+{
+    var scanner := Scanner(bytes: text.bytes())
+    return scanner.scan()
+}
+
+class Scanner
+{
+    bytes: u8[]
+    mut position: int = 0
+
+    at(index: int): u8 => index < bytes.length ? bytes[index] : 0
+    follows(first: u8, second: u8): bool => at(position) == first && at(position + 1) == second
+    startsRaw(index: int): bool =>
+        at(index) == 0x22 && at(index + 1) == 0x22 && at(index + 2) == 0x22
+    slice(from: int, to: int): string => string.fromUtf8Lossy(bytes[from..<to])
+
+    lineEnd(index: int): int
+    {
+        mut var end := index
+        while (end < bytes.length && bytes[end] != 0x0A) { end += 1 }
+        return end
+    }
+
+    scan(): Piece[]
+    {
+        mut var result: Piece[] = []
+        mut var space := false
+        while (position < bytes.length)
+        {
+            var current := bytes[position]
+            var start := position
+            if (current == 0x20 || current == 0x0D)
+            {
+                space = true
+                position += 1
+                continue
+            }
+            var kind := next(current)
+            var text := slice(start, position)
+            result.push(Piece(
+                kind: kind,
+                text: kind == .Comment && text.startsWith("//") ? text.trimEnd() : text,
+                spaceBefore: space && kind != .Newline,
+            ))
+            space = false
+        }
+        return result
+    }
+
+    /// Moves past the piece that starts with `current`.
+    next(current: u8): Kind
+    {
+        if (current == 0x0A)
+        {
+            position += 1
+            return .Newline
+        }
+        if (follows(0x2F, 0x2F))
+        {
+            position = lineEnd(position)
+            return .Comment
+        }
+        if (follows(0x2F, 0x2A))
+        {
+            skipComment()
+            return .Comment
+        }
+        if (startsRaw(position))
+        {
+            skipRawString()
+            return .Text
+        }
+        if (current == 0x22 || current == 0x27)
+        {
+            position = skipString(position)
+            return .Text
+        }
+        if (isLetter(current) || current == 0x5F)
+        {
+            while (isWord(at(position))) { position += 1 }
+            return .Word
+        }
+        if (isDigit(current))
+        {
+            skipNumber()
+            return .Number
+        }
+        position += operatorLength()
+        return .Symbol
+    }
+
+    operatorLength(): int
+    {
+        switch (slice(position, (position + 3).min(bytes.length)))
+        {
+            "===" or "!==" or "<<=" or ">>=" or "??=" or "..<" or "..=" => return 3
+            _ => { }
+        }
+        switch (slice(position, (position + 2).min(bytes.length)))
+        {
+            ":=" or "=>" or "&+" or "&-" or "&*" or "==" or "!=" or "<=" or ">=" or "&&" or "||" => return 2
+            "??" or "?." or "<<" or ">>" or "+=" or "-=" or "*=" or "/=" or "%=" or "&=" or "|=" or "^=" => return 2
+            _ => return 1
+        }
+    }
+
+    skipNumber()
+    {
+        var start := position
+        var isHexadecimal := follows(0x30, 0x78)
+        while (position < bytes.length)
+        {
+            var byte := bytes[position]
+            var isPoint := byte == 0x2E && isDigit(at(position + 1))
+            // The sign of an exponent, after its e or E.
+            var isSign := (byte == 0x2B || byte == 0x2D) && position > start &&
+                bytes[position - 1] | 0x20 == 0x65 && !isHexadecimal
+            if (!isWord(byte) && !isPoint && !isSign) { return }
+            position += 1
+        }
+    }
+
+    skipComment()
+    {
+        mut var depth := 0
+        while (position < bytes.length)
+        {
+            if (follows(0x2F, 0x2A))
+            {
+                depth += 1
+                position += 2
+            }
+            else if (follows(0x2A, 0x2F))
+            {
+                depth -= 1
+                position += 2
+                if (depth == 0)
+                {
+                    return
+                }
+            }
+            else
+            {
+                position += 1
+            }
+        }
+    }
+
+    skipRawString()
+    {
+        var start := position
+        while (at(position) == 0x22) { position += 1 }
+        var quotes := position - start
+        if (position < bytes.length && at(position) != 0x0A && at(position) != 0x0D)
+        {
+            // A one-line raw string ends at a run of as many quotes on its line.
+            while (position < bytes.length && at(position) != 0x0A && at(position) != 0x0D)
+            {
+                if (at(position) != 0x22)
+                {
+                    position += 1
+                    continue
+                }
+                var run := position
+                while (at(position) == 0x22) { position += 1 }
+                if (position - run >= quotes) { return }
+            }
+            return
+        }
+        while (position < bytes.length)
+        {
+            mut var content := position
+            while (at(content) == 0x20) { content += 1 }
+            mut var run := content
+            while (run < content + quotes && at(run) == 0x22) { run += 1 }
+            if (run == content + quotes && position > start + quotes)
+            {
+                position = run
+                return
+            }
+            position = (lineEnd(position) + 1).min(bytes.length)
+        }
+    }
+
+    /// The index after the string or character that starts at `start`, through any interpolations.
+    skipString(start: int): int
+    {
+        var closing := bytes[start]
+        mut var index := start + 1
+        while (index < bytes.length && bytes[index] != closing && bytes[index] != 0x0A)
+        {
+            if (bytes[index] == 0x5C)
+            {
+                index += 2
+                continue
+            }
+            if (closing != 0x22 || bytes[index] != 0x7B)
+            {
+                index += 1
+                continue
+            }
+            mut var depth := 1
+            index += 1
+            while (index < bytes.length && depth > 0)
+            {
+                var byte := bytes[index]
+                if (byte == 0x22 || byte == 0x27)
+                {
+                    index = skipString(index)
+                    continue
+                }
+                if (byte == 0x7B)
+                {
+                    depth += 1
+                }
+                else if (byte == 0x7D)
+                {
+                    depth -= 1
+                }
+                index += 1
+            }
+        }
+        return (index + 1).min(bytes.length)
+    }
+}
+
+// Splitting into lines
+
+function takesCondition(word: string): bool => switch (word)
+{
+    "if" or "for" or "while" or "switch" or "catch" or "lock" => true
+    _ => false
+}
+
+function takesBlock(word: string): bool => switch (word)
+{
+    "else" or "try" or "finally" or "do" or "unsafe" or "defer" => true
+    _ => false
+}
+
+function startsType(word: string): bool => switch (word)
+{
+    "struct" or "class" or "enum" or "interface" or "extension" or "function" or "test" => true
+    _ => false
+}
+
+function isBinary(symbol: string): bool => switch (symbol)
+{
+    "+" or "-" or "*" or "/" or "%" or "&+" or "&-" or "&*" or "&" or "|" or "^" or "<<" or ">>" => true
+    "==" or "!=" or "===" or "!==" or "<=" or ">=" or "<" or ">" or "&&" or "||" or "??" or "..<" or "..=" => true
+    "=" or ":=" or "+=" or "-=" or "*=" or "/=" or "%=" or "&=" or "|=" or "^=" or "<<=" or ">>=" or "??=" or "=>" => true
+    _ => false
+}
+
+enum Group
+{
+    Block
+    Literal
+    Paren
+    Bracket
+}
+
+function layOut(pieces: Piece[]): string
+{
+    var splitter := Splitter(pieces: pieces)
+    return render(splitter.split())
+}
+
+/// Splits a file into lines, deciding which braces open scopes and moving those onto their own.
+class Splitter
+{
+    pieces: Piece[]
+    mut lines: Piece[][] = []
+    mut line: Piece[] = []
+    mut groups: Group[] = []
+    /// After a word such as `if` or `struct`, whose `\{` opens a scope.
+    mut pendingBlock: bool = false
+    /// Whether the last line ended at a brace, and not yet at a line break.
+    mut forced: bool = false
+
+    endLine(force: bool = false)
+    {
+        lines.push(line)
+        line = []
+        forced = force
+    }
+
+    previous: Piece?
+    {
+        if (!line.isEmpty) { return line.last }
+        mut var index := lines.length - 1
+        while (index >= 0)
+        {
+            if (!lines[index].isEmpty) { return lines[index].last }
+            index -= 1
+        }
+        return null
+    }
+
+    /// The index of the next piece from `index` that isn't a line break, or the end.
+    nextPiece(index: int): int
+    {
+        mut var next := index
+        while (next < pieces.length && pieces[next].kind == .Newline)
+        {
+            next += 1
+        }
+        return next
+    }
+
+    inBlock: bool => groups.isEmpty || groups[groups.length - 1] == .Block
+
+    /// Whether a line ends after the brace before `index`: not when a list goes on after it, nor when
+    /// the expression it's in does on the same line, as in `switch (n) \{ ... \} + 1`.
+    endsLineAt(index: int): bool
+    {
+        var next := nextPiece(index)
+        if (next >= pieces.length || pieces[next].text == ")" || pieces[next].text == "," ||
+            pieces[next].text == "]") { return false }
+        var following := pieces[index]
+        switch (following.text)
+        {
+            "." or "?." or "?" or ":" or "[" or "(" or "with" or "as" or "is" => return false
+            _ => return !(following.kind == .Symbol && isBinary(following.text))
+        }
+    }
+
+    split(): Piece[][]
+    {
+        mut var index := 0
+        while (index < pieces.length)
+        {
+            var piece := pieces[index]
+            if (piece.kind == .Newline)
+            {
+                // A line already ended at a brace doesn't end again at its line break.
+                if (line.isEmpty && forced)
+                {
+                    forced = false
+                }
+                else
+                {
+                    endLine()
+                }
+            }
+            else if (piece.kind == .Symbol && piece.text == ";" &&
+                (inBlock || groups[groups.length - 1] == .Literal))
+            {
+                if (!line.isEmpty)
+                {
+                    endLine(true)
+                }
+            }
+            else if (piece.kind == .Symbol && piece.text == "\{")
+            {
+                index = openBrace(index)
+            }
+            else if (piece.kind == .Symbol && piece.text == "\}")
+            {
+                closeBrace(index)
+            }
+            else
+            {
+                if (piece.kind == .Symbol)
+                {
+                    trackBrackets(piece.text)
+                }
+                if (piece.kind == .Word &&
+                    (startsType(piece.text) || takesBlock(piece.text) || takesCondition(piece.text)))
+                {
+                    pendingBlock = true
+                }
+                line.push(piece)
+            }
+            index += 1
+        }
+        if (!line.isEmpty)
+        {
+            lines.push(line)
+        }
+        return lines
+    }
+
+    trackBrackets(symbol: string)
+    {
+        switch (symbol)
+        {
+            "(" => groups.push(.Paren)
+            "[" => groups.push(.Bracket)
+            ")" or "]" =>
+            {
+                if (!inBlock && groups[groups.length - 1] != .Literal)
+                {
+                    groups.pop()
+                }
+            }
+            _ => { }
+        }
+    }
+
+    /// Adds the `\{` at `index`, and the `\}` after it when there's nothing between them. Returns the
+    /// index of the last piece added.
+    openBrace(index: int): int
+    {
+        var piece := pieces[index]
+        var before := previous
+        if (!opensBlock(before))
+        {
+            groups.push(.Literal)
+            line.push(piece)
+            return index
+        }
+        var next := nextPiece(index + 1)
+        var empty := next < pieces.length && pieces[next].text == "\}"
+        // `_ => \{ \}` keeps an empty arm on one line (9.3).
+        var staysOnLine := empty && before != null && before.text == "=>"
+        if (!line.isEmpty && !staysOnLine) { endLine() }
+        if (empty)
+        {
+            line.push(Piece(kind: .Symbol, text: "\{ \}", spaceBefore: !line.isEmpty))
+            if (endsLineAt(next + 1)) { endLine(true) }
+            return next
+        }
+        groups.push(.Block)
+        line.push(piece with { spaceBefore: false })
+        endLine(true)
+        pendingBlock = false
+        return index
+    }
+
+    closeBrace(index: int)
+    {
+        var piece := pieces[index]
+        if ((groups.pop() ?? Group.Block) != .Block)
+        {
+            line.push(piece)
+            return
+        }
+        if (!line.isEmpty)
+        {
+            endLine()
+        }
+        line.push(piece with { spaceBefore: false })
+        if (endsLineAt(index + 1))
+        {
+            endLine(true)
+        }
+    }
+
+    opensBlock(before: Piece?): bool
+    {
+        if (before == null) { return true }
+        if (before.text == "=>" || before.kind == .Word && takesBlock(before.text)) { return true }
+        if (before.text == "\{" || before.text == "\}" ||
+            before.kind == .Comment) { return inBlock }
+        switch (before.text)
+        {
+            "=" or ":=" or "(" or "," or ":" or "[" or "return" or "??" or "?" or "with" => return false
+            _ => return pendingBlock && inBlock
+        }
+    }
+}
+
+// Indenting and spacing
+
+/// A bracket that's open: whether it's a scope's brace, a `switch`'s, the indentation of the line
+/// that opened it, and whether it's inside `unsafe`.
+struct Open
+{
+    isBlock: bool
+    isSwitch: bool
+    indent: int
+    isUnsafe: bool
+}
+
+function isBracket(piece: Piece, closing: bool): bool
+{
+    if (piece.kind != .Symbol)
+    {
+        return false
+    }
+    return closing ? piece.text == "\}" || piece.text == ")" ||
+        piece.text == "]" : piece.text == "\{" || piece.text == "(" || piece.text == "["
+}
+
+/// Each bracket remembers the indentation of the line that opened it: lines inside are one level
+/// deeper, the closing line goes back to it, and a scope brace lines up with its statement.
+function render(lines: Piece[][]): string
+{
+    mut var output: string[] = []
+    mut var stack: Open[] = []
+    mut var statementIndent := 0
+    mut var previousEndsOperator := false
+    mut var previousHasSwitch := false
+    mut var previousIsUnsafe := false
+    mut var topLevelEnded := false
+    for (items in lines)
+    {
+        if (items.isEmpty)
+        {
+            if (!output.isEmpty && !lastLine(output).isEmpty && !lastLine(output).endsWith("\{"))
+            {
+                output.push("")
+            }
+            continue
+        }
+        mut var pieces := items
+        // A comma ending a switch arm or enum case is dropped, but not one inside a list this line opened.
+        if (pieces.length > 1 && pieces[pieces.length - 1].text == "," && !stack.isEmpty &&
+            stack[stack.length - 1].isBlock && isBalanced(pieces[0..<pieces.length - 1]))
+        {
+            pieces.pop()
+        }
+        var first := pieces[0]
+        var closing := isBracket(first, true)
+        var blockBrace := pieces.length == 1 && (first.text == "\{" || first.text == "\{ \}")
+        var inUnsafe := !stack.isEmpty && stack[stack.length - 1].isUnsafe
+        mut var indent := 0
+        if (closing)
+        {
+            indent = stack.isEmpty ? 0 : stack[stack.length - 1].indent
+            // `): Type` ends a split list, so a block that follows lines up with this line.
+            if (first.text != "\}")
+            {
+                statementIndent = indent
+            }
+        }
+        else if (blockBrace)
+        {
+            indent = statementIndent
+        }
+        else
+        {
+            var continuation := previousEndsOperator || continuesLine(first, inUnsafe)
+            var armStart := !stack.isEmpty && stack[stack.length - 1].isSwitch &&
+                first.text == "." && hasArmArrow(pieces)
+            var continues := continuation && !armStart
+            indent = stack.isEmpty ? 0 : stack[stack.length - 1].indent + 1
+            if (continues && (stack.isEmpty || stack[stack.length - 1].isBlock))
+            {
+                indent += 1
+            }
+            if (!continues)
+            {
+                statementIndent = indent
+            }
+        }
+        if (stack.isEmpty && !closing && needsBlankLine(output, pieces, topLevelEnded))
+        {
+            output.push("")
+        }
+        if (!output.isEmpty && lastLine(output).isEmpty &&
+            (closing || output.length > 1 && output[output.length - 2].endsWith("\{")))
+        {
+            output.pop()
+        }
+        var angles := typeArgumentBrackets(pieces)
+        mut var text := " ".repeat(indent.max(0) * 4)
+        for (piece, index in pieces)
+        {
+            if (index > 0 && needsSpace(pieces, index, angles))
+            {
+                text += " "
+            }
+            text += piece.text
+        }
+        output.push(text.trimEnd())
+        for (piece in pieces)
+        {
+            if (isBracket(piece, false))
+            {
+                var unsafeAround := !stack.isEmpty && stack[stack.length - 1].isUnsafe
+                stack.push(piece.text == "\{"
+                    ? Open(
+                        isBlock: blockBrace,
+                        isSwitch: blockBrace && previousHasSwitch,
+                        indent: indent,
+                        isUnsafe: blockBrace && (previousIsUnsafe || unsafeAround),
+                    )
+                    : Open(isBlock: false, isSwitch: false, indent: indent, isUnsafe: unsafeAround))
+            }
+            else if (isBracket(piece, true))
+            {
+                stack.pop()
+            }
+        }
+        previousEndsOperator = endsWithOperator(
+            pieces[pieces.length - 1],
+            angles.contains(pieces.length - 1),
+        )
+        if (!blockBrace)
+        {
+            previousHasSwitch = pieces.any(piece => piece.kind == .Word && piece.text == "switch")
+            previousIsUnsafe = pieces.length == 1 && first.kind == .Word && first.text == "unsafe"
+        }
+        topLevelEnded = stack.isEmpty && closing && first.text == "\}"
+    }
+    while (!output.isEmpty && lastLine(output).isEmpty)
+    {
+        output.pop()
+    }
+    while (!output.isEmpty && output[0].isEmpty)
+    {
+        output.removeAt(0)
+    }
+    return sortImports(output).join("\n") + "\n"
+}
+
+function lastLine(output: string[]): string => output[output.length - 1]
+
+/// Whether a line that starts with `first` continues the one before. Inside `unsafe`, a line
+/// starting with `*` writes through a pointer instead (3.2).
+function continuesLine(first: Piece, inUnsafe: bool): bool
+{
+    if (first.text == "." || first.text == "?.")
+    {
+        return true
+    }
+    if (first.kind != .Symbol || !isBinary(first.text))
+    {
+        return false
+    }
+    return first.text != "=" && first.text != ":=" && first.text != "=>" &&
+        !(first.text == "*" && inUnsafe)
+}
+
+function endsWithOperator(last: Piece, isAngle: bool): bool
+{
+    if (last.kind == .Word)
+    {
+        return last.text == "as" || last.text == "is" || last.text == "in"
+    }
+    if (last.kind != .Symbol || isAngle)
+    {
+        return false
+    }
+    // A `*` right after a type, as in `: u8*`, ends a pointer type, not a multiplication.
+    var pointerType := last.text == "*" && !last.spaceBefore
+    return isBinary(last.text) && !pointerType || last.text == "." || last.text == "?." ||
+        last.text == ":" || last.text == "?" && last.spaceBefore
+}
+
+/// Whether a top-level line goes after a blank one: it starts a declaration, or follows one. Comments
+/// and attributes stay attached to the declaration below them.
+function needsBlankLine(output: string[], pieces: Piece[], topLevelEnded: bool): bool
+{
+    if (output.isEmpty || lastLine(output).isEmpty)
+    {
+        return false
+    }
+    var first := pieces[0]
+    var last := lastLine(output)
+    if (last.startsWith("import ") && first.text == "import")
+    {
+        return false
+    }
+    if (topLevelEnded)
+    {
+        return true
+    }
+    if (last.startsWith("@") || last.startsWith("//") || last.startsWith("/*"))
+    {
+        return false
+    }
+    if (first.text == "@" || first.kind == .Comment)
+    {
+        return true
+    }
+    if (first.kind != .Word)
+    {
+        return false
+    }
+    if (first.text == "export")
+    {
+        return !(pieces.length > 1 && (pieces[1].text == "var" || pieces[1].text == "mut"))
+    }
+    return startsType(first.text) || first.text == "shared"
+}
+
+function isBalanced(pieces: Piece[]): bool
+{
+    mut var depth := 0
+    for (piece in pieces)
+    {
+        if (isBracket(piece, false))
+        {
+            depth += 1
+        }
+        else if (isBracket(piece, true))
+        {
+            depth -= 1
+        }
+    }
+    return depth == 0
+}
+
+/// Inside a switch, a line starting with `.` begins a new arm when it has `=>` or `when` outside brackets (9.4).
+function hasArmArrow(pieces: Piece[]): bool
+{
+    mut var depth := 0
+    for (piece in pieces)
+    {
+        switch (piece.text)
+        {
+            "(" or "[" => depth += 1
+            ")" or "]" => depth -= 1
+            "=>" or "when" =>
+            {
+                if (depth == 0)
+                {
+                    return true
+                }
+            }
+            _ => { }
+        }
+    }
+    return false
+}
+
+function sortImports(lines: string[]): string[]
+{
+    mut var count := 0
+    while (count < lines.length && lines[count].startsWith("import "))
+    {
+        count += 1
+    }
+    return lines[0..<count].sorted() + lines[count..<lines.length]
+}
+
+/// Finds the `<` and `>` that enclose type arguments, as in `Map<string, int>` or `largest<T impl A>(`.
+function typeArgumentBrackets(pieces: Piece[]): Set<int>
+{
+    mut var result: Set<int> = []
+    mut var open: int[] = []
+    for (piece, index in pieces)
+    {
+        if (piece.text == "<" && index > 0 && pieces[index - 1].kind == .Word && !piece.spaceBefore)
+        {
+            open.push(index)
+            continue
+        }
+        if ((piece.text == ">" || piece.text == ">>") && !open.isEmpty)
+        {
+            for (_ in 0..<piece.text.length.min(open.length))
+            {
+                result.add(open.pop() ?? 0)
+            }
+            result.add(index)
+            continue
+        }
+        if (piece.kind == .Word || piece.kind == .Number)
+        {
+            continue
+        }
+        switch (piece.text)
+        {
+            "," or "." or "?" or "[" or "]" or "*" or "(" or ")" or "=>" or "&" or ":" => { }
+            _ => open.clear()
+        }
+    }
+    return result
+}
+
+/// Whether the piece at `index` has a space before it: one around binary operators and after commas,
+/// none inside brackets or before calls.
+function needsSpace(pieces: Piece[], index: int, angles: Set<int>): bool
+{
+    if (angles.contains(index))
+    {
+        return false
+    }
+    var left := pieces[index - 1]
+    var right := pieces[index]
+    var rightIsValue := right.kind == .Word || right.kind == .Number || right.kind == .Text
+    if (angles.contains(index - 1))
+    {
+        switch (right.text)
+        {
+            "=" or ":=" or "\{" or "or" or "=>" => return true
+            _ => return left.text != "<" && right.spaceBefore &&
+                (rightIsValue || isBinary(right.text))
+        }
+    }
+    if (right.kind == .Comment)
+    {
+        return true
+    }
+    switch (left.text)
+    {
+        "(" or "[" or "." or "?." or "@" or "!" or "~" or "..<" or "..=" => return false
+        _ => { }
+    }
+    if (right.text == "." && right.spaceBefore)
+    {
+        return true
+    }
+    switch (right.text)
+    {
+        ")" or "]" or "," or "." or "?." or "..<" or "..=" => return false
+        _ => { }
+    }
+    if (right.text == "*" && isPointerSuffix(pieces, index))
+    {
+        return false
+    }
+    if (left.text == "*" && isPointerSuffix(pieces, index - 1))
+    {
+        return right.text != "?" && right.text != "[" && right.text != "*"
+    }
+    if (right.text == "[" && left.text == ">" && !left.spaceBefore)
+    {
+        return false
+    }
+    if (right.text == ";")
+    {
+        return false
+    }
+    if (left.text == ",")
+    {
+        return true
+    }
+    if (left.text == "?" && !left.spaceBefore)
+    {
+        return right.spaceBefore
+    }
+    if (right.text == "(")
+    {
+        if (isUnary(pieces, index - 1))
+        {
+            return false
+        }
+        if (left.kind == .Word)
+        {
+            return takesCondition(left.text) || spacesParenthesis(left.text)
+        }
+        return left.kind == .Symbol && isBinary(left.text) || left.text == "?" ||
+            left.text == ":" || left.text == "\{"
+    }
+    if (right.text == "[")
+    {
+        if (left.kind == .Word)
+        {
+            return left.text == "in" || left.text == "return" || left.text == "throw" ||
+                left.text == "await" || left.text == "when"
+        }
+        return left.kind != .Text && left.text != ")" && left.text != "]" && left.text != "?" ||
+            left.text == "?" && left.spaceBefore
+    }
+    if (right.text == ":")
+    {
+        return right.spaceBefore || isTernaryColon(pieces, index)
+    }
+    if (left.text == ":" || right.text == "\{" || left.text == "\{" || right.text == "\}")
+    {
+        return true
+    }
+    if (right.text == "?" && !right.spaceBefore)
+    {
+        return false
+    }
+    if (isUnary(pieces, index - 1))
+    {
+        return false
+    }
+    if (right.kind == .Symbol &&
+        (isUnary(pieces, index) && right.text != "+" || isBinary(right.text) || right.text == "?"))
+    {
+        return true
+    }
+    if (left.kind == .Symbol && (isBinary(left.text) || left.text == "?"))
+    {
+        return true
+    }
+    var leftIsValue := left.kind == .Word || left.kind == .Number || left.kind == .Text ||
+        left.text == ")" || left.text == "]" || left.text == "\}" || left.text == "\{ \}"
+    return leftIsValue ? rightIsValue || right.text == "\{ \}" : right.spaceBefore
+}
+
+/// Words with a space between them and a `(`, unlike a function's name.
+function spacesParenthesis(word: string): bool => switch (word)
+{
+    "return" or "throw" or "await" or "spawn" or "in" or "as" or "is" or "and" or "or" or "when" or "else" or "var" or "from" or "import" => true
+    _ => false
+}
+
+/// `T*` in a type: written against the type name and followed by the end of the type.
+function isPointerSuffix(pieces: Piece[], index: int): bool
+{
+    if (index == 0 || pieces[index].spaceBefore)
+    {
+        return false
+    }
+    var left := pieces[index - 1]
+    if (left.kind != .Word && left.text != ">" && left.text != "]" && left.text != "*" &&
+        left.text != "?")
+    {
+        return false
+    }
+    if (index + 1 >= pieces.length)
+    {
+        return true
+    }
+    switch (pieces[index + 1].text)
+    {
+        ")" or "," or "=" or ">" or "?" or "[" or "*" or "\{" or ":=" or "=>" or "or" => return true
+        ":" or "==" or "!=" or "&&" or "||" or "??" => return true
+        _ => return pieces[index + 1].kind == .Comment
+    }
+}
+
+function isUnary(pieces: Piece[], index: int): bool
+{
+    var piece := pieces[index]
+    if (piece.kind != .Symbol)
+    {
+        return false
+    }
+    switch (piece.text)
+    {
+        "-" or "+" or "!" or "~" or "&" or "*" => { }
+        _ => return false
+    }
+    if (index == 0)
+    {
+        return true
+    }
+    var before := pieces[index - 1]
+    if (before.kind == .Symbol)
+    {
+        return before.text != ")" && before.text != "]" && before.text != "\}"
+    }
+    if (before.kind != .Word)
+    {
+        return false
+    }
+    if (piece.text == "*" && !piece.spaceBefore &&
+        (index + 1 >= pieces.length || !pieces[index + 1].spaceBefore && pieces[index + 1].kind != .Word))
+    {
+        return false
+    }
+    switch (before.text)
+    {
+        "return" or "throw" or "in" or "await" or "spawn" or "when" or "or" or "is" => return true
+        _ => return false
+    }
+}
+
+function isTernaryColon(pieces: Piece[], index: int): bool
+{
+    mut var depth := 0
+    mut var position := index - 1
+    while (position >= 0)
+    {
+        switch (pieces[position].text)
+        {
+            ")" or "]" or "\}" => depth += 1
+            "(" or "[" or "\{" =>
+            {
+                if (depth == 0)
+                {
+                    return false
+                }
+                depth -= 1
+            }
+            "?" =>
+            {
+                if (depth == 0 && pieces[position].spaceBefore)
+                {
+                    return true
+                }
+            }
+            "," =>
+            {
+                if (depth == 0)
+                {
+                    return false
+                }
+            }
+            _ => { }
+        }
+        position -= 1
+    }
+    return false
+}

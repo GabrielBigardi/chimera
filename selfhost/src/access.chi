@@ -1,0 +1,456 @@
+/// Lists that change while one of their elements is lent out. A list is held while an element of it is a
+/// call's `mut` argument, so a function that also changes the list by name would change a copy, and one of
+/// the two changes would be lost (10.2). Calls where that's visible are refused here: the variable is
+/// top-level, and the function called, or one it's known to call, changes it. At the others, where an
+/// object or a stored function hides it, the program checks after the call.
+import { Binder } from binder
+import { Bound, BoundCall, BoundStatement, Path } from bound
+import builtins
+import conversions
+import errors
+import places
+import { Span } from source
+import stored
+import { BindError, FunctionId, VariableId } from symbols
+
+/// A top-level variable, or a field of one, that a function changes by its name, and the function that does
+/// it: the one asked about, or one it calls.
+struct NamedChange
+{
+    place: Path
+    by: FunctionId
+}
+
+class NamedChanges
+{
+    mut byPlace: Map<string, NamedChange> = [:]
+
+    /// Whether it wasn't there yet.
+    add(key: string, change: NamedChange): bool
+    {
+        if (byPlace.containsKey(key)) { return false }
+        byPlace[key] = change
+        return true
+    }
+}
+
+/// A list element that a function reaches through its `mut` parameter and passes on as `mut` to `target`, by
+/// the steps from the parameter to the element.
+struct PassedElement
+{
+    steps: int[]
+    target: FunctionId
+}
+
+class PassedElements
+{
+    mut found: PassedElement[] = []
+
+    add(element: PassedElement): bool
+    {
+        if (found.any(known => known.target == element.target && known.steps == element.steps)) { return false }
+        found.push(element)
+        return true
+    }
+}
+
+class Callers
+{
+    mut ids: FunctionId[] = []
+
+    add(id: FunctionId)
+    {
+        if (!ids.contains(id)) { ids.push(id) }
+    }
+}
+
+struct MutArgument
+{
+    index: int
+    argument: Bound
+    path: Path?
+}
+
+struct CallNode
+{
+    call: BoundCall
+    span: Span
+}
+
+/// A function with the calls in it.
+struct CallingBody
+{
+    id: FunctionId
+    nodes: Bound[]
+    calls: CallNode[]
+}
+
+/// Whether a built-in method changes the list, map or set it's called on.
+export function changesReceiver(name: string): bool =>
+    ["push", "append", "pop", "insert", "removeAt", "clear", "add", "remove"].contains(name.split(".").last ?? name)
+
+/// The steps up to the first list or map.
+function fixedSteps(path: Path): int[]
+{
+    mut var steps: int[] = []
+    for (step in path.steps)
+    {
+        if (step < 0)
+        {
+            return steps
+        }
+        steps.push(step)
+    }
+    return steps
+}
+
+export extension Binder
+{
+    checkMutAccess(): void or BindError
+    {
+        mut var bodies: CallingBody[] = []
+        for (id in declaredFunctions)
+        {
+            if (functionOf(id).body != null) { bodies.push(callingBody(id)) }
+        }
+        // Only a program that passes some list element of a top-level variable or a parameter can have one.
+        if (!bodies.any(body => body.calls.any(node => mutArguments(node.call).any(item => isShared(item.path))))) { return }
+        var changing := findNamedChanges(bodies)
+        var passing := findPassedElements(bodies)
+        for (body in bodies)
+        {
+            module = functionOf(body.id).module
+            for (node in body.calls) { checkLentElements(node, changing, passing) }
+        }
+    }
+
+    callingBody(id: FunctionId): CallingBody
+    {
+        var symbol := functionOf(id)
+        var body := symbol.body
+        mut var nodes: Bound[] = []
+        if (body != null)
+        {
+            collectBlock(body, mut nodes)
+        }
+        mut var all := nodes
+        for (value in symbol.defaults)
+        {
+            if (value != null)
+            {
+                collectNodes(value, mut all)
+            }
+        }
+        return { id: id, nodes: nodes, calls: callsAmong(all) }
+    }
+
+    callsAmong(nodes: Bound[]): CallNode[]
+    {
+        mut var calls: CallNode[] = []
+        for (node in nodes)
+        {
+            if (node.form is .Call(call)) { calls.push({ call: call, span: node.span }) }
+        }
+        return calls
+    }
+
+    checkLentElements(node: CallNode, changing: Map<FunctionId, NamedChanges>, passing: Map<VariableId, PassedElements>): void or BindError
+    {
+        var target := knownTarget(node.call)
+        if (target == null)
+        {
+            return
+        }
+        for (item in mutArguments(node.call))
+        {
+            var path := item.path
+            if (path == null || !variableOf(path.root).isGlobal)
+            {
+                continue
+            }
+            if (path.steps.contains(-1))
+            {
+                var change := changeOverlapping(reached(node.call, target), changing, path)
+                if (change != null)
+                {
+                    throw lost(node, item, "`{displayNameOf(target)}` is given an element of `{listName(path)}` as `mut`, but {describeChange(change, target)}")
+                }
+                continue
+            }
+            for (element in passing[functionOf(target).parameters[item.index]]?.found ?? [])
+            {
+                var inside := path with { steps: path.steps + element.steps }
+                var change := changeOverlapping([element.target], changing, inside)
+                if (change != null)
+                {
+                    throw lost(node, item, "`{displayNameOf(target)}` passes an element of `{listName(inside)}` on to `{displayNameOf(element.target)}` as `mut`, but {describeChange(change, element.target)}")
+                }
+            }
+        }
+    }
+
+    changeOverlapping(functions: FunctionId[], changing: Map<FunctionId, NamedChanges>, path: Path): NamedChange?
+    {
+        for (id in functions)
+        {
+            for (change in changing[id]?.byPlace?.values ?? [])
+            {
+                if (change.place.overlaps(path)) { return change }
+            }
+        }
+        return null
+    }
+
+    describeChange(change: NamedChange, target: FunctionId): string => change.by == target ? "it also changes `{listName(change.place)}` by name" :
+        "it runs `{displayNameOf(change.by)}`, which changes `{listName(change.place)}` by name"
+
+    lost(node: CallNode, item: MutArgument, message: string): BindError => error(
+        item.argument.span.length > 0 ? item.argument.span : node.span,
+        "{message}, and one of the changes could be lost",
+        "change the list only through the `mut` argument, or pass the whole list and an index instead of the element",
+        "CHI0022",
+    )
+
+    /// Whether more than one function can reach a place: it's in a top-level variable, or in a `mut`
+    /// parameter, which may be one.
+    isShared(path: Path?): bool
+    {
+        if (path == null)
+        {
+            return false
+        }
+        var root := variableOf(path.root)
+        return root.isGlobal || root.isThis || root.isParameter && root.mutable
+    }
+
+    mutArguments(call: BoundCall): MutArgument[]
+    {
+        var mutable := info(call.callee.type).mutableParameters
+        mut var found: MutArgument[] = []
+        for (argument, i in call.arguments)
+        {
+            if (argument != null && (mutable.get(i) ?? false)) { found.push({ index: i, argument: argument, path: pathOf(argument) }) }
+        }
+        return found
+    }
+
+    knownTarget(call: BoundCall): FunctionId?
+    {
+        if (call.dispatch) { return null }
+        var target := call.direct ?? localFunction(call.callee)
+        return target != null && functionOf(target).body != null ? target : null
+    }
+
+    /// The functions a call is known to run: its target, and those passed to it, which it may call.
+    reached(call: BoundCall, target: FunctionId?): FunctionId[]
+    {
+        mut var functions: FunctionId[] = []
+        if (target != null)
+        {
+            functions.push(target)
+        }
+        for (argument in call.arguments)
+        {
+            var passed := argument == null ? null : knownFunction(argument)
+            if (passed != null)
+            {
+                functions.push(passed)
+            }
+        }
+        return functions
+    }
+
+    knownFunction(value: Bound): FunctionId?
+    {
+        switch (value.form)
+        {
+            .Function(id, _) => return functionOf(id).body == null ? null : id
+            .Variable(_) => return localFunction(value)
+            .Conversion(inner, _) => return knownFunction(inner)
+            _ => return null
+        }
+    }
+
+    /// What each function changes by name, itself or through the functions it's known to call.
+    findNamedChanges(bodies: CallingBody[]): Map<FunctionId, NamedChanges>
+    {
+        mut var changing: Map<FunctionId, NamedChanges> = [:]
+        mut var callers: Map<FunctionId, Callers> = [:]
+        for (body in bodies)
+        {
+            changing[body.id] = NamedChanges()
+        }
+        for (body in bodies)
+        {
+            for (place in changedPlaces(body))
+            {
+                var path := pathOf(place)
+                if (path != null && variableOf(path.root).isGlobal)
+                {
+                    changing[body.id]?.add(placeKey(path), { place: path, by: body.id })
+                }
+            }
+            for (called in calledFunctions(body))
+            {
+                var known := callers[called] ?? Callers()
+                known.add(body.id)
+                callers[called] = known
+            }
+        }
+        // What a function changes, those that call it change too.
+        mut var pending: FunctionId[] = []
+        for ((id, own) in changing)
+        {
+            if (!own.byPlace.isEmpty)
+            {
+                pending.push(id)
+            }
+        }
+        mut var next := 0
+        while (next < pending.length)
+        {
+            var target := pending[next]
+            next += 1
+            for (caller in callers[target]?.ids ?? [])
+            {
+                mut var isNew := false
+                for ((key, change) in changing[target]?.byPlace ?? [:])
+                {
+                    if (changing[caller]?.add(key, change) ?? false)
+                    {
+                        isNew = true
+                    }
+                }
+                if (isNew)
+                {
+                    pending.push(caller)
+                }
+            }
+        }
+        return changing
+    }
+
+    changedPlaces(body: CallingBody): Bound[]
+    {
+        mut var places: Bound[] = []
+        mut var statements: BoundStatement[] = []
+        var block := functionOf(body.id).body
+        if (block != null) { collectStatements(block, mut statements) }
+        for (statement in statements)
+        {
+            if (statement.form is .Assignment(place, _, _)) { places.push(place) }
+        }
+        for (node in body.nodes)
+        {
+            if (node.form is .Builtin(call))
+            {
+                var receiver := call.receiver
+                if (receiver != null && changesReceiver(call.name)) { places.push(receiver) }
+            }
+        }
+        for (node in body.calls) { places.append(mutArguments(node.call).map(item => item.argument)) }
+        return places
+    }
+
+    calledFunctions(body: CallingBody): FunctionId[]
+    {
+        mut var called: FunctionId[] = []
+        for (node in body.nodes)
+        {
+            if (node.form is .Builtin(call))
+            {
+                for (argument in call.arguments)
+                {
+                    var callback := knownFunction(argument)
+                    if (callback != null)
+                    {
+                        called.push(callback)
+                    }
+                }
+            }
+        }
+        for (node in body.calls)
+        {
+            called.append(reached(node.call, knownTarget(node.call)))
+        }
+        return called
+    }
+
+    findPassedElements(bodies: CallingBody[]): Map<VariableId, PassedElements>
+    {
+        mut var passing: Map<VariableId, PassedElements> = [:]
+        // Calls that pass a `mut` parameter, or a field of it, whole: what those functions do with its
+        // elements, this one does with its own parameter's.
+        mut var whole: (parameter: VariableId, steps: int[], target: VariableId)[] = []
+        for (body in bodies)
+        {
+            for (node in body.calls)
+            {
+                var target := knownTarget(node.call)
+                if (target == null) { continue }
+                for (item in mutArguments(node.call))
+                {
+                    var path := item.path
+                    if (path == null || variableOf(path.root).isGlobal || !isShared(path)) { continue }
+                    if (!path.steps.contains(-1))
+                    {
+                        whole.push((parameter: path.root, steps: path.steps, target: functionOf(target).parameters[item.index]))
+                        continue
+                    }
+                    for (id in reached(node.call, target))
+                    {
+                        var elements := passing[path.root] ?? PassedElements()
+                        elements.add({ steps: path.steps, target: id })
+                        passing[path.root] = elements
+                    }
+                }
+            }
+        }
+        mut var changed := true
+        while (changed)
+        {
+            changed = false
+            for (item in whole)
+            {
+                for (element in passing[item.target]?.found ?? [])
+                {
+                    var elements := passing[item.parameter] ?? PassedElements()
+                    if (elements.add({ steps: item.steps + element.steps, target: element.target })) { changed = true }
+                    passing[item.parameter] = elements
+                }
+            }
+        }
+        return passing
+    }
+
+    /// The place as it's written, up to the first list or map whose element it is: `state.enemies`.
+    listName(path: Path): string
+    {
+        var root := variableOf(path.root)
+        mut var name := root.name
+        mut var type := root.type
+        for (step in fixedSteps(path))
+        {
+            type = elementIfOptional(type)
+            if (kindOf(type) == .Tuple)
+            {
+                name = "{name}.{info(type).labels[step] ?? "{step}"}"
+                type = info(type).elements[step]
+            }
+            else
+            {
+                var field := info(type).fields[step]
+                name = "{name}.{field.name}"
+                type = field.type
+            }
+        }
+        return name
+    }
+
+    /// Steps after an element add nothing: any element of a list counts as every other.
+    placeKey(path: Path): string
+    {
+        var steps := fixedSteps(path).map(step => ".{step}").join("")
+        return "{path.root.index}{steps}{path.steps.contains(-1) ? ".-" : ""}"
+    }
+}

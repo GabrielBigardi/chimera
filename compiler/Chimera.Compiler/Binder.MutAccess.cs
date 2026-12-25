@@ -59,6 +59,9 @@ public sealed partial class Binder
     // `mut` parameter, which may be one.
     private static bool Shared(VariableSymbol variable) => variable.Global || variable.IsThis || variable is { Parameter: true, Mutable: true };
 
+    private static bool ChangesReceiver(string builtin) =>
+        builtin.Split('.')[^1] is "push" or "append" or "pop" or "insert" or "removeAt" or "clear" or "add" or "remove";
+
     private static IEnumerable<(int Index, BoundExpression Argument, PlacePath? Path)> MutArguments(BoundCall call)
     {
         var mutable = call.Callee.Type.MutableParameters;
@@ -99,7 +102,7 @@ public sealed partial class Binder
             {
                 if (node is BoundBuiltin builtin)
                 {
-                    if (builtin.Receiver is { } receiver && builtin.Name.Split('.')[^1] is "push" or "append" or "pop" or "insert" or "removeAt" or "clear" or "add" or "remove") { Changed(builtin.Receiver!); }
+                    if (builtin.Receiver is { } receiver && ChangesReceiver(builtin.Name)) { Changed(receiver); }
                     foreach (var callback in builtin.Arguments.Select(KnownFunction).OfType<FunctionSymbol>()) { Calls(callback); }
                 }
             }
@@ -171,8 +174,9 @@ public sealed partial class Binder
         foreach (var step in path.Steps.TakeWhile(step => step >= 0))
         {
             while (type.Kind == TypeKind.Optional) { type = type.Element!; }
-            name += "." + type.Fields[step].Name;
-            type = type.Fields[step].Type;
+            var field = type.Kind == TypeKind.Tuple ? (Name: type.Labels[step] ?? step.ToString(System.Globalization.CultureInfo.InvariantCulture), Type: type.Elements[step]) : (type.Fields[step].Name, type.Fields[step].Type);
+            name += "." + field.Name;
+            type = field.Type;
         }
         return name;
     }

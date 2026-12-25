@@ -250,7 +250,7 @@ internal sealed partial class NativeEmitter
     // values at the range's first and last index.
     private void EmitVersionedLoop(BoundFor loop, List<Hoisted> accesses)
     {
-        var range = EmitExpression(loop.Collection);
+        var range = LoopCollection(loop);
         var start = F.Value($"extractvalue {T(Types.Range)} {range.Ir}, 0");
         var limit = F.Value($"extractvalue {T(Types.Range)} {range.Ir}, 1");
         var inclusive = F.Value($"extractvalue {T(Types.Range)} {range.Ir}, 2");

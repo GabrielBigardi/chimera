@@ -237,9 +237,7 @@ internal sealed partial class NativeEmitter
         current = new(null, new(name, "i32", "ptr %left, ptr %right"), "null");
         var left = F.Value($"load {T(type)}, ptr %left");
         var right = F.Value($"load {T(type)}, ptr %right");
-        var less = Compare(left, right, type, "<");
-        var greater = Compare(left, right, type, ">");
-        F.Emit($"ret i32 {F.Value($"select i1 {less}, i32 -1, i32 {F.Value($"select i1 {greater}, i32 1, i32 0")}")}");
+        F.Emit($"ret i32 {Ordering(left, right, type, "i32")}");
         functions.Add(F.ToString());
         return true;
     }

@@ -1,0 +1,569 @@
+/// Function bodies, constructors, lambdas and the values of top-level variables.
+import { Binder } from binder
+import { Bound, BoundBlock, BoundStatement, Scope } from bound
+import constants
+import conversions
+import { made } from conversions
+import expressions
+import names
+import places
+import signatures
+import { Span } from source
+import statements
+import { BindError, Captured, FieldSymbol, FunctionId, FunctionSymbol, TypeId, VariableId, VariableSymbol } from symbols
+import syntax
+import tasks
+
+export extension Binder
+{
+    /// Binds the values of variables and the bodies of functions, and of tests if `includeTests`.
+    bindBodies(includeTests: bool)
+    {
+        for (id in globals) { recover(() => ensureGlobal(id)) }
+        for (id in declaredFunctions)
+        {
+            var symbol := functionOf(id)
+            if (symbol.body != null || symbol.isAbstract || symbol.intrinsic != null ||
+                symbol.externName != null || isPoisonedFunction(id)) { continue }
+            recover(() => bindFunction(id, null))
+        }
+        if (!includeTests) { return }
+        for (id in moduleIds)
+        {
+            module = id
+            for (test, i in current.syntax.tests)
+            {
+                var isRepeated := current.syntax.tests.slice(0, i)
+                    .any(earlier => earlier.name == test.name)
+                recover(() => bindTest(test, isRepeated))
+            }
+        }
+    }
+
+    bindTest(test: syntax.TestDeclaration, isRepeated: bool): void or BindError
+    {
+        if (isRepeated)
+        {
+            throw error(
+                test.span,
+                "test `{test.name}` is declared twice",
+                "give each test a distinct name",
+                "CHI0032",
+            )
+        }
+        var number := declaredFunctions.length
+        var id := addFunction(FunctionSymbol(
+            name: "test.{number}",
+            module: module,
+            test: test,
+            returnType: types.nothing,
+            linkName: "chi.{current.key}.test.{number}",
+        ))
+        declaredFunctions.push(id)
+        bindFunction(id, null)
+    }
+
+    /// A function's type, with the errors it declares, or those it was found to throw.
+    functionType(id: FunctionId): TypeId
+    {
+        var symbol := functionOf(id)
+        var parameters := parametersOf(symbol)
+        return types.callable(
+            parameters.map(parameter => parameter.type),
+            parameters.map(parameter => parameter.mutable),
+            symbol.returnType,
+            symbol.contract ?? inOrder(symbol.errors),
+        )
+    }
+
+    /// Types in the order they were declared.
+    inOrder(found: Set<TypeId>): TypeId[]
+    {
+        mut var types: TypeId[] = []
+        for (type in found) { types.push(type) }
+        return types.sortBy(type => type.index)
+    }
+
+    /// `around` is the scope that a lambda or local function is written in.
+    bindFunction(id: FunctionId, around: Scope?): void or BindError
+    {
+        var symbol := functionOf(id)
+        var failuresBefore := failures
+        var before := state
+        var inner := Scope(parent: around)
+        scope = inner
+        module = symbol.module
+        enclosing = id
+        narrowed = []
+        unsafeDepth = 0
+        lockDepth = 0
+        loops = []
+        enterTypes(typeParametersAround(symbol))
+        var declaration := symbol.declaration
+        var lambda := symbol.lambda
+        if (declaration != null && symbol.kind == .Constructor)
+        {
+            bindConstructor(id, declaration, inner)
+            restore(before)
+            return
+        }
+        bindDefaults(symbol, declaration?.parameters ?? lambda?.parameters ?? [], inner)
+        var body := declaration?.body ?? lambda?.body ?? symbol.test?.body
+        var expression := declaration?.expressionBody ?? lambda?.expressionBody
+        if (body != null)
+        {
+            symbol.body = bindBlock(body)
+        }
+        else if (expression != null)
+        {
+            symbol.body = bindExpressionBody(symbol, expression, inner)
+        }
+        if (symbol.returnType == types.bottom)
+        {
+            symbol.returnType = types.nothing
+        }
+        // A statement that failed may have been the missing return, so only a clean body is checked.
+        var bound := symbol.body
+        if (failures == failuresBefore && symbol.returnType != types.nothing && bound != null &&
+            !blockTerminates(bound))
+        {
+            if (symbol.returnType == types.noReturn)
+            {
+                throw error(symbol.span, "`{symbol.name}` is declared `never`, but it can reach its end",
+                    "end every path with a call that doesn't return, a `throw` or an endless loop", "CHI0023")
+            }
+            throw error(
+                symbol.span,
+                "`{symbol.name}` can end without returning a `{display(symbol.returnType)}`",
+                "add a return on every path",
+                "CHI0023",
+            )
+        }
+        restore(before)
+    }
+
+    /// Declares a function's parameters, and binds their defaults, which can use those before them.
+    bindDefaults(
+        symbol: FunctionSymbol,
+        written: syntax.ParameterSyntax[],
+        inner: Scope,
+    ): void or BindError
+    {
+        var offset := symbol.hasThis ? 1 : 0
+        for (id, i in symbol.parameters)
+        {
+            var parameter := variableOf(id)
+            var name := parameter.name
+            if (!parameter.isThis)
+            {
+                watched.add(id)
+            }
+            // `_` discards a parameter, so several can be named that.
+            if (!parameter.isThis && name != "_" && inner.find(name) is .Variable(other) &&
+                !variableOf(other).isThis)
+            {
+                throw error(
+                    parameter.span,
+                    "a local or parameter named `{name}` is already in scope",
+                    "choose a different name",
+                    "CHI0030",
+                )
+            }
+            var value := i >= offset ? written[i - offset].default : null
+            symbol.defaults.push(value == null ? null : convert(
+                bindExpression(value, parameter.type),
+                parameter.type,
+                value.span,
+            ))
+            if (name != "_")
+            {
+                inner.names[name] = .Variable(id)
+            }
+        }
+    }
+
+    bindExpressionBody(
+        symbol: FunctionSymbol,
+        expression: syntax.Expression,
+        inner: Scope,
+    ): BoundBlock or BindError
+    {
+        var span := expression.span
+        var value := bindExpression(
+            expression,
+            symbol.returnType == types.bottom ? null : symbol.returnType,
+        )
+        if (symbol.returnType == types.bottom)
+        {
+            symbol.returnType = value.type
+        }
+        var result := convert(value, symbol.returnType, span)
+        var statement := BoundStatement(
+            form: symbol.returnType == types.nothing ? .Expression(result) : .Return(result),
+            span: span,
+        )
+        return BoundBlock(statements: [statement], locals: inner.locals, span: span)
+    }
+
+    // Constructors
+
+    bindConstructor(
+        id: FunctionId,
+        declaration: syntax.FunctionDeclaration,
+        inner: Scope,
+    ): void or BindError
+    {
+        var symbol := functionOf(id)
+        var type := symbol.ownerType ?? types.nothing
+        var span := symbol.span
+        var isClass := kindOf(type) == .Class
+        var self := addVariable(VariableSymbol(
+            name: "this",
+            type: type,
+            mutable: !isClass,
+            span: span,
+            module: module,
+            owner: id,
+            isThis: true,
+            used: true,
+        ))
+        symbol.thisVariable = self
+        for (parameter, i in symbol.parameters)
+        {
+            var variable := variableOf(parameter)
+            watched.add(parameter)
+            if (variable.name != "_" && inner.find(variable.name) != null)
+            {
+                throw error(
+                    variable.span,
+                    "a local or parameter named `{variable.name}` is already in scope",
+                    "choose a different name",
+                    "CHI0030",
+                )
+            }
+            var value := declaration.parameters[i].default
+            symbol.defaults.push(value == null ? null : convert(
+                bindExpression(value, variable.type),
+                variable.type,
+                value.span,
+            ))
+            if (variable.name != "_")
+            {
+                inner.names[variable.name] = .Variable(parameter)
+            }
+        }
+        inner.names["this"] = .Variable(self)
+        mut var initial: Bound[] = []
+        for (field in info(type).fields)
+        {
+            var value := field.syntax?.default
+            if (value == null)
+            {
+                initial.push(made(.Default, field.type, span))
+            }
+            else
+            {
+                initial.push(bindOwnDefault(field, value))
+                keepSpawned(initial[initial.length - 1])
+            }
+        }
+        var written := declaration.body
+        if (written == null)
+        {
+            throw silent
+        }
+        var body := bindBlock(written)
+        var assigned := assignedInBlock(body, self)
+        var missing := info(type)
+            .fields.filter(field => field.syntax?.default == null && kindOf(field.type) != .Optional && !assigned.contains(field.name))
+        if (!missing.isEmpty)
+        {
+            throw error(span, "the constructor can finish without assigning {missing.map(field => "`{field.name}`").join(", ")}",
+                "assign every field without a default on every path", "CHI0024")
+        }
+        var start := made(isClass ? .New(initial, []) : .Aggregate(initial, []), type, span)
+        symbol.body = BoundBlock(
+            statements: [
+                BoundStatement(form: .Variable(self, start), span: span),
+                body.asStatement,
+                BoundStatement(form: .Return(variableNode(self, span)), span: span),
+            ],
+            locals: [self],
+            span: span,
+        )
+    }
+
+    /// A field's default, for the constructor of its own type.
+    bindOwnDefault(field: FieldSymbol, written: syntax.Expression): Bound or BindError
+    {
+        var before := state
+        scope = null
+        enclosing = null
+        narrowed = []
+        var value := convert(bindExpression(written, field.type), field.type, written.span)
+        restore(before)
+        return value
+    }
+
+    /// The fields that are assigned on every path through a constructor's statement.
+    assignedFields(statement: BoundStatement, self: VariableId): Set<string>
+    {
+        switch (statement.form)
+        {
+            .Block(block) => return assignedInBlock(block, self)
+            .Assignment(place, operator, _) =>
+            {
+                if ((operator == "=" || operator == "??=") &&
+                    place.form is .Field(receiver, field) && receiver.form is .Variable(root) &&
+                    root == self)
+                {
+                    return [field.name]
+                }
+            }
+            .If(branch) =>
+            {
+                var otherwise := branch.otherwise
+                if (otherwise != null)
+                {
+                    return assignedInBlock(branch.then, self)
+                        .intersection(assignedFields(otherwise, self))
+                }
+            }
+            .Expression(expression) =>
+            {
+                if (expression.form is .Throw(_))
+                {
+                    return allFields(self)
+                }
+            }
+            _ => { }
+        }
+        return []
+    }
+
+    assignedInBlock(block: BoundBlock, self: VariableId): Set<string>
+    {
+        mut var result: Set<string> = []
+        for (statement in block.statements)
+        {
+            result = result.union(assignedFields(statement, self))
+            var ends := switch (statement.form)
+            {
+                .Return(_) => true
+                .Expression(expression) => kindOf(expression.type) == .Never
+                _ => false
+            }
+            if (ends) { return result.union(allFields(self)) }
+        }
+        return result
+    }
+
+    allFields(self: VariableId): Set<string>
+    {
+        mut var names: Set<string> = []
+        for (field in info(variableOf(self).type).fields)
+        {
+            names.add(field.name)
+        }
+        return names
+    }
+
+    // Lambdas and what functions capture
+
+    bindLambda(lambda: syntax.LambdaExpression, span: Span, context: TypeId?): Bound or BindError
+    {
+        var expected := context != null && kindOf(context) == .Function ? context : null
+        var inputs: TypeId[] = expected == null ? [] : info(expected).elements
+        if (expected != null && lambda.parameters.length != inputs.length)
+        {
+            throw error(
+                span,
+                "lambda parameter count doesn't match its expected type",
+                "use the expected number of parameters",
+            )
+        }
+        var number := current.localFunctions
+        current.localFunctions += 1
+        var id := addFunction(FunctionSymbol(
+            name: "lambda.{number}",
+            module: module,
+            parent: enclosing,
+            lambda: lambda,
+            lambdaSpan: span,
+            returnType: types.bottom,
+            linkName: "chi.{current.name}.lambda.{number}",
+        ))
+        for (parameter, i in lambda.parameters)
+        {
+            if (parameter.mutable) { throw error(
+                parameter.span,
+                "lambda parameters are immutable",
+                "use a named function for mutable parameters",
+            ) }
+            var written := parameter.type
+            var type: TypeId? = written == null ? inputs.get(i) : resolveType(written)
+            if (type == null) { throw error(
+                parameter.span,
+                "this lambda parameter needs a type",
+                "write its type, or provide an expected function type",
+            ) }
+            requireValueType(type, parameter.span)
+            functionOf(id)
+                .parameters.push(addVariable(VariableSymbol(
+                    name: parameter.name,
+                    type: type,
+                    span: parameter.span,
+                    module: module,
+                    owner: id,
+                    isParameter: true,
+                )))
+        }
+        var result := lambda.returnType
+        var known: TypeId? = expected == null ? null : info(expected).result
+        functionOf(id).returnType = result == null ? known ?? types.bottom : resolveType(result)
+        declaredFunctions.push(id)
+        bindFunction(id, scope)
+        return made(.Function(id, []), functionType(id), span)
+    }
+
+    /// The variable to use here for `id`: its own copy, when it belongs to a function around this one.
+    capture(id: VariableId): VariableId
+    {
+        var inside := enclosing
+        return inside == null ? id : captureInto(inside, id)
+    }
+
+    captureInto(owner: FunctionId, id: VariableId): VariableId
+    {
+        var variable := variableOf(id)
+        if (variable.isGlobal || variable.owner == owner) { return id }
+        var outer := functionOf(owner).parent
+        var source := outer != null && variable.owner != outer ? captureInto(outer, id) : id
+        var existing := functionOf(owner).captures.find(captured => captured.original == source)
+        if (existing != null) { return existing.copy }
+        var from := variableOf(source)
+        var copy := addVariable(VariableSymbol(
+            name: from.name,
+            type: from.type,
+            span: from.span,
+            module: from.module,
+            owner: owner,
+            isCaptured: true,
+        ))
+        functionOf(owner).captures.push(Captured(original: source, copy: copy))
+        return copy
+    }
+
+    // Top-level and static variables
+
+    /// Binds a variable's value the first time it's needed. One whose value fails is poisoned, and the
+    /// use that needed it fails silently.
+    ensureGlobal(id: VariableId): void or BindError
+    {
+        var variable := variableOf(id)
+        if (variable.poisoned)
+        {
+            throw silent
+        }
+        if (variable.constant != null)
+        {
+            return
+        }
+        var before := state
+        try
+        {
+            bindGlobal(id)
+        }
+        catch (error: BindError)
+        {
+            if (speculation > 0)
+            {
+                throw error
+            }
+            restore(before)
+            initializing.remove(id)
+            variable.poisoned = true
+            record(error)
+            throw silent
+        }
+    }
+
+    bindGlobal(id: VariableId): void or BindError
+    {
+        var variable := variableOf(id)
+        var declaration := variable.declaration
+        if (declaration == null) { return }
+        var before := state
+        module = variable.module
+        scope = null
+        enclosing = null
+        if (initializing.contains(id))
+        {
+            throw error(
+                variable.span,
+                "initializer for `{variable.name}` is part of a cycle",
+                "remove the cycle between top-level initializers",
+                "CHI0007",
+            )
+        }
+        initializing.add(id)
+        var owner := variable.ownerType
+        enterTypes(owner == null ? [] : info(owner).typeParameters)
+        var span := declaration.span
+        var written := declaration.type
+        var expected: TypeId? = written == null ? null : resolveType(written)
+        var value := bindInitializer(declaration, expected)
+        var type := expected ?? value.type
+        variable.type = type
+        requireValueType(type, span)
+        requireLocalTask(type, span, "stored in a top-level variable")
+        mut var visited: Set<TypeId> = []
+        if (variable.mutable && containsPlainClass(type, mut visited))
+        {
+            throw error(
+                span,
+                "a top-level `mut var` can't hold a plain class instance, because other tasks could use it at the same time",
+                "declare the class as `shared class`",
+                "CHI0035",
+            )
+        }
+        if (variable.exportName != null && !isCField(type) && !isNullablePointer(type))
+        {
+            throw error(
+                span,
+                "`{display(type)}` isn't a C type, so C can't use the variable",
+                cTypeHelp(type),
+            )
+        }
+        var initializer := convert(value, type, span)
+        variable.initializer = initializer
+        variable.constant = evaluate(
+            initializer,
+            "assign runtime values inside a function; top-level values must be constant",
+            "CHI0007",
+        )
+        initializing.remove(id)
+        restore(before)
+    }
+
+    containsPlainClass(type: TypeId, mut visited: Set<TypeId>): bool
+    {
+        if (visited.contains(type))
+        {
+            return false
+        }
+        visited.add(type)
+        if (kindOf(type) == .Class)
+        {
+            return !info(type).isShared
+        }
+        for (part in partsOf(type))
+        {
+            if (containsPlainClass(part, mut visited))
+            {
+                return true
+            }
+        }
+        return false
+    }
+}

@@ -41,6 +41,11 @@ internal sealed partial class NativeEmitter
         switch (type.Kind)
         {
             case TypeKind.Null: return Own(String("null"), Types.String);
+            // `print` refuses these, but they can be inside a value behind an interface, in an object's
+            // field, or what a type parameter stands for.
+            case TypeKind.Function: return Own(String("<function>"), Types.String);
+            case TypeKind.Task: return Own(String("<task>"), Types.String);
+            case TypeKind.Range: return Own(String("<range>"), Types.String);
             case TypeKind.String:
                 if (nested) { return Own(RawCall("ptr", "chi_string_quote", "ptr " + value.Ir), Types.String); }
                 RetainRaw(value.Ir, type);

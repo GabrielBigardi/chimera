@@ -1,0 +1,78 @@
+// Generic functions can spawn `compareTo`, which built-in types have no function for (13.6, 17.1).
+enum Level
+{
+    Low
+    High
+}
+
+struct Version impl Comparable<Version>
+{
+    major: int
+    name: string
+    compareTo(other: Version): int => major - other.major
+}
+
+shared class Score impl Comparable<Score>
+{
+    mut points: int
+    compareTo(other: Score): int => points - other.points
+}
+
+struct Pair<T impl Comparable<T>>
+{
+    first: T
+    second: T
+    order(): int => await spawn first.compareTo(second)
+}
+
+function order<T impl Comparable<T>>(first: T, second: T): int =>
+    await spawn first.compareTo(second)
+
+function kept<T impl Comparable<T>>(items: T[], pivot: T): int[]
+{
+    mut var tasks: Task<int>[] = []
+    for (item in items)
+    {
+        tasks.push(spawn item.compareTo(pivot))
+    }
+    return tasks.map(task => await task)
+}
+
+// Nobody waits for this task but the function itself.
+function dropped<T impl Comparable<T>>(first: T, second: T): string
+{
+    spawn first.compareTo(second)
+    return "dropped"
+}
+
+function next(mut counter: int): int
+{
+    counter += 1
+    return counter
+}
+
+// What's compared is worked out in order, before the task starts.
+function counted<T impl Comparable<T>>(make: (int) => T): int
+{
+    mut var counter := 0
+    var task := spawn make(next(mut counter)).compareTo(make(next(mut counter)))
+    counter = 9
+    return await task
+}
+
+function main()
+{
+    print("{order(1, 2)} {order(2.5, 2.5)} {order('b', 'a')} {order(Level.Low, Level.High)}")
+    print("{order("same" + "!", "same" + "!")} {order("b" + "a", "a" + "b")}")
+    print(order(Version(major: 5, name: "new"), Version(major: 2, name: "old")))
+    print(order(Score(points: 1), Score(points: 4)))
+    print("{Pair(first: 3, second: 1).order()} {Pair(first: "a", second: "b").order()}")
+    print(kept([1, 2, 3], 2))
+    print(kept(["a" + "b", "c"], "b"))
+    print(kept(
+        [Version(major: 1, name: "one"), Version(major: 9, name: "nine")],
+        Version(major: 3, name: "three"),
+    ))
+    print("{dropped("x" + "y", "z")} {dropped(Version(major: 1, name: "one"), Version(major: 2, name: "two"))}")
+    print("{counted(n => n)} {counted(n => "{n}")} {counted(n => Version(major: n, name: "{n}"))}")
+}

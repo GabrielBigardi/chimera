@@ -1,0 +1,261 @@
+/// The typed tree: what expressions and statements mean once their names are looked up, their types
+/// known and their conversions written out. It refers to symbols by number, as they do to each other.
+import { Span } from source
+import { EnumCaseSymbol, FieldSymbol, FunctionId, Symbol, TypeId, VariableId } from symbols
+import syntax
+
+/// A value known while compiling.
+export struct Constant
+{
+    type: TypeId
+    value: ConstantValue
+}
+
+export enum ConstantValue
+{
+    Null
+    Text(text: string)
+    Boolean(truth: bool)
+    /// An integer, or a character's code point.
+    Integer(value: syntax.Whole)
+    Float(value: float)
+    /// What an optional holds, when it isn't null.
+    Present(value: Constant)
+    /// The elements of a list, set, array, tuple or struct, or a map's keys and values in turn.
+    Several(values: Constant[])
+    Case(name: string, tag: int, fields: Constant[])
+}
+
+export struct Bound
+{
+    form: BoundForm
+    type: TypeId
+    span: Span
+}
+
+export enum BoundForm
+{
+    Constant(constant: Constant)
+    Variable(variable: VariableId)
+    Function(id: FunctionId, typeArguments: TypeId[])
+    /// To the node's own type. `isChecked` is for `as`, which can trap.
+    Conversion(value: Bound, isChecked: bool)
+    Unary(operator: string, operand: Bound)
+    Binary(left: Bound, operator: string, right: Bound)
+    Conditional(condition: Bound, then: Bound, otherwise: Bound)
+    Field(receiver: Bound, field: FieldSymbol)
+    Index(receiver: Bound, index: Bound)
+    /// A place for a map's value, as in `map[key] = value`.
+    MapEntry(receiver: Bound, key: Bound)
+    /// An optional's value where it's known not to be null.
+    Unwrap(value: Bound)
+    /// `receiver?.access`, where `access` uses the unwrapped receiver.
+    OptionalAccess(receiver: Bound, access: Bound)
+    Call(call: BoundCall)
+    Builtin(call: BoundBuiltin)
+    Interpolation(parts: Bound[])
+    /// The values of a list, set, map, array, tuple or struct, and the order to work them out in.
+    Aggregate(values: Bound[], order: int[])
+    Enum(choice: EnumCaseSymbol, values: Bound[], order: int[])
+    Throw(value: Bound)
+    Switch(subject: Bound, arms: BoundArm[])
+    /// The type's zero value, before a constructor assigns the field.
+    Default
+    New(values: Bound[], order: int[])
+    Is(value: Bound, pattern: BoundPattern)
+    With(value: Bound, changes: BoundChange[])
+    Spawn(call: Bound)
+    Await(task: Bound)
+}
+
+export struct BoundCall
+{
+    callee: Bound
+    /// The function, when it's known.
+    direct: FunctionId?
+    /// One for each parameter, the receiver first, or null for one left to its default.
+    arguments: Bound?[]
+    order: int[]
+    typeArguments: TypeId[] = []
+    /// Whether it's through an interface's member, so the receiver's type decides what runs.
+    dispatch: bool = false
+}
+
+/// A call of a function, method or property that's part of the language, such as `list.push`.
+export struct BoundBuiltin
+{
+    name: string
+    receiver: Bound?
+    arguments: Bound[]
+    order: int[] = []
+    typeArgument: TypeId? = null
+}
+
+export struct BoundChange
+{
+    field: FieldSymbol
+    value: Bound
+}
+
+export struct BoundStatement
+{
+    form: BoundStatementForm
+    span: Span
+}
+
+export struct BoundBlock
+{
+    statements: BoundStatement[]
+    locals: VariableId[]
+    span: Span
+
+    asStatement: BoundStatement => BoundStatement(form: .Block(this), span: span)
+}
+
+export enum BoundStatementForm
+{
+    Block(block: BoundBlock)
+    Variable(variable: VariableId, initializer: Bound)
+    /// A tuple's elements, with null for one that's skipped.
+    Destructure(variables: VariableId?[], initializer: Bound)
+    Function(variable: VariableId, id: FunctionId)
+    Expression(expression: Bound)
+    Assignment(place: Bound, operator: string, value: Bound)
+    Return(value: Bound?)
+    If(branch: BoundIf)
+    While(loop: BoundWhile)
+    For(loop: BoundFor)
+    Lock(body: BoundBlock)
+    Jump(jump: syntax.JumpStatement)
+    Try(guarded: BoundTry)
+    Switch(subject: Bound, arms: BoundArm[])
+}
+
+export struct BoundIf
+{
+    condition: Bound
+    then: BoundBlock
+    otherwise: BoundStatement?
+}
+
+export struct BoundWhile
+{
+    condition: Bound
+    body: BoundBlock
+    isDoWhile: bool
+    label: string?
+}
+
+export struct BoundFor
+{
+    variable: VariableId
+    index: VariableId?
+    collection: Bound
+    body: BoundBlock
+    label: string?
+    /// The variables each tuple is taken apart into, if it is.
+    parts: VariableId?[]?
+}
+
+export struct BoundTry
+{
+    body: BoundBlock
+    catches: BoundCatch[]
+    cleanup: BoundBlock?
+}
+
+export struct BoundCatch
+{
+    variable: VariableId?
+    type: TypeId
+    body: BoundBlock
+    span: Span
+}
+
+export struct BoundArm
+{
+    patterns: BoundPattern[]
+    guard: Bound?
+    value: Bound?
+    body: BoundStatement?
+    variables: VariableId[]
+    span: Span
+}
+
+export struct BoundPattern
+{
+    form: BoundPatternForm
+    /// The type of what it matches.
+    type: TypeId
+    span: Span
+}
+
+export enum BoundPatternForm
+{
+    /// `_` binds no variable.
+    Binding(variable: VariableId?)
+    Literal(constant: Constant)
+    Range(start: Constant, end: Constant, inclusive: bool)
+    Case(choice: EnumCaseSymbol, fields: BoundPattern[])
+    Tuple(elements: BoundPattern[])
+}
+
+/// The names a block declares, inside those of the block around it.
+export class Scope
+{
+    parent: Scope?
+    mut names: Map<string, Symbol> = [:]
+    mut locals: VariableId[] = []
+
+    find(name: string): Symbol?
+    {
+        var found := names[name]
+        if (found != null) { return found }
+        return parent?.find(name)
+    }
+}
+
+/// A place a null check has shown isn't null: a variable, or a field in it by its indexes, such as
+/// `.0.2`. With the path `#bind`, a variable that a pattern in a condition has bound.
+export struct Narrowing
+{
+    root: VariableId
+    path: string
+}
+
+/// A place that may have changed, with what's in it, or, if `inside`, only what's in it: a `mut` method can
+/// change a value's fields, but not make the variable it's in `null`. The path is a `Narrowing`'s.
+export struct Change
+{
+    root: VariableId
+    path: string
+    inside: bool
+
+    affects(proved: Narrowing): bool =>
+        proved.root == root && (proved.path.startsWith("{path}.") || !inside && proved.path == path)
+}
+
+/// A place as its variable and the steps into it: a field's index, or -1 for a list element or a map
+/// entry, which can be any of them.
+export struct Path
+{
+    root: VariableId
+    steps: int[]
+    /// The mutating method called on this place, when it's the receiver rather than an argument.
+    changedBy: string? = null
+
+    /// Whether the places can share memory: one is the other or contains it. Distinct fields don't.
+    /// Anything in the same list does, whatever the elements: their indexes can be equal, and passing
+    /// an element makes the list unique while the call holds it, which passing another element would
+    /// undo by copying the list.
+    overlaps(other: Path): bool
+    {
+        if (root != other.root) { return false }
+        for (i in 0..<steps.length.min(other.steps.length))
+        {
+            if (steps[i] < 0 || other.steps[i] < 0) { return true }
+            if (steps[i] != other.steps[i]) { return false }
+        }
+        return true
+    }
+}

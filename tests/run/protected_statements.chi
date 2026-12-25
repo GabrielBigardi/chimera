@@ -1,0 +1,287 @@
+// A statement that uses a protected variable is one step (17.6), even when it waits halfway
+// through: another task that changes the variable then runs before the statement or after it.
+// Each statement here reads `count`, waits, which lets the task it starts first run, and reads
+// `count` again, so the two reads differ if that task could change `count` in between.
+import std.time
+
+mut var count := 0
+mut var names: string[] = []
+
+struct Totals
+{
+    static mut var seen := 0
+}
+
+enum Refusal impl Error
+{
+    Refused(at: string)
+
+    message: string => switch (this)
+    {
+        .Refused(at) => at
+    }
+}
+
+function add()
+{
+    count += 1
+}
+
+function see()
+{
+    Totals.seen += 1
+}
+
+function rename(name: string)
+{
+    names.push(name)
+}
+
+// Waits, so every task that can run does.
+function pause(): int
+{
+    time.sleep(milliseconds: 1)
+    return 0
+}
+
+function refuse(at: string): int or Refusal
+{
+    pause()
+    throw Refusal.Refused(at)
+}
+
+function whileCondition()
+{
+    count = 0
+    var adding := spawn add()
+    mut var passes := 0
+    while (count + pause() != count)
+    {
+        passes += 1
+    }
+    await adding
+    print("while: {passes} passes, then {count}")
+}
+
+function staticVariable()
+{
+    var seeing := spawn see()
+    mut var passes := 0
+    do
+    {
+        passes += 1
+    }
+    while (Totals.seen + pause() != Totals.seen)
+    await seeing
+    print("do while: {passes} pass, then {Totals.seen}")
+}
+
+function forCollection()
+{
+    count = 0
+    var adding := spawn add()
+    for (value in [count, pause(), count])
+    {
+        print("for: {value}")
+    }
+    await adding
+}
+
+function forRange()
+{
+    count = 0
+    var values := [10, 20, 30]
+    mut var sum := 0
+    var adding := spawn add()
+    for (index in count + pause()..=count)
+    {
+        sum += values[index]
+    }
+    await adding
+    print("for over a range: {sum}")
+}
+
+function destructured()
+{
+    count = 0
+    var adding := spawn add()
+    var (first, _, second) := (count, pause(), count)
+    await adding
+    print("destructuring: {first} and {second}")
+}
+
+function guarded()
+{
+    count = 0
+    var adding := spawn add()
+    switch (true)
+    {
+        true when count + pause() != count => print("guard: count changed")
+        _ => print("guard: count stayed the same")
+    }
+    await adding
+}
+
+function tupleAssignment()
+{
+    count = 0
+    mut var values := [0, 0]
+    var adding := spawn add()
+    (values[pause()], count) = (1, count + 10)
+    await adding
+    print("tuple assignment: {values}, then {count}")
+    // This value doesn't use `count` itself, so it's worked out without the lock, which the task
+    // it waits for needs.
+    (count, _) = doubled()
+    print("tuple assignment from a function: {count}")
+    // Nor does it hold the lock while a place waits for a task: each place is then assigned on its own.
+    (values[await spawn addFirst()], count) = (3, 40)
+    print("tuple assignment with a task in a place: {values}, then {count}")
+}
+
+function doubled(): (int, int)
+{
+    await spawn add()
+    return (count * 2, count)
+}
+
+function addFirst(): int
+{
+    add()
+    return 0
+}
+
+function difference(change: int = count + pause() - count): int
+{
+    return change
+}
+
+function defaultArgument()
+{
+    count = 0
+    var adding := spawn add()
+    print("default argument: {difference()}")
+    await adding
+}
+
+// Only reading the collection holds the lock: each pass waits for a task that needs it, and
+// the loop goes through the list as it was.
+function loopBodies(): int
+{
+    names = ["a", "b", "c", "d"]
+    for (name in names)
+    {
+        await spawn rename(name + name)
+        if (name == "a")
+        {
+            continue
+        }
+        if (name == "c")
+        {
+            break
+        }
+    }
+    print("names: {names}")
+
+    count = 0
+    while (count < 10)
+    {
+        await spawn add()
+        if (count == 3)
+        {
+            break
+        }
+    }
+    for (name, index in names)
+    {
+        await spawn add()
+        switch (index)
+        {
+            1 when count == 6 =>
+            {
+                await spawn add()
+                print("returning at {name}")
+                return count
+            }
+            _ => await spawn add()
+        }
+    }
+    return -1
+}
+
+// An error leaves the statement, and so gives the lock back: otherwise the task `released` waits
+// for couldn't go on.
+function released(place: string)
+{
+    await spawn add()
+    print("{place}: released")
+}
+
+function errors()
+{
+    count = 0
+    try
+    {
+        while (count == refuse("while"))
+        { }
+    }
+    catch (error: Refusal)
+    {
+        released(error.message)
+    }
+    try
+    {
+        for (value in [count, refuse("for")])
+        {
+            print(value)
+        }
+    }
+    catch (error: Refusal)
+    {
+        released(error.message)
+    }
+    try
+    {
+        var (first, second) := (count, refuse("destructuring"))
+        print("{first} {second}")
+    }
+    catch (error: Refusal)
+    {
+        released(error.message)
+    }
+    try
+    {
+        switch (true)
+        {
+            true when count == refuse("guard") => print("equal")
+            _ => print("different")
+        }
+    }
+    catch (error: Refusal)
+    {
+        released(error.message)
+    }
+    try
+    {
+        (count, _) = (count + 1, refuse("tuple assignment"))
+    }
+    catch (error: Refusal)
+    {
+        released(error.message)
+    }
+    print("errors: {count}")
+}
+
+function main()
+{
+    whileCondition()
+    staticVariable()
+    forCollection()
+    forRange()
+    destructured()
+    guarded()
+    tupleAssignment()
+    defaultArgument()
+    print("loop bodies: {loopBodies()}")
+    errors()
+}

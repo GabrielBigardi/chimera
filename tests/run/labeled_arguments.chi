@@ -1,0 +1,22 @@
+// Generic types that differ only in the labels of a tuple have the same layout (15.4).
+struct Box<T>
+{
+    value: T
+    get(): T => value
+}
+
+class Held<T>
+{
+    value: T
+}
+
+function sum(pair: (low: int, high: int)): int => pair.low + pair.high
+
+function main()
+{
+    var plain := Box(value: (1, 2))
+    var labeled: Box<(low: int, high: int)> = Box(value: (low: 3, high: 4))
+    var first := Held(value: (1, 2))
+    var second: Held<(low: int, high: int)> = Held(value: (low: 3, high: 4))
+    print("{plain} {labeled} {sum(labeled.get())} {first} {second}")
+}

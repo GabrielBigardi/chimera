@@ -1,0 +1,759 @@
+/// Expressions: what each means, and the type it has. `expected` is the type that what's around an
+/// expression calls for, which literals, lambdas and leading-dot members take theirs from.
+import { Binder } from binder
+import bodies
+import { Bound, BoundChange, Constant, ConstantValue } from bound
+import builtins
+import calls
+import { fits, fitsF32, nearest, rounded } from constants
+import conversions
+import { made } from conversions
+import names
+import { lastPart } from names
+import patterns
+import places
+import { Span } from source
+import { BindError, Symbol, TypeId, VariableId } from symbols
+import syntax
+import { noLabels } from types
+
+/// Whether an expression is a written number, with or without a sign.
+export function isNumericLiteral(expression: syntax.Expression): bool
+{
+    switch (expression.form)
+    {
+        .Literal(literal) => return switch (literal)
+        {
+            .Integer(_) => true
+            .Float(_) => true
+            _ => false
+        }
+        .Unary(operator, operand) => return (operator == "-" || operator == "+") && isNumericLiteral(operand)
+        _ => return false
+    }
+}
+
+export extension Binder
+{
+    bindExpression(expression: syntax.Expression, expected: TypeId? = null): Bound or BindError
+    {
+        expressionDepth += 1
+        if (expressionDepth > 256) { throw error(expression.span, "expression is too deeply nested", "split it into smaller expressions") }
+        var bound := bindForm(expression, expected)
+        expressionDepth -= 1
+        return bound
+    }
+
+    /// Each form is bound by a function of its own, so that nested expressions take little stack.
+    bindForm(expression: syntax.Expression, context: TypeId?): Bound or BindError
+    {
+        var span := expression.span
+        var isNull := expression.form is .Literal(.Null)
+        var expected := context != null && !isNull ? elementIfOptional(context) : context
+        switch (expression.form)
+        {
+            .Literal(literal) => return bindLiteral(literal, span, expected)
+            .Name(name) => return bindSymbolValue(resolveSymbol(name, span), span)
+            .Unary(operator, operand) => return bindUnary(operator, operand, span, expected)
+            .Binary(left, operator, right) => return bindBinary(left, operator, right, span, expected)
+            .Conditional(condition, then, otherwise) => return bindConditional(condition, then, otherwise, span, expected)
+            .Cast(value, type) => return bindCast(value, type, span)
+            .Member(node) => return bindMember(node.receiver, node.name, node.optional, span, expected)
+            .Index(receiver, index) => return bindIndex(receiver, index, span)
+            .Call(callee, arguments) => return bindCall(callee, arguments, span, expected)
+            .Lambda(lambda) => return bindLambda(lambda, span, expected)
+            .Interpolation(parts) => return bindInterpolation(parts, span)
+            .List(elements) => return bindList(elements, span, expected)
+            .Map(entries) => return bindMap(entries, span, expected)
+            .Tuple(tuple) => return bindTuple(tuple.elements, tuple.labels, span, expected)
+            .Object(fields) => return bindObject(fields, span, expected)
+            .With(value, changes) => return bindWith(value, changes, span, expected)
+            .Is(value, pattern) => return bindIs(value, pattern, span)
+            .Throw(value) => return bindThrow(value, span)
+            .Switch(subject, arms) => return bindSwitch(subject, arms, span, expected)
+            .TypeArguments(_, _) => throw error(span, "type arguments are only written in a call", "add the call's parentheses")
+        }
+    }
+
+    // Literals
+
+    bindLiteral(literal: syntax.Literal, span: Span, context: TypeId?): Bound or BindError
+    {
+        var expected := context == null ? types.nothing : elementIfOptional(context)
+        var kind := kindOf(expected)
+        switch (literal)
+        {
+            .Text(text) => return textNode(text, span)
+            .Boolean(value) => return made(.Constant(truth(value)), types.boolean, span)
+            .Character(code) => return constantNode(types.character, .Integer(syntax.Whole(magnitude: code as u64)), span)
+            .Null => return nullNode(types.absent, span)
+            .Float(value) =>
+            {
+                var type := kind == .Float ? expected : types.real
+                if (info(type).bits == 32 && !fitsF32(value))
+                {
+                    throw error(span, "this literal doesn't fit `f32`", "use a smaller value or `f64`")
+                }
+                return constantNode(type, .Float(rounded(value, info(type).bits)), span)
+            }
+            .Integer(value) =>
+            {
+                var type := kind == .Integer || kind == .Float ? expected : types.integer
+                if (kindOf(type) == .Float)
+                {
+                    if (value.large)
+                    {
+                        needsLargeNumbers = true
+                    }
+                    return constantNode(type, .Float(nearest(value, info(type).bits)), span)
+                }
+                if (!fits(value, info(type)))
+                {
+                    throw error(span, "integer literal doesn't fit `{display(type)}`", "use a value in the type's range, or a larger sized integer type")
+                }
+                return constantNode(type, .Integer(value), span)
+            }
+        }
+    }
+
+    constantNode(type: TypeId, value: ConstantValue, span: Span): Bound => made(.Constant(Constant(type: type, value: value)), type, span)
+
+    bindInterpolation(written: syntax.Expression[], span: Span): Bound or BindError
+    {
+        mut var parts: Bound[] = []
+        for (part in written) { parts.push(bindExpression(part)) }
+        for (part in parts) { requirePrintable(part.type, part.span) }
+        return made(.Interpolation(parts), types.text, span)
+    }
+
+    bindEach(written: syntax.Expression[], type: TypeId): Bound[] or BindError
+    {
+        mut var values: Bound[] = []
+        for (item in written)
+        {
+            values.push(convert(bindExpression(item, type), type, item.span))
+        }
+        return values
+    }
+
+    bindList(written: syntax.Expression[], span: Span, expected: TypeId?): Bound or BindError
+    {
+        var wanted := info(expected ?? types.nothing)
+        var given := wanted.element
+        if (expected != null && given != null)
+        {
+            if (wanted.kind == .Array && written.length != wanted.length)
+            {
+                throw error(span, "this array needs exactly {wanted.length} elements", "provide every element")
+            }
+            if (wanted.kind == .Set || wanted.kind == .Array) { return made(.Aggregate(bindEach(written, given), []), expected, span) }
+        }
+        mut var element: TypeId? = wanted.kind == .List ? given : null
+        var isWritten := element != null
+        if (written.isEmpty && element == null) { throw error(span, "an empty list needs a written type", "write a type such as `int[]`") }
+        mut var bound: Bound[] = []
+        for (item in written)
+        {
+            var value := bindExpression(item, element)
+            if (element == null) { element = value.type }
+            else if (!isWritten && !types.isLossless(value.type, element) && types.isLossless(element, value.type)) { element = value.type }
+            bound.push(value)
+        }
+        var type := element ?? types.nothing
+        requireValueType(type, span)
+        mut var values: Bound[] = []
+        for (value, i in bound) { values.push(convert(value, type, written[i].span)) }
+        return made(.Aggregate(values, []), types.list(type), span)
+    }
+
+    bindMap(entries: syntax.MapEntry[], span: Span, expected: TypeId?): Bound or BindError
+    {
+        var wanted := info(expected ?? types.nothing)
+        var isMap := wanted.kind == .Map
+        if (!isMap && entries.isEmpty)
+        {
+            throw error(span, "an empty map needs a written type", "write a type such as `Map<string, int>`")
+        }
+        mut var key: TypeId? = isMap ? wanted.elements[0] : null
+        mut var value: TypeId? = isMap ? wanted.elements[1] : null
+        mut var values: Bound[] = []
+        for (entry in entries)
+        {
+            var first := bindExpression(entry.key, key)
+            var keyType := key ?? first.type
+            var second := bindExpression(entry.value, value)
+            var valueType := value ?? second.type
+            key = keyType
+            value = valueType
+            values.push(convert(first, keyType, entry.key.span))
+            values.push(convert(second, valueType, entry.value.span))
+        }
+        var keyType := key ?? types.nothing
+        var valueType := value ?? types.nothing
+        requireHashable(keyType, span)
+        requireValueType(valueType, span)
+        return made(.Aggregate(values, []), types.map(keyType, valueType), span)
+    }
+
+    bindTuple(written: syntax.Expression[], labels: string?[]?, span: Span, expected: TypeId?): Bound or BindError
+    {
+        var wanted := expected != null && kindOf(expected) == .Tuple ? expected : null
+        var parts: TypeId[] = wanted == null ? [] : info(wanted).elements
+        mut var values: Bound[] = []
+        for (item, i in written) { values.push(bindExpression(item, parts.get(i))) }
+        if (labels != null) { checkLabels(written, labels, span, wanted) }
+        var type := wanted ?? types.tuple(values.map(value => value.type), labels ?? noLabels(values.length))
+        var elements := info(type).elements
+        if (values.length != elements.length) { throw error(span, "tuple element count doesn't match its type", "provide every tuple element") }
+        for (value in values) { requireValueType(value.type, value.span) }
+        for (value, i in values) { values[i] = convert(value, elements[i], value.span) }
+        return made(.Aggregate(values, []), type, span)
+    }
+
+    /// A tuple literal's labels are distinct, and each matches the one the expected type gives its
+    /// element, if any.
+    checkLabels(written: syntax.Expression[], labels: string?[], span: Span, wanted: TypeId?): void or BindError
+    {
+        for (label, i in labels)
+        {
+            if (label != null && labels.slice(0, i).contains(label))
+            {
+                throw error(span, "a tuple's labels must be distinct", "give each element its own label")
+            }
+        }
+        if (wanted == null)
+        {
+            return
+        }
+        for (label, i in labels)
+        {
+            var given := info(wanted).labels.get(i)
+            if (label != null && given != null && label != given)
+            {
+                throw error(written[i].span, "this element is labeled `{label}`, but `{display(wanted)}` calls it `{given}`", "label it `{given}`")
+            }
+        }
+    }
+
+    bindObject(fields: syntax.ObjectField[], span: Span, expected: TypeId?): Bound or BindError
+    {
+        if (expected == null || kindOf(expected) != .Struct && kindOf(expected) != .Class)
+        {
+            throw error(span, "an object literal needs an expected struct type", "annotate the variable or use a constructor call")
+        }
+        if (info(rootOf(expected)).ownConstructor != null)
+        {
+            throw error(span, "`{display(expected)}` has a custom constructor, so object literals can't build it", "call `{display(expected)}(...)`")
+        }
+        var arguments := fields.map(field => syntax.ArgumentSyntax(name: field.name.text, mutable: false, value: field.value, span: field.name.span))
+        return constructType(expected, arguments, span)
+    }
+
+    bindWith(written: syntax.Expression, changes: syntax.ObjectSyntax, span: Span, expected: TypeId?): Bound or BindError
+    {
+        var value := bindExpression(written, expected)
+        checkNotOptional(value)
+        if (kindOf(value.type) != .Struct)
+        {
+            throw error(span, "`with` copies a struct value", "use `with` on a struct")
+        }
+        mut var bound: BoundChange[] = []
+        for (change in changes.fields)
+        {
+            var name := change.name.text
+            var field := fieldOf(value.type, name)
+            if (field == null)
+            {
+                throw errorAbout(value.type, change.name.span, "`{display(value.type)}` has no field `{name}`", "check the field name")
+            }
+            checkPrivate(field.isPrivate, value.type, change.name.span, name)
+            if (bound.any(earlier => earlier.field.name == name))
+            {
+                throw error(change.name.span, "field `{name}` is changed twice", "change each field once")
+            }
+            bound.push({ field: field, value: convert(bindExpression(change.value, field.type), field.type, change.value.span) })
+        }
+        return made(.With(value, bound), value.type, span)
+    }
+
+    // Operators
+
+    bindUnary(operator: string, operand: syntax.Expression, span: Span, expected: TypeId?): Bound or BindError
+    {
+        switch (operator)
+        {
+            "await" =>
+            {
+                var task := bindExpression(operand)
+                var result := info(task.type).element
+                if (kindOf(task.type) != .Task || result == null)
+                {
+                    throw error(span, "`await` needs a task", "spawn a call, then await the task it returns")
+                }
+                if (lockDepth > 0)
+                {
+                    throw error(span, "a task can't await while holding a protected variable's lock", "move the `await` outside the `lock` block", "CHI0019")
+                }
+                return made(.Await(task), result, span)
+            }
+            "spawn" => return bindSpawn(operand, span)
+            "&" =>
+            {
+                requireUnsafe(span, "taking an address")
+                var place := bindPlace(operand)
+                // Whoever gets the address can read the variable through it, and change a `mut var`, so
+                // what a null check proved about it no longer holds.
+                markUsed(place)
+                var root := rootVariable(place)
+                if (root != null && variableOf(root).mutable)
+                {
+                    invalidateNarrowing(place)
+                }
+                return made(.Unary("&", place), types.pointer(place.type), span)
+            }
+            "*" =>
+            {
+                requireUnsafe(span, "reading through a pointer")
+                return dereferenced(bindExpression(operand), span)
+            }
+            _ => { }
+        }
+        if (operand.form is .Literal(.Integer(value)) && (operator == "-" || operator == "+"))
+        {
+            return bindLiteral(.Integer(operator == "-" ? value.negated : value), span, expected)
+        }
+        if (operand.form is .Literal(.Float(value)) && operator == "-") { return bindLiteral(.Float(-value), span, expected) }
+        var value := bindExpression(operand, expected)
+        if (operator == "!")
+        {
+            requireBool(value, span)
+            return made(.Unary("!", value), types.boolean, span)
+        }
+        checkNotOptional(value)
+        var type := info(value.type)
+        if (!type.isNumeric || operator == "~" && type.kind != .Integer)
+        {
+            throw error(span, "operator `{operator}` doesn't accept `{display(value.type)}`", "use a compatible numeric type")
+        }
+        if (operator == "-" && type.unsigned) { throw error(span, "an unsigned value can't be negated", "convert it to a signed type first", "CHI0021") }
+        return made(.Unary(operator, value), value.type, span)
+    }
+
+    bindSpawn(operand: syntax.Expression, span: Span): Bound or BindError
+    {
+        if (!(operand.form is .Call(_, _)))
+        {
+            throw error(span, "`spawn` takes a call", "write a local function for several steps, then spawn a call to it")
+        }
+        var bound := bindExpression(operand)
+        if (bound.form is .Call(call))
+        {
+            var mutable := info(call.callee.type).mutableParameters
+            for (argument, i in call.arguments)
+            {
+                if (argument != null && mutable[i] && rootVariable(argument) != null)
+                {
+                    throw error(span, "a spawned call can't take `mut` arguments", "pass a copy and return the result instead", "CHI0017")
+                }
+            }
+            for (argument in call.arguments)
+            {
+                if (argument != null)
+                {
+                    requireSendable(argument.type, argument.span)
+                }
+            }
+            if (!(call.callee.form is .Function(_, _)))
+            {
+                requireSendable(call.callee.type, call.callee.span)
+            }
+            var caller := enclosing
+            if (caller != null)
+            {
+                functionOf(caller).spawns = true
+            }
+            isConcurrent = true
+            if (kindOf(bound.type) == .Null)
+            {
+                requireValueType(bound.type, span)
+            }
+            return made(.Spawn(bound), types.task(kindOf(bound.type) == .Never ? types.nothing : bound.type), span)
+        }
+        throw error(span, "only function calls can be spawned", "call a function or method")
+    }
+
+    bindBinary(first: syntax.Expression, operator: string, second: syntax.Expression, span: Span, expected: TypeId?): Bound or BindError
+    {
+        // A numeric literal takes its type from the other operand, or from the context (3.6).
+        var isArithmetic := ["+", "-", "*", "/", "%", "&+", "&-", "&*", "&", "|", "^", "<<", ">>"].contains(operator)
+        var context: TypeId? = isArithmetic && expected != null && info(expected).isNumeric ? expected : null
+        if (isNumericLiteral(first) && !isNumericLiteral(second) && !["&&", "||", "??", "..<", "..=", "<<", ">>"].contains(operator))
+        {
+            var right := bindExpression(second, context)
+            var type := elementIfOptional(right.type)
+            return checkBinary(bindExpression(first, info(type).isNumeric ? type : context), operator, right, span)
+        }
+        var left := bindExpression(first, context)
+        if (operator == "&&" || operator == "||")
+        {
+            requireBool(left, first.span)
+            var before := narrowed
+            applyNarrowing(left, operator == "&&")
+            var right := requireBool(bindExpression(second), second.span)
+            // The right side may not run, so nothing it proves holds after, nor what it changes.
+            narrowed = narrowed.intersection(before)
+            return made(.Binary(left, operator, right), types.boolean, span)
+        }
+        if (operator == "??")
+        {
+            var element := info(left.type).element
+            if (kindOf(left.type) != .Optional || element == null)
+            {
+                throw error(first.span, "`??` needs an optional value on its left", "use an optional type, or remove `??`")
+            }
+            var right := bindExpression(second, element)
+            var result := kindOf(right.type) == .Optional ? left.type : element
+            return made(.Binary(left, "??", convert(right, result, second.span)), result, span)
+        }
+        var wanted: TypeId? = left.type == types.absent || operator == "<<" || operator == ">>" ? null : elementIfOptional(left.type)
+        return checkBinary(left, operator, bindExpression(second, wanted), span)
+    }
+
+    bindConditional(test: syntax.Expression, then: syntax.Expression, otherwise: syntax.Expression, span: Span, expected: TypeId?): Bound or BindError
+    {
+        var condition := requireBool(bindExpression(test), test.span)
+        var before := narrowed
+        applyNarrowing(condition, true)
+        var first := bindExpression(then, expected)
+        var afterThen := narrowed
+        narrowed = before
+        applyNarrowing(condition, false)
+        var hint: TypeId? = kindOf(first.type) == .Never ? null : first.type
+        var second := bindExpression(otherwise, expected ?? hint)
+        // What was known before holds after, unless either side changed it.
+        narrowed = narrowed.intersection(before).intersection(afterThen)
+        var type := commonType(first.type, second.type, span)
+        return made(.Conditional(condition, convert(first, type, first.span), convert(second, type, second.span)), type, span)
+    }
+
+    bindCast(written: syntax.Expression, target: syntax.TypeSyntax, span: Span): Bound or BindError
+    {
+        var type := resolveType(target)
+        var value := bindExpression(written)
+        var from := info(value.type)
+        var to := info(type)
+        if (from.kind == .Pointer || to.kind == .Pointer)
+        {
+            requireUnsafe(span, "converting pointers")
+            var isValid := from.kind == .Pointer && (to.kind == .Pointer || to.kind == .Integer && to.bits == 64) || to.kind == .Pointer && from.kind == .Integer && from.bits == 64
+            if (!isValid)
+            {
+                throw error(span, "pointers convert to other pointers, `usize` or `isize`", "use a pointer or a 64-bit integer")
+            }
+            return made(.Conversion(value, true), type, span)
+        }
+        var raw := from.rawType
+        if (from.kind == .Enum && raw != null && to.isNumeric)
+        {
+            var number := builtinNode("enum.rawValue", value, [], raw, span)
+            return types.same(raw, type) ? number : made(.Conversion(number, true), type, span)
+        }
+        if (!isConvertible(value.type, type))
+        {
+            throw error(span, "`as` converts numbers, and lists and fixed-size arrays of them", "use a compatible numeric type, or a list or array of one")
+        }
+        return made(.Conversion(value, true), type, span)
+    }
+
+    bindIndex(written: syntax.Expression, index: syntax.Expression, span: Span): Bound or BindError
+    {
+        var receiver := bindExpression(written)
+        checkNotOptional(receiver)
+        var type := info(receiver.type)
+        var element := type.element
+        if (type.kind == .Map)
+        {
+            var key := convert(bindExpression(index, type.elements[0]), type.elements[0], index.span)
+            return builtinNode("map.get", receiver, [key], types.maybe(type.elements[1]), span)
+        }
+        if (type.kind == .Pointer && element != null)
+        {
+            requireUnsafe(span, "indexing a pointer")
+            var offset := convert(bindExpression(index, types.integer), types.integer, index.span)
+            return made(.Unary("*", made(.Binary(receiver, "+", offset), receiver.type, span)), element, span)
+        }
+        if (type.kind != .List && type.kind != .Array || element == null)
+        {
+            throw error(span, "only lists, arrays and maps support indexing", receiver.type == types.text ? "use `chars()` or `slice()` for text" : "index a list")
+        }
+        var item := bindExpression(index, types.integer)
+        if (item.type == types.range && type.kind == .List) { return builtinNode("list.slice", receiver, [item], receiver.type, span) }
+        return made(.Index(receiver, convert(item, types.integer, item.span)), element, span)
+    }
+
+    // Names and members
+
+    bindVariable(id: VariableId, span: Span): Bound or BindError
+    {
+        var variable := variableOf(id)
+        variable.used = true
+        if (variable.isGlobal)
+        {
+            ensureGlobal(id)
+        }
+        var owner := variable.ownerType
+        if (owner != null)
+        {
+            checkPrivate(variable.isPrivate, owner, span, variable.name)
+        }
+        var value := variableNode(capture(id), span)
+        return isNarrowed(value) ? unwrapped(value) : value
+    }
+
+    bindSymbolValue(symbol: Symbol, span: Span): Bound or BindError
+    {
+        switch (symbol)
+        {
+            .Variable(id) => return bindVariable(id, span)
+            .ThisMember(name, self) => return bindValueMember(bindVariable(self, span), name, span)
+            .Function(id) =>
+            {
+                var target := functionOf(id)
+                var local := target.localVariable
+                var owner := target.ownerType
+                if (local != null && enclosing != id)
+                {
+                    return bindVariable(local, span)
+                }
+                if (target.hasThis)
+                {
+                    throw error(span, "method `{target.name}` needs a receiver", "call it, or wrap it in a lambda")
+                }
+                if (target.kind == .Property || target.isModuleProperty)
+                {
+                    return bindDirectCall(id, null, [], span, null, [:], false)
+                }
+                if (!target.typeParameters.isEmpty)
+                {
+                    throw error(span, "generic function `{target.name}` needs its type arguments from a call", "call it, or wrap the call in a lambda")
+                }
+                if (owner != null)
+                {
+                    checkPrivate(target.isPrivate, owner, span, target.name)
+                }
+                return made(.Function(id, []), functionType(id), span)
+            }
+            _ => throw error(span, "`{symbolName(symbol)}` isn't a value", "use a function call, constructor or module member")
+        }
+    }
+
+    symbolName(symbol: Symbol): string => switch (symbol)
+    {
+        // std.c's types have names of their own, such as `long`.
+        .Type(type, name) => types.named[name] == type || info(type).declaration != null ? info(type).name : name
+        .Module(_, name) => name
+        .Builtin(name) => name
+        _ => ""
+    }
+
+    bindMember(written: syntax.Expression?, name: string, isOptional: bool, span: Span, expected: TypeId?): Bound or BindError
+    {
+        if (written == null)
+        {
+            if (expected != null)
+            {
+                var value := bindTypeMember(expected, name, span)
+                if (value != null) { return value }
+                if (kindOf(expected) == .Enum) { findCase(expected, name, span) }
+            }
+            throw needsType(name, span)
+        }
+        var symbol := resolveQualified(written, name, span)
+        if (symbol != null) { return bindSymbolValue(symbol, span) }
+        var type := resolveTypeValue(written)
+        if (type != null)
+        {
+            var value := bindTypeMember(type, name, span)
+            if (value != null) { return value }
+            if (kindOf(type) == .Enum) { findCase(type, name, span) }
+            throw error(span, "`{display(type)}` has no static member `{name}`", "check the member name")
+        }
+        var receiver := bindExpression(written)
+        if (isOptional)
+        {
+            if (kindOf(receiver.type) != .Optional) { throw error(span, "`?.` requires an optional receiver", "use `.` on a non-optional value") }
+            var value := bindValueMember(unwrapped(receiver), name, span)
+            return made(.OptionalAccess(receiver, value), types.maybe(value.type), span)
+        }
+        checkNotOptional(receiver, name)
+        return bindValueMember(receiver, name, span)
+    }
+
+    /// An enum's case without values, or a type's static member. Null when it has neither.
+    bindTypeMember(type: TypeId, name: string, span: Span): Bound? or BindError
+    {
+        if (kindOf(type) == .Enum)
+        {
+            var choice := info(type).cases.find(choice => choice.name == name)
+            if (choice != null)
+            {
+                if (!choice.fields.isEmpty)
+                {
+                    throw error(span, "this enum case needs its associated values", "call the case with its required arguments")
+                }
+                return made(.Enum(choice, [], []), type, span)
+            }
+        }
+        var member := findStatic(type, name)
+        return member == null ? null : bindStaticValue(type, member, span)
+    }
+
+    bindStaticValue(type: TypeId, member: Symbol, span: Span): Bound or BindError
+    {
+        if (member is .Function(id))
+        {
+            var target := functionOf(id)
+            checkPrivate(target.isPrivate, type, span, target.name)
+            if (target.kind == .Property) { return bindDirectCall(id, null, [], span, null, [:], false) }
+            return made(.Function(id, []), functionType(id), span)
+        }
+        return bindSymbolValue(member, span)
+    }
+
+    /// `receiver.name`: a field, a tuple's element, a property, or a property that's built in.
+    bindValueMember(receiver: Bound, name: string, span: Span): Bound or BindError
+    {
+        var field := fieldOf(receiver.type, name)
+        if (field != null)
+        {
+            checkPrivate(field.isPrivate, receiver.type, span, field.name)
+            var value := made(.Field(receiver, field), field.type, span)
+            return isNarrowed(value) ? unwrapped(value) : value
+        }
+        var element := labeledElement(receiver, name, span)
+        if (element != null)
+        {
+            return isNarrowed(element) ? unwrapped(element) : element
+        }
+        var method := findMethod(receiver.type, name)
+        if (method != null)
+        {
+            if (functionOf(method).kind != .Property)
+            {
+                throw error(span, "`{name}` is a method", "call it: `{name}()`")
+            }
+            return bindMethodCall(receiver, method, [], span, null)
+        }
+        return bindBuiltinMember(receiver, name, span)
+    }
+
+    bindBuiltinMember(receiver: Bound, name: string, span: Span): Bound or BindError
+    {
+        var type := info(receiver.type)
+        var element := type.element ?? types.nothing
+        var raw := type.rawType
+        if (type.isError && name == "message") { return builtinNode("error.message", receiver, [], types.text, span) }
+        if (name == "pointer" && (type.kind == .List || type.kind == .Array))
+        {
+            requireUnsafe(span, "`pointer`")
+            return builtinNode(type.kind == .List ? "list.pointer" : "array.pointer", receiver, [], types.pointer(element), span)
+        }
+        if (name == "cString" && type.kind == .String)
+        {
+            requireUnsafe(span, "`cString`")
+            return builtinNode("string.cString", receiver, [], types.pointer(types.byte), span)
+        }
+        if (name == "length" && type.kind == .Array)
+        {
+            return constantNode(types.integer, .Integer(syntax.Whole(magnitude: type.length as u64)), span)
+        }
+        if (name == "rawValue" && type.kind == .Enum && raw != null) { return builtinNode("enum.rawValue", receiver, [], raw, span) }
+        var prefix := switch (type.kind)
+        {
+            .Character => "char"
+            .String => "string"
+            .List => "list"
+            .Map => "map"
+            .Set => "set"
+            _ => ""
+        }
+        var result: TypeId? = switch ("{prefix}.{name}")
+        {
+            // A character's Unicode code point (6.6).
+            "char.code" => types.integer
+            // Classes of characters (21.2): ASCII digits and letters, and Unicode's spaces and case.
+            "char.isDigit" or "char.isAsciiLetter" or "char.isAsciiAlphanumeric" or "char.isWhitespace" or "char.isUpper" or "char.isLower" => types.boolean
+            "string.length" or "string.byteLength" or "list.length" or "map.length" or "set.length" => types.integer
+            "string.isEmpty" or "list.isEmpty" or "map.isEmpty" or "set.isEmpty" => types.boolean
+            "list.first" or "list.last" => types.maybe(element)
+            "map.keys" => types.list(type.elements[0])
+            "map.values" => types.list(type.elements[1])
+            _ => null
+        }
+        if (result != null) { return builtinNode("{prefix}.{name}", receiver, [], result, span) }
+        throw errorAbout(receiver.type, span, "`{display(receiver.type)}` has no property `{name}`", "check the member name, or call a method with parentheses")
+    }
+
+    // Tests, errors and choices
+
+    bindIs(written: syntax.Expression, pattern: syntax.PatternSyntax, span: Span): Bound or BindError
+    {
+        var value := bindExpression(written)
+        mut var bindings: Map<string, VariableId> = [:]
+        var bound := bindPattern(pattern, value.type, [:], mut bindings)
+        for ((name, id) in bindings)
+        {
+            watched.add(id)
+            if (scope?.find(name) is .Variable(_))
+            {
+                throw error(variableOf(id).span, "a local or parameter named `{name}` is already in scope", "choose a different name", "CHI0030")
+            }
+            var inner := scope
+            if (inner != null)
+            {
+                inner.locals.push(id)
+            }
+        }
+        return made(.Is(value, bound), types.boolean, span)
+    }
+
+    bindThrow(written: syntax.Expression, span: Span): Bound or BindError
+    {
+        var thrower := enclosing
+        var contract := thrower == null ? null : functionOf(thrower).contract
+        var value := bindExpression(written, contract != null && contract.length == 1 ? contract[0] : null)
+        if (!info(value.type).isError) { throw error(span, "a thrown value must implement `Error`", "declare the error type with `impl Error`") }
+        return made(.Throw(value), types.bottom, span)
+    }
+
+    bindSwitch(written: syntax.Expression, arms: syntax.SwitchArmSyntax[], span: Span, expected: TypeId?): Bound or BindError
+    {
+        var subject := bindExpression(written)
+        mut var bound := bindArms(subject.type, arms, true, expected, span)
+        mut var type: TypeId? = null
+        mut var fitsExpected := expected != null
+        for (arm in bound)
+        {
+            var value := arm.value
+            if (value == null)
+            {
+                continue
+            }
+            type = type == null ? value.type : commonType(type, value.type, span)
+            if (expected != null && !types.isLossless(value.type, expected))
+            {
+                fitsExpected = false
+            }
+        }
+        var result := fitsExpected && expected != null ? expected : type ?? types.nothing
+        for (arm, i in bound)
+        {
+            var value := arm.value
+            if (value != null)
+            {
+                bound[i] = arm with { value: convert(value, result, arm.span) }
+            }
+        }
+        return made(.Switch(subject, bound), result, span)
+    }
+}

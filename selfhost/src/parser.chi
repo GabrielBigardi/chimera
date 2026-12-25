@@ -1,0 +1,2375 @@
+/// Turns tokens into a syntax tree. A syntax error is recorded and parsing goes on after the
+/// statement, member or declaration it's in, so one run reports all of them.
+import { Lexer, Token, TokenKind } from lexer
+import { Diagnostic, Source, Span, SyntaxError, syntaxError } from source
+import syntax
+
+/// How tightly a binary operator holds its operands, or 0 for anything else.
+function precedence(operator: string): int => switch (operator)
+{
+    "??" => 1
+    "||" => 2
+    "&&" => 3
+    "==" or "!=" or "===" or "!==" => 4
+    "<" or ">" or "<=" or ">=" => 5
+    "..<" or "..=" => 6
+    "|" => 7
+    "^" => 8
+    "&" => 9
+    "<<" or ">>" => 10
+    "+" or "-" or "&+" or "&-" => 11
+    "*" or "/" or "%" or "&*" => 12
+    "as" => 13
+    _ => 0
+}
+
+function isAssignment(operator: string): bool => switch (operator)
+{
+    "=" or "+=" or "-=" or "*=" or "/=" or "%=" or "&=" or "|=" or "^=" or "<<=" or ">>=" or "??=" => true
+    _ => false
+}
+
+/// Whether a line that starts with `text` continues the expression on the line before. Inside
+/// `unsafe`, a line starting with `*` reads or writes through a pointer, as in `*result = value`,
+/// so it starts a statement instead of continuing a multiplication (3.2).
+function continuesLine(text: string, isUnsafe: bool): bool => switch (text)
+{
+    "&&" or "||" or "??" or "/" or "%" or "==" or "!=" or "===" or "!==" or "<" or ">" or "<=" or ">=" => true
+    "|" or "^" or "?" or ":" or "as" or "is" => true
+    "*" => !isUnsafe
+    _ => false
+}
+
+function startsLoop(text: string): bool => text == "for" || text == "while" || text == "do"
+
+function isErrorInterface(type: syntax.TypeSyntax): bool => switch (type.form)
+{
+    .Named(name, arguments) => name == "Error" && arguments.isEmpty
+    _ => false
+}
+
+/// Whether every `_` in a number is between two digits.
+function validSeparators(text: string): bool
+{
+    var bytes := text.bytes()
+    for (byte, i in bytes)
+    {
+        if (byte != 0x5F)
+        {
+            continue
+        }
+        if (i == 0 || i == bytes.length - 1 || !isDigit(bytes[i - 1]) || !isDigit(bytes[i + 1]))
+        {
+            return false
+        }
+    }
+    return true
+}
+
+function isDigit(byte: u8): bool => byte >= 0x30 && byte <= 0x39
+
+/// What the parser counts as it goes deeper, to restore after an error.
+struct Depths
+{
+    recursion: int
+    expressionNesting: int
+    switchArmDepth: int
+}
+
+export function parseModule(source: Source): syntax.ModuleSyntax
+{
+    var lexer := Lexer(source: source)
+    var tokens := lexer.lex()
+    // A file with lexical errors reports only those: its tokens can't be trusted.
+    if (!lexer.errors.isEmpty)
+    {
+        return { imports: [], declarations: [], tests: [], errors: lexer.errors }
+    }
+    return Parser(source: source, tokens: tokens).parseModule()
+}
+
+class Parser
+{
+    source: Source
+    mut tokens: Token[]
+    mut position: int = 0
+    /// Inside brackets, where line breaks don't end anything.
+    mut expressionNesting: int = 0
+    mut recursion: int = 0
+    mut switchArmDepth: int = 0
+    mut unsafeDepth: int = 0
+    mut typeDepth: int = 0
+    mut errors: Diagnostic[] = []
+
+    // Tokens
+
+    current: Token => tokens[position.min(tokens.length - 1)]
+    kind: TokenKind => tokens[position.min(tokens.length - 1)].kind
+    text: string => tokens[position.min(tokens.length - 1)].text
+    span: Span => tokens[position.min(tokens.length - 1)].span
+    previous: Token => tokens[(position - 1).max(0)]
+
+    peekText(offset: int): string => tokens[(position + offset).min(tokens.length - 1)].text
+    peekKind(offset: int): TokenKind => tokens[(position + offset).min(tokens.length - 1)].kind
+
+    at(text: string): bool => tokens[position.min(tokens.length - 1)].text == text
+
+    match(text: string): bool
+    {
+        if (!at(text)) { return false }
+        position += 1
+        return true
+    }
+
+    take(): Token or SyntaxError
+    {
+        var token := current
+        if (token.kind == .End)
+        {
+            throw syntaxError(
+                token.span,
+                "unexpected end of source",
+                "finish the declaration or expression",
+            )
+        }
+        position += 1
+        return token
+    }
+
+    expect(text: string): Token or SyntaxError
+    {
+        if (!at(text)) { throw syntaxError(
+            span,
+            "expected `{text}`, found `{this.text}`",
+            "check the syntax in chimera-spec.md",
+        ) }
+        return take()
+    }
+
+    identifier(): Token or SyntaxError
+    {
+        if (kind != .Identifier)
+        {
+            throw syntaxError(span, "expected a name", "use an ASCII identifier")
+        }
+        return take()
+    }
+
+    skipLines()
+    {
+        while (kind == .Newline || kind == .Semicolon) { position += 1 }
+    }
+
+    /// A comma may be followed by a line break, and a trailing comma may end a list (7.9).
+    moreItems(close: string): bool
+    {
+        if (!match(","))
+        {
+            return false
+        }
+        skipLines()
+        return !at(close)
+    }
+
+    /// The text of the first token here or after line breaks.
+    textAfterLines(): string
+    {
+        mut var index := position
+        while (tokens[index].kind == .Newline) { index += 1 }
+        return tokens[index].text
+    }
+
+    endStatement()
+    {
+        if (kind != .Newline && kind != .Semicolon && kind != .RightBrace && kind != .End)
+        {
+            throw syntaxError(
+                span,
+                "expected the end of a statement",
+                "put the next statement on a new line, or separate it with `;`",
+            )
+        }
+        skipLines()
+    }
+
+    // Recovering from errors
+
+    depths: Depths =>
+        Depths(
+            recursion: recursion,
+            expressionNesting: expressionNesting,
+            switchArmDepth: switchArmDepth,
+        )
+
+    /// Records an error and restores what the parser counts.
+    record(error: SyntaxError, before: Depths)
+    {
+        errors.push(error.diagnostic)
+        recursion = before.recursion
+        expressionNesting = before.expressionNesting
+        switchArmDepth = before.switchArmDepth
+    }
+
+    /// How far into its line the token at `index` is, counting as C# and editors do: a character
+    /// that takes four bytes is two.
+    column(index: int): int
+    {
+        var start := tokens[index].span.start
+        mut var result := 0
+        for (i in source.lineStart(start)..<start)
+        {
+            var byte := source.bytes[i]
+            if (byte & 0xC0 != 0x80)
+            {
+                result += byte >= 0xF0 ? 2 : 1
+            }
+        }
+        return result
+    }
+
+    /// After a broken statement or member: skips the rest of it, brackets included, up to a line that
+    /// isn't indented further than where it started, or the `\}` that closes the enclosing block.
+    skipStatement(start: int)
+    {
+        var indent := column(start)
+        position = start
+        mut var depth := 0
+        while (kind != .End)
+        {
+            if ((kind == .Newline || kind == .Semicolon) && position > start)
+            {
+                mut var next := position
+                while (tokens[next].kind == .Newline ||
+                    tokens[next].kind == .Semicolon)
+                {
+                    next += 1
+                }
+                var following := tokens[next].text
+                if (depth == 0 || tokens[next].kind == .End || column(next) <= indent &&
+                    following != "\}" && following != ")" && following != "]")
+                {
+                    position = next
+                    return
+                }
+            }
+            else if (at("\{") || at("(") || at("["))
+            {
+                depth += 1
+            }
+            else if (at("\}") || at(")") || at("]"))
+            {
+                if (depth == 0 && at("\}"))
+                {
+                    return
+                }
+                depth = (depth - 1).max(0)
+            }
+            position += 1
+        }
+    }
+
+    /// After a broken top-level declaration: skips to the next unindented line that starts one.
+    skipToDeclaration(start: int)
+    {
+        position = start + 1
+        while (kind != .End)
+        {
+            var before := tokens[position - 1].kind
+            if ((before == .Newline || before == .Semicolon) && column(position) == 0 &&
+                startsDeclaration())
+            {
+                return
+            }
+            position += 1
+        }
+    }
+
+    startsDeclaration(): bool => switch (text)
+    {
+        "function" or "export" or "struct" or "class" or "shared" or "enum" or "interface" or "extension" or "var" or "mut" or "import" or "@" => true
+        "test" => peekKind(1) == .String
+        _ => false
+    }
+
+    /// Explains a keyword of another language where a statement, declaration or expression starts.
+    rejectForeignKeyword()
+    {
+        switch (text)
+        {
+            "let" or "const" =>
+            {
+                var remaining := source.slice(span.end, source.lineEnd(span.start)).trim()
+                var name := remaining.split(" ")[0].split("=")[0]
+                var equals := remaining.indexOf("=")
+                var value := equals == null ? "value" : remaining.slice(equals + 1).trim()
+                throw syntaxError(span, "Chimera doesn't use `{text}`",
+                    "use `var {name} := {value}` for a value that doesn't change, or `mut var {name} := {value}` for one that does", "CHI0004")
+            }
+            "fn" or "func" or "def" => throw syntaxError(
+                span,
+                "Chimera uses `function`",
+                "replace this keyword with `function`",
+                "CHI0005",
+            )
+            "new" => throw syntaxError(
+                span,
+                "Chimera doesn't use `new`",
+                "use a constructor call or an object literal",
+                "CHI0039",
+            )
+            "throws" => throw errorsAreInferred()
+            "try" =>
+            {
+                if (peekText(1) != "\{" && peekKind(1) != .Newline)
+                {
+                    throw errorsAreInferred()
+                }
+            }
+            _ => { }
+        }
+    }
+
+    errorsAreInferred(): SyntaxError =>
+        syntaxError(
+            span,
+            "errors are inferred and `try` is only a block",
+            "use `or ErrorType` for a contract and a `try` block to handle errors",
+            "CHI0040",
+        )
+
+    // Modules and declarations
+
+    parseModule(): syntax.ModuleSyntax
+    {
+        mut var imports: syntax.ImportSyntax[] = []
+        mut var declarations: syntax.Declaration[] = []
+        mut var tests: syntax.TestDeclaration[] = []
+        skipLines()
+        while (kind != .End)
+        {
+            var start := position
+            var before := depths
+            try
+            {
+                parseTopLevel(mut imports, mut declarations, mut tests)
+            }
+            catch (error: SyntaxError)
+            {
+                record(error, before)
+                skipToDeclaration(start)
+            }
+        }
+        return { imports: imports, declarations: declarations, tests: tests, errors: distinct(errors) }
+    }
+
+    /// The errors in source order, each once.
+    distinct(found: Diagnostic[]): Diagnostic[]
+    {
+        mut var seen: Set<string> = []
+        mut var result: Diagnostic[] = []
+        for (diagnostic in found)
+        {
+            var key := "{diagnostic.span.start} {diagnostic.span.length} {diagnostic.message}"
+            if (seen.contains(key))
+            {
+                continue
+            }
+            seen.add(key)
+            result.push(diagnostic)
+        }
+        return result.sortBy(diagnostic => diagnostic.span.start)
+    }
+
+    /// One import, test or declaration.
+    parseTopLevel(
+        mut imports: syntax.ImportSyntax[],
+        mut declarations: syntax.Declaration[],
+        mut tests: syntax.TestDeclaration[],
+    )
+    {
+        rejectForeignKeyword()
+        var attributes := parseAttributes()
+        if (at("import"))
+        {
+            if (!declarations.isEmpty ||
+                !tests.isEmpty) { throw syntaxError(
+                    span,
+                    "imports must come before declarations",
+                    "move this import to the start of the file",
+                ) }
+            if (!attributes.isEmpty) { throw syntaxError(
+                attributes[0].span,
+                "attributes can't be applied to imports",
+                "remove the attribute",
+            ) }
+            imports.push(parseImport())
+        }
+        else if (at("test") && peekKind(1) == .String)
+        {
+            if (!attributes.isEmpty) { throw syntaxError(
+                attributes[0].span,
+                "attributes can't be applied to tests",
+                "remove the attribute",
+            ) }
+            var start := take()
+            var name := take()
+            if (name.pieces != null) { throw syntaxError(
+                name.span,
+                "a test name must be constant text",
+                "use a string without interpolation",
+            ) }
+            tests.push({ name: name.value ?? "", body: parseBlock(), span: start.span })
+        }
+        else
+        {
+            var exported := match("export")
+            declarations.push(parseDeclaration(exported, attributes))
+        }
+        endStatement()
+    }
+
+    parseDeclaration(
+        exported: bool,
+        attributes: syntax.AttributeSyntax[],
+    ): syntax.Declaration or SyntaxError
+    {
+        switch (text)
+        {
+            "function" => return .Function(parseFunction(exported) with { attributes: attributes })
+            "var" or "mut" => return .Variable(parseVariable(exported) with { attributes: attributes })
+            "struct" or "class" or "shared" => return .Struct(parseStruct(exported, attributes))
+            "enum" => return .Enum(parseEnum(exported, attributes))
+            "interface" => return .Interface(parseInterface(exported, attributes))
+            "extension" => return .Extension(parseExtension(exported, attributes))
+            _ =>
+            {
+                var start := span.start
+                throw syntaxError(Span(
+                    start: start,
+                    length: source.lineEnd(start) - start,
+                ), "code can't run outside a function",
+                    "move this line into `main`; nothing runs before `main` starts", "CHI0006")
+            }
+        }
+    }
+
+    parseAttributes(): syntax.AttributeSyntax[] or SyntaxError
+    {
+        mut var attributes: syntax.AttributeSyntax[] = []
+        while (at("@"))
+        {
+            var start := take()
+            var name := identifier()
+            mut var arguments: syntax.Literal[] = []
+            if (match("("))
+            {
+                if (!at(")"))
+                {
+                    do
+                    {
+                        arguments.push(parseSignedLiteral())
+                    }
+                    while (match(","))
+                }
+                expect(")")
+            }
+            attributes.push(
+                { name: name.text,
+                    arguments: arguments,
+                    span: { start: start.span.start,
+                        length: name.span.end - start.span.start } },
+            )
+            if (kind != .Newline &&
+                kind != .Semicolon) { throw syntaxError(
+                    span,
+                    "an attribute goes on its own line",
+                    "put the declaration on the next line",
+                ) }
+            skipLines()
+        }
+        return attributes
+    }
+
+    parseImport(): syntax.ImportSyntax or SyntaxError
+    {
+        var start := expect("import")
+        mut var names: Token[] = []
+        if (match("\{"))
+        {
+            skipLines()
+            do
+            {
+                names.push(identifier())
+                skipLines()
+            }
+            while (moreItems("\}"))
+            expect("\}")
+            expect("from")
+        }
+        var module := parsePath()
+        var alias: string? = match("as") ? identifier().text : null
+        if (!names.isEmpty && alias != null)
+        {
+            throw syntaxError(
+                start.span,
+                "a selective import can't have a module alias",
+                "alias a whole module instead",
+            )
+        }
+        return { module: module, alias: alias, names: names, span: start.span }
+    }
+
+    parsePath(): string or SyntaxError
+    {
+        mut var path := identifier().text
+        while (match(".")) { path += "." + identifier().text }
+        return path
+    }
+
+    parseVariable(exported: bool = false): syntax.VariableDeclaration or SyntaxError
+    {
+        var mutable := match("mut")
+        expect("var")
+        var name := identifier()
+        mut var type: syntax.TypeSyntax? = null
+        mut var value: syntax.Expression? = null
+        if (match(":="))
+        {
+            skipLines()
+            value = parseExpression()
+        }
+        else if (match(":"))
+        {
+            type = parseType()
+            if (match("="))
+            {
+                skipLines()
+                value = parseExpression()
+            }
+        }
+        else
+        {
+            var initializer := at("=") ? source.slice(
+                span.start + 1,
+                source.lineEnd(span.start + 1),
+            )
+                .trim() : "value"
+            throw syntaxError(span, "a `var` needs either a type or `:=`",
+                "write `var {name.text} := {initializer}` to let the compiler infer the type, or `var {name.text}: int = {initializer}`", "CHI0001")
+        }
+        return { name: name.text, mutable: mutable, type: type, initializer: value, exported: exported, span: name.span }
+    }
+
+    parseFunction(exported: bool = false): syntax.FunctionDeclaration or SyntaxError
+    {
+        expect("function")
+        var name := identifier()
+        var typeParameters := parseTypeParameters()
+        var parameters := parseParameters()
+        var returns := parseReturnType()
+        if (at("throws")) { rejectForeignKeyword() }
+        var body := parseBody()
+        return {
+            name: name.text,
+            parameters: parameters,
+            returnType: returns.type,
+            errors: returns.errors,
+            body: body.block,
+            expressionBody: body.expression,
+            exported: exported,
+            span: name.span,
+            typeParameters: typeParameters,
+        }
+    }
+
+    /// `: Type or Error`, if it's there.
+    parseReturnType(): ReturnType or SyntaxError
+    {
+        if (!match(":"))
+        {
+            return ReturnType(type: null, errors: [])
+        }
+        var type := parseType(functionReturn: true)
+        mut var errors: syntax.TypeSyntax[] = []
+        while (match("or"))
+        {
+            errors.push(parseType())
+        }
+        return ReturnType(type: type, errors: errors)
+    }
+
+    /// A block, or the expression after `=>`, if either is there.
+    parseBody(): Body or SyntaxError
+    {
+        if (at("=>") || kind == .Newline && textAfterLines() == "=>")
+        {
+            skipLines()
+            take()
+            skipLines()
+            if (at("\{") && peekKind(1) == .Identifier &&
+                (peekText(2) == "," || peekText(2) == "\}" || peekText(2) == ":" && !startsLoop(peekText(3))))
+            {
+                throw syntaxError(
+                    span,
+                    "an object literal right after `=>` needs parentheses",
+                    "wrap it in parentheses: `=> (\{ field: value \})`",
+                    "CHI0028",
+                )
+            }
+            return Body(block: null, expression: parseExpression())
+        }
+        if (at("\{") || kind == .Newline &&
+            textAfterLines() == "\{") { return Body(block: parseBlock(), expression: null) }
+        return Body(block: null, expression: null)
+    }
+
+    parseTypeParameters(): syntax.TypeParameterSyntax[] or SyntaxError
+    {
+        mut var result: syntax.TypeParameterSyntax[] = []
+        if (!match("<"))
+        {
+            return result
+        }
+        do
+        {
+            var name := identifier()
+            mut var constraints: syntax.TypeSyntax[] = []
+            if (match("impl"))
+            {
+                do
+                {
+                    constraints.push(parseType())
+                }
+                while (match("&"))
+            }
+            result.push({ name: name.text, constraints: constraints, span: name.span })
+        }
+        while (match(","))
+        expectGreater()
+        return result
+    }
+
+    /// The `>` that closes a list of types, which may be the start of a longer operator.
+    expectGreater()
+    {
+        if (match(">"))
+        {
+            return
+        }
+        if (at(">>") || at(">=") || at(">>="))
+        {
+            var token := current
+            tokens[position] = token with { text: token.text.slice(1), span: { start: token.span.start + 1, length: token.span.length - 1 } }
+            return
+        }
+        expect(">")
+    }
+
+    parseParameters(lambda: bool = false): syntax.ParameterSyntax[] or SyntaxError
+    {
+        expect("(")
+        expressionNesting += 1
+        skipLines()
+        mut var parameters: syntax.ParameterSyntax[] = []
+        if (!at(")"))
+        {
+            do
+            {
+                skipLines()
+                var mutable := match("mut")
+                var name := identifier()
+                mut var type: syntax.TypeSyntax? = null
+                if (match(":"))
+                {
+                    type = parseType()
+                }
+                else if (!lambda)
+                {
+                    throw syntaxError(
+                        span,
+                        "a function parameter needs a written type",
+                        "write `{name.text}: int` or another type",
+                    )
+                }
+                var value: syntax.Expression? = match("=") ? parseExpression() : null
+                parameters.push(
+                    { name: name.text,
+                        type: type,
+                        mutable: mutable,
+                        default: value,
+                        span: name.span },
+                )
+                skipLines()
+            }
+            while (moreItems(")"))
+        }
+        expect(")")
+        expressionNesting -= 1
+        return parameters
+    }
+
+    parseImplements(): syntax.TypeSyntax[] or SyntaxError
+    {
+        mut var result: syntax.TypeSyntax[] = []
+        if (!match("impl"))
+        {
+            return result
+        }
+        do
+        {
+            result.push(parseType())
+        }
+        while (match(","))
+        return result
+    }
+
+    parseStruct(
+        exported: bool,
+        attributes: syntax.AttributeSyntax[],
+    ): syntax.StructDeclaration or SyntaxError
+    {
+        var start := span
+        var isShared := match("shared")
+        var isClass := match("class")
+        if (isShared && !isClass)
+        {
+            throw syntaxError(start, "only classes can be shared", "write `shared class`")
+        }
+        if (!isClass)
+        {
+            expect("struct")
+        }
+        var name := identifier()
+        var typeParameters := parseTypeParameters()
+        var implements := parseImplements()
+        skipLines()
+        expect("\{")
+        mut var fields: syntax.FieldSyntax[] = []
+        mut var members: syntax.FunctionDeclaration[] = []
+        mut var statics: syntax.VariableDeclaration[] = []
+        parseMembers(
+            "type",
+            mut fields,
+            mut members,
+            mut statics,
+            hasFields: true,
+            isClass: isClass,
+        )
+        return {
+            name: name.text,
+            fields: fields,
+            isError: implements.any(isErrorInterface),
+            exported: exported,
+            span: name.span,
+            attributes: attributes,
+            typeParameters: typeParameters,
+            implements: implements,
+            members: members,
+            statics: statics,
+            isClass: isClass,
+            isShared: isShared,
+        }
+    }
+
+    /// The members of a type up to the `\}` that closes it. `described` is what an error calls it.
+    parseMembers(
+        described: string,
+        mut fields: syntax.FieldSyntax[],
+        mut members: syntax.FunctionDeclaration[],
+        mut statics: syntax.VariableDeclaration[],
+        hasFields: bool = false,
+        isClass: bool = false,
+        abstractMethods: bool = false,
+    )
+    {
+        skipLines()
+        while (!at("\}"))
+        {
+            if (kind == .End) { throw syntaxError(
+                span,
+                "{described} body isn't closed",
+                "add `\}`",
+            ) }
+            var start := position
+            var before := depths
+            try
+            {
+                parseMember(
+                    mut fields,
+                    mut members,
+                    mut statics,
+                    hasFields,
+                    isClass,
+                    abstractMethods,
+                )
+                endStatement()
+            }
+            catch (error: SyntaxError)
+            {
+                // At the end of the source, the error is the enclosing construct's.
+                if (kind == .End)
+                {
+                    throw error
+                }
+                record(error, before)
+                skipStatement(start)
+            }
+        }
+        expect("\}")
+    }
+
+    parseMember(
+        mut fields: syntax.FieldSyntax[],
+        mut members: syntax.FunctionDeclaration[],
+        mut statics: syntax.VariableDeclaration[],
+        hasFields: bool,
+        isClass: bool,
+        abstractMethods: bool,
+    )
+    {
+        rejectForeignKeyword()
+        var attributes := parseAttributes()
+        var isPrivate := match("private")
+        var isStatic := match("static")
+        if (at("var") || at("mut") && peekText(1) == "var")
+        {
+            if (!isStatic)
+            {
+                throw syntaxError(
+                    span,
+                    "fields don't use `var`",
+                    "write `name: Type` for a field, or `static var` for a type-level variable",
+                )
+            }
+            statics.push(parseVariable() with { isPrivate: isPrivate, attributes: attributes })
+            return
+        }
+        if (at("constructor") || at("destructor"))
+        {
+            var token := take()
+            if (isStatic)
+            {
+                throw syntaxError(token.span, "a {token.text} can't be static", "remove `static`")
+            }
+            var parameters := parseParameters()
+            if (token.text == "destructor" && !parameters.isEmpty)
+            {
+                throw syntaxError(
+                    token.span,
+                    "a destructor takes no parameters",
+                    "write `destructor()`",
+                )
+            }
+            members.push({
+                name: token.text,
+                parameters: parameters,
+                returnType: null,
+                body: parseBlock(),
+                expressionBody: null,
+                span: token.span,
+                kind: token.text == "constructor" ? .Constructor : .Destructor,
+                isPrivate: isPrivate,
+                attributes: attributes,
+            })
+            return
+        }
+        var isWeak := match("weak")
+        var mutable := match("mut")
+        var name := identifier()
+        if (at("(") || at("<"))
+        {
+            if (isWeak)
+            {
+                throw syntaxError(name.span, "only fields can be weak", "remove `weak`")
+            }
+            var typeParameters := parseTypeParameters()
+            var parameters := parseParameters()
+            var returns := parseReturnType()
+            var body := parseBody()
+            if (body.block == null && body.expression == null && !abstractMethods)
+            {
+                throw syntaxError(
+                    name.span,
+                    "this method needs a body",
+                    "add a block or `=> expression`",
+                )
+            }
+            members.push({
+                name: name.text,
+                parameters: parameters,
+                returnType: returns.type,
+                errors: returns.errors,
+                body: body.block,
+                expressionBody: body.expression,
+                span: name.span,
+                kind: .Method,
+                mutating: mutable,
+                isStatic: isStatic,
+                isPrivate: isPrivate,
+                typeParameters: typeParameters,
+                attributes: attributes,
+            })
+            return
+        }
+        expect(":")
+        var type := parseType()
+        // `name: Type` followed by a block or `=>` is a computed property (11.5).
+        var hasBlock := at("\{") || kind == .Newline && textAfterLines() == "\{"
+        if (hasBlock || match("=>"))
+        {
+            if (isWeak || mutable)
+            {
+                throw syntaxError(
+                    name.span,
+                    "a computed property can't be weak or mutable",
+                    "remove the modifier",
+                )
+            }
+            mut var body: syntax.Block? = null
+            mut var expression: syntax.Expression? = null
+            if (hasBlock)
+            {
+                body = parseBlock()
+            }
+            else
+            {
+                skipLines()
+                expression = parseExpression()
+            }
+            members.push({
+                name: name.text,
+                parameters: [],
+                returnType: type,
+                body: body,
+                expressionBody: expression,
+                span: name.span,
+                kind: .Property,
+                isPrivate: isPrivate,
+                isStatic: isStatic,
+                attributes: attributes,
+            })
+            return
+        }
+        if (isStatic)
+        {
+            throw syntaxError(
+                name.span,
+                "type-level variables are declared with `static var`",
+                "write `static var name: Type = value`",
+            )
+        }
+        if (!hasFields)
+        {
+            if (!abstractMethods)
+            {
+                throw syntaxError(
+                    name.span,
+                    "this declaration can't add stored fields",
+                    "use a computed property, `name: Type => expression`",
+                )
+            }
+            members.push(
+                { name: name.text,
+                    parameters: [],
+                    returnType: type,
+                    body: null,
+                    expressionBody: null,
+                    span: name.span,
+                    kind: .Property },
+            )
+            return
+        }
+        if (mutable && !isClass)
+        {
+            throw syntaxError(
+                name.span,
+                "struct fields don't use `mut`",
+                "a struct field can change when the struct value can; use `mut` fields in classes",
+            )
+        }
+        if (isWeak && !isClass)
+        {
+            throw syntaxError(
+                name.span,
+                "only class fields can be weak",
+                "use a class, or remove `weak`",
+            )
+        }
+        mut var default: syntax.Expression? = null
+        if (match("="))
+        {
+            skipLines()
+            default = parseExpression()
+        }
+        fields.push(
+            { name: name.text,
+                type: type,
+                default: default,
+                span: name.span,
+                isPrivate: isPrivate,
+                mutable: mutable,
+                isWeak: isWeak },
+        )
+    }
+
+    parseEnum(
+        exported: bool,
+        attributes: syntax.AttributeSyntax[],
+    ): syntax.EnumDeclaration or SyntaxError
+    {
+        expect("enum")
+        var name := identifier()
+        var typeParameters := parseTypeParameters()
+        var rawType: syntax.TypeSyntax? = match(":") ? parseType() : null
+        var implements := parseImplements()
+        skipLines()
+        expect("\{")
+        skipLines()
+        mut var cases: syntax.EnumCaseSyntax[] = []
+        while (!at("\}") && !isEnumMember())
+        {
+            if (kind == .End) { throw syntaxError(span, "enum body isn't closed", "add `\}`") }
+            cases.push(parseEnumCase())
+            match(",")
+            endStatement()
+        }
+        mut var fields: syntax.FieldSyntax[] = []
+        mut var members: syntax.FunctionDeclaration[] = []
+        mut var statics: syntax.VariableDeclaration[] = []
+        parseMembers("enum", mut fields, mut members, mut statics)
+        return {
+            name: name.text,
+            cases: cases,
+            isError: implements.any(isErrorInterface),
+            exported: exported,
+            span: name.span,
+            attributes: attributes,
+            typeParameters: typeParameters,
+            implements: implements,
+            rawType: rawType,
+            members: members,
+            statics: statics,
+        }
+    }
+
+    parseEnumCase(): syntax.EnumCaseSyntax or SyntaxError
+    {
+        var name := identifier()
+        mut var fields: syntax.FieldSyntax[] = []
+        if (match("("))
+        {
+            expressionNesting += 1
+            skipLines()
+            if (!at(")"))
+            {
+                do
+                {
+                    skipLines()
+                    var field := identifier()
+                    expect(":")
+                    fields.push(
+                        { name: field.text,
+                            type: parseType(),
+                            default: null,
+                            span: field.span },
+                    )
+                    skipLines()
+                }
+                while (moreItems(")"))
+            }
+            expect(")")
+            expressionNesting -= 1
+        }
+        mut var rawValue: syntax.Expression? = null
+        if (match("="))
+        {
+            skipLines()
+            rawValue = parseExpression()
+        }
+        return { name: name.text, fields: fields, span: name.span, rawValue: rawValue }
+    }
+
+    /// A member has a return type, `=>` or a block after its name; a case has none of these (12.4).
+    isEnumMember(): bool
+    {
+        switch (text)
+        {
+            "@" or "private" or "static" or "mut" or "constructor" or "destructor" => return true
+            _ => { }
+        }
+        if (kind != .Identifier) { return false }
+        switch (peekText(1))
+        {
+            ":" or "<" or "=>" => return true
+            "(" => { }
+            _ => return false
+        }
+        mut var index := closingParenthesis(position + 1) + 1
+        if (index < tokens.length &&
+            (tokens[index].text == ":" || tokens[index].text == "=>")) { return true }
+        while (index < tokens.length && tokens[index].kind == .Newline) { index += 1 }
+        return index < tokens.length && tokens[index].text == "\{"
+    }
+
+    /// Where the `(` at `open` is closed, or the end of the tokens.
+    closingParenthesis(open: int): int
+    {
+        mut var depth := 0
+        for (index in open..<tokens.length)
+        {
+            if (tokens[index].text == "(")
+            {
+                depth += 1
+            }
+            if (tokens[index].text == ")")
+            {
+                depth -= 1
+                if (depth == 0)
+                {
+                    return index
+                }
+            }
+        }
+        return tokens.length
+    }
+
+    parseInterface(
+        exported: bool,
+        attributes: syntax.AttributeSyntax[],
+    ): syntax.InterfaceDeclaration or SyntaxError
+    {
+        expect("interface")
+        var name := identifier()
+        var typeParameters := parseTypeParameters()
+        skipLines()
+        expect("\{")
+        mut var fields: syntax.FieldSyntax[] = []
+        mut var members: syntax.FunctionDeclaration[] = []
+        mut var statics: syntax.VariableDeclaration[] = []
+        parseMembers("interface", mut fields, mut members, mut statics, abstractMethods: true)
+        if (!statics.isEmpty) { throw syntaxError(
+            statics[0].span,
+            "interfaces can't declare variables",
+            "move the variable into an implementing type",
+        ) }
+        mut var methods: syntax.FunctionDeclaration[] = []
+        mut var properties: syntax.FieldSyntax[] = []
+        for (member in members)
+        {
+            var type := member.returnType
+            if (member.kind == .Property && member.expressionBody == null && member.body == null &&
+                type != null)
+            { properties.push({ name: member.name, type: type, default: null, span: member.span }) }
+            else
+            {
+                methods.push(member)
+            }
+        }
+        return { name: name.text, typeParameters: typeParameters, members: methods, properties: properties, exported: exported, span: name.span, attributes: attributes }
+    }
+
+    parseExtension(
+        exported: bool,
+        attributes: syntax.AttributeSyntax[],
+    ): syntax.ExtensionDeclaration or SyntaxError
+    {
+        var start := expect("extension").span
+        var target := parseType()
+        var implements := parseImplements()
+        skipLines()
+        expect("\{")
+        mut var fields: syntax.FieldSyntax[] = []
+        mut var members: syntax.FunctionDeclaration[] = []
+        mut var statics: syntax.VariableDeclaration[] = []
+        parseMembers("extension", mut fields, mut members, mut statics)
+        return {
+            name: "extension@{start.start}",
+            target: target,
+            implements: implements,
+            members: members,
+            statics: statics,
+            exported: exported,
+            span: start,
+            attributes: attributes,
+        }
+    }
+
+    // Types
+
+    parseType(functionReturn: bool = false): syntax.TypeSyntax or SyntaxError
+    {
+        typeDepth += 1
+        defer typeDepth -= 1
+        if (typeDepth > 256) { throw syntaxError(
+            span,
+            "type is too deeply nested",
+            "use a simpler type",
+        ) }
+        mut var type := at("(") ? parseParenthesizedType(functionReturn) : parseNamedType()
+        while (true)
+        {
+            var before := previous.span
+            if (match("?")) { type = { form: .Optional(type), span: type.span } }
+            else if (at("*") && before.end == span.start)
+            {
+                position += 1
+                type = { form: .Pointer(type), span: type.span }
+            }
+            else if (at("[") && peekText(1) == "]")
+            {
+                position += 2
+                type = { form: .List(type), span: type.span }
+            }
+            else if (at("[") && peekKind(1) == .Integer && peekText(2) == "]")
+            {
+                position += 1
+                var count := take()
+                expect("]")
+                type = { form: .Array(type, arrayLength(count)), span: type.span }
+            }
+            else
+            {
+                return type
+            }
+        }
+        return type
+    }
+
+    arrayLength(count: Token): int or SyntaxError
+    {
+        switch (readLiteral(count))
+        {
+            .Integer(value) when !value.large &&
+                value.magnitude <= 2147483647 => return value.magnitude as int
+            _ => throw syntaxError(
+                count.span,
+                "a fixed-size array needs a non-negative length",
+                "write a length such as `u8[64]`",
+            )
+        }
+    }
+
+    parseNamedType(): syntax.TypeSyntax or SyntaxError
+    {
+        var start := span
+        var name := parsePath()
+        mut var arguments: syntax.TypeSyntax[] = []
+        if (match("<"))
+        {
+            do
+            {
+                arguments.push(parseType())
+            }
+            while (match(","))
+            expectGreater()
+        }
+        return { form: .Named(name, arguments), span: start }
+    }
+
+    /// A tuple type, or a function type, whose parameters look like one until its `=>`.
+    parseParenthesizedType(functionReturn: bool): syntax.TypeSyntax or SyntaxError
+    {
+        var start := expect("(").span
+        mut var elements: syntax.TupleElement[] = []
+        skipLines()
+        if (!at(")"))
+        {
+            do
+            {
+                skipLines()
+                var label := takeLabel()
+                elements.push({ name: label, type: parseType() })
+                skipLines()
+            }
+            while (moreItems(")"))
+        }
+        expect(")")
+        var returns := parseFunctionResult(functionReturn && elements.length >= 2)
+        if (returns != null)
+        {
+            if (elements.any(element => element.name != null))
+            {
+                throw syntaxError(
+                    start,
+                    "function type parameters have no labels",
+                    "write parameter types without labels",
+                )
+            }
+            return { form: .Function(
+                elements.map(element => element.type),
+                returns.type,
+                returns.errors,
+            ), span: start }
+        }
+        if (elements.length == 1 && elements[0].name == null &&
+            elements[0].type.form is .Function(..))
+        {
+            return elements[0].type
+        }
+        if (elements.length < 2)
+        {
+            throw syntaxError(
+                start,
+                "a tuple type needs at least two elements",
+                "write the element type directly, or add another element",
+            )
+        }
+        return { form: .Tuple(elements), span: start }
+    }
+
+    /// `=> Type or Error` after a function type's parameters, or null without it. After a function's
+    /// `:`, a tuple type's `=>` may start the function's body instead: `optional` is whether to read
+    /// it as that when it doesn't make a function type followed by a body.
+    parseFunctionResult(optional: bool): FunctionReturn? or SyntaxError
+    {
+        var arrow := position
+        if (!match("=>")) { return null }
+        try
+        {
+            var result := parseType()
+            mut var errors: syntax.TypeSyntax[] = []
+            while (match("or"))
+            {
+                errors.push(parseType())
+            }
+            var next := textAfterLines()
+            if (!optional || next == "=>" || next == "\{" || next == "or")
+            {
+                return FunctionReturn(type: result, errors: errors)
+            }
+        }
+        catch (error: SyntaxError)
+        {
+            if (!optional) { throw error }
+        }
+        position = arrow
+        return null
+    }
+
+    /// `name:`, if it's there.
+    takeLabel(): string?
+    {
+        if (kind != .Identifier || peekText(1) != ":") { return null }
+        var label := text
+        position += 2
+        return label
+    }
+
+    // Statements
+
+    parseBlock(): syntax.Block or SyntaxError
+    {
+        skipLines()
+        var start := expect("\{").span
+        var nesting := expressionNesting
+        expressionNesting = 0
+        recursion += 1
+        if (recursion > 256)
+        {
+            throw syntaxError(start, "block nesting is too deep", "split the code into functions")
+        }
+        mut var statements: syntax.Statement[] = []
+        skipLines()
+        while (!at("\}"))
+        {
+            if (kind == .End)
+            {
+                throw syntaxError(span, "block isn't closed", "add `\}`")
+            }
+            var first := position
+            var before := depths
+            try
+            {
+                statements.push(parseStatement())
+                endStatement()
+            }
+            catch (error: SyntaxError)
+            {
+                // At the end of the source, the error is the enclosing construct's.
+                if (kind == .End)
+                {
+                    throw error
+                }
+                record(error, before)
+                skipStatement(first)
+            }
+        }
+        expect("\}")
+        recursion -= 1
+        expressionNesting = nesting
+        return { statements: statements, span: start }
+    }
+
+    parseStatement(label: string? = null): syntax.Statement or SyntaxError
+    {
+        rejectForeignKeyword()
+        var start := span
+        if (at("\{")) { return parseBlock().asStatement }
+        if (at("var") && peekText(1) == "(" || at("mut") && peekText(1) == "var" &&
+            peekText(2) == "(")
+        {
+            var mutable := match("mut")
+            expect("var")
+            expect("(")
+            var names := parseNames()
+            expect(":=")
+            skipLines()
+            if (names.length < 2) { throw syntaxError(
+                start,
+                "tuple destructuring needs at least two names",
+                "declare one variable directly",
+            ) }
+            return { form: .Destructure(names, mutable, parseExpression()), span: start }
+        }
+        if (at("var") || at("mut"))
+        {
+            var declaration := parseVariable()
+            return { form: .Variable(declaration), span: declaration.span }
+        }
+        if (at("function"))
+        {
+            var declaration := parseFunction()
+            return { form: .Function(declaration), span: declaration.span }
+        }
+        if (match("return"))
+        {
+            var ends := kind == .Newline || kind == .Semicolon || kind == .RightBrace ||
+                kind == .End
+            return { form: .Return(ends ? null : parseExpression()), span: start }
+        }
+        if (at("if")) { return parseIf() }
+        if (match("while"))
+        {
+            var condition := parseParenthesized()
+            return { form: .While(
+                { condition: condition,
+                    body: parseBlock(),
+                    isDoWhile: false,
+                    label: label },
+            ), span: start }
+        }
+        if (match("do"))
+        {
+            var body := parseBlock()
+            skipLines()
+            expect("while")
+            return { form: .While(
+                { condition: parseParenthesized(),
+                    body: body,
+                    isDoWhile: true,
+                    label: label },
+            ), span: start }
+        }
+        if (match("for")) { return parseFor(start, label) }
+        if (match("lock"))
+        {
+            expect("(")
+            mut var names: Token[] = []
+            do
+            {
+                skipLines()
+                names.push(identifier())
+                skipLines()
+            }
+            while (match(","))
+            expect(")")
+            return { form: .Lock(names, parseBlock()), span: start }
+        }
+        if (match("unsafe"))
+        {
+            unsafeDepth += 1
+            defer unsafeDepth -= 1
+            return { form: .Unsafe(parseBlock()), span: start }
+        }
+        if (match("defer"))
+        {
+            var body := textAfterLines() == "\{" ? parseBlock().asStatement : parseStatement()
+            switch (body.form)
+            {
+                .Variable(_) or .Destructure(..) or .Function(_) => throw syntaxError(
+                    body.span,
+                    "`defer` runs its statement when the block ends, so a declaration there would be gone at once",
+                    "declare it before `defer`, and defer what uses it",
+                )
+                _ => { }
+            }
+            return { form: .Defer(body), span: start }
+        }
+        if (at("break") || at("continue"))
+        {
+            var isBreak := take().text == "break"
+            var target: string? = kind == .Identifier ? take().text : null
+            return { form: .Jump({ isBreak: isBreak, label: target }), span: start }
+        }
+        if (match("try")) { return parseTry(start) }
+        if (match("switch"))
+        {
+            var subject := parseParenthesized()
+            return { form: .Switch(subject, parseSwitchArms(false)), span: start }
+        }
+        if (kind == .Identifier && peekText(1) == ":" && startsLoop(peekText(2)))
+        {
+            var loopLabel := take().text
+            take()
+            return parseStatement(loopLabel)
+        }
+        var expression := parseExpression()
+        if (isAssignment(text))
+        {
+            var operator := take().text
+            skipLines()
+            return { form: .Assignment(
+                expression,
+                operator,
+                parseExpression(),
+            ), span: expression.span }
+        }
+        return { form: .Expression(expression), span: expression.span }
+    }
+
+    /// Names separated by commas, up to and with a `)`.
+    parseNames(): Token[] or SyntaxError
+    {
+        mut var names: Token[] = []
+        do
+        {
+            skipLines()
+            names.push(identifier())
+            skipLines()
+        }
+        while (moreItems(")"))
+        expect(")")
+        return names
+    }
+
+    parseFor(start: Span, label: string?): syntax.Statement or SyntaxError
+    {
+        expect("(")
+        mut var names: Token[]? = null
+        mut var name := "(tuple)"
+        if (match("("))
+        {
+            var found := parseNames()
+            if (found.length < 2)
+            {
+                throw syntaxError(
+                    start,
+                    "tuple destructuring needs at least two names",
+                    "use one loop variable",
+                )
+            }
+            names = found
+        }
+        else
+        {
+            name = identifier().text
+        }
+        var indexName: string? = match(",") ? identifier().text : null
+        expect("in")
+        expressionNesting += 1
+        var collection := parseExpression()
+        skipLines()
+        expect(")")
+        expressionNesting -= 1
+        return { form: .For(
+            { name: name,
+                indexName: indexName,
+                collection: collection,
+                body: parseBlock(),
+                label: label,
+                names: names },
+        ), span: start }
+    }
+
+    parseIf(): syntax.Statement or SyntaxError
+    {
+        var start := expect("if").span
+        var condition := parseParenthesized()
+        var then := parseBlock()
+        mut var otherwise: syntax.Statement? = null
+        if (textAfterLines() == "else")
+        {
+            skipLines()
+            take()
+            otherwise = at("if") ? parseIf() : parseBlock().asStatement
+        }
+        return { form: .If(
+            { condition: condition,
+                then: then,
+                otherwise: otherwise },
+        ), span: start }
+    }
+
+    parseTry(start: Span): syntax.Statement or SyntaxError
+    {
+        var body := parseBlock()
+        mut var catches: syntax.CatchSyntax[] = []
+        while (textAfterLines() == "catch")
+        {
+            skipLines()
+            var clause := take().span
+            mut var name: string? = null
+            mut var type: syntax.TypeSyntax? = null
+            if (match("("))
+            {
+                name = identifier().text
+                expect(":")
+                type = parseType()
+                expect(")")
+            }
+            catches.push({ name: name, type: type, body: parseBlock(), span: clause })
+        }
+        mut var cleanup: syntax.Block? = null
+        if (textAfterLines() == "finally")
+        {
+            skipLines()
+            take()
+            cleanup = parseBlock()
+        }
+        if (catches.isEmpty && cleanup == null)
+        {
+            throw syntaxError(
+                start,
+                "a `try` needs a `catch` or `finally`",
+                "add a handler or a `finally` block",
+                "CHI0034",
+            )
+        }
+        return { form: .Try({ body: body, catches: catches, cleanup: cleanup }), span: start }
+    }
+
+    // Expressions
+
+    parseParenthesized(): syntax.Expression or SyntaxError
+    {
+        expect("(")
+        expressionNesting += 1
+        var expression := parseExpression()
+        skipLines()
+        if (isAssignment(text)) { throw syntaxError(
+            span,
+            "assignment is a statement and can't be used as an expression",
+            "use `==` for comparison, or a separate assignment statement",
+            "CHI0029",
+        ) }
+        expect(")")
+        expressionNesting -= 1
+        return expression
+    }
+
+    /// A `guard` ends at its switch arm's `=>`, so it isn't a lambda even where it looks like one, as
+    /// in `x when ready => ...`.
+    parseExpression(minimum: int = 0, guard: bool = false): syntax.Expression or SyntaxError
+    {
+        recursion += 1
+        if (recursion > 256)
+        {
+            throw syntaxError(
+                span,
+                "expression nesting is too deep",
+                "split it into smaller expressions",
+            )
+        }
+        if (expressionNesting > 0)
+        {
+            skipLines()
+        }
+        mut var left := parsePostfix(minimum == 0 && !guard && isLambda() ? parseLambda() : parseOperand())
+        while (true)
+        {
+            continueExpressionLine()
+            if (at("is") && minimum <= 5)
+            {
+                var test := take().span
+                skipLines()
+                left = { form: .Is(left, parsePattern()), span: test }
+                continue
+            }
+            var strength := precedence(text)
+            if (strength == 0 || strength < minimum)
+            {
+                break
+            }
+            var operator := take()
+            skipLines()
+            if (operator.text == "as")
+            {
+                left = { form: .Cast(left, parseType()), span: operator.span }
+                continue
+            }
+            var right := parseExpression(operator.text == "??" ? strength : strength + 1)
+            left = { form: .Binary(left, operator.text, right), span: left.span }
+            if (strength >= 4 && strength <= 6 && precedence(text) == strength)
+            {
+                throw syntaxError(
+                    span,
+                    "comparisons and ranges can't be chained",
+                    "combine separate comparisons with `&&`",
+                )
+            }
+        }
+        if (minimum == 0 && match("?"))
+        {
+            skipLines()
+            var then := parseExpression()
+            expect(":")
+            skipLines()
+            left = { form: .Conditional(
+                left,
+                then,
+                parseExpression(guard: guard),
+            ), span: left.span }
+        }
+        recursion -= 1
+        return left
+    }
+
+    /// A line break inside brackets, or before a line that continues the expression.
+    continueExpressionLine()
+    {
+        if (expressionNesting > 0) { skipLines() }
+        else if (kind == .Newline &&
+            continuesLine(textAfterLines(), unsafeDepth > 0)) { skipLines() }
+    }
+
+    /// An expression without binary operators or what may follow it.
+    parseOperand(): syntax.Expression or SyntaxError
+    {
+        switch (text)
+        {
+            "-" or "!" or "~" or "+" or "await" or "spawn" or "&" or "*" =>
+            {
+                var operator := take()
+                skipLines()
+                return { form: .Unary(operator.text, parseExpression(14)), span: operator.span }
+            }
+            "throw" =>
+            {
+                var start := take().span
+                skipLines()
+                return { form: .Throw(parseExpression()), span: start }
+            }
+            _ => return parsePrimary()
+        }
+    }
+
+    parsePrimary(): syntax.Expression or SyntaxError
+    {
+        rejectForeignKeyword()
+        var token := current
+        if (token.kind == .String || token.kind == .Integer || token.kind == .Float ||
+            token.kind == .Character || token.text == "true" || token.text == "false" ||
+            token.text == "null")
+        {
+            take()
+            return token.pieces == null ? { form: .Literal(readLiteral(token)), span: token.span } : parseInterpolation(token)
+        }
+        if (at("(")) { return parseTuple() }
+        if (at("[")) { return parseCollection() }
+        if (match("\{"))
+        {
+            var object := parseObject(token.span)
+            return { form: .Object(object.fields), span: object.span }
+        }
+        if (match(".")) { return { form: .Member(
+            { receiver: null,
+                name: identifier().text,
+                optional: false },
+        ), span: token.span } }
+        if (match("switch"))
+        {
+            var subject := parseParenthesized()
+            return { form: .Switch(subject, parseSwitchArms(true)), span: token.span }
+        }
+        if (token.kind == .Identifier)
+        {
+            take()
+            return { form: .Name(token.text), span: token.span }
+        }
+        throw syntaxError(
+            token.span,
+            "expected an expression, found `{token.text}`",
+            "check the expression syntax in chimera-spec.md",
+        )
+    }
+
+    parseInterpolation(token: Token): syntax.Expression or SyntaxError
+    {
+        mut var parts: syntax.Expression[] = []
+        for (piece in token.pieces ?? [])
+        {
+            var inner := piece.tokens
+            if (inner == null)
+            {
+                parts.push({ form: .Literal(.Text(piece.text ?? "")), span: piece.span })
+                continue
+            }
+            var parser := Parser(source: source, tokens: inner, expressionNesting: 1)
+            parts.push(parser.parseExpression())
+            parser.skipLines()
+            if (parser.kind != .End)
+            {
+                throw syntaxError(
+                    parser.span,
+                    "expected the end of the interpolation expression",
+                    "put a single expression inside the braces",
+                )
+            }
+        }
+        return { form: .Interpolation(parts), span: token.span }
+    }
+
+    /// An expression in parentheses, or a tuple. A tuple's elements can be labeled, as in
+    /// `(min: 1, max: 9)`; no expression starts with a name and a colon, and a lambda's parameters
+    /// were told apart before.
+    parseTuple(): syntax.Expression or SyntaxError
+    {
+        var start := expect("(").span
+        expressionNesting += 1
+        mut var labels: string?[] = []
+        mut var elements: syntax.Expression[] = []
+        do
+        {
+            if (!elements.isEmpty && at(")"))
+            {
+                break
+            }
+            skipLines()
+            labels.push(takeLabel())
+            elements.push(parseExpression())
+            if (elements.length > 1)
+            {
+                skipLines()
+            }
+        }
+        while (match(","))
+        skipLines()
+        expect(")")
+        expressionNesting -= 1
+        if (elements.length == 1)
+        {
+            if (labels[0] != null) { throw syntaxError(
+                start,
+                "a tuple has at least two elements",
+                "remove the label, or add an element",
+            ) }
+            return elements[0]
+        }
+        return { form: .Tuple(
+            { elements: elements,
+                labels: labels.any(label => label != null) ? labels : null },
+        ), span: start }
+    }
+
+    /// A list or a map in brackets.
+    parseCollection(): syntax.Expression or SyntaxError
+    {
+        var start := expect("[").span
+        expressionNesting += 1
+        skipLines()
+        mut var elements: syntax.Expression[] = []
+        mut var entries: syntax.MapEntry[] = []
+        var emptyMap := match(":")
+        if (emptyMap)
+        {
+            skipLines()
+        }
+        else if (!at("]"))
+        {
+            do
+            {
+                skipLines()
+                var item := parseExpression()
+                skipLines()
+                if (!entries.isEmpty || elements.isEmpty && at(":"))
+                {
+                    expect(":")
+                    skipLines()
+                    entries.push({ key: item, value: parseExpression() })
+                }
+                else
+                {
+                    elements.push(item)
+                }
+                skipLines()
+            }
+            while (moreItems("]"))
+        }
+        expect("]")
+        expressionNesting -= 1
+        return { form: emptyMap || !entries.isEmpty ? .Map(entries) : .List(elements), span: start }
+    }
+
+    /// An object literal, after its `\{`.
+    parseObject(start: Span): syntax.ObjectSyntax or SyntaxError
+    {
+        expressionNesting += 1
+        mut var fields: syntax.ObjectField[] = []
+        skipLines()
+        if (!at("\}"))
+        {
+            do
+            {
+                skipLines()
+                var name := identifier()
+                fields.push(
+                    { name: name,
+                        value: match(":") ? parseExpression() : { form: .Name(name.text),
+                            span: name.span } },
+                )
+                skipLines()
+            }
+            while (moreItems("\}"))
+        }
+        expect("\}")
+        expressionNesting -= 1
+        return { fields: fields, span: start }
+    }
+
+    parsePostfix(operand: syntax.Expression): syntax.Expression or SyntaxError
+    {
+        mut var expression := operand
+        while (true)
+        {
+            if (expressionNesting > 0)
+            {
+                skipLines()
+            }
+            else if (kind == .Newline)
+            {
+                var next := textAfterLines()
+                if ((next == "." || next == "?.") && !looksLikeSwitchArm())
+                {
+                    skipLines()
+                }
+            }
+            // `<` after a name is a type argument list only when its `>` is followed by `(`; otherwise it's "less than".
+            if (at("<") && takesTypeArguments(expression) && looksLikeTypeArguments())
+            {
+                take()
+                mut var types: syntax.TypeSyntax[] = []
+                do
+                {
+                    types.push(parseType())
+                }
+                while (match(","))
+                expectGreater()
+                expression = { form: .TypeArguments(expression, types), span: expression.span }
+            }
+            else if (match("("))
+            {
+                expression = { form: .Call(expression, parseArguments()), span: expression.span }
+            }
+            else if (at(".") || at("?."))
+            {
+                var optional := take().text == "?."
+                expression = { form: .Member(
+                    { receiver: expression,
+                        name: identifier().text,
+                        optional: optional },
+                ), span: expression.span }
+            }
+            else if (at("with") && peekText(1) == "\{")
+            {
+                var start := take().span
+                expression = { form: .With(expression, parseObject(take().span)), span: start }
+            }
+            else if (match("["))
+            {
+                expressionNesting += 1
+                var index := parseExpression()
+                skipLines()
+                expect("]")
+                expressionNesting -= 1
+                expression = { form: .Index(expression, index), span: expression.span }
+            }
+            else
+            {
+                return expression
+            }
+        }
+        return expression
+    }
+
+    /// A call's arguments, after its `(`.
+    parseArguments(): syntax.ArgumentSyntax[] or SyntaxError
+    {
+        expressionNesting += 1
+        mut var arguments: syntax.ArgumentSyntax[] = []
+        skipLines()
+        if (!at(")"))
+        {
+            do
+            {
+                skipLines()
+                var start := span
+                var mutable := match("mut")
+                var name := takeLabel()
+                arguments.push(
+                    { name: name,
+                        mutable: mutable,
+                        value: parseExpression(),
+                        span: start },
+                )
+                skipLines()
+            }
+            while (moreItems(")"))
+        }
+        expect(")")
+        expressionNesting -= 1
+        return arguments
+    }
+
+    takesTypeArguments(expression: syntax.Expression): bool => switch (expression.form)
+    {
+        .Name(_) or .Member(..) => true
+        _ => false
+    }
+
+    looksLikeTypeArguments(): bool
+    {
+        mut var depth := 0
+        for (index in position..<tokens.length)
+        {
+            var text := tokens[index].text
+            switch (text)
+            {
+                "<" => depth += 1
+                ">" or ">>" =>
+                {
+                    depth -= text.length
+                    if (depth <= 0)
+                    {
+                        return depth == 0 && index + 1 < tokens.length &&
+                            tokens[index + 1].text == "("
+                    }
+                }
+                "," or "." or "?" or "[" or "]" or "*" => { }
+                _ =>
+                {
+                    if (tokens[index].kind != .Identifier)
+                    {
+                        return false
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    isLambda(): bool
+    {
+        if (kind == .Identifier && peekText(1) == "=>") { return true }
+        if (!at("(")) { return false }
+        var close := closingParenthesis(position)
+        if (close + 1 >= tokens.length) { return false }
+        if (tokens[close + 1].text == "=>") { return true }
+        if (tokens[close + 1].text != ":") { return false }
+        mut var index := close + 2
+        while (index < tokens.length && tokens[index].kind != .Newline &&
+            tokens[index].kind != .End)
+        {
+            if (tokens[index].text == "=>") { return true }
+            index += 1
+        }
+        return false
+    }
+
+    parseLambda(): syntax.Expression or SyntaxError
+    {
+        var start := span
+        mut var parameters: syntax.ParameterSyntax[] = []
+        if (at("("))
+        {
+            parameters = parseParameters(lambda: true)
+        }
+        else
+        {
+            var name := identifier()
+            parameters.push(
+                { name: name.text,
+                    type: null,
+                    mutable: false,
+                    default: null,
+                    span: name.span },
+            )
+        }
+        var result: syntax.TypeSyntax? = match(":") ? parseType(functionReturn: true) : null
+        expect("=>")
+        skipLines()
+        if (at("\{") && peekKind(1) == .Identifier &&
+            (peekText(2) == "," || peekText(2) == ":" && !startsLoop(peekText(3))))
+        {
+            throw syntaxError(
+                span,
+                "an object literal right after `=>` needs parentheses",
+                "wrap it in parentheses: `value => (\{ field: value \})`",
+                "CHI0028",
+            )
+        }
+        if (at("\{"))
+        {
+            return { form: .Lambda(
+                { parameters: parameters,
+                    returnType: result,
+                    body: parseBlock(),
+                    expressionBody: null },
+            ), span: start }
+        }
+        return { form: .Lambda(
+            { parameters: parameters,
+                returnType: result,
+                body: null,
+                expressionBody: parseExpression() },
+        ), span: start }
+    }
+
+    // Switches and patterns
+
+    /// The arms of a `switch`, whose bodies are expressions when it gives a value.
+    parseSwitchArms(givesValue: bool): syntax.SwitchArmSyntax[] or SyntaxError
+    {
+        skipLines()
+        expect("\{")
+        var nesting := expressionNesting
+        expressionNesting = 0
+        switchArmDepth += 1
+        skipLines()
+        mut var arms: syntax.SwitchArmSyntax[] = []
+        while (!at("\}"))
+        {
+            var start := span
+            mut var patterns: syntax.PatternSyntax[] = [parsePattern()]
+            while (match("or")) { patterns.push(parsePattern()) }
+            var guard: syntax.Expression? = match("when") ? parseExpression(guard: true) : null
+            expect("=>")
+            skipLines()
+            var value: syntax.Expression? = givesValue ? parseExpression() : null
+            var body: syntax.Statement? = givesValue ? null : parseStatement()
+            arms.push({ patterns: patterns, guard: guard, value: value, body: body, span: start })
+            match(",")
+            endStatement()
+        }
+        expect("\}")
+        switchArmDepth -= 1
+        expressionNesting = nesting
+        return arms
+    }
+
+    /// Whether the line after this one is a switch arm, which can start with a `.` as a method call can.
+    looksLikeSwitchArm(): bool
+    {
+        if (switchArmDepth == 0)
+        {
+            return false
+        }
+        mut var index := position
+        while (tokens[index].kind == .Newline)
+        {
+            index += 1
+        }
+        mut var depth := 0
+        while (index < tokens.length && tokens[index].kind != .Newline &&
+            tokens[index].kind != .End)
+        {
+            switch (tokens[index].text)
+            {
+                "(" or "[" => depth += 1
+                ")" or "]" => depth -= 1
+                "=>" or "when" =>
+                {
+                    if (depth == 0)
+                    {
+                        return true
+                    }
+                }
+                _ => { }
+            }
+            index += 1
+        }
+        return false
+    }
+
+    parsePattern(): syntax.PatternSyntax or SyntaxError
+    {
+        var start := span
+        if (match(".")) { return parseCasePattern(null, start) }
+        if (match("("))
+        {
+            mut var elements: syntax.PatternSyntax[] = []
+            do
+            {
+                skipLines()
+                elements.push(parsePattern())
+                skipLines()
+            }
+            while (moreItems(")"))
+            expect(")")
+            if (elements.length < 2) { throw syntaxError(
+                start,
+                "a tuple pattern needs at least two elements",
+                "match the value directly",
+            ) }
+            return { form: .Tuple(elements), span: start }
+        }
+        if (kind == .Identifier && !at("true") && !at("false") && !at("null"))
+        {
+            var name := take()
+            if (match(".")) { return parseCasePattern(name.text, name.span) }
+            return { form: .Binding(name.text), span: name.span }
+        }
+        var literal := parseSignedLiteral()
+        if (at("..<") || at("..="))
+        {
+            var inclusive := take().text == "..="
+            return { form: .Range(literal, parseSignedLiteral(), inclusive), span: start }
+        }
+        return { form: .Literal(literal), span: start }
+    }
+
+    parseCasePattern(typeName: string?, start: Span): syntax.PatternSyntax or SyntaxError
+    {
+        var name := identifier()
+        mut var fields: syntax.PatternField[] = []
+        mut var rest := false
+        if (match("("))
+        {
+            if (!at(")"))
+            {
+                do
+                {
+                    if (match(".."))
+                    {
+                        rest = true
+                        break
+                    }
+                    var label := takeLabel()
+                    fields.push({ name: label, pattern: parsePattern() })
+                }
+                while (match(","))
+            }
+            if (rest && !at(")"))
+            {
+                throw syntaxError(
+                    span,
+                    "`..` matches the remaining fields, so it comes last",
+                    "move `..` to the end of the pattern",
+                )
+            }
+            expect(")")
+        }
+        return { form: .Case(
+            { typeName: typeName,
+                name: name.text,
+                fields: fields,
+                rest: rest },
+        ), span: start }
+    }
+
+    // Literals
+
+    /// A literal, and a `-` before it if there is one.
+    parseSignedLiteral(): syntax.Literal or SyntaxError
+    {
+        var negative := match("-")
+        var literal := readLiteral(take())
+        if (negative && literal is .Integer(value)) { return .Integer(value.negated) }
+        return literal
+    }
+
+    readLiteral(token: Token): syntax.Literal or SyntaxError
+    {
+        switch (token.kind)
+        {
+            .String => return .Text(token.value ?? "")
+            .Character => return .Character((token.value ?? "").chars()[0].code)
+            .Float =>
+            {
+                var number := validSeparators(token.text) ? float.parse(token.text.replace(
+                    "_",
+                    "",
+                )) : null
+                // The difference of an infinity and itself isn't a number.
+                if (number == null || number - number != 0.0)
+                {
+                    throw syntaxError(
+                        token.span,
+                        "invalid floating-point literal",
+                        "write digits around the decimal point and a valid exponent",
+                    )
+                }
+                return .Float(number)
+            }
+            .Integer => return .Integer(readInteger(token))
+            _ => { }
+        }
+        switch (token.text)
+        {
+            "true" => return .Boolean(true)
+            "false" => return .Boolean(false)
+            "null" => return .Null
+            _ => throw syntaxError(
+                token.span,
+                "expected a literal pattern",
+                "use a literal, binding, range or enum case",
+            )
+        }
+    }
+
+    readInteger(token: Token): syntax.Whole or SyntaxError
+    {
+        var prefix := token.text.slice(0, token.text.length.min(2))
+        var radix: u64 = switch (prefix)
+        {
+            "0x" => 16
+            "0b" => 2
+            "0o" => 8
+            _ => 10
+        }
+        var digits := radix == 10 ? token.text : token.text.slice(2)
+        if (digits.isEmpty || digits.startsWith("_") || digits.endsWith("_") ||
+            digits.contains("__"))
+        { throw syntaxError(
+            token.span,
+            "integer literal is invalid or doesn't fit its type",
+            "use valid digits with separators between them",
+        ) }
+        mut var value: u64 = 0
+        mut var large := false
+        for (byte in digits.bytes())
+        {
+            if (byte == 0x5F) { continue }
+            var letter := byte | 0x20
+            var digit: u64 = isDigit(byte) ? byte as u64 - 0x30 : letter >= 0x61 &&
+                letter <= 0x66 ? letter as u64 - 0x61 + 10 : 99
+            if (digit >= radix) { throw syntaxError(
+                token.span,
+                "invalid integer literal",
+                "use valid digits for this number base",
+            ) }
+            if (value > (18446744073709551615 - digit) / radix) { large = true }
+            value = value &* radix &+ digit
+        }
+        return { magnitude: large ? 0 : value, large: large }
+    }
+}
+
+/// What follows the parameters of a function: `: Type or Error`.
+struct ReturnType
+{
+    type: syntax.TypeSyntax?
+    errors: syntax.TypeSyntax[]
+}
+
+/// What follows the parameters of a function type: `=> Type or Error`.
+struct FunctionReturn
+{
+    type: syntax.TypeSyntax
+    errors: syntax.TypeSyntax[]
+}
+
+struct Body
+{
+    block: syntax.Block?
+    expression: syntax.Expression?
+}

@@ -181,10 +181,23 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         foreach (var function in unit.Functions.Where(function => function.ExportName is not null && function.Body is not null)) { EmitExport(function); }
         functions.Owner = null;
         EmitCallbacks();
+        FindFieldTypes();
         var definitions = structTypes.Select(pair => pair.Value + " = type " + ((pair.Key.Definition ?? pair.Key).Packed ? "<{ " : "{ ") + string.Join(", ", pair.Key.Fields.Select(field => T(field.Type))) + ((pair.Key.Definition ?? pair.Key).Packed ? " }>" : " }"))
             .Concat(classTypes.Select(pair => pair.Value + " = type { ptr" + (release ? "" : ", i64") + string.Concat(pair.Key.Fields.Select(field => ", " + T(field.Type))) + " }")).ToArray();
         return new(unit.Modules[0].Syntax.Source.Path, target.Triple, definitions, globals.Pieces, declarations.Values.ToArray(), functions.Pieces,
             release ? [] : metadata.ToArray(), release ? "" : $"!llvm.dbg.cu = !{{!{compileUnit}}}\n!llvm.module.flags = !{{{string.Join(", ", debugFlags.Select(id => "!" + id))}}}\n");
+    }
+
+    // A struct's definition names the types of its fields, and those can be structs that nothing else in
+    // the program uses, such as `Box<int>` in a struct that's never made. They need definitions too.
+    private void FindFieldTypes()
+    {
+        int known;
+        do
+        {
+            known = structTypes.Count;
+            foreach (var field in structTypes.Keys.Concat(classTypes.Keys).SelectMany(type => type.Fields).ToArray()) { _ = T(field.Type); }
+        } while (structTypes.Count > known);
     }
 
     // Release builds count references inline (FastPaths), mostly inside the retain and release
@@ -231,11 +244,16 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         TypeKind.Range => "{ i64, i64, i1 }",
         _ => throw new InvalidOperationException("unsupported LLVM type")
     };
-    private string StructType(TypeSymbol type)
+    private string StructType(TypeSymbol type) => LayoutName(type, "chi.type.", structTypes);
+    // The LLVM name of a struct's or an object's layout. Generic types whose arguments differ only in a
+    // tuple's labels are different types, but they have the same layout and name, defined once.
+    private readonly Dictionary<TypeSymbol, string> layoutNames = [];
+    private string LayoutName(TypeSymbol type, string prefix, Dictionary<TypeSymbol, string> definitions)
     {
-        if (structTypes.FirstOrDefault(pair => Types.Same(pair.Key, type)).Value is { } existing) { return existing; }
-        var name = "%\"chi.type." + Escape(TypeKey(type)) + "\"";
-        structTypes.Add(type, name);
+        if (layoutNames.TryGetValue(type, out var existing)) { return existing; }
+        var name = "%\"" + prefix + Escape(TypeKey(type)) + "\"";
+        layoutNames.Add(type, name);
+        if (!definitions.ContainsValue(name)) { definitions.Add(type, name); }
         return name;
     }
     private string Size(TypeSymbol type) => $"ptrtoint (ptr getelementptr ({T(type)}, ptr null, i32 1) to i64)";
@@ -509,6 +527,8 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
                 F.Emit($"store {T(parameter.Type)} %p{index}, ptr {address}");
             }
         }
+        // Before the defaults, because a task that one of them spawns is the function's own too (17.3).
+        if (symbol.Spawns && unit.Concurrent) { current.ScopeMarker = RawCall("i64", "chi_scope_enter"); }
         for (var index = 0; index < symbol.Defaults.Count; index++)
         {
             if (symbol.Defaults[index] is not { } expression) { continue; }
@@ -516,11 +536,15 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             var ready = F.Fresh("provided");
             F.Branch("%has" + index, ready, compute);
             F.Mark(compute);
-            var value = EmitExpression(expression);
-            if (!F.Dead) { Store(current.Variables[symbol.Parameters[index]], value); F.Branch(ready); }
+            // The caller's statement doesn't show what a default reads, so it takes the lock itself (17.6).
+            Protected([expression], () =>
+            {
+                var value = EmitExpression(expression);
+                if (!F.Dead) { Store(current.Variables[symbol.Parameters[index]], value); }
+            });
+            if (!F.Dead) { F.Branch(ready); }
             F.Mark(ready);
         }
-        if (symbol.Spawns && unit.Concurrent) { current.ScopeMarker = RawCall("i64", "chi_scope_enter"); }
         if (SharedMethod(symbol))
         {
             // The caller keeps the object alive for the whole call, after the locals are released.
@@ -549,9 +573,24 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             F.Emit($"store ptr {chosen}, ptr {current.Error}");
             var drop = F.Value($"select i1 {keep}, ptr {failure}, ptr null");
             RawCall("void", "chi_release", "ptr " + drop);
+            if (value is not (null or "zeroinitializer") && NeedsRelease(symbol.ReturnType))
+            {
+                // A task's error takes the place of the value, which the caller never gets then.
+                var failed = F.Fresh("return.failed"); var ready = F.Fresh("return.ready");
+                F.Branch(F.Value($"icmp ne ptr {chosen}, null"), failed, ready);
+                F.Mark(failed);
+                ReleaseRaw(value, symbol.ReturnType);
+                Leave("zeroinitializer");
+                F.Mark(ready);
+            }
         }
-        if (current.SharedThis is { } shared) { RawCall("void", "chi_object_unlock", "ptr " + shared); }
-        F.Emit(value is null ? "ret void" : $"ret {T(symbol.ReturnType)} {value}");
+        Leave(value);
+
+        void Leave(string? result)
+        {
+            if (current.SharedThis is { } shared) { RawCall("void", "chi_object_unlock", "ptr " + shared); }
+            F.Emit(result is null ? "ret void" : $"ret {T(symbol.ReturnType)} {result}");
+        }
     }
 
     // A test program's entry point runs the test its first argument numbers, each through an entry

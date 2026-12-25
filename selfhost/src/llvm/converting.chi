@@ -1,0 +1,312 @@
+/// Conversions, between numbers and to optionals, errors and interfaces.
+import { Bound } from bound
+import { highest, lowest } from llvm.arithmetic
+import { Place, Value, floatConstant } from llvm.code
+import { Emitter } from llvm.emitter
+import llvm.evaluation
+import llvm.failing
+import llvm.helpers
+import llvm.layouts
+import llvm.lists
+import llvm.memory
+import llvm.objects
+import llvm.runtime
+import { mathInstructions } from llvm.runtime
+import std.math
+import { TypeId } from symbols
+
+var infinity := "0x7FF0000000000000"
+
+export extension Emitter
+{
+    convertNode(node: Bound, to: TypeId, isChecked: bool): Value
+    {
+        var value := evaluate(node)
+        var from := value.type
+        if (out.isDead) { return empty(to) }
+        if (types.same(from, to)) { return value }
+        if (kindOf(to) != .Optional)
+        {
+            var needsCheck := isChecked &&
+                !(kindOf(to) == .Float && info(to).bits == 32 && fitsSingle(node))
+            return convert(value, to, needsCheck)
+        }
+        if (kindOf(from) == .Null) { return empty(to) }
+        var element := elementOf(to)
+        if (kindOf(from) == .Optional)
+        {
+            var flag := hasValue(value.code, from)
+            var result := choose(flag, to, () =>
+            {
+                var inner := unwrapped(value.code, from)
+                retain(inner, elementOf(from))
+                var converted := convert(own(inner, elementOf(from)), element, isChecked)
+                return own(wrapped(take(converted), to), to)
+            }, () => empty(to))
+            release(value)
+            return result
+        }
+        var item := convert(value, element, isChecked)
+        return own(wrapped(take(item), to), to)
+    }
+
+    /// Whether a float is always in an f32's range (or infinite, or not a number), so converting it needs no check. A check
+    /// reads the float itself, which keeps LLVM from working out `math.sqrt(x as float) as f32` as the f32 square root it
+    /// equals, a much faster instruction.
+    fitsSingle(node: Bound): bool
+    {
+        switch (node.form)
+        {
+            .Conversion(value, _) => return kindOf(value.type) == .Integer ||
+                kindOf(value.type) == .Float && info(value.type).bits == 32
+            .Unary(operator, operand) => return operator == "-" && fitsSingle(operand)
+            .Call(call) =>
+            {
+                var direct := call.direct
+                var name := direct == null ? null : functionOf(direct).intrinsic
+                if (name == null || !mathInstructions.containsKey(name) ||
+                    call.arguments.length != 1)
+                {
+                    return false
+                }
+                var argument := call.arguments[0]
+                return argument != null && fitsSingle(argument)
+            }
+            _ => return false
+        }
+    }
+
+    convert(value: Value, to: TypeId, isChecked: bool): Value
+    {
+        var from := value.type
+        if (types.same(from, to)) { return value }
+        if (kindOf(from) == .Never || out.isDead) { return empty(to) }
+        var a := info(from)
+        var b := info(to)
+        if (b.kind == .Interface && a.kind != .Interface) { return boxInterface(value, to) }
+        if (b.kind == .Error && a.isError) { return own(boxError(value), types.anyError) }
+        // Function types that differ only in the errors they declare are the same at run time.
+        if (a.kind == .Function && b.kind == .Function) { return value with { type: to } }
+        if (a.kind == .List && b.kind == .List) { return convertList(value, to, isChecked) }
+        if (a.kind == .Array && b.kind == .Array) { return convertArray(value, to, isChecked) }
+        if (a.kind == .Pointer && b.kind == .Pointer) { return value with { type: to } }
+        if (a.kind == .Pointer) { return Value(
+            code: out.value("ptrtoint ptr {value.code} to i64"),
+            type: to,
+        ) }
+        if (b.kind == .Pointer) { return Value(
+            code: out.value("inttoptr i64 {value.code} to ptr"),
+            type: to,
+        ) }
+        if (a.kind == .Float && b.kind == .Float) { return resizeFloat(value, to, isChecked) }
+        if (a.kind == .Integer && b.kind == .Float)
+        {
+            return Value(
+                code: out.value("{a.unsigned ? "uitofp" : "sitofp"} {llvm(from)} {value.code} to {llvm(to)}"),
+                type: to,
+            )
+        }
+        if (a.kind == .Float && b.kind == .Integer) { return wholePart(value, to, isChecked) }
+        if (a.kind == .Integer && b.kind == .Integer) { return resizeInteger(value, to, isChecked) }
+        panic("`{types.display(from)}` can't become `{types.display(to)}`")
+    }
+
+    resizeFloat(value: Value, to: TypeId, isChecked: bool): Value
+    {
+        var from := llvm(value.type)
+        var bits := info(value.type).bits
+        var target := info(to).bits
+        var converted := out.value("{target > bits ? "fpext" : "fptrunc"} {from} {value.code} to {llvm(to)}")
+        if (isChecked && target < bits)
+        {
+            var first := runtime(from, "llvm.fabs.f{bits}", ["{from} {value.code}"])
+            var last := runtime(llvm(to), "llvm.fabs.f{target}", ["{llvm(to)} {converted}"])
+            var isFinite := out.value("fcmp olt {from} {first}, {infinity}")
+            var isTooLarge := out.value("fcmp oeq {llvm(to)} {last}, {infinity}")
+            trapIf(out.value("and i1 {isFinite}, {isTooLarge}"), "numeric conversion out of range")
+        }
+        return Value(code: converted, type: to)
+    }
+
+    /// A float as an integer, without its fraction.
+    wholePart(value: Value, to: TypeId, isChecked: bool): Value
+    {
+        var from := llvm(value.type)
+        var item := info(to)
+        if (isChecked && target.isX64 &&
+            !(item.unsigned && item.bits == 64)) { return Value(
+                code: checkedWholePart(value, to),
+                type: to,
+            ) }
+        if (isChecked)
+        {
+            // The value fits when its whole part, toward zero, is from the type's minimum to its maximum, which is when the
+            // value itself is above minimum - 1 and below maximum + 1. Comparing the value directly spares truncating it,
+            // which x86-64 without SSE4.1 can only do by calling truncf.
+            var upper := math.pow(2, (item.unsigned ? item.bits : item.bits - 1) as float)
+            var low := out.value("fcmp ogt {from} {value.code}, {floatConstant(belowLowest(item.bits, item.unsigned, info(value.type).bits))}")
+            var high := out.value("fcmp olt {from} {value.code}, {floatConstant(upper)}")
+            var fits := out.value("and i1 {low}, {high}")
+            trapIf(out.value("xor i1 {fits}, true"), "numeric conversion out of range")
+        }
+        return Value(
+            code: out.value("{item.unsigned ? "fptoui" : "fptosi"} {from} {value.code} to {llvm(to)}"),
+            type: to,
+        )
+    }
+
+    /// A checked conversion to any integer type but u64 on x86-64, whose instruction for it returns the least i64 when the
+    /// value doesn't fit an i64. Checking the integer it returns takes one comparison, where checking the float before
+    /// takes two.
+    checkedWholePart(value: Value, to: TypeId): string
+    {
+        var from := llvm(value.type)
+        var item := info(to)
+        var isSingle := info(value.type).bits == 32
+        var vector := isSingle ? "<4 x float>" : "<2 x double>"
+        var name := isSingle ? "llvm.x86.sse.cvttss2si64" : "llvm.x86.sse2.cvttsd2si64"
+        define(name, "declare i64 @\"{name}\"({vector})")
+        var operand := out.value("insertelement {vector} poison, {from} {value.code}, i64 0")
+        var whole := out.value("call i64 @\"{name}\"({vector} {operand})")
+        if (item.bits < 64)
+        {
+            var offset := out.value("sub i64 {whole}, {item.unsigned ? "0" : lowest(item.bits)}")
+            trapIf(
+                out.value("icmp ugt i64 {offset}, {(1 << item.bits) - 1}"),
+                "numeric conversion out of range",
+            )
+            return out.value("trunc i64 {whole} to {llvm(to)}")
+        }
+        // The least i64 is also the right answer for the one float equal to it.
+        var suspect := out.fresh("convert.suspect")
+        var converted := out.fresh("convert.done")
+        var isLowest := out.value("icmp eq i64 {whole}, {lowest(64)}")
+        out.branch(
+            runtime("i1", "llvm.expect.i1", ["i1 {isLowest}", "i1 false"]),
+            suspect,
+            converted,
+        )
+        out.mark(suspect)
+        trapIf(
+            out.value("fcmp une {from} {value.code}, {floatConstant(-9223372036854775808.0)}"),
+            "numeric conversion out of range",
+        )
+        out.jump(converted)
+        out.mark(converted)
+        return whole
+    }
+
+    resizeInteger(value: Value, to: TypeId, isChecked: bool): Value
+    {
+        var from := llvm(value.type)
+        var a := info(value.type)
+        var b := info(to)
+        if (isChecked)
+        {
+            // One trap for both ends, which LLVM makes a single comparison.
+            var below := a.unsigned || !b.unsigned && b.bits >= a.bits ? null :
+                out.value("icmp slt {from} {value.code}, {b.unsigned ? "0" : lowest(b.bits)}")
+            var above := b.bits < a.bits || a.unsigned && !b.unsigned && b.bits <= a.bits ?
+                out.value("icmp {a.unsigned ? "ugt" : "sgt"} {from} {value.code}, {greatest(b.bits, b.unsigned)}") : null
+            var outside := below != null &&
+                above != null ? out.value("or i1 {below}, {above}") : below ?? above
+            if (outside != null) { trapIf(outside, "numeric conversion out of range") }
+        }
+        if (a.bits == b.bits) { return Value(code: value.code, type: to) }
+        var operation := b.bits < a.bits ? "trunc" : a.unsigned ? "zext" : "sext"
+        return Value(code: out.value("{operation} {from} {value.code} to {llvm(to)}"), type: to)
+    }
+
+    /// `values as f32[]`: a new list of each number converted, checked as one `as` is.
+    convertList(list: Value, to: TypeId, isChecked: bool): Value
+    {
+        var from := elementOf(list.type)
+        var result := out.slot("ptr")
+        out.emit("store ptr {take(newList(to))}, ptr {result}")
+        var length := runtime("i64", "chi_list_length", ["ptr {list.code}"])
+        eachIndex("convert", length, at =>
+        {
+            var item := Value(
+                code: out.value("load {llvm(from)}, ptr {listElement(list.code, at, from)}"),
+                type: from,
+            )
+            runtime(
+                "void",
+                "chi_list_push",
+                ["ptr {result}", "ptr {addressOf(convert(item, elementOf(to), isChecked))}"],
+            )
+        })
+        release(list)
+        return own(out.value("load ptr, ptr {result}"), to)
+    }
+
+    /// `values as f32[4]`: each element of a fixed-size array of numbers converted.
+    convertArray(array: Value, to: TypeId, isChecked: bool): Value
+    {
+        var from := array.type
+        var element := elementOf(from)
+        var source := addressOf(array)
+        var result := out.slot(llvm(to))
+        eachIndex("convert", "{info(to).length}", at =>
+        {
+            var address := out.value("getelementptr {llvm(from)}, ptr {source}, i64 0, i64 {at}")
+            var item := Value(code: out.value("load {llvm(element)}, ptr {address}"), type: element)
+            var converted := convert(item, elementOf(to), isChecked)
+            var target := out.value("getelementptr {llvm(to)}, ptr {result}, i64 0, i64 {at}")
+            out.emit("store {llvm(elementOf(to))} {converted.code}, ptr {target}")
+        })
+        return Value(code: load(Place(code: result, type: to)), type: to)
+    }
+
+    /// Emits a loop over the numbers from 0 to before `length`, with labels that start with `prefix`.
+    eachIndex(prefix: string, length: string, body: (string) => void)
+    {
+        var cursor := out.slot("i64")
+        out.emit("store i64 0, ptr {cursor}")
+        loopFrom(
+            cursor,
+            length,
+            out.fresh("{prefix}.check"),
+            out.fresh("{prefix}.body"),
+            out.fresh("{prefix}.end"),
+            body,
+        )
+    }
+
+    loopFrom(
+        cursor: string,
+        length: string,
+        check: string,
+        inside: string,
+        end: string,
+        body: (string) => void,
+    )
+    {
+        out.jump(check)
+        out.mark(check)
+        var at := out.value("load i64, ptr {cursor}")
+        out.branch(out.value("icmp slt i64 {at}, {length}"), inside, end)
+        out.mark(inside)
+        body(at)
+        advance(cursor, at, check)
+        out.mark(end)
+    }
+}
+
+/// The greatest integer of `bits` bits, which is less than 64 for an unsigned one.
+function greatest(bits: int, unsigned: bool): string =>
+    unsigned ? "{(1 << bits) - 1}" : highest(bits)
+
+/// The largest float of `floatBits` bits that's at most one less than the least integer of `bits` bits. A value is above that
+/// number exactly when it's above the float, since no float lies between the two.
+function belowLowest(bits: int, unsigned: bool, floatBits: int): float
+{
+    if (unsigned)
+    {
+        return -1
+    }
+    var power := math.pow(2, (bits - 1) as float)
+    // How far apart floats are just past a power of two.
+    var step := math.pow(2, (bits - 1 - (floatBits == 32 ? 23 : 52)) as float)
+    return -power - (step > 1 ? step : 1)
+}

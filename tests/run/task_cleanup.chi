@@ -1,0 +1,279 @@
+// What a function owns when it finishes is freed, also when its tasks were spawned by a parameter's
+// default, or when a task's error takes the place of the value it was returning (17.3, 17.5).
+enum Fault impl Error
+{
+    Missing
+    Named(name: string)
+}
+
+enum Shape
+{
+    Empty
+    Labeled(label: string)
+}
+
+interface Source
+{
+    read(count: int): string[] or Fault
+}
+
+struct Label
+{
+    text: string
+    size: int
+}
+
+class Node
+{
+    name: string
+
+    destructor()
+    {
+        print("  {name} is gone")
+    }
+}
+
+class Failing
+{
+    mut name: string
+
+    constructor(name: string)
+    {
+        spawn risky()
+        this.name = name
+    }
+
+    destructor()
+    {
+        print("  {name} is gone too")
+    }
+}
+
+class Loader impl Source
+{
+    mut prefix: string
+
+    constructor(prefix: string, task: Task<string> = spawn title("made"))
+    {
+        this.prefix = "{prefix} {await task}"
+    }
+
+    read(count: int): string[] or Fault
+    {
+        spawn risky()
+        return ["{prefix} {count}"]
+    }
+
+    later(task: Task<string> = spawn title("later")): string => "{prefix}, {await task}"
+}
+
+shared class Store
+{
+    mut names: string[] = ["first"]
+
+    add(name: string, task: Task<string> = spawn title("stored")): string[] or Fault
+    {
+        names.push("{name} {await task}")
+        spawn risky()
+        return names
+    }
+
+    count(): int => names.length
+}
+
+function safe(): int => 1
+
+function title(name: string): string => "<{name}>"
+
+function risky(): int or Fault => throw Fault.Missing
+
+function named(name: string): string or Fault => throw Fault.Named(name)
+
+// Tasks spawned by defaults
+
+function one(task: Task<int> = spawn safe()): int => await task
+
+function several(
+    first: Task<string> = spawn title("a"),
+    others: Task<string>[] = [spawn title("b"), spawn title("c")],
+): string
+{
+    mut var text := await first
+    for (task in others)
+    {
+        text += await task
+    }
+    return text
+}
+
+function ignored(_: Task<string> = spawn title("ignored")): string => "nothing awaited"
+
+function failing(task: Task<string> = spawn named("default")): string => await task
+
+function unnoticed(name: string, _: Task<string> = spawn named("unnoticed")): string[] =>
+    ["lost {name}"]
+
+function caught(task: Task<string> = spawn named("caught")): string
+{
+    try
+    {
+        return await task
+    }
+    catch (error: Fault)
+    {
+        return "caught {error}"
+    }
+}
+
+// The second default throws after the first has spawned a task.
+function halfway(
+    task: Task<string> = spawn title("halfway"),
+    name: string = named("second"),
+): string => name + await task
+
+function first<T>(value: T, task: Task<T> = spawn same(value)): T => await task
+
+function same<T>(value: T): T => value
+
+// Values that an error takes the place of
+
+function names(count: int): string[]
+{
+    spawn risky()
+    return ["name {count}"]
+}
+
+function text(count: int): string
+{
+    spawn risky()
+    return "text {count}"
+}
+
+function maybe(count: int): string?
+{
+    spawn risky()
+    return count > 0 ? "maybe {count}" : null
+}
+
+function label(count: int): Label
+{
+    spawn risky()
+    return Label(text: "label {count}", size: count)
+}
+
+function pair(count: int): (string, int[])
+{
+    spawn risky()
+    return ("pair {count}", [count, count])
+}
+
+function shape(count: int): Shape
+{
+    spawn risky()
+    return .Labeled("shape {count}")
+}
+
+function node(count: int): Node
+{
+    spawn risky()
+    return Node(name: "node {count}")
+}
+
+function source(count: int): Source
+{
+    spawn risky()
+    return Loader("source {count}")
+}
+
+function action(count: int): () => string
+{
+    var name := "action {count}"
+    spawn risky()
+    return () => name
+}
+
+function table(count: int): Map<string, string[]>
+{
+    spawn risky()
+    return ["table": ["{count}"]]
+}
+
+function number(count: int): int
+{
+    spawn risky()
+    return count
+}
+
+function deferred(count: int): string[]
+{
+    var name := "deferred {count}"
+    defer print("  leaving {name}")
+    spawn risky()
+    return [name]
+}
+
+function fine(count: int): string[]
+{
+    spawn safe()
+    return ["fine {count}"]
+}
+
+function attempt(what: string, work: () => void)
+{
+    try
+    {
+        work()
+        print("{what}: done")
+    }
+    catch (error: Error)
+    {
+        print("{what}: {error}")
+    }
+}
+
+function main()
+{
+    print(one())
+    print(one(spawn safe()))
+    print(several())
+    print(several(spawn title("d")))
+    print(ignored())
+    print(caught())
+    print(first("generic"))
+    attempt("failing", () => print(failing()))
+    attempt("unnoticed", () => print(unnoticed("list")))
+    attempt("halfway", () => print(halfway()))
+    var local: (int) => string[] or Fault = count =>
+    {
+        spawn named("lambda")
+        return ["lambda {count}"]
+    }
+    attempt("lambda", () => print(local(1)))
+
+    attempt("names", () => print(names(1)))
+    attempt("text", () => print(text(1)))
+    attempt("maybe", () => print(maybe(1) ?? "null"))
+    attempt("maybe null", () => print(maybe(0) ?? "null"))
+    attempt("label", () => print(label(1).text))
+    attempt("pair", () => print(pair(1)))
+    attempt("shape", () => print(shape(1) == Shape.Empty))
+    attempt("node", () => print(node(1).name))
+    attempt("constructor", () => print(Failing("failing").name))
+    attempt("source", () => print(source(1).read(1)))
+    attempt("action", () => print(action(1)()))
+    attempt("table", () => print(table(1).length))
+    attempt("number", () => print(number(1)))
+    attempt("deferred", () => print(deferred(1)))
+    attempt("fine", () => print(fine(1)))
+    attempt("mapped", () => print([1, 2].map(names)))
+    attempt("spawned", () => print(await spawn names(1)))
+
+    var loader := Loader("loader")
+    print(loader.later())
+    attempt("method", () => print(loader.read(1)))
+    var through: Source = loader
+    attempt("interface", () => print(through.read(1)))
+    var store := Store()
+    attempt("shared", () => print(store.add("second")))
+    print(store.count())
+}

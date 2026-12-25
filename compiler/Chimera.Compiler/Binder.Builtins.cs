@@ -254,7 +254,7 @@ public sealed partial class Binder
             if (name == "sortBy") { RequireComparable(values[0].Type.Result!, span); }
             return new BoundBuiltin("list." + name, receiver, values, result, span) { EvaluationOrder = BuiltinOrder(names, arguments) };
         }
-        throw Error(span, $"\u0060{Display(receiver.Type)}\u0060 has no method \u0060{name}\u0060", "check the method name");
+        throw ErrorAbout(receiver.Type, span, $"\u0060{Display(receiver.Type)}\u0060 has no method \u0060{name}\u0060", "check the method name");
     }
     // `capture` names the single error type its action can throw when every call in it declares its
     // errors (16.10); otherwise the failure holds any `Error`. Inferred error sets aren't known yet.

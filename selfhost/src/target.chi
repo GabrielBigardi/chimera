@@ -1,0 +1,54 @@
+/// The platforms that programs can be compiled for.
+
+export struct Target
+{
+    name: string
+    triple: string
+    /// The format of its object files: COFF, ELF, Mach-O or Wasm.
+    format: string
+
+    /// How many bytes a pointer takes: 4 in 32-bit WebAssembly, 8 everywhere else.
+    pointerBytes: int => format == "Wasm" ? 4 : 8
+    isX64: bool => triple.startsWith("x86_64-")
+    isWindows: bool => format == "COFF"
+}
+
+/// C's types on a target, by the names std.c gives them. `long` and `wchar_t` differ between Windows and the others;
+/// `wchar_t` is unsigned on ARM64 Linux; and 32-bit WebAssembly has 32-bit `long`, `size_t` and pointers.
+export function cTypes(target: Target): Map<string, string>
+{
+    var isNarrow := target.pointerBytes == 4
+    var long := target.isWindows || isNarrow ? "32" : "64"
+    return [
+        "char": "u8",
+        "schar": "i8",
+        "uchar": "u8",
+        "short": "i16",
+        "ushort": "u16",
+        "int": "i32",
+        "uint": "u32",
+        "long": "i{long}",
+        "ulong": "u{long}",
+        "longlong": "i64",
+        "ulonglong": "u64",
+        "size": isNarrow ? "u32" : "usize",
+        "ssize": isNarrow ? "i32" : "isize",
+        "intptr": isNarrow ? "i32" : "isize",
+        "uintptr": isNarrow ? "u32" : "usize",
+        "float": "f32",
+        "double": "f64",
+        "bool": "bool",
+        "wchar": target.isWindows ? "u16" : target.name == "linux-arm64" ? "u32" : "i32",
+    ]
+}
+
+export var targets: Target[] = [
+    Target(name: "win-x64", triple: "x86_64-pc-windows-msvc", format: "COFF"),
+    Target(name: "win-arm64", triple: "aarch64-pc-windows-msvc", format: "COFF"),
+    Target(name: "linux-x64", triple: "x86_64-unknown-linux-gnu", format: "ELF"),
+    Target(name: "linux-arm64", triple: "aarch64-unknown-linux-gnu", format: "ELF"),
+    Target(name: "osx-x64", triple: "x86_64-apple-darwin", format: "Mach-O"),
+    Target(name: "osx-arm64", triple: "arm64-apple-darwin", format: "Mach-O"),
+    // WebAssembly for WASI 0.1 (wasip1): runs in wasmtime, Node or a browser with a WASI shim.
+    Target(name: "wasi-wasm", triple: "wasm32-unknown-wasi", format: "Wasm"),
+]

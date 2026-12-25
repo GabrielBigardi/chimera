@@ -1,0 +1,590 @@
+/// Functions, methods and properties that are part of the language.
+import { Bound, BoundBuiltin } from bound
+import llvm.aggregates
+import llvm.arithmetic
+import { Place, Value } from llvm.code
+import llvm.constants
+import llvm.decoding
+import { Emitter } from llvm.emitter
+import llvm.encoding
+import llvm.evaluation
+import llvm.formatting
+import llvm.helpers
+import llvm.layouts
+import { addressPair } from llvm.layouts
+import llvm.lists
+import llvm.maps
+import llvm.memory
+import llvm.placing
+import llvm.runtime
+import { Span } from source
+import { TypeId } from symbols
+
+export extension Emitter
+{
+    emitBuiltin(call: BoundBuiltin, type: TypeId, span: Span): Value
+    {
+        var name := call.name
+        if (name.startsWith("list.") &&
+            name != "list.pointer") { return emitListBuiltin(call, name.slice(5), type, span) }
+        if (name.startsWith("map.") ||
+            name.startsWith("set.")) { return emitMapBuiltin(call, name.slice(4), type) }
+        var subject := call.typeArgument ?? types.nothing
+        switch (name)
+        {
+            "sizeOf" => return integer(bytesOf(subject))
+            "alignOf" => return integer("ptrtoint (ptr getelementptr (\{ i1, {llvm(subject)} \}, ptr null, i32 0, i32 1) to i64)")
+            "enum.fromRaw" => return caseFromRaw(evaluate(call.arguments[0]), subject, type)
+            "array.filled" => return filledArray(evaluate(call.arguments[0]), type)
+            "json.decode" => return emitDecode(call, span)
+            "capture" => return capture(evaluate(call.arguments[0]), type)
+            _ => { }
+        }
+        var receiver := call.receiver
+        if (receiver == null)
+        {
+            var arguments := evaluateInOrder(call.arguments, call.order)
+            var result := callBuiltin(name, arguments, type, span)
+            for (argument in arguments) { release(argument) }
+            return result
+        }
+        switch (name)
+        {
+            "enum.rawValue" => return rawValue(evaluate(receiver))
+            "json.encode" =>
+            {
+                var value := evaluate(receiver)
+                var text := asJson(value)
+                release(value)
+                return text
+            }
+            // The bytes stay valid until the function's temporaries are released (19.3).
+            "string.cString" => return Value(
+                code: runtime("ptr", "chi_string_bytes", ["ptr {keepAll(receiver).code}"]),
+                type: type,
+            )
+            "list.pointer" => return Value(
+                code: runtime("ptr", "chi_list_data", ["ptr {keepAll(receiver).code}"]),
+                type: type,
+            )
+            "array.pointer" => return arrayPointer(receiver, type)
+            "compare" =>
+            {
+                var left := evaluate(receiver)
+                var right := evaluate(call.arguments[0])
+                var result := ordering(left.code, right.code, left.type, "i64")
+                release(left)
+                release(right)
+                return integer(result)
+            }
+            _ => { }
+        }
+        var value := evaluate(receiver)
+        var arguments := evaluateInOrder(call.arguments, call.order)
+        var result := callMethod(name, value, arguments, type)
+        release(value)
+        for (argument in arguments) { release(argument) }
+        return result
+    }
+
+    /// Evaluates a value that's kept until the function returns, because a pointer into it is.
+    keepAll(node: Bound): Value
+    {
+        var value := evaluate(node)
+        var owner := value.owner
+        if (owner != null)
+        {
+            current.kept.add(owner)
+        }
+        return value
+    }
+
+    /// An array held in a variable, a field or an element is pointed at where it is, so C can fill it in. Any other array is
+    /// copied to the stack first.
+    arrayPointer(node: Bound, type: TypeId): Value
+    {
+        if (isAddressable(node)) { return Value(code: placeOf(node).code, type: type) }
+        var value := keepAll(node)
+        var slot := out.slot(llvm(value.type))
+        out.emit("store {llvm(value.type)} {value.code}, ptr {slot}")
+        return Value(code: slot, type: type)
+    }
+
+    /// The case with a raw value, or null when none has it.
+    caseFromRaw(raw: Value, subject: TypeId, type: TypeId): Value
+    {
+        var slot := out.slot(llvm(type))
+        var end := out.fresh("raw.end")
+        for (choice in info(subject).cases)
+        {
+            var hit := out.fresh("raw.hit")
+            var next := out.fresh("raw.next")
+            out.branch(
+                out.value("icmp eq {llvm(raw.type)} {raw.code}, {choice.rawValue.digits}"),
+                hit,
+                next,
+            )
+            out.mark(hit)
+            var value := out.value("insertvalue {llvm(subject)} zeroinitializer, i32 {choice.tag}, 0")
+            var present := out.value("insertvalue {llvm(type)} zeroinitializer, i1 true, 0")
+            var result := out.value("insertvalue {llvm(type)} {present}, {llvm(subject)} {value}, 1")
+            out.emit("store {llvm(type)} {result}, ptr {slot}")
+            out.jump(end)
+            out.mark(next)
+        }
+        out.jump(end)
+        out.mark(end)
+        return Value(code: load(Place(code: slot, type: type)), type: type)
+    }
+
+    rawValue(value: Value): Value
+    {
+        var item := info(value.type)
+        var type := item.rawType ?? types.integer
+        var table := literalName("raw")
+        var values := item.cases.map(choice => "{llvm(type)} {choice.rawValue.digits}").join(", ")
+        globals.push("{table} = private constant [{item.cases.length} x {llvm(type)}] [{values}]")
+        var tag := out.value("extractvalue {llvm(value.type)} {value.code}, 0")
+        var address := out.value("getelementptr {llvm(type)}, ptr {table}, i32 {tag}")
+        var loaded := out.value("load {llvm(type)}, ptr {address}")
+        release(value)
+        return Value(code: loaded, type: type)
+    }
+
+    /// The built-in functions that aren't members of a value.
+    callBuiltin(name: string, arguments: Value[], type: TypeId, span: Span): Value
+    {
+        switch (name)
+        {
+            "print" or "printError" =>
+            {
+                var text := asText(arguments[0])
+                runtime(
+                    "void",
+                    "chi_print_string",
+                    ["ptr {text.code}", "i32 {name == "printError" ? 1 : 0}"],
+                )
+                release(text)
+            }
+            "panic" =>
+            {
+                runtime("void", "chi_trap_string", ["ptr {arguments[0].code}"])
+                out.emit("unreachable")
+                return empty(types.bottom)
+            }
+            "assert" =>
+            {
+                var failed := out.fresh("assert.failed")
+                var end := out.fresh("assert.passed")
+                out.branch(arguments[0].code, end, failed)
+                out.mark(failed)
+                failAssertion(span, reread(Value(code: arguments[1].code, type: types.text)))
+                out.mark(end)
+            }
+            "assertEqual" =>
+            {
+                var failed := out.fresh("equal.failed")
+                var end := out.fresh("equal.passed")
+                out.branch(
+                    equal(arguments[0].code, arguments[1].code, arguments[0].type),
+                    end,
+                    failed,
+                )
+                out.mark(failed)
+                var expected := append(literal("expected "), asText(arguments[1], nested: true))
+                failAssertion(
+                    span,
+                    append(
+                        append(expected, literal(", but got ")),
+                        asText(arguments[0], nested: true),
+                    ),
+                )
+                out.mark(end)
+            }
+            "assertThrows" => assertThrows(arguments[0], arguments[1], span)
+            "char.fromCode" =>
+            {
+                // A Unicode scalar value: 0 to 0x10FFFF, without the surrogates 0xD800 to 0xDFFF.
+                var code := arguments[0].code
+                var inRange := out.value("icmp ule i64 {code}, 1114111")
+                var low := out.value("icmp uge i64 {code}, 55296")
+                var high := out.value("icmp ule i64 {code}, 57343")
+                var isSurrogate := out.value("and i1 {low}, {high}")
+                var isScalar := out.value("xor i1 {isSurrogate}, true")
+                var isValid := out.value("and i1 {inRange}, {isScalar}")
+                var character := Value(
+                    code: out.value("trunc i64 {code} to i32"),
+                    type: types.character,
+                )
+                return choose(
+                    isValid,
+                    type,
+                    () => optionalOf("true", character, type),
+                    () => empty(type),
+                )
+            }
+            "string.fromUtf8" =>
+            {
+                var answer := runtime("i32", "chi_list_valid_utf8", ["ptr {arguments[0].code}"])
+                return choose(
+                    out.value("icmp ne i32 {answer}, 0"),
+                    type,
+                    () => optionalOf(
+                        "true",
+                        own(
+                            runtime(
+                                "ptr",
+                                "chi_string_from_list",
+                                ["ptr {arguments[0].code}", "i32 0"],
+                            ),
+                            types.text,
+                        ),
+                        type,
+                    ),
+                    () => empty(type),
+                )
+            }
+            "string.fromUtf8Lossy" => return own(
+                runtime("ptr", "chi_string_from_list", ["ptr {arguments[0].code}", "i32 1"]),
+                types.text,
+            )
+            "int.parse" or "float.parse" =>
+            {
+                var number := Place(code: out.slot(llvm(elementOf(type))), type: elementOf(type))
+                var parsed := runtime(
+                    "i32",
+                    name == "int.parse" ? "chi_int_parse" : "chi_float_parse",
+                    ["ptr {arguments[0].code}", "ptr {number.code}"],
+                )
+                var isNumber := out.value("icmp ne i32 {parsed}, 0")
+                return optionalOf(isNumber, Value(code: load(number), type: number.type), type)
+            }
+            _ => panic("no built-in function `{name}`")
+        }
+        return empty(types.nothing)
+    }
+
+    /// The built-in methods and properties of simple values.
+    callMethod(name: string, receiver: Value, arguments: Value[], type: TypeId): Value
+    {
+        var it := receiver.code
+        switch (name)
+        {
+            "toString" => return asText(receiver)
+            "error.message" => return asText(receiver, errorName: true)
+            "string.length" or "string.byteLength" =>
+            {
+                return integer(runtime(
+                    "i64",
+                    "chi_string_length",
+                    ["ptr {it}", "i32 {name == "string.byteLength" ? 1 : 0}"],
+                ))
+            }
+            "string.isEmpty" =>
+            {
+                var length := runtime("i64", "chi_string_length", ["ptr {it}", "i32 1"])
+                return truth(out.value("icmp eq i64 {length}, 0"))
+            }
+            "string.trim" or "string.trimStart" or "string.trimEnd" =>
+            {
+                var side := name == "string.trimStart" ? 1 : name == "string.trimEnd" ? 2 : 0
+                return own(
+                    runtime("ptr", "chi_string_trim", ["ptr {it}", "i32 {side}"]),
+                    types.text,
+                )
+            }
+            "string.toLower" or "string.toUpper" => return own(
+                runtime(
+                    "ptr",
+                    "chi_string_case",
+                    ["ptr {it}", "i32 {name == "string.toUpper" ? 1 : 0}"],
+                ),
+                types.text,
+            )
+            "string.contains" or "string.startsWith" or "string.endsWith" =>
+            {
+                var side := name == "string.startsWith" ? 1 : name == "string.endsWith" ? 2 : 0
+                var answer := runtime(
+                    "i32",
+                    "chi_string_contains",
+                    ["ptr {it}", "ptr {arguments[0].code}", "i32 {side}"],
+                )
+                return truth(out.value("icmp ne i32 {answer}, 0"))
+            }
+            "string.indexOf" =>
+            {
+                var index := runtime(
+                    "i64",
+                    "chi_string_index",
+                    ["ptr {it}", "ptr {arguments[0].code}"],
+                )
+                return optionalOf(out.value("icmp sge i64 {index}, 0"), integer(index), type)
+            }
+            "string.slice" =>
+            {
+                var optional := llvm(arguments[1].type)
+                var isGiven := out.value("extractvalue {optional} {arguments[1].code}, 0")
+                var given := out.value("extractvalue {optional} {arguments[1].code}, 1")
+                var isNegative := out.value("icmp slt i64 {given}, 0")
+                trapIf(out.value("and i1 {isGiven}, {isNegative}"), "string slice out of range")
+                var end := out.value("select i1 {isGiven}, i64 {given}, i64 -1")
+                return own(
+                    runtime(
+                        "ptr",
+                        "chi_string_slice",
+                        ["ptr {it}", "i64 {arguments[0].code}", "i64 {end}"],
+                    ),
+                    types.text,
+                )
+            }
+            "string.repeat" => return own(
+                runtime("ptr", "chi_string_repeat", ["ptr {it}", "i64 {arguments[0].code}"]),
+                types.text,
+            )
+            "string.padStart" or "string.padEnd" =>
+            {
+                return own(
+                    runtime(
+                        "ptr",
+                        "chi_string_pad",
+                        [
+                            "ptr {it}",
+                            "i64 {arguments[0].code}",
+                            "ptr {arguments[1].code}",
+                            "i32 {name == "string.padStart" ? 1 : 0}",
+                        ],
+                    ),
+                    types.text,
+                )
+            }
+            "string.replace" => return own(
+                runtime(
+                    "ptr",
+                    "chi_string_replace",
+                    ["ptr {it}", "ptr {arguments[0].code}", "ptr {arguments[1].code}"],
+                ),
+                types.text,
+            )
+            "string.split" => return own(
+                runtime("ptr", "chi_string_split", ["ptr {it}", "ptr {arguments[0].code}"]),
+                type,
+            )
+            "string.chars" or "string.bytes" => return own(
+                runtime(
+                    "ptr",
+                    "chi_string_chars",
+                    ["ptr {it}", "i32 {name == "string.bytes" ? 1 : 0}"],
+                ),
+                type,
+            )
+            "char.code" => return integer(out.value("zext i32 {it} to i64"))
+            "char.isDigit" => return truth(isBetween(it, 48, 57))
+            "char.isAsciiLetter" => return truth(isBetween(out.value("or i32 {it}, 32"), 97, 122))
+            "char.isAsciiAlphanumeric" =>
+            {
+                var isDigit := isBetween(it, 48, 57)
+                var isLetter := isBetween(out.value("or i32 {it}, 32"), 97, 122)
+                return truth(out.value("or i1 {isDigit}, {isLetter}"))
+            }
+            "char.isWhitespace" => return ask("chi_char_is_whitespace", it)
+            "char.isUpper" => return ask("chi_char_is_upper", it)
+            "char.isLower" => return ask("chi_char_is_lower", it)
+            "char.toUpper" or "char.toLower" =>
+            {
+                return Value(
+                    code: runtime(
+                        "i32",
+                        name == "char.toUpper" ? "chi_char_upper" : "chi_char_lower",
+                        ["i32 {it}"],
+                    ),
+                    type: types.character,
+                )
+            }
+            "range.toList" =>
+            {
+                var range := llvm(types.range)
+                var first := out.value("extractvalue {range} {it}, 0")
+                var last := out.value("extractvalue {range} {it}, 1")
+                var flag := out.value("extractvalue {range} {it}, 2")
+                var inclusive := out.value("zext i1 {flag} to i32")
+                return own(
+                    runtime(
+                        "ptr",
+                        "chi_range_list",
+                        ["i64 {first}", "i64 {last}", "i32 {inclusive}"],
+                    ),
+                    type,
+                )
+            }
+            "number.abs" => return absolute(receiver)
+            "number.min" or "number.max" =>
+            {
+                var number := llvm(receiver.type)
+                var isFirst := compare(
+                    it,
+                    arguments[0].code,
+                    receiver.type,
+                    name == "number.min" ? "<" : ">",
+                )
+                return Value(
+                    code: out.value("select i1 {isFirst}, {number} {it}, {number} {arguments[0].code}"),
+                    type: receiver.type,
+                )
+            }
+            "int.format" =>
+            {
+                return own(
+                    runtime(
+                        "ptr",
+                        "chi_int_format",
+                        [
+                            "i64 {wide(receiver)}",
+                            "i64 {arguments[0].code}",
+                            "i32 {info(receiver.type).unsigned ? 1 : 0}",
+                        ],
+                    ),
+                    types.text,
+                )
+            }
+            "float.format" => return own(
+                runtime(
+                    "ptr",
+                    "chi_float_format",
+                    ["double {wide(receiver)}", "i64 {arguments[0].code}"],
+                ),
+                types.text,
+            )
+            _ => panic("no built-in method `{name}`")
+        }
+    }
+
+    /// Whether a character's code is from `low` to `high`.
+    isBetween(character: string, low: int, high: int): string
+    {
+        var above := out.value("icmp uge i32 {character}, {low}")
+        var below := out.value("icmp ule i32 {character}, {high}")
+        return out.value("and i1 {above}, {below}")
+    }
+
+    ask(question: string, character: string): Value
+    {
+        var answer := runtime("i32", question, ["i32 {character}"])
+        return truth(out.value("icmp ne i32 {answer}, 0"))
+    }
+
+    absolute(value: Value): Value
+    {
+        var item := info(value.type)
+        var number := llvm(value.type)
+        if (item.kind == .Float) { return Value(
+            code: runtime(number, "llvm.fabs.f{item.bits}", ["{number} {value.code}"]),
+            type: value.type,
+        ) }
+        if (item.unsigned) { return value.borrowed }
+        return choose(
+            out.value("icmp slt {number} {value.code}, 0"),
+            value.type,
+            () => Value(code: arithmetic("0", value.code, value.type, "-"), type: value.type),
+            () => value.borrowed,
+        )
+    }
+
+    // Errors as values
+
+    /// Calls a function that takes nothing, leaving its error in `slot`.
+    callInto(slot: string, action: Value): Value
+    {
+        var result := info(action.type).result ?? types.nothing
+        // The slot is reused when this runs in a loop, so it starts empty for every call.
+        out.emit("store ptr null, ptr {slot}")
+        var code := out.value("extractvalue {addressPair} {action.code}, 0")
+        var environment := out.value("extractvalue {addressPair} {action.code}, 1")
+        var instruction := "call {llvm(result)} {code}(ptr {environment}, ptr {slot})"
+        if (kindOf(result) == .Void)
+        {
+            out.emit(instruction)
+            return empty(result)
+        }
+        return own(out.value(instruction), result)
+    }
+
+    assertThrows(expected: Value, action: Value, span: Span)
+    {
+        var slot := out.slot("ptr")
+        release(callInto(slot, action))
+        var error := own(out.value("load ptr, ptr {slot}"), types.anyError)
+        out.emit("store ptr null, ptr {slot}")
+        var missing := out.fresh("error.missing")
+        var found := out.fresh("error.caught")
+        var end := out.fresh("assert.error")
+        out.branch(out.value("icmp eq ptr {error.code}, null"), missing, found)
+        out.mark(missing)
+        failAssertion(
+            span,
+            append(
+                append(literal("expected "), asText(expected, errorName: true)),
+                literal(", but nothing was thrown"),
+            ),
+        )
+        out.mark(found)
+        var isError := kindOf(expected.type) == .Error
+        var actual := runtime("i64", "chi_error_type", ["ptr {error.code}"])
+        var wanted := isError ? runtime(
+            "i64",
+            "chi_error_type",
+            ["ptr {expected.code}"],
+        ) : "{info(expected.type).number}"
+        var isSame := choose(out.value("icmp eq i64 {actual}, {wanted}"), types.boolean, () =>
+        {
+            if (isError)
+            {
+                var actualText := asText(error)
+                var expectedText := asText(expected)
+                var same := equal(actualText.code, expectedText.code, types.text)
+                release(actualText)
+                release(expectedText)
+                return truth(same)
+            }
+            var data := runtime("ptr", "chi_error_payload", ["ptr {error.code}"])
+            var value := load(Place(code: data, type: expected.type))
+            return truth(equal(value, expected.code, expected.type))
+        }, () => truth("false"))
+        var mismatch := out.fresh("error.mismatch")
+        out.branch(isSame.code, end, mismatch)
+        out.mark(mismatch)
+        var start := append(
+            append(literal("expected "), asText(expected, errorName: true)),
+            literal(", but got "),
+        )
+        failAssertion(span, append(start, asText(error)))
+        out.mark(end)
+        release(error)
+    }
+
+    /// `capture(action)`: what the action returns or throws, as an `Outcome`.
+    capture(action: Value, type: TypeId): Value
+    {
+        var success := info(type).cases[0]
+        var failure := info(type).cases[1]
+        var slot := out.slot("ptr")
+        var value := callInto(slot, action)
+        var error := out.value("load ptr, ptr {slot}")
+        var result := choose(out.value("icmp ne ptr {error}, null"), type, () =>
+        {
+            var errorType := failure.fields[0].type
+            if (kindOf(errorType) == .Error)
+            {
+                return caseOf(type, failure, own(error, types.anyError))
+            }
+            var payload := read(Place(
+                code: runtime("ptr", "chi_error_payload", ["ptr {error}"]),
+                type: errorType,
+            ))
+            runtime("void", "chi_release", ["ptr {error}"])
+            return caseOf(type, failure, payload)
+        }, () => caseOf(type, success, reread(value)))
+        release(value)
+        release(action)
+        return result
+    }
+}

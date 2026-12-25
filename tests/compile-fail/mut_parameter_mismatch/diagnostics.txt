@@ -1,0 +1,16 @@
+main.chi:9:5: error CHI0037: `fill` doesn't match `Filler<int>`
+    9 |     fill(target: int, by: int) { print(target + by) }
+      |     ^^^^
+  help: use the parameter and return types the interface declares, and `mut` only where it does
+main.chi:15:5: error CHI0037: `fill` doesn't match `Filler<int>`
+   15 |     fill(mut target: int, mut by: int) { target += by }
+      |     ^^^^
+  help: use the parameter and return types the interface declares, and `mut` only where it does
+main.chi:28:5: error CHI0037: `compareTo` doesn't match `Comparable<Version>`
+   28 |     compareTo(mut other: Version): int => major - other.major
+      |     ^^^^^^^^^
+  help: use the parameter and return types the interface declares, and `mut` only where it does
+main.chi:33:5: error CHI0037: `compareTo` doesn't match `Comparable<Right>`
+   33 |     compareTo(mut other: Right): int => 0
+      |     ^^^^^^^^^
+  help: use the parameter and return types the interface declares, and `mut` only where it does

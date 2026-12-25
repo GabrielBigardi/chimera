@@ -1,0 +1,190 @@
+/// Debug information: which source each instruction comes from, and how variables and types are laid out, so that
+/// debuggers can step through a program and show its values. Only debug builds have it.
+import { escaped } from llvm.code
+import llvm.describing
+import { Emitter } from llvm.emitter
+import llvm.layouts
+import llvm.runtime
+import { Span } from source
+import std.env
+import std.path
+import { FunctionId, ModuleId, TypeId, VariableId } from symbols
+
+/// A place in a source, both numbers from 1.
+export struct Position
+{
+    line: int
+    column: int
+}
+
+export extension Emitter
+{
+    /// The line and column of a place in a module's source.
+    positionOf(module: ModuleId, span: Span): Position
+    {
+        var source := binder.moduleOf(module).source
+        var starts := lineStarts[module] ?? findLines(module, source.bytes)
+        var at := span.start.max(0).min(source.bytes.length)
+        // The last line that starts at or before the place.
+        mut var low := 0
+        mut var high := starts.length - 1
+        while (low < high)
+        {
+            var middle := (low + high + 1) / 2
+            if (starts[middle] <= at) { low = middle } else
+            {
+                high = middle - 1
+            }
+        }
+        // Columns count UTF-16 units, as editors do: two for a character of four bytes, and one for others.
+        mut var column := 1
+        for (i in starts[low]..<at)
+        {
+            var byte := source.bytes[i]
+            if (byte >= 0xF0) { column += 2 } else if (byte & 0xC0 != 0x80) { column += 1 }
+        }
+        return { line: low + 1, column: column }
+    }
+
+    findLines(module: ModuleId, bytes: u8[]): int[]
+    {
+        mut var starts := [0]
+        for (byte, i in bytes)
+        {
+            if (byte == 0x0A)
+            {
+                starts.push(i + 1)
+            }
+        }
+        lineStarts[module] = starts
+        return starts
+    }
+
+    /// Adds a piece of debug information and returns its number.
+    describe(definition: string): int
+    {
+        metadata.push("!{metadata.length} = {definition}")
+        return metadata.length - 1
+    }
+
+    /// Makes room for a piece that others refer to before it's written.
+    reserve(): int
+    {
+        metadata.push("")
+        return metadata.length - 1
+    }
+
+    debugFile(module: ModuleId): int
+    {
+        var existing := debugFiles[module]
+        if (existing != null) { return existing }
+        var file := path.absolute(binder.moduleOf(module).source.path)
+        var folder := path.parent(file) ?? ""
+        // Paths are written as the computer that compiles does.
+        var directory := env.os == "windows" ? folder.replace("/", "\\") : folder
+        var id := describe("!DIFile(filename: \"{escaped(path.fileName(file))}\", directory: \"{escaped(directory)}\")")
+        debugFiles[module] = id
+        return id
+    }
+
+    beginDebugging()
+    {
+        if (isRelease)
+        {
+            return
+        }
+        var file := debugFile(ModuleId(index: 0))
+        compileUnit = describe("distinct !DICompileUnit(language: DW_LANG_C, file: !{file}, producer: \"Chimera 0.2.0\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)")
+        subroutineType = describe("!DISubroutineType(types: !\{\})")
+        debugFlags.push(describe("!\{i32 2, !\"Debug Info Version\", i32 3\}"))
+        debugFlags.push(describe(target.isWindows ? "!\{i32 2, !\"CodeView\", i32 1\}" : "!\{i32 2, !\"Dwarf Version\", i32 4\}"))
+    }
+
+    /// Describes the function that's being emitted.
+    describeFunction(id: FunctionId)
+    {
+        if (isRelease) { return }
+        var symbol := functionOf(id)
+        var owner := symbol.ownerType
+        var file := debugFile(symbol.module)
+        var line := positionOf(symbol.module, symbol.span).line
+        // Debuggers show this name in the call stack: a function's own, or `Type.method`.
+        var shown := symbol.test?.name ??
+            (owner == null ? symbol.name : "{types.display(owner)}.{symbol.name}")
+        out.subprogram = describe("distinct !DISubprogram(name: \"{escaped(shown)}\", scope: !{file}, file: !{file}, line: {line}, type: !{subroutineType}, scopeLine: {line}, spFlags: DISPFlagDefinition, unit: !{compileUnit})")
+        locate(symbol.span)
+    }
+
+    /// The instructions from here on come from this place in the source.
+    locate(span: Span)
+    {
+        var scope := out.subprogram
+        var symbol := current.symbol
+        if (scope == null || symbol == null)
+        {
+            return
+        }
+        var position := positionOf(functionOf(symbol).module, span)
+        var key := "{scope}:{position.line}:{position.column}"
+        var existing := debugLocations[key]
+        if (existing != null)
+        {
+            out.location = existing
+            return
+        }
+        var location := describe("!DILocation(line: {position.line}, column: {position.column}, scope: !{scope})")
+        debugLocations[key] = location
+        out.location = location
+    }
+
+    /// Describes a variable or parameter, so that a debugger can show it.
+    declareVariable(id: VariableId, address: string, atEntry: bool)
+    {
+        var scope := out.subprogram
+        var owner := current.symbol
+        var variable := variableOf(id)
+        if (isRelease || scope == null || owner == null || variable.name.isEmpty ||
+            variable.name.startsWith("$") ||
+            variable.name.startsWith("(") || hasNoValue(variable.type))
+        {
+            return
+        }
+        var symbol := functionOf(owner)
+        var file := debugFile(symbol.module)
+        var line := positionOf(symbol.module, variable.span).line
+        var place := variable.isParameter ? symbol.parameters.indexOf(id) : null
+        var argument := place == null ? "" : ", arg: {place + 1}"
+        var described := describe("!DILocalVariable(name: \"{escaped(variable.name)}\"{argument}, scope: !{scope}, file: !{file}, line: {line}, type: !{debugType(variable.type)})")
+        var location := describe("!DILocation(line: {line}, column: 1, scope: !{scope})")
+        define("llvm.dbg.declare", "declare void @llvm.dbg.declare(metadata, metadata, metadata)")
+        out.declare(
+            "call void @llvm.dbg.declare(metadata ptr {address}, metadata !{described}, metadata !DIExpression()), !dbg !{location}",
+            atEntry,
+        )
+    }
+
+    // Types
+
+    describeMember(scope: int, name: string, type: TypeId, offset: int): string =>
+        "!DIDerivedType(tag: DW_TAG_member, name: \"{escaped(name)}\", scope: !{scope}, baseType: !{debugType(type)}, size: {layoutOf(type).size * 8}, offset: {offset * 8})"
+
+    describeStructure(id: int, name: string, size: int, members: string[])
+    {
+        metadata[id] = "!{id} = distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"{escaped(name)}\", size: {size * 8}, elements: !\{{members.join(", ")}\})"
+    }
+
+    /// Adds a member of a structure and returns how the structure refers to it.
+    member(definition: string): string => "!{describe(definition)}"
+
+    describePointer(target: int?): int
+    {
+        var base := target == null ? "null" : "!{target}"
+        return describe("!DIDerivedType(tag: DW_TAG_pointer_type, baseType: {base}, size: 64)")
+    }
+
+    /// A named type for `id` that stands for `target`, so debuggers show Chimera's type names.
+    describeAlias(id: int, name: string, target: int)
+    {
+        metadata[id] = "!{id} = !DIDerivedType(tag: DW_TAG_typedef, name: \"{escaped(name)}\", baseType: !{target})"
+    }
+}

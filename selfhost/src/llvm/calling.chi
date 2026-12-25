@@ -1,0 +1,220 @@
+/// Calls of functions, of functions held in variables, and of an interface's members.
+import { Bound, BoundCall } from bound
+import generics
+import { Value, quoted } from llvm.code
+import { Emitter } from llvm.emitter
+import llvm.evaluation
+import llvm.failing
+import llvm.interop
+import llvm.layouts
+import { addressPair } from llvm.layouts
+import llvm.memory
+import llvm.placing
+import { HeldPlace } from llvm.placing
+import llvm.runtime
+import llvm.tasks
+import { Span } from source
+import { FunctionId, TypeId } from symbols
+
+export extension Emitter
+{
+    emitCall(call: BoundCall, type: TypeId, span: Span): Value
+    {
+        var direct := call.direct
+        var dispatched := dispatchedOn(call)
+        if (direct != null &&
+            dispatched != null) { return emitDispatch(call, direct, dispatched, type, span) }
+        if (direct != null &&
+            functionOf(direct).externName != null) { return callC(call, direct, type) }
+        if (direct != null &&
+            functionOf(direct).intrinsic != null) { return callIntrinsic(call, direct) }
+        var anchors := current.anchors.length
+        var callee := evaluate(call.callee)
+        var mutable := info(callee.type).mutableParameters
+        mut var arguments: Value?[] = call.arguments.map(_ => none())
+        mut var places: HeldPlace?[] = call.arguments.map(_ => noPlace())
+        for (index, position in call.order)
+        {
+            var argument := call.arguments[index]
+            if (argument == null) { continue }
+            var later := call.order.slice(position + 1).map(next => call.arguments[next])
+            if (mutable[index]) { places[index] = holdPlace(argument, later) }
+            else
+            {
+                // A variable needs no reference of its own when the arguments after it can't call anything, which could
+                // change the variable before the call starts.
+                var borrowed := later.all(item => item == null || isInert(item)) ? borrow(argument) : null
+                arguments[index] = borrowed ?? evaluate(argument)
+            }
+        }
+        var code := out.value("extractvalue {addressPair} {callee.code}, 0")
+        var environment := out.value("extractvalue {addressPair} {callee.code}, 1")
+        mut var written := "ptr {environment}, ptr {current.error}"
+        for (argument, i in call.arguments)
+        {
+            var held := places[i]
+            var given := held != null &&
+                argument != null ? findHeld(held, argument).code : arguments[i]?.code
+            written += ", {mutable[i] ? "ptr" : llvm(info(callee.type).elements[i])} {given ?? "zeroinitializer"}, i1 {argument != null}"
+        }
+        var target := direct == null ? code : quoted(functionOf(direct).linkName)
+        var result := callResult("call {llvm(type)} {target}({written})", type)
+        checkHeld(places)
+        if (direct == null || !isRelease || canThrow(direct)) { checkError(span) }
+        releaseAll(arguments)
+        release(callee)
+        releaseAnchors(anchors)
+        return own(result, type)
+    }
+
+    none(): Value? => null
+    noPlace(): HeldPlace? => null
+
+    /// The values of a call's arguments, evaluated in order, with null for those left to their defaults.
+    evaluateArguments(call: BoundCall): Value?[]
+    {
+        mut var values: Value?[] = call.arguments.map(_ => none())
+        for (index in call.order)
+        {
+            var argument := call.arguments[index]
+            if (argument != null)
+            {
+                values[index] = evaluate(argument)
+            }
+        }
+        return values
+    }
+
+    /// The interface value whose table has the function that a call runs, if that's where it is.
+    dispatchedOn(call: BoundCall): Bound?
+    {
+        if (!call.dispatch || call.arguments.isEmpty) { return null }
+        var receiver := call.arguments[0]
+        return receiver != null && kindOf(receiver.type) == .Interface ? receiver : null
+    }
+
+    /// An interface value's box, which its table's functions take as their environment, and the one for a member.
+    tableFunction(receiver: string, member: FunctionId): (box: string, code: string)
+    {
+        var box := out.value("extractvalue {addressPair} {receiver}, 0")
+        var table := out.value("extractvalue {addressPair} {receiver}, 1")
+        var slot := out.value("getelementptr ptr, ptr {table}, i64 {slotOf(member) + 1}")
+        return (box: box, code: out.value("load ptr, ptr {slot}"))
+    }
+
+    /// The LLVM type of an argument for an interface's member. One that's left out has a type too, which in a generic
+    /// interface depends on the receiver's.
+    argumentType(call: BoundCall, member: FunctionId, receiver: Bound, index: int): string
+    {
+        var parameter := functionOf(member).parameters[index]
+        return llvm(call.arguments[index]?.type ?? binder.parameterType(parameter, receiver.type))
+    }
+
+    /// Calls a member of an interface value: the function that its table has for the value's type (13.4).
+    emitDispatch(call: BoundCall, member: FunctionId, first: Bound, type: TypeId, span: Span): Value
+    {
+        var anchors := current.anchors.length
+        var receiver := evaluate(first)
+        var parameters := functionOf(member).parameters
+        mut var arguments: Value?[] = call.arguments.map(_ => none())
+        mut var places: HeldPlace?[] = call.arguments.map(_ => noPlace())
+        var order := call.order.filter(index => index > 0)
+        for (index, position in order)
+        {
+            var argument := call.arguments[index]
+            if (argument == null) { continue }
+            if (variableOf(parameters[index]).mutable) { places[index] = holdPlace(
+                argument,
+                order.slice(position + 1).map(next => call.arguments[next]),
+            ) }
+            else
+            {
+                arguments[index] = evaluate(argument)
+            }
+        }
+        var (box, code) := tableFunction(receiver.code, member)
+        mut var written := "ptr {box}, ptr {current.error}"
+        for (argument, i in call.arguments)
+        {
+            if (i == 0) { continue }
+            var parameter := variableOf(parameters[i])
+            if (parameter.mutable)
+            {
+                var held := places[i]
+                written += ", ptr {held != null && argument != null ? findHeld(held, argument).code : "null"}"
+            }
+            else
+            {
+                written += ", {argumentType(call, member, first, i)} {arguments[i]?.code ?? "zeroinitializer"}"
+            }
+            written += ", i1 {argument != null}"
+        }
+        var result := callResult("call {llvm(type)} {code}({written})", type)
+        checkHeld(places)
+        checkError(span)
+        releaseAll(arguments)
+        release(receiver)
+        releaseAnchors(anchors)
+        return own(result, type)
+    }
+
+    /// Which of an interface's members one is, in the order of its declaration.
+    slotOf(member: FunctionId): int
+    {
+        var symbol := functionOf(member)
+        var owner := symbol.ownerType ?? types.nothing
+        for (name, i in info(info(owner).definition ?? owner).methods.keys)
+        {
+            if (name == symbol.name) { return i }
+        }
+        panic("`{symbol.name}` isn't a member of an interface")
+    }
+
+    /// Calls a function held in a value, such as the one `list.map` is given.
+    invoke(callback: Value, arguments: Value[], span: Span): Value
+    {
+        var result := info(callback.type).result ?? types.nothing
+        var code := out.value("extractvalue {addressPair} {callback.code}, 0")
+        var environment := out.value("extractvalue {addressPair} {callback.code}, 1")
+        mut var written := "ptr {environment}, ptr {current.error}"
+        for (argument in arguments)
+        {
+            written += ", {llvm(argument.type)} {argument.code}, i1 true"
+        }
+        var instruction := "call {llvm(result)} {code}({written})"
+        mut var given := "zeroinitializer"
+        if (kindOf(result) == .Void)
+        {
+            out.emit(instruction)
+        }
+        else
+        {
+            given = out.value(instruction)
+        }
+        checkError(span)
+        return own(given, result)
+    }
+
+    /// Calls a function of the standard library that the C runtime implements, which takes Chimera values directly.
+    callIntrinsic(call: BoundCall, target: FunctionId): Value
+    {
+        var symbol := functionOf(target)
+        var arguments := evaluateArguments(call)
+        mut var written: string[] = []
+        for (parameter, i in symbol.parameters)
+        {
+            var type := intrinsicType(variableOf(parameter).type)
+            var argument := arguments[i] ?? empty(variableOf(parameter).type)
+            var code := kindOf(argument.type) == .Boolean ? out.value("zext i1 {argument.code} to i32") : argument.code
+            written.push("{type} {code}")
+        }
+        var result := symbol.returnType
+        var raw := runtime(intrinsicType(result), symbol.intrinsic ?? symbol.name, written)
+        releaseAll(arguments)
+        if (hasNoValue(result)) { return empty(types.nothing) }
+        if (kindOf(result) == .Boolean) { return truth(out.value("icmp ne i32 {raw}, 0")) }
+        return own(raw, result)
+    }
+
+    intrinsicType(type: TypeId): string => kindOf(type) == .Boolean ? "i32" : llvm(type)
+}

@@ -3,18 +3,6 @@ namespace Chimera.Compiler;
 public sealed partial class Binder
 {
     private readonly List<(BoundTry Statement, SourceText Source, FunctionSymbol? Owner)> tries = [];
-    // Errors of the calls spawned in the function being analyzed; `await` can produce them (17.5).
-    private HashSet<TypeSymbol> spawnErrors = [];
-    private HashSet<TypeSymbol> SpawnErrors(FunctionSymbol? callable)
-    {
-        var result = new HashSet<TypeSymbol>();
-        if (callable?.Body is null) { return result; }
-        var previous = spawnErrors;
-        spawnErrors = [];
-        foreach (var spawned in StatementNodes(callable.Body).OfType<BoundSpawn>()) { CollectErrors(spawned.Call, result, []); }
-        spawnErrors = previous;
-        return result;
-    }
 
     // Deferred statements, checked once errors are inferred: none may let an error out (16.6).
     private readonly List<(BoundBlock Body, SourceText Source, FunctionSymbol? Owner, SourceSpan Span)> defers = [];
@@ -75,8 +63,13 @@ public sealed partial class Binder
 
     private BoundTry BindTry(TryStatement syntax)
     {
+        // A handler runs after any part of the body, so what the body changes isn't known there; nor is
+        // what the body and the handlers change in the `finally` block.
         var before = new HashSet<(VariableSymbol Root, string Path)>(narrowed);
+        var start = changes.Count;
+        void ForgetChanges() => before.RemoveWhere(place => changes.Skip(start).Any(change => change.Affects(place)));
         var body = BindBlock(syntax.Body);
+        ForgetChanges();
         var catches = new List<BoundCatch>();
         var seen = new HashSet<TypeSymbol>();
         foreach (var handler in syntax.Catches)
@@ -88,6 +81,7 @@ public sealed partial class Binder
             var variable = handler.Name is null ? null : new VariableSymbol(handler.Name, type, false, handler.Span) { Owner = function, Module = module };
             catches.Add(new(variable, type, BindBlock(handler.Body, variable is null ? [] : [variable]), handler.Span));
         }
+        ForgetChanges();
         narrowed = new(before);
         var finallyBlock = syntax.Finally is null ? null : BindBlock(syntax.Finally);
         narrowed.RemoveWhere(place => place.Root.Mutable);
@@ -105,9 +99,11 @@ public sealed partial class Binder
             changed = false;
             foreach (var callable in Functions)
             {
-                var errors = new HashSet<TypeSymbol>();
-                var parameters = new HashSet<VariableSymbol>();
-                spawnErrors = SpawnErrors(callable);
+                LookAt(callable);
+                // An error that nobody awaited is thrown when the function ends, after any `try` that the
+                // task was spawned in (17.5).
+                var errors = new HashSet<TypeSymbol>(spawnErrors);
+                var parameters = new HashSet<VariableSymbol>(spawnParameters);
                 CollectErrors(callable.Body!, errors, parameters);
                 foreach (var value in callable.Defaults) { if (value is not null) { CollectErrors(value, errors, parameters); } }
                 foreach (var type in errors) { changed |= callable.Errors.Add(type); }
@@ -155,7 +151,7 @@ public sealed partial class Binder
         }
         foreach (var (body, source, owner, span) in defers)
         {
-            spawnErrors = owner is null ? [] : SpawnErrors(owner);
+            LookAt(owner);
             var escaping = new HashSet<TypeSymbol>();
             CollectErrors(body, escaping, []);
             if (escaping.Count == 0) { continue; }
@@ -168,16 +164,23 @@ public sealed partial class Binder
         CheckStoredFunctions();
         foreach (var (guarded, source, owner) in tries)
         {
-            spawnErrors = SpawnErrors(owner);
+            LookAt(owner);
             var remaining = new HashSet<TypeSymbol>();
-            CollectErrors(guarded.Body, remaining, []);
+            var parameters = new HashSet<VariableSymbol>();
+            CollectErrors(guarded.Body, remaining, parameters);
+            // Nothing here says what a task that was passed in throws, so any `catch` can be for it.
+            if (parameters.Any(parameter => HoldsTask(parameter.Type))) { remaining.Add(Types.Error); }
             foreach (var handler in guarded.Catches)
             {
                 if (handler.Type != Types.Error && !remaining.Contains(handler.Type) && !remaining.Contains(Types.Error))
                 {
+                    var later = new HashSet<TypeSymbol>();
+                    foreach (var call in SpawnedCalls(StatementNodes(guarded.Body))) { CallErrors(call, later, []); }
                     throw new CompilationException(new("CHI0011", handler.Span,
                         $"nothing in this \u0060try\u0060 block can throw \u0060{Display(handler.Type)}\u0060",
-                        "remove this \u0060catch\u0060; the code in the \u0060try\u0060 block can't fail"), source);
+                        later.Contains(handler.Type) || later.Contains(Types.Error)
+                            ? "\u0060await\u0060 the task in the \u0060try\u0060 block; a spawned call's error is thrown there, or when the function ends"
+                            : "remove this \u0060catch\u0060; the code in the \u0060try\u0060 block can't fail"), source);
                 }
                 if (handler.Type == Types.Error) { remaining.Clear(); } else { remaining.Remove(handler.Type); }
             }
@@ -210,13 +213,15 @@ public sealed partial class Binder
             case BoundTry guarded:
             {
                 var inner = new HashSet<TypeSymbol>();
-                CollectErrors(guarded.Body, inner, parameters);
+                var innerParameters = new HashSet<VariableSymbol>();
+                CollectErrors(guarded.Body, inner, innerParameters);
                 foreach (var handler in guarded.Catches)
                 {
-                    if (handler.Type == Types.Error) { inner.Clear(); } else { inner.Remove(handler.Type); }
+                    if (handler.Type == Types.Error) { inner.Clear(); innerParameters.Clear(); } else { inner.Remove(handler.Type); }
                     CollectErrors(handler.Body, errors, parameters);
                 }
                 errors.UnionWith(inner);
+                parameters.UnionWith(innerParameters);
                 if (guarded.Finally is not null) { CollectErrors(guarded.Finally, errors, parameters); }
                 break;
             }
@@ -227,29 +232,13 @@ public sealed partial class Binder
         switch (expression)
         {
             case BoundThrow thrown: errors.Add(thrown.Value.Type); CollectErrors(thrown.Value, errors, parameters); break;
-            case BoundCall call:
-            {
-                CollectErrors(call.Callee, errors, parameters);
-                foreach (var argument in call.Arguments) { if (argument is not null) { CollectErrors(argument, errors, parameters); } }
-                if ((call.Direct ?? LocalFunction(call.Callee)) is { } direct)
-                {
-                    errors.UnionWith(direct.Contract ?? direct.Errors.ToArray());
-                    foreach (var effect in direct.ErrorParameters)
-                    {
-                        var index = direct.Parameters.IndexOf(effect);
-                        if (index < 0) { parameters.Add(effect); }
-                        else if (call.Arguments[index] is { } argument) { FunctionErrors(argument, errors, parameters); }
-                    }
-                }
-                else { FunctionErrors(call.Callee, errors, parameters); }
-                break;
-            }
+            case BoundCall call: OperandErrors(call, errors, parameters); CallErrors(call, errors, parameters); break;
             case BoundBuiltin builtin:
                 if (builtin.Name == "json.decode" && JsonErrorType is { } jsonError) { errors.Add(jsonError); }
                 if (builtin.Receiver is not null) { CollectErrors(builtin.Receiver, errors, parameters); }
                 foreach (var argument in builtin.Arguments) { CollectErrors(argument, errors, parameters); }
                 if (builtin.Name.StartsWith("list.", StringComparison.Ordinal) && builtin.Name is not ("list.push" or "list.insert"))
-                { foreach (var callback in builtin.Arguments.Where(argument => argument.Type.Kind == TypeKind.Function)) { FunctionErrors(callback, errors, parameters); } }
+                { foreach (var callback in builtin.Arguments.Where(argument => argument.Type.Kind == TypeKind.Function)) { CalledErrors(callback, errors, parameters); } }
                 break;
             case BoundConversion conversion: CollectErrors(conversion.Value, errors, parameters); break;
             case BoundUnary unary: CollectErrors(unary.Operand, errors, parameters); break;
@@ -263,14 +252,39 @@ public sealed partial class Binder
             case BoundAggregate aggregate: foreach (var value in aggregate.Values) { CollectErrors(value, errors, parameters); } break;
             case BoundEnum enumeration: foreach (var value in enumeration.Values) { CollectErrors(value, errors, parameters); } break;
             case BoundSwitch switched: CollectErrors(switched.Subject, errors, parameters); CollectArmErrors(switched.Arms, errors, parameters); break;
-            // A spawned call's errors reach the spawner through `await`, or when it finishes (17.5).
+            // The arguments are worked out here; the call's own errors come out of an `await`, or later (17.5).
+            case BoundSpawn { Call: BoundCall call }: OperandErrors(call, errors, parameters); break;
             case BoundSpawn spawned: CollectErrors(spawned.Call, errors, parameters); break;
-            case BoundAwait awaited: CollectErrors(awaited.Task, errors, parameters); errors.UnionWith(spawnErrors); break;
+            case BoundAwait { Task: BoundSpawn spawned }: CollectErrors(spawned.Call, errors, parameters); break;
+            case BoundAwait awaited: CollectErrors(awaited.Task, errors, parameters); TaskErrors(errors, parameters); break;
             case BoundNew created: foreach (var value in created.Values) { CollectErrors(value, errors, parameters); } break;
             case BoundIs test: CollectErrors(test.Value, errors, parameters); break;
             case BoundWith with: CollectErrors(with.Value, errors, parameters); foreach (var change in with.Changes) { CollectErrors(change.Value, errors, parameters); } break;
             case BoundMapEntry entry: CollectErrors(entry.Receiver, errors, parameters); CollectErrors(entry.Key, errors, parameters); break;
         }
+    }
+    // What working out a call's arguments throws, and the function, if that's a value.
+    private void OperandErrors(BoundCall call, HashSet<TypeSymbol> errors, HashSet<VariableSymbol> parameters)
+    {
+        CollectErrors(call.Callee, errors, parameters);
+        foreach (var argument in call.Arguments) { if (argument is not null) { CollectErrors(argument, errors, parameters); } }
+    }
+    // What the call itself throws.
+    private void CallErrors(BoundCall call, HashSet<TypeSymbol> errors, HashSet<VariableSymbol> parameters)
+    {
+        if ((call.Direct ?? LocalFunction(call.Callee)) is not { } direct) { CalledErrors(call.Callee, errors, parameters); return; }
+        errors.UnionWith(direct.Contract ?? direct.Errors.ToArray());
+        foreach (var effect in direct.ErrorParameters)
+        {
+            var index = direct.Parameters.IndexOf(effect);
+            if (index < 0) { parameters.Add(effect); }
+            else if (call.Arguments[index] is { } argument)
+            {
+                if (HoldsTask(effect.Type)) { TaskErrors(errors, parameters); } else { CalledErrors(argument, errors, parameters); }
+            }
+        }
+        // Which implementation runs isn't known, so neither is whether it awaits what it's given.
+        if ((call.Dispatch || direct.Abstract) && call.Arguments.Any(argument => argument is not null && HoldsTask(argument.Type))) { TaskErrors(errors, parameters); }
     }
     private void CollectArmErrors(IReadOnlyList<BoundArm> arms, HashSet<TypeSymbol> errors, HashSet<VariableSymbol> parameters)
     {

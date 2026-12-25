@@ -1,0 +1,544 @@
+/// Binding what functions take and give, and checking that types have what their interfaces ask for.
+import { Binder } from binder
+import calls
+import { attributeText, isCSymbolName } from declarations
+import names
+import { Span } from source
+import { BindError, ExtensionId, FunctionId, FunctionSymbol, TypeId, VariableId, VariableSymbol } from symbols
+import syntax
+
+export extension Binder
+{
+    bindSignature(id: FunctionId): void or BindError
+    {
+        var symbol := functionOf(id)
+        var written := symbol.declaration
+        if (written == null) { return }
+        module = symbol.module
+        declareFunctionTypeParameters(symbol, written)
+        enterTypes(typeParametersAround(symbol))
+        var around := enclosing
+        enclosing = id
+        bindSignatureOf(symbol, written)
+        enclosing = around
+        typeScopes.pop()
+    }
+
+    /// A function's type parameters, and those of the type or extension it's in, which are named the same.
+    typeParametersAround(symbol: FunctionSymbol): TypeId[]
+    {
+        mut var parameters := symbol.typeParameters
+        var owner := symbol.ownerType
+        if (owner != null)
+        {
+            parameters += info(owner).typeParameters
+        }
+        return parameters
+    }
+
+    declareFunctionTypeParameters(
+        symbol: FunctionSymbol,
+        written: syntax.FunctionDeclaration,
+    ): void or BindError
+    {
+        if (written.typeParameters.isEmpty) { return }
+        var owner := symbol.ownerType
+        var outer: TypeId[] = owner == null ? [] : info(owner).typeParameters
+        for (parameter in written.typeParameters)
+        {
+            if (hasParameter(symbol.typeParameters, parameter.name) ||
+                hasParameter(outer, parameter.name)) { throw declaredTwice(parameter) }
+            symbol.typeParameters.push(types.add(
+                { name: parameter.name,
+                    kind: .TypeParameter,
+                    module: module },
+            ))
+        }
+        enterTypes(outer)
+        bindConstraints(written.typeParameters, symbol.typeParameters)
+        typeScopes.pop()
+    }
+
+    bindSignatureOf(symbol: FunctionSymbol, written: syntax.FunctionDeclaration): void or BindError
+    {
+        applyFunctionAttributes(symbol, written)
+        var owner := symbol.ownerType
+        var result := written.returnType
+        symbol.returnType = written.kind == .Constructor &&
+            owner != null ? owner : result == null ? types.nothing : resolveType(result)
+        if (written.kind == .Property && symbol.returnType == types.nothing)
+        {
+            throw error(written.span, "a property needs a type", "write `name: Type => expression`")
+        }
+        symbol.contract = written.errors.isEmpty ? null : written.errors.map(failure => resolveErrorType(failure))
+        if (symbol.hasThis && owner != null)
+        {
+            if (symbol.mutating && kindOf(owner) == .Class)
+            {
+                throw error(
+                    written.span,
+                    "class methods are never `mut`",
+                    "declare the fields that change with `mut` instead",
+                )
+            }
+            var self := addVariable(VariableSymbol(
+                name: "this",
+                type: owner,
+                mutable: symbol.mutating && kindOf(owner) != .Interface,
+                span: written.span,
+                module: module,
+                owner: enclosing,
+                isParameter: true,
+                isThis: true,
+                used: true,
+            ))
+            symbol.parameters.push(self)
+            symbol.thisVariable = self
+        }
+        for (parameter in written.parameters)
+        {
+            if (parameter.name != "_" &&
+                symbol.parameters.any(existing => variableOf(existing).name == parameter.name))
+            {
+                throw error(
+                    parameter.span,
+                    "parameter `{parameter.name}` is declared twice",
+                    "choose a different name",
+                    "CHI0030",
+                )
+            }
+            validateName(parameter.name, parameter.span)
+            var type := parameter.type
+            if (type == null)
+            {
+                continue
+            }
+            var resolved := resolveType(type)
+            requireValueType(resolved, parameter.span)
+            if (parameter.mutable && parameter.default != null)
+            {
+                throw error(parameter.span, "a mutable parameter needs a caller's variable and can't have a default",
+                    "remove the default, or make the parameter immutable")
+            }
+            symbol.parameters.push(addVariable(VariableSymbol(
+                name: parameter.name,
+                type: resolved,
+                mutable: parameter.mutable,
+                span: parameter.span,
+                module: module,
+                owner: enclosing,
+                isParameter: true,
+            )))
+        }
+        if (symbol.externName != null || symbol.exportName != null)
+        {
+            checkCSignature(symbol, written)
+        }
+        var hasBody := written.body != null || written.expressionBody != null
+        if (symbol.externName != null || symbol.intrinsic != null)
+        {
+            if (hasBody)
+            {
+                throw error(
+                    written.span,
+                    "an external function has no body",
+                    "remove the body, or remove the attribute",
+                )
+            }
+            if (isGeneric(symbol))
+            {
+                throw error(
+                    written.span,
+                    "an external function can't be generic",
+                    "remove the type parameters",
+                )
+            }
+            if (symbol.contract != null && symbol.intrinsic == null)
+            {
+                throw error(
+                    written.span,
+                    "`@extern` functions never throw",
+                    "remove the error contract",
+                )
+            }
+        }
+        else if (!hasBody && !symbol.isAbstract)
+        {
+            throw error(
+                written.span,
+                "function `{written.name}` needs a body",
+                "add a block, or mark a C function with `@extern(\"C\")`",
+            )
+        }
+    }
+
+    parametersOf(symbol: FunctionSymbol): VariableSymbol[] =>
+        symbol.parameters.map(id => variableOf(id))
+
+    isGeneric(symbol: FunctionSymbol): bool => !typeParametersAround(symbol).isEmpty
+
+    applyFunctionAttributes(
+        symbol: FunctionSymbol,
+        written: syntax.FunctionDeclaration,
+    ): void or BindError
+    {
+        var isStandard := current.isStandard
+        for (attribute in written.attributes)
+        {
+            var text := attributeText(attribute)
+            switch (attribute.name)
+            {
+                "extern" => applyExtern(symbol, attribute)
+                "export" =>
+                {
+                    if (text == null || text.isEmpty)
+                    {
+                        throw error(
+                            attribute.span,
+                            "`@export` needs a C symbol name",
+                            "write `@export(\"name\")`",
+                        )
+                    }
+                    if (symbol.ownerType != null)
+                    {
+                        throw error(
+                            attribute.span,
+                            "only top-level functions can be exported to C",
+                            "move the declaration to the top level",
+                        )
+                    }
+                    symbol.exportName = text
+                }
+                "intrinsic" when isStandard =>
+                {
+                    symbol.intrinsic = text ?? symbol.name
+                }
+                "property" when isStandard && symbol.ownerType == null =>
+                {
+                    symbol.isModuleProperty = true
+                }
+                "inline" or "noinline" or "blocking" =>
+                {
+                    if (!attribute.arguments.isEmpty)
+                    {
+                        throw error(
+                            attribute.span,
+                            "`@{attribute.name}` takes no arguments",
+                            "remove the arguments",
+                        )
+                    }
+                    if (attribute.name == "blocking" &&
+                        !written.attributes.any(item => item.name == "extern"))
+                    {
+                        throw error(
+                            attribute.span,
+                            "`@blocking` marks a C function",
+                            "use it together with `@extern(\"C\")`",
+                        )
+                    }
+                }
+                _ => throw error(
+                    attribute.span,
+                    "`@{attribute.name}` can't be applied to a function",
+                    "use an attribute listed in section 19.1",
+                )
+            }
+        }
+    }
+
+    /// `@extern("C")` or `@extern("C", "symbol")`. The second argument names the C symbol, so a
+    /// binding can follow Chimera's naming convention.
+    applyExtern(symbol: FunctionSymbol, attribute: syntax.AttributeSyntax): void or BindError
+    {
+        mut var texts: string[] = []
+        for (argument in attribute.arguments)
+        {
+            if (argument is .Text(text)) { texts.push(text) }
+        }
+        if (texts.isEmpty || texts.length > 2 || texts.length != attribute.arguments.length ||
+            texts[0] != "C")
+        {
+            throw error(attribute.span, "`@extern` needs the C calling convention",
+                "write `@extern(\"C\")`, or `@extern(\"C\", \"symbol\")` to use a different C name")
+        }
+        if (symbol.ownerType != null) { throw error(
+            attribute.span,
+            "only top-level functions can be external",
+            "move the declaration to the top level",
+        ) }
+        var name := texts.length == 2 ? texts[1] : symbol.name
+        if (!isCSymbolName(name)) { throw error(
+            attribute.span,
+            "`{name}` isn't a valid C symbol name",
+            "use letters, digits and underscores, starting with a letter or underscore",
+        ) }
+        symbol.externName = name
+        symbol.linkName = name
+    }
+
+    // C types
+
+    checkCSignature(symbol: FunctionSymbol, written: syntax.FunctionDeclaration): void or BindError
+    {
+        var isExtern := symbol.externName != null
+        for (parameter in parametersOf(symbol))
+        {
+            if (isCompatible(parameter.type) || isExtern && isCallback(parameter.type))
+            {
+                continue
+            }
+            var help := kindOf(parameter.type) != .Function ? cTypeHelp(parameter.type) :
+                isExtern ? "a callback's parameters and result must be C types, with no `mut` and no errors" : "only `@extern` functions take callbacks"
+            throw error(parameter.span, "`{display(parameter.type)}` isn't a C type", help)
+        }
+        var result := symbol.returnType
+        if (result != types.nothing && !isCompatible(result))
+        {
+            var help := kindOf(result) == .Struct ? cTypeHelp(result) :
+                "return a sized integer, float, bool, pointer (`T*?` when it may be null), `@layout(\"C\")` struct or nothing"
+            throw error(written.span, "`{display(result)}` isn't a C type", help)
+        }
+        if (parametersOf(symbol).any(parameter => parameter.mutable))
+        {
+            throw error(
+                written.span,
+                "C functions take values",
+                "use a pointer parameter instead of `mut`",
+            )
+        }
+        if (isGeneric(symbol))
+        {
+            throw error(written.span, "a C function can't be generic", "remove the type parameters")
+        }
+    }
+
+    /// Whether C functions can take and give values of a type: sized integers, floats, bool, pointers,
+    /// and structs marked `@layout("C")` or `@packed` whose fields are such types or fixed-size arrays
+    /// of them (19.6).
+    isCompatible(type: TypeId): bool
+    {
+        return isPlainC(type) || isNullablePointer(type)
+    }
+
+    /// `T*?`, a pointer that may be null, which is a plain pointer in Chimera too (19.6).
+    isNullablePointer(type: TypeId): bool
+    {
+        var element := info(type).element
+        return kindOf(type) == .Optional && element != null && kindOf(element) == .Pointer
+    }
+
+    isPlainC(type: TypeId): bool
+    {
+        var item := info(type)
+        switch (item.kind)
+        {
+            .Boolean or .Integer or .Float or .Pointer => return true
+            .Struct => return isCStruct(type) && !item.fields.isEmpty &&
+                item.fields.all(field => isCField(field.type))
+            _ => return false
+        }
+    }
+
+    isCStruct(type: TypeId): bool
+    {
+        var root := info(info(type).definition ?? type)
+        return root.cLayout || root.packed
+    }
+
+    isCField(type: TypeId): bool
+    {
+        var element := info(type).element
+        return isPlainC(type) || kindOf(type) == .Array && info(type).length > 0 &&
+            element != null && isCField(element)
+    }
+
+    /// Whether C can call back a function of this type.
+    isCallback(type: TypeId): bool
+    {
+        var item := info(type)
+        var result := item.result
+        return item.kind == .Function && item.elements.all(element => isCompatible(element)) &&
+            result != null && (result == types.nothing || isCompatible(result)) &&
+            !item.mutableParameters.contains(true) && item.errors.isEmpty
+    }
+
+    cTypeHelp(type: TypeId): string
+    {
+        if (kindOf(type) != .Struct) { return "use the types from section 19.6: sized integers, floats, bool, pointers and `@layout(\"C\")` structs" }
+        if (isCStruct(type)) { return "give `{display(type)}` only fields of C types (19.6)" }
+        return "mark `{display(type)}` with `@layout(\"C\")` and give it only fields of C types"
+    }
+
+    // Interfaces
+
+    checkConformance(type: TypeId): void or BindError
+    {
+        for (contract in info(type).interfaces)
+        {
+            checkImplementation(type, contract, spanOf(type), null)
+        }
+    }
+
+    checkExtensionConformance(id: ExtensionId): void or BindError
+    {
+        var target := extensionOf(id).target
+        if (target == null) { return }
+        for (contract in extensionOf(id).interfaces) { checkImplementation(
+            target,
+            contract,
+            extensionOf(id).declaration.span,
+            id,
+        ) }
+    }
+
+    /// Every interface member must be implemented, unless the interface supplies a default (CHI0037).
+    checkImplementation(
+        type: TypeId,
+        contract: TypeId,
+        span: Span,
+        extended: ExtensionId?,
+    ): void or BindError
+    {
+        var definition := info(contract).definition ?? contract
+        mut var replaced := substitution(info(definition).typeParameters, info(contract).arguments)
+        replaced[definition] = type
+        mut var missing: string[] = []
+        for (required in info(definition).methods.values)
+        {
+            var requirement := functionOf(required)
+            var found := findImplementation(type, requirement.name, extended)
+            if (found != null)
+            {
+                checkMatches(functionOf(found), requirement, contract, replaced)
+                continue
+            }
+            var field := info(type).fields.find(field => field.name == requirement.name)
+            if (field != null && requirement.kind == .Property)
+            {
+                var result := substitute(requirement.returnType, replaced)
+                if (!types.same(field.type, result))
+                {
+                    throw error(span, "field `{field.name}` doesn't have the type that `{display(contract)}` requires",
+                        "declare it as `{field.name}: {display(result)}`", "CHI0037")
+                }
+                continue
+            }
+            if (requirement.isAbstract)
+            {
+                missing.push(requirement.kind == .Property ? "`{requirement.name}: {display(substitute(requirement.returnType, replaced))}`" : "`{requirement.name}()`")
+                continue
+            }
+            if (info(contract).definition != null)
+            {
+                throw error(
+                    span,
+                    "default member `{requirement.name}` of a generic interface must be implemented",
+                    "implement `{requirement.name}`",
+                    "CHI0037",
+                )
+            }
+            if (extended != null)
+            {
+                extensionOf(extended)
+                    .methods[requirement.name] = extensionOf(extended)
+                    .methods[requirement.name] ??
+                    required
+            }
+            else
+            {
+                info(type).methods[requirement.name] = info(type).methods[requirement.name] ??
+                    required
+            }
+        }
+        if (!missing.isEmpty)
+        {
+            throw error(
+                span,
+                "`{display(type)}` is missing members of `{display(contract)}`",
+                "implement {missing.join(", ")}",
+                "CHI0037",
+            )
+        }
+    }
+
+    checkMatches(
+        found: FunctionSymbol,
+        requirement: FunctionSymbol,
+        contract: TypeId,
+        replaced: Map<TypeId, TypeId>,
+    ): void or BindError
+    {
+        var span := found.declaration?.span ?? Span(start: 0, length: 0)
+        if (found.kind != requirement.kind)
+        {
+            throw error(span, "`{requirement.name}` must be a {requirement.kind == .Property ? "property" : "method"} to implement `{display(contract)}`",
+                "match the interface declaration", "CHI0037")
+        }
+        var expected := typesAfterThis(requirement).map(type => substitute(type, replaced))
+        // A `mut` requirement can be met with or without `mut`; other requirements can't be met with it. Whoever calls
+        // either one passes an address for a `mut` parameter, so those must be the same.
+        if (found.mutating && !requirement.mutating || found.isStatic ||
+            !found.typeParameters.isEmpty || !types.sameAll(expected, typesAfterThis(found)) ||
+            mutableAfterThis(requirement) != mutableAfterThis(found) ||
+            !types.same(substitute(requirement.returnType, replaced), found.returnType))
+        {
+            throw error(span, "`{found.name}` doesn't match `{display(contract)}`",
+                "use the parameter and return types the interface declares, and `mut` only where it does", "CHI0037")
+        }
+    }
+
+    typesAfterThis(symbol: FunctionSymbol): TypeId[] =>
+        symbol.parameters.slice(symbol.parameters.length.min(1)).map(id => variableOf(id).type)
+
+    mutableAfterThis(symbol: FunctionSymbol): bool[] =>
+        symbol.parameters.slice(symbol.parameters.length.min(1)).map(id => variableOf(id).mutable)
+
+    /// The member `compareTo` that decides how a type's values are ordered, everywhere that they're compared (13.6): one
+    /// declared for the type itself, not by default, that takes another of its values and returns `int`. Without one,
+    /// enums are ordered by their cases. Numbers, characters and strings always have their built-in order.
+    orderMember(type: TypeId): FunctionId?
+    {
+        var kind := kindOf(type)
+        if (kind != .Struct && kind != .Enum && kind != .Class) { return null }
+        var member := findImplementation(type, "compareTo", null)
+        if (member == null) { return null }
+        var symbol := functionOf(member)
+        if (symbol.kind != .Method || symbol.isStatic || symbol.mutating ||
+            !symbol.typeParameters.isEmpty ||
+            symbol.parameters.length != 2 || symbol.returnType != types.integer) { return null }
+        var other := variableOf(symbol.parameters[1])
+        var compared := substitute(
+            other.type,
+            substitution(typeParametersOf(member), info(type).arguments),
+        )
+        return !other.mutable && types.same(compared, type) ? member : null
+    }
+
+    /// The method that implements an interface's `name` for `type`: its own, `extended`'s, or any other
+    /// extension's. Those that come from an interface's default don't count.
+    findImplementation(type: TypeId, name: string, extended: ExtensionId?): FunctionId?
+    {
+        var root := info(type).definition ?? type
+        var own := info(root).methods[name]
+        if (own != null && isWrittenFor(own)) { return own }
+        if (extended != null)
+        {
+            var added := extensionOf(extended).methods[name]
+            if (added != null && isWrittenFor(added)) { return added }
+        }
+        for (item in extensions)
+        {
+            var added := item.methods[name]
+            var target := item.target
+            if (added != null && target != null && types.same(target, root) &&
+                isWrittenFor(added)) { return added }
+        }
+        return null
+    }
+
+    isWrittenFor(id: FunctionId): bool
+    {
+        var owner := functionOf(id).ownerType
+        return owner == null || kindOf(owner) != .Interface
+    }
+}

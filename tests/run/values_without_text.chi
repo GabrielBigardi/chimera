@@ -1,0 +1,29 @@
+// Functions and ranges have no text of their own, but can be in values that are printed (11.9).
+interface Shape
+{
+    size: int
+}
+
+struct Button impl Shape
+{
+    size: int
+    click: (int) => int
+}
+
+class Handler
+{
+    name: string
+    action: () => void
+}
+
+function show<T>(value: T): string => "{value}"
+
+function main()
+{
+    var shape: Shape = Button(size: 3, click: n => n + 1)
+    print("{shape} {shape.size}")
+    print(Handler(name: "save", action: () => print("saved")))
+    print(show(0..<3))
+    print(show((n: int) => n))
+    print(show([(1, () => 2)]))
+}

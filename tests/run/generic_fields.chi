@@ -1,0 +1,54 @@
+// The fields of a generic type can use what its constraints promise, such as a map keyed by a
+// `Hashable` parameter, whatever order the types are declared in (15.1).
+class Index<K impl Hashable, V>
+{
+    mut places: Map<K, V> = [:]
+    mut seen: Set<K> = []
+
+    add(key: K, value: V)
+    {
+        places[key] = value
+        seen.add(key)
+    }
+}
+
+struct Shelf
+{
+    small: Box<int>
+    large: Box<string>
+    counts: Map<Place, int>
+}
+
+// Its interface names the type itself.
+struct Box<T> impl Comparable<Box<T>>
+{
+    size: int
+    value: T
+
+    compareTo(other: Box<T>): int => size - other.size
+}
+
+struct Place
+{
+    row: int
+    name: string
+}
+
+function largest<T impl Comparable<T>>(a: T, b: T): T => a < b ? b : a
+
+function main()
+{
+    var index: Index<string, int> = Index()
+    index.add("one", 1)
+    index.add("two", 2)
+    index.add("one", 3)
+    print("{index.places} {index.seen.length}")
+    var shelf := Shelf(
+        small: Box(size: 1, value: 2),
+        large: Box(size: 3, value: "a"),
+        counts: [Place(row: 1, name: "x"): 4],
+    )
+    print(shelf.small < Box(size: 2, value: 5))
+    print(largest(shelf.large, Box(size: 9, value: "b")).value)
+    print(shelf.counts[Place(row: 1, name: "x")] ?? 0)
+}

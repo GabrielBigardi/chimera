@@ -7,8 +7,13 @@ public sealed partial class Binder
         var arms = new List<BoundArm>();
         var covered = new HashSet<string>(StringComparer.Ordinal);
         var allCovered = false;
+        // Every arm starts from what null checks proved before the switch, and what they prove in all
+        // the arms that go on to the code after it holds there.
+        var before = new HashSet<(VariableSymbol Root, string Path)>(narrowed);
+        HashSet<(VariableSymbol Root, string Path)>? after = null;
         foreach (var arm in syntax)
         {
+            narrowed = new(before);
             if (allCovered) { throw Error(arm.Span, "this switch arm can never match", "remove the arm after the wildcard", "CHI0010"); }
             var parent = scope;
             scope = new(parent);
@@ -33,11 +38,18 @@ public sealed partial class Binder
             }
             foreach (var variable in bindings.Values) { AddLocal(variable); }
             var guard = arm.Guard is null ? null : RequireBool(BindExpression(arm.Guard), arm.Guard.Span);
+            // The next arms run after this guard too, so they can't rely on what it changed.
+            before.IntersectWith(narrowed);
             var value = expression ? BindExpression(arm.Value!, expected) : null;
             var body = expression ? null : BindStatement(arm.Body!);
             arms.Add(new(patterns, guard, value, body, scope.Locals.ToArray(), arm.Span));
+            if (value is null ? !Terminates(body!) : value.Type.Kind != TypeKind.Never)
+            {
+                if (after is null) { after = narrowed; } else { after.IntersectWith(narrowed); }
+            }
             scope = parent;
         }
+        narrowed = after ?? before;
         if (arms.Count == 0) { throw Error(syntax.FirstOrDefault()?.Span ?? new(0, 0), "a switch needs an arm", "add an exhaustive set of arms", "CHI0009"); }
         var core = subject.Kind == TypeKind.Optional ? subject.Element! : subject;
         var complete = allCovered || covered.Contains("nonnull") || core.Kind == TypeKind.Enum && core.Cases.All(item => covered.Contains("case:" + item.Name)) ||
@@ -74,15 +86,15 @@ public sealed partial class Binder
                 var type = literal.Value is NullLiteral ? subject : core;
                 if (literal.Value is NullLiteral && subject.Kind != TypeKind.Optional) { throw Error(literal.Span, "null can't match a non-optional value", "remove this arm", "CHI0010"); }
                 var constant = Convert(BindLiteral(literal.Value, literal.Span, type), type, literal.Span);
-                return new BoundLiteralPattern(ConstantEvaluator.Evaluate(constant, (span, message) => Error(span, message, "use a literal pattern")), literal.Span);
+                return new BoundLiteralPattern(ConstantEvaluator.Evaluate(constant, this, (span, message) => Error(span, message, "use a literal pattern")), literal.Span);
             }
             case RangePattern range:
             {
                 if (!core.Numeric && core != Types.Char) { throw Error(range.Span, "range patterns need numbers or characters", "use a compatible literal pattern"); }
                 var first = Convert(BindLiteral(range.Start, range.Span, core), core, range.Span);
                 var last = Convert(BindLiteral(range.End, range.Span, core), core, range.Span);
-                return new BoundRangePattern(ConstantEvaluator.Evaluate(first, (span, message) => Error(span, message, "use a literal")),
-                    ConstantEvaluator.Evaluate(last, (span, message) => Error(span, message, "use a literal")), range.Inclusive, range.Span);
+                return new BoundRangePattern(ConstantEvaluator.Evaluate(first, this, (span, message) => Error(span, message, "use a literal")),
+                    ConstantEvaluator.Evaluate(last, this, (span, message) => Error(span, message, "use a literal")), range.Inclusive, range.Span);
             }
             case CasePattern item:
             {

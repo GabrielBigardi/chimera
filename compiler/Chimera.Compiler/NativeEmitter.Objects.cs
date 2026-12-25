@@ -30,13 +30,7 @@ internal sealed partial class NativeEmitter
     // cell and lock once they need either (chi_object_extra), and in debug builds one for the
     // leak report (leaks.c).
     private int HiddenWords => release ? 1 : 2;
-    private string ClassType(TypeSymbol type)
-    {
-        if (classTypes.FirstOrDefault(pair => Types.Same(pair.Key, type)).Value is { } existing) { return existing; }
-        var name = "%\"chi.class." + Escape(TypeKey(type)) + "\"";
-        classTypes.Add(type, name);
-        return name;
-    }
+    private string ClassType(TypeSymbol type) => LayoutName(type, "chi.class.", classTypes);
     private static string SizeOf(string llvmType) => $"ptrtoint (ptr getelementptr ({llvmType}, ptr null, i32 1) to i64)";
     private string ClassFieldAddress(string instance, TypeSymbol type, int index)
     {
@@ -187,14 +181,16 @@ internal sealed partial class NativeEmitter
             var thunk = prefix + "." + index;
             thunks.Add(Global(thunk));
             var target = entry.Method;
+            var compares = target is null && entry.Field is null;
             // A `mut` parameter takes its argument's address, as the method behind it does (Signature).
-            string[] parameters = target is null ? [] : target.Parameters.Skip(1).Select(parameter => parameter.Mutable ? "ptr" : T(parameter.Type)).ToArray();
-            var returnType = target?.ReturnType ?? entry.Field!.Type;
+            string[] parameters = compares ? [T(table.Type)] : target is null ? [] : target.Parameters.Skip(1).Select(parameter => parameter.Mutable ? "ptr" : T(parameter.Type)).ToArray();
+            var returnType = compares ? Types.Int : target?.ReturnType ?? entry.Field!.Type;
             var signature = "ptr %env, ptr %error" + string.Concat(parameters.Select((parameter, position) => $", {parameter} %a{position}, i1 %h{position}"));
             current = new(null, new(thunk, T(returnType), signature), "%error");
             var self = RawCall("ptr", "chi_data", "ptr %env");
             var arguments = string.Concat(parameters.Select((parameter, position) => $", {parameter} %a{position}, i1 %h{position}"));
-            if (target is null)
+            if (compares) { F.Emit($"ret i64 {Ordering(F.Value($"load {T(table.Type)}, ptr {self}"), "%a0", table.Type, "i64")}"); }
+            else if (target is null)
             {
                 var value = F.Value($"load {T(table.Type)}, ptr {self}");
                 Value field;
@@ -226,6 +222,19 @@ internal sealed partial class NativeEmitter
         }
         globals.Add($"{name} = private constant [{thunks.Count} x ptr] [{string.Join(", ", thunks.Select(thunk => "ptr " + thunk))}]");
     }
+    // Whether what a call runs is only known from its receiver's table.
+    private static bool Dispatches(BoundCall call) => call.Dispatch && call.Arguments[0]?.Type.Kind == TypeKind.Interface;
+    // An interface value's box, which its table's functions take as their environment, and the one for a member.
+    private (string Box, string Code) TableFunction(string receiver, FunctionSymbol member)
+    {
+        var box = F.Value($"extractvalue {{ ptr, ptr }} {receiver}, 0");
+        var table = F.Value($"extractvalue {{ ptr, ptr }} {receiver}, 1");
+        var slot = F.Value($"getelementptr ptr, ptr {table}, i64 {InterfaceSlot(member) + 1}");
+        return (box, F.Value($"load ptr, ptr {slot}"));
+    }
+    // An argument that's left out has a type too, which in a generic interface depends on the receiver's.
+    private string ArgumentType(BoundCall call, int index) =>
+        T(call.Arguments[index]?.Type ?? B.ParameterType(call.Direct!.Parameters[index], call.Arguments[0]!.Type));
     private Value DispatchCall(BoundCall call)
     {
         var anchorDepth = current.Anchors.Count;
@@ -239,16 +248,13 @@ internal sealed partial class NativeEmitter
             if (call.Direct!.Parameters[index].Mutable) { places[index] = HoldPlace(call.Arguments[index]!, order.Skip(position + 1).Select(next => call.Arguments[next])); }
             else { arguments[index] = EmitExpression(call.Arguments[index]!); }
         }
-        var box = F.Value($"extractvalue {{ ptr, ptr }} {receiver.Ir}, 0");
-        var table = F.Value($"extractvalue {{ ptr, ptr }} {receiver.Ir}, 1");
-        var slot = F.Value($"getelementptr ptr, ptr {table}, i64 {InterfaceSlot(call.Direct!) + 1}");
-        var code = F.Value($"load ptr, ptr {slot}");
+        var (box, code) = TableFunction(receiver.Ir, call.Direct!);
         var values = new List<string> { "ptr " + box, "ptr " + current.Error };
         for (var index = 1; index < arguments.Length; index++)
         {
             values.Add(call.Direct!.Parameters[index].Mutable
                 ? $"ptr {(places[index] is { } held ? FindHeld(held, call.Arguments[index]!).Ir : "null")}"
-                : $"{T(call.Arguments[index]?.Type ?? call.Direct!.Parameters[index].Type)} {arguments[index]?.Ir ?? "zeroinitializer"}");
+                : $"{ArgumentType(call, index)} {arguments[index]?.Ir ?? "zeroinitializer"}");
             values.Add("i1 " + (call.Arguments[index] is null ? "false" : "true"));
         }
         var instruction = $"call {T(call.Type)} {code}({string.Join(", ", values)})";

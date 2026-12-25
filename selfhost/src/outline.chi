@@ -1,0 +1,329 @@
+/// Writes out what the binder found, for the tests to compare with the C# compiler.
+import { Binder } from binder
+import { BindError, FunctionId, FunctionSymbol, Located, ModuleId, ModuleSymbol, Symbol, TypeId, VariableSymbol } from symbols
+import bodies
+import checks
+import generics
+import signatures
+import syntax
+import tree
+
+export struct Outline
+{
+    modules: ModuleOutline[]
+    types: TypeOutline[]
+    functions: FunctionOutline[]
+    variables: string[]
+    extensions: ExtensionOutline[]
+    problems: ProblemOutline[]
+    /// The error that stopped everything, if one did.
+    aborted: ProblemOutline?
+    needsLargeNumbers: bool
+    /// Each function's typed tree and each variable's value, when they're asked for.
+    bodies: string[]
+    warnings: ProblemOutline[]
+    /// The function that runs for each member of an interface, for each type stored as one.
+    tables: string[]
+}
+
+struct ModuleOutline
+{
+    key: string
+    members: string[]
+    imports: string[]
+    usedImports: string[]
+}
+
+struct TypeOutline
+{
+    type: string
+    kind: string
+    flags: string
+    typeParameters: string[]
+    fields: string[]
+    cases: string[]
+    rawType: string?
+    interfaces: string[]
+    methods: string[]
+    statics: string[]
+    ownConstructor: string?
+    ownDestructor: string?
+}
+
+struct FunctionOutline
+{
+    link: string
+    owner: string?
+    kind: string
+    flags: string
+    typeParameters: string[]
+    parameters: string[]
+    result: string
+    contract: string[]?
+    /// The errors its code was found to throw, and the parameters whose errors come out of it too.
+    thrown: string[]
+    names: string
+    origin: string
+}
+
+struct ExtensionOutline
+{
+    module: string
+    target: string?
+    typeParameters: string[]
+    methods: string[]
+    statics: string[]
+    interfaces: string[]
+}
+
+struct ProblemOutline
+{
+    module: string
+    code: string
+    start: int
+    length: int
+    message: string
+    help: string
+}
+
+function flags(parts: (name: string, isSet: bool)[]): string =>
+    parts.filter(part => part.isSet).map(part => part.name).join(" ")
+
+function whole(value: syntax.Whole): string =>
+    (value.negative ? "-" : "") + (value.large ? "large" : "{value.magnitude}")
+
+/// How far to go with a program.
+export enum Depth
+{
+    Declarations
+    /// Functions' bodies and variables' values too.
+    Bodies
+    /// The checks of the whole program too.
+    Checks
+    /// The copies of generic functions too, with their bodies and the tables of interfaces.
+    Copies
+}
+
+export extension Binder
+{
+    /// Binds the program as far as `depth`.
+    outline(depth: Depth): Outline
+    {
+        mut var aborted: ProblemOutline? = null
+        try
+        {
+            bindDeclarations()
+            if (depth != .Declarations)
+            {
+                bindBodies(includeTests: true)
+            }
+            // A program whose first module is `main` has to have a `main` function.
+            if (depth == .Checks || depth == .Copies)
+            {
+                checkProgram(requireMain: modules[0].key == "main")
+            }
+            if (depth == .Copies)
+            {
+                copyGenerics()
+            }
+        }
+        catch (error: BindError) { aborted = describeProblem(error.problems[0]) }
+        return Outline(
+            modules: modules.map(module => describeModule(module)),
+            types: (declaredTypes + instances.values).map(type => describeType(type)),
+            functions: declaredFunctions.map(id => describeFunction(id)),
+            variables: globals.map(id => variableOf(id)).map(
+                variable => "{moduleOf(variable.module).key} {variable.name} {variable.linkName ?? "-"} {variable.exportName ?? "-"} {variable.exported} {variable.mutable}",
+            ),
+            extensions: extensions.map(extended => ExtensionOutline(
+                module: moduleOf(extended.module).key,
+                target: describeOptional(extended.target),
+                typeParameters: describeParameters(extended.typeParameters),
+                methods: describeMethods(extended.methods),
+                statics: describeSymbols(extended.statics),
+                interfaces: extended.interfaces.map(contract => describe(contract)),
+            )),
+            problems: problems.map(problem => describeProblem(problem)),
+            aborted: aborted,
+            needsLargeNumbers: needsLargeNumbers,
+            bodies: depth == .Bodies || depth == .Copies ? writeBodies() : [],
+            tables: tables.values.map(table => writeTable(table)),
+            warnings: warnings.map(problem => describeProblem(problem)),
+        )
+    }
+
+    describeProblem(problem: Located): ProblemOutline => ProblemOutline(
+        module: moduleOf(problem.module).key,
+        code: problem.diagnostic.code,
+        start: problem.diagnostic.span.start,
+        length: problem.diagnostic.span.length,
+        message: problem.diagnostic.message,
+        help: problem.diagnostic.help,
+    )
+
+    describeModule(module: ModuleSymbol): ModuleOutline => ModuleOutline(
+        key: module.key,
+        members: describeSymbols(module.members),
+        imports: describeSymbols(module.imports),
+        usedImports: describeNames(module.usedImports),
+    )
+
+    describeNames(names: Set<string>): string[]
+    {
+        mut var result: string[] = []
+        for (name in names)
+        {
+            result.push(name)
+        }
+        return result
+    }
+
+    describeSymbols(symbols: Map<string, Symbol>): string[] =>
+        symbols.keys.map(name => "{name}: {describeSymbol(symbols[name] ?? .Poison)}")
+
+    describeSymbol(symbol: Symbol): string => switch (symbol)
+    {
+        .Type(type, _) => describe(type)
+        .Function(id) => functionOf(id).linkName
+        .Variable(id) => "variable {variableOf(id).name}"
+        .Module(id, _) => "module {moduleOf(id).key}"
+        .Builtin(name) => "builtin {name}"
+        _ => "poison"
+    }
+
+    describeMethods(methods: Map<string, FunctionId>): string[] =>
+        methods.keys.map(name => "{name}: {describeLink(methods[name]) ?? ""}")
+
+    describeLink(id: FunctionId?): string? => id == null ? null : functionOf(id).linkName
+
+    describeType(type: TypeId): TypeOutline
+    {
+        var item := info(type)
+        return TypeOutline(
+            type: describe(type),
+            kind: "{item.kind}",
+            flags: flags([
+                (name: "error", isSet: item.isError),
+                (name: "shared", isSet: item.isShared),
+                (name: "packed", isSet: item.packed),
+                (name: "layout", isSet: item.cLayout),
+                (name: "poisoned", isSet: item.poisoned),
+            ]),
+            typeParameters: describeParameters(item.typeParameters),
+            fields: item.fields.map(field => "{field.name}: {describe(field.type)}"),
+            cases: item.cases.map(
+                choice => "{choice.name}({choice.fields.map(field => "{field.name}: {describe(field.type)}").join(", ")}) = {whole(choice.rawValue)}",
+            ),
+            rawType: describeOptional(item.rawType),
+            interfaces: item.interfaces.map(contract => describe(contract)),
+            methods: describeMethods(item.methods),
+            statics: describeSymbols(item.statics),
+            ownConstructor: describeLink(item.ownConstructor),
+            ownDestructor: describeLink(item.ownDestructor),
+        )
+    }
+
+    describeFunction(id: FunctionId): FunctionOutline
+    {
+        var symbol := functionOf(id)
+        var contract := symbol.contract
+        return FunctionOutline(
+            link: symbol.linkName,
+            owner: describeOptional(symbol.ownerType),
+            kind: "{symbol.kind}",
+            flags: flags([
+                (name: "static", isSet: symbol.isStatic),
+                (name: "mutating", isSet: symbol.mutating),
+                (name: "abstract", isSet: symbol.isAbstract),
+                (name: "property", isSet: symbol.isModuleProperty),
+                (name: "poisoned", isSet: symbol.poisoned),
+            ]),
+            typeParameters: describeParameters(symbol.typeParameters),
+            parameters: parametersOf(symbol).map(parameter => describeParameter(parameter)),
+            result: describe(symbol.returnType),
+            thrown: describeThrown(symbol),
+            contract: contract == null ? null : contract.map(type => describe(type)),
+            names: "{symbol.externName ?? "-"} {symbol.exportName ?? "-"} {symbol.intrinsic ?? "-"}",
+            origin: describeOrigin(symbol),
+        )
+    }
+
+    /// Where a function comes from: what it's a copy of, and what it's written in.
+    describeOrigin(symbol: FunctionSymbol): string
+    {
+        var own := symbol.thisVariable
+        var local := symbol.localVariable
+        var arguments := symbol.typeArguments.map(argument => describe(argument)).join(", ")
+        return "{describeLink(symbol.definition) ?? "-"}<{arguments}> in {describeLink(symbol.parent) ?? "-"}, this {own == null ? "-" : writeDeclared(own)}, as {local == null ? "-" : writeDeclared(local)}"
+    }
+
+    describeThrown(symbol: FunctionSymbol): string[]
+    {
+        mut var parts: string[] = []
+        for (type in symbol.errors) { parts.push(describe(type)) }
+        for (parameter in symbol.errorParameters) { parts.push(writeVariable(parameter)) }
+        return parts
+    }
+
+    describeParameter(parameter: VariableSymbol): string =>
+        "{parameter.mutable ? "mut " : ""}{parameter.name}: {describe(parameter.type)}"
+
+    describeParameters(parameters: TypeId[]): string[] =>
+        parameters.map(parameter => "{info(parameter).name}: {info(parameter).constraints.map(type => describe(type)).join(" & ")}")
+
+    describeOptional(type: TypeId?): string? => type == null ? null : describe(type)
+
+    describeAll(types: TypeId[]): string => types.map(type => describe(type)).join(", ")
+
+    /// A type with the modules its names come from.
+    describe(type: TypeId): string
+    {
+        var item := info(type)
+        var element := item.element
+        var inner := element == null ? "" : describe(element)
+        switch (item.kind)
+        {
+            .Optional => return "{inner}?"
+            .List => return "{inner}[]"
+            .Array => return "{inner}[{item.length}]"
+            .Pointer => return "{inner}*"
+            .Set => return "Set<{inner}>"
+            .Task => return "Task<{inner}>"
+            .Map => return "Map<{describeAll(item.elements)}>"
+            .Tuple =>
+            {
+                mut var parts: string[] = []
+                for (part, i in item.elements)
+                {
+                    parts.push("{item.labels[i] ?? "_"}: {describe(part)}")
+                }
+                return "({parts.join(", ")})"
+            }
+            .Function =>
+            {
+                mut var parts: string[] = []
+                for (part, i in item.elements)
+                {
+                    parts.push((item.mutableParameters[i] ? "mut " : "") + describe(part))
+                }
+                return "({parts.join(", ")}) => {describeOptional(item.result) ?? ""}{item.errors.map(error => " or " + describe(error)).join("")}"
+            }
+            _ => { }
+        }
+        var root := item.definition ?? type
+        var owner := info(root).module
+        var name := owner == null ||
+            info(root)
+            .declaration == null ? info(root)
+            .name : "{moduleOf(owner).key}.{types.declaredName(root)}"
+        return item.definition == null ? name : "{name}<{describeAll(item.arguments)}>"
+    }
+}
+
+/// The key and path of each module of a program, written `key=path` and separated by tabs.
+export function programParts(line: string): (key: string, path: string)[] =>
+    line.split("\t").map(part =>
+{
+    var equals := part.indexOf("=") ?? 0
+    return (key: part.slice(0, equals), path: part.slice(equals + 1))
+})

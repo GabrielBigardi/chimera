@@ -516,12 +516,12 @@ mut var saveCount := 0                // can change; protected for concurrent us
 mut var config: Config?               // starts as null; assigned inside main
 ```
 
-- A top-level initializer must be something the compiler can compute on its own. **[Proposed]** Exactly: literals; arithmetic, bitwise, comparison and logical operators applied to constants; string concatenation and interpolation of constants; references to other immutable top-level variables; and list, map, tuple, struct and enum literals built from constants. Function calls are not allowed (CHI0007).
+- A top-level initializer must be something the compiler can compute on its own. **[Proposed]** Exactly: literals; arithmetic, bitwise, comparison and logical operators applied to constants (but not `<`, `>`, `<=` or `>=` on an enum with an order of its own, 13.6); string concatenation and interpolation of constants; references to other immutable top-level variables; and list, map, tuple, struct and enum literals built from constants. Function calls are not allowed (CHI0007).
 - This rule is what guarantees that nothing runs before `main`: initial values are baked into the program's data, so there is no startup code at all.
 - A top-level variable of optional type may leave out its initializer; it starts as `null`.
 - A value that is only known at runtime, such as the contents of a configuration file, is assigned inside `main`, where the assignment is visible.
 - A cycle between initializers is a compile error.
-- **[Proposed]** A top-level `mut var` can't hold a plain `class` instance (CHI0035), because other tasks could use it at the same time. A `shared class` is allowed (14.6).
+- **[Proposed]** A top-level `mut var` can't hold a plain `class` instance (CHI0035), because other tasks could use it at the same time, nor a function or an interface value with one in it (17.4). A `shared class` is allowed (14.6).
 
 ### 4.6 The `main` function [Decided]
 
@@ -855,7 +855,7 @@ Deliberate differences from C# and JavaScript:
 
 - **[Decided]** `==` and `!=` compare values: numbers, strings by content, optionals, lists, maps, sets and tuples element by element, structs field by field, and enums by case and data. Structs and enums get `==` automatically when all their fields support it (11.9).
 - **[Proposed]** `===` and `!==` ask "is this the same object?" and only work on class instances. Using them on values is compile error CHI0016. Classes don't support `==` in version 1 (14.3).
-- **[Proposed]** `<`, `>`, `<=` and `>=` work on numbers, `char`, `string`, enums without associated data (by declaration order), and types that implement `Comparable<T>` (13.6).
+- **[Proposed]** `<`, `>`, `<=` and `>=` work on numbers, `char`, `string`, enums without associated data (by declaration order, unless they declare another, 13.6), and types that implement `Comparable<T>` (13.6).
 
 ### 7.4 Optional operators [Decided]
 
@@ -939,7 +939,7 @@ if (todo.assignee == null)
 print(todo.assignee.toUpper())       // string, not string?
 ```
 
-Narrowing applies to `var` variables and parameters, to fields reached only through them, and to local `mut var`s until they are next assigned, passed as a `mut` argument or have their address taken (19.2). It never applies to top-level `mut var`s or class fields, which another task could change.
+Narrowing applies to `var` variables and parameters, to fields reached only through them, and to local `mut var`s until they are next assigned, passed as a `mut` argument or have their address taken (19.2). A `mut` method called on a value ends it for the value's fields. A loop's body can run again after what it changes, so a check before the loop doesn't count for `mut var`s in it, and `catch`, `finally` and `defer` can't rely on a check of anything the code before them changes. Narrowing never applies to top-level `mut var`s or class fields, which another task could change.
 
 ### 7.13 Conversions with `as` [Proposed]
 
@@ -1447,6 +1447,7 @@ Todo(title: "Write the parser", priority: Medium, status: Doing(progress: 95), a
 
 - A string nested inside a value is quoted and escaped. A string printed or interpolated on its own isn't.
 - Enum cases print as `Medium` or `Doing(progress: 95)`, lists as `[1, 2, 3]`, maps as `["a": 1]`, tuples as `(1, "a")`, and `null` as `null`.
+- Functions, tasks and ranges have no text: printing one, or a struct or enum that has one, is a compile error. Where only the running program can tell, as in an object's field, behind an interface or in generic code, they print as `<function>`, `<task>` and `<range>`.
 
 JSON format:
 
@@ -1574,6 +1575,7 @@ struct Todo impl Describable, Comparable<Todo>
 
 - Structs, enums and classes list the interfaces they implement after `impl`, separated by commas.
 - A type must implement every interface member that has no default (CHI0037).
+- **[Proposed]** An implementing method has the parameter and return types that the interface declares, and `mut` on the same parameters (CHI0037).
 - Implementing methods aren't marked in any special way: there's no `override`.
 
 ### 13.3 Default implementations [Proposed]
@@ -1604,6 +1606,8 @@ function printAll<T impl Describable>(items: T[])
 var mixed: Describable[] = [todo, release]
 ```
 
+A value that holds a task can't be an interface value (17.3).
+
 ### 13.5 Errors in interfaces [Decided]
 
 Errors can't be inferred through an interface, because the implementation isn't known at the call site. An interface method that may fail must declare its errors:
@@ -1626,6 +1630,8 @@ Implementations may throw those errors or fewer. Throwing anything else is CHI00
 | `Equatable` | supports `==` | generated automatically for eligible types (11.9) |
 | `Hashable` | can be a map key or set element | generated automatically for eligible types; `float` isn't hashable |
 | `Iterator<T>` | `mut next(): T?` gives the next value, or `null` at the end; enables `for` loops (8.4) | types that implement it |
+
+A type's values have one order, which `<`, sorting, constraints and values stored as `Comparable` of the type all use. Numbers, `char` and `string` always have their built-in order, whatever an extension declares. An enum without data is ordered by its cases, unless its body or an extension declares a `compareTo` that takes one other value of the enum and returns `int`; another interface's default doesn't count. Comparing the cases of such an enum with `<`, `>`, `<=` or `>=` calls its `compareTo`, so it isn't a constant (CHI0007). A `compareTo` that doesn't decide the order is an ordinary member, which can still be called by name.
 
 `Equatable` and `Hashable` can be used as generic constraints (`<K impl Hashable>`) but are never written in `impl` lists.
 
@@ -1699,8 +1705,8 @@ A `weak` field doesn't keep its object alive, and becomes `null` when the object
 
 ### 14.6 Classes and concurrency
 
-- A plain `class` instance can't be passed to a spawned task, captured by one, or stored in a top-level `mut var` (CHI0017, CHI0035), because two tasks could change it at once.
-- A `shared class` can be used from many tasks. Each method call, and each access to a `mut` field from outside, holds the object's own lock, so only one task uses the object at a time.
+- A plain `class` instance can't be passed to a spawned task, captured by one, or stored in a top-level `mut var` (CHI0017, CHI0035), because two tasks could change it at once. Nor can it get there inside a function or an interface value (17.4).
+- A `shared class` can be used from many tasks. Each method call, and each access to a `mut` field from outside, holds the object's own lock, so only one task uses the object at a time. It can have a plain object in a field, which its lock protects as long as nothing else refers to that object.
 
 ```chimera
 shared class Counter
@@ -1755,6 +1761,7 @@ enum Tree<T>
 
 - Type parameters go in `< >` after the name.
 - Constraints use `impl`: `<T impl Describable>`. **[Proposed]** Several constraints are joined with `&`: `<T impl Describable & Comparable<T>>`.
+- A generic type's fields can rely on its constraints: with `<K impl Hashable>`, a field can be a `Map<K, V>`. The order types are declared in doesn't matter.
 - Type arguments are written only in type positions: `Pair<string, int>`, `Map<string, Todo[]>`.
 
 ### 15.2 Inference [Proposed]
@@ -1831,7 +1838,7 @@ function loadConfig(path: string): Config      // can fail with IoError and Json
 }
 ```
 
-- A function's error set is the errors it throws itself, plus the error sets of everything it calls, awaits or spawns (17.5) without catching, minus what its `catch` clauses handle.
+- A function's error set is the errors it throws itself, plus the error sets of everything it calls or awaits, minus what its `catch` clauses handle. The errors of the calls it spawns are always part of it, even inside a `try` (17.5).
 - Error sets contain error types, not individual cases. Catching `ParseError` catches all of its cases.
 - **Calls are not marked.** There's no `try` before a call. Any call can pass an error up to its caller, and the compiler keeps track.
 - Errors can't be inferred through calls whose target isn't known at compile time: interface methods (13.5) and stored function values (6.11). Those must declare their errors, and using one that would throw undeclared errors is CHI0026. A local function (10.4) is always known, so its errors are inferred like any other function's.
@@ -1935,7 +1942,7 @@ Errors flow through higher-order functions automatically. Every function-typed p
 var levels := inputs.map(text => parsePriority(text))    // this call can fail with ParseError
 ```
 
-The `map` call can fail with whatever the lambda can fail with, and the enclosing function's inferred set includes it.
+The `map` call can fail with whatever the lambda can fail with, and the enclosing function's inferred set includes it. These errors come in addition to those the function declares with `or`. They stop where the function catches every error around the call; catching only some types doesn't narrow them.
 
 That holds for a parameter the function only calls, or passes on to a function that only calls it. A function that *keeps* one, by storing it, returning it or using it in a closure it stores, may call it after the caller is done, or never. The parameter's type then counts as written, and passing a function that can throw anything it doesn't declare is CHI0026:
 
@@ -1949,6 +1956,8 @@ function button(action: () => void or SaveError): Button => Button(action)    //
 ```
 
 An interface method may do either, depending on the type behind it, so its function parameters count as kept.
+
+Tasks that are passed to a function work the same way (17.5).
 
 ### 16.10 Errors as values [Proposed]
 
@@ -2005,7 +2014,28 @@ var fetching := spawn fetchPage(url)     // Task<Page>
 
 A task can't outlive the function that started it. Before a function finishes, normally or with an error, it waits for every task it spawned that is still running.
 
-**[Proposed]** A `Task` value can be kept in local variables and local collections. It can't be returned, stored in a field, stored in a top-level variable or anything else that outlives the function, or captured by a lambda (CHI0018).
+**[Proposed]** A `Task` value can be kept in local variables, and in the local collections, tuples, structs and enums around them. Those are copied rather than shared, so they stay in the function too. A task, or a value that holds one, can't be returned, stored in a top-level variable or anything else that outlives the function, or captured by a lambda (CHI0018).
+
+```chimera
+struct Download
+{
+    url: string
+    task: Task<string>       // fine: a `Download` stays where its task is
+}
+
+class Downloader
+{
+    mut task: Task<string>?  // error CHI0018: an object can be used after the function is done
+}
+```
+
+Some values can be used after the function that made them is done, or don't show what's in them, so they can't hold a task at all (CHI0018):
+
+- **Objects.** No field of a class can hold a task, whether it's declared with one or gets one through a type argument, as in `Node<Task<int>>` for a class `Node<T>` with a field `value: T`. That goes for `sync.Channel<Task<int>>` too, whose copies share an object.
+- **Errors.** Nor can a field of a type that implements `Error`, since an error is thrown out of the function.
+- **Interface values.** A type that holds tasks can implement an interface and be used through a constraint, but not as an interface value, which wouldn't show that there's a task in it. An interface's own implementation of a member (13.3) uses `this` as one, so it can't be called on such a type.
+
+A task that a field's default spawns belongs to the function that makes the value. A function that's given a list of tasks as `mut`, or another value that holds some, can move those tasks around in it, but can't put a task it spawned itself there, since the caller still has the value afterwards.
 
 ```chimera
 mut var tasks: Task<string>[] = []
@@ -2019,15 +2049,96 @@ for (task in tasks)
 }
 ```
 
+A lambda is a function too, so it waits for the tasks it spawns. If it returned one, the task would always be done by then, and calls that look as if they run at the same time would run one after another. So a lambda can't return a task it spawned, or a value that holds one (CHI0018). It can return a task it was given, and it can await its own:
+
+```chimera
+var tasks := names.map(name => spawn load(name))           // error CHI0018: use a loop, as above
+var texts := names.map(name => await spawn load(name))     // fine: one after another
+var small := tasks.filter(task => await task < 10)         // fine: tasks that were given to it
+```
+
+A lambda that spawns something and returns a task from one of its local variables counts as returning its own.
+
 ### 17.4 What can be sent to a task [Proposed]
 
-Arguments to a spawned call must be sendable: value types made of sendable parts, `shared class` instances, and function values whose captured variables are sendable. Plain `class` instances aren't (CHI0017).
+Arguments to a spawned call must be sendable: value types made of sendable parts, and `shared class` instances. Plain `class` instances aren't (CHI0017).
+
+The types of functions and interface values don't say what's in them, so the compiler follows each one back to where it was made. A function can be sent if everything it captures can, and an interface value if the type it was made from can:
+
+```chimera
+class Visits
+{
+    mut count: int = 0
+}
+
+function serveAll(server: http.Server, handler: (http.Request) => http.Response)
+{
+    server.serve(handler)
+}
+
+function main()
+{
+    var visits := Visits()
+    // error CHI0017: `serve` gives the function to a task for each connection, and so does `serveAll`
+    serveAll(http.listen("", 8080), request => http.text("{visits.count}"))
+}
+```
+
+- A function that sends its parameter to a task, or passes it to a function that does, leaves the check to its callers. The error is reported where the function or the object is written, with the function that sends it.
+- A value is followed through local variables, lists and maps, structs, tuples and enums, the results of functions, and calls through an interface.
+- It can't be followed out of a field of an object, the result of a task, or the parameter of a function that's itself called through a function value. Such a function or interface value can't be sent.
+- A function that sends its parameter can't be used as a function value, since whoever calls it couldn't know.
+- The same goes for what's kept in a top-level `mut var`, which every task can use (CHI0035).
+
+What a `shared class` object is given isn't followed, and so neither is what's sent through a channel (14.6).
+
+In a generic function, whether a `T` can be sent depends on the type it's used with, so its copy for a plain class is CHI0017 where the call is spawned (15.3).
 
 ### 17.5 Errors in tasks [Proposed]
 
 - An error thrown inside a task is stored in the task, and `await` throws it in the task that waits.
 - If a function finishes while a task it spawned has failed and was never awaited, that error is thrown from the function at that point. If several such tasks failed, the one spawned first wins.
 - For error-set inference, `await` on a task can produce the spawned function's errors, and so can the function that spawned it (because of the previous rule).
+- That holds wherever the `spawn` is. A `try` around it catches what working out the arguments throws, but the call's own errors only where the task is awaited, and one that nobody awaited is thrown after the `try`. So the function counts as throwing the call's errors even if it seems to catch them all:
+
+```chimera
+function loadBoth()
+{
+    try
+    {
+        var left := spawn load("left")
+        var right := spawn load("right")
+        show(await left, await right)
+    }
+    catch (error: LoadError)
+    {
+        print("can't load")     // if both fail, this is for `left`; the error of `right` leaves `loadBoth`
+    }
+}
+```
+
+- `await spawn load(name)` awaits the task on the spot, so it counts as an ordinary call.
+- A function can await a task that it was given, whose errors only its caller knows. As with functions that are passed to be called (16.9), they come out of the call, in addition to the function's own errors:
+
+```chimera
+function waitFor(task: Task<int>): int => await task
+
+function report(name: string)
+{
+    var loading := spawn load(name)
+    try
+    {
+        print(waitFor(loading))
+    }
+    catch (error: LoadError)       // from `load`, through `waitFor`
+    {
+        print("can't load {name}")
+    }
+}
+```
+
+- Inside such a function, a `catch` around the `await` can name any error type, since nothing there says which are possible.
+- A call through an interface, or of a stored function value, can produce the errors of every task it's given.
 
 ### 17.6 Shared top-level variables [Decided]
 
@@ -2060,8 +2171,9 @@ function tryBackup(json: string): bool
 **[Proposed]** Further rules:
 
 - `lock (a, b)` locks several variables at once. Only top-level and static `mut var`s can be locked.
-- `await` inside a `lock` block, or inside a statement that touches a protected variable, is compile error CHI0019. Holding a lock while waiting would stall every other task that needs it.
-- Calling a function that can wait (file or network I/O, for example) while holding a lock is warning CHI0303.
+- `await` inside a `lock` block, or inside a statement that touches a protected variable, is compile error CHI0019. Holding a lock while waiting would stall every other task that needs it. An assignment's place is part of the statement: `values[await task] = 1` is an error when `values` is protected, and so is `local[await task] = saveCount`.
+- A tuple assignment (6.10) is one step from the first use of a protected variable, in its value or in a place, until its last place is assigned. So `(low, high) = (high, low)` needs no `lock`, and `(low, high) = await task` is allowed, because the value is worked out before the lock is taken. If a place contains `await`, the value and each place are steps of their own instead: each is checked for CHI0019 by itself, and a protected variable that one of them reads and a later one changes gets CHI0304.
+- Calling a function that can wait (file or network I/O, for example) while holding a lock is warning CHI0303. This includes calls in the place a statement assigns to, as in `values[slow()] = 1`.
 - Locks are re-entrant within a task.
 
 **[Proposed]** Reference implementation: a single re-entrant, task-aware lock guards all protected variables. A statement or `lock` block that touches protected variables holds it for its whole duration. With only one lock, two protected variables can never deadlock each other. Later versions may use per-variable locks, or single atomic instructions for variables that are only ever read or written by single operations (never inside `lock`, never read and written in the same statement).
@@ -2612,7 +2724,7 @@ Codes CHI0001 to CHI0099 are errors, CHI0300 to CHI0399 are warnings, and CHI040
 | CHI0015 | a condition that isn't a `bool` | an explicit comparison, such as `!items.isEmpty` |
 | CHI0016 | `===` or `!==` on values | `==` |
 | CHI0017 | a value that isn't sendable passed to or captured by a task | `shared class`, or a copy as a struct |
-| CHI0018 | a `Task` that would outlive its function | `await` it before returning |
+| CHI0018 | a `Task` that would outlive its function, or that a lambda spawned and returns | `await` it before returning, or spawn the calls in a loop |
 | CHI0019 | `await` inside a `lock`, or in a statement that touches a protected variable | move the `await` out |
 | CHI0020 | `+` between a string and a non-string | interpolation |
 | CHI0021 | an implicit conversion that could lose information | `as` |
@@ -2629,7 +2741,7 @@ Codes CHI0001 to CHI0099 are errors, CHI0300 to CHI0399 are warnings, and CHI040
 | CHI0032 | a duplicate declaration, including a second function with the same name | rename it; use default parameters instead of overloading |
 | CHI0033 | type arguments that don't fit the generic function or type | write one type for each type parameter |
 | CHI0034 | `try` without `catch` or `finally` | add one |
-| CHI0035 | a plain class instance stored in a top-level `mut var` | `shared class` |
+| CHI0035 | a plain class instance stored in a top-level `mut var`, also inside a function or an interface value | `shared class` |
 | CHI0036 | a struct that contains itself | a list, an enum, or a class reference |
 | CHI0037 | a type that is missing members of an interface it implements | the missing members |
 | CHI0038 | an `@export` function that can throw | catch the errors inside it |
@@ -3537,11 +3649,11 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 48 | `chi fmt` scope | Formats only source that compiles, keeps comments and raw strings as written, and refuses to write a file whose tokens would change. A code line longer than 100 characters breaks, in this order of preference: after the `=>` of a declaration whose head fits; after the `&&`, `||` or `??` of a chain at the top of the line or in an `if` or `while` condition, packing as much as fits on each line; before each call of a method chain; and otherwise by putting the items of its outermost bracketed list on lines of their own, with trailing commas. A list already laid out that way is kept, and a long line with none of these stays as it is | 22.4 |
 | 49 | Comparing optionals with `null` | `x == null` and `x != null` are allowed for every optional, including optionals of classes and of values without equality; they only test presence | 7.3, 7.4 |
 | 50 | Object literal after `=>` in a function body | As for lambdas (7.8), `function f(): T => { field: value }` is CHI0028; write `=> ({ field: value })` | 7.8, 10.1 |
-| 51 | Generic limits | Local functions can't be generic. Generic types can't declare `static var`s. Polymorphic recursion that creates ever larger types is reported after 5000 specializations | 10.4, 11.6, 15.4 |
+| 51 | Generic limits | Local functions can't be generic. Generic types can't declare `static var`s. Polymorphic recursion that creates ever larger types is reported, after 5000 specializations or once the type arguments of one have more than 200 parts | 10.4, 11.6, 15.4 |
 | 52 | Printing maps, sets and classes | An empty map prints `[:]`; sets print like lists; class objects print like structs, with `weak` fields as `<weak>` and objects already being printed as `<cycle>` | 11.9, 14.7 |
 | 53 | `chi doc` output | Markdown: `index.md` plus one page per module of the root package, listing exported declarations and their public members with their `///` comments. A `///` block at the start of a file, followed by a blank line, describes the module | 22.1 |
 | 54 | The error type of `capture` | When every call in the action declares its errors and together they name exactly one type, `capture` returns `Outcome<T, ThatType>`; otherwise the failure holds any `Error`. Inferred error sets aren't known when `capture` is checked | 16.10 |
-| 55 | Which errors `await` produces | `await` can produce the errors of every call spawned in the same function, since a task never leaves the function that started it (17.3). The spawner's own error set includes them as well (17.5) | 16.4, 17.5 |
+| 55 | Which errors `await` produces | `await` can produce the errors of every call spawned in the same function, whichever task it waits for. A task leaves the function or lambda that started it only as an argument (17.3), so any other task came in through a parameter: its errors aren't part of the function's own set or contract, and are added at each call that passes it one. The spawner's own error set includes them as well, wherever the `spawn` is, except for a task awaited on the spot (17.5) | 16.4, 16.9, 17.5 |
 | 56 | C structs by value | Structs marked `@layout("C")` or `@packed`, with fields of C types or fixed-size arrays of them, cross C calls by value in both directions. The compiler lowers them as Clang does for each target: the Windows x64 convention, System V on x86-64 Linux and macOS (with register accounting), and AAPCS64 on ARM64 (homogeneous float aggregates in vector registers). A C function's Chimera name may differ from its symbol: `@extern("C", "Symbol")` | 19.1, 19.3, 19.6 |
 | 57 | Linking C libraries | `[native]` in `chimera.toml` lists libraries and their directories, with `[native.windows]`, `[native.linux]` and `[native.macos]` adding per operating system. A program links the libraries of its whole package graph, in package order with later duplicates kept, so static linkers resolve every symbol | 19.3, 22.3 |
 | 58 | The C runtime on Windows | Programs use the static C runtime unless a package of the program sets `c-runtime = "dynamic"` under `[native.windows]`, which most prebuilt MSVC libraries need. A link failure caused by a library built for the DLL runtime says to add it | 22.3 |
@@ -3571,3 +3683,5 @@ These are **[Proposed]** answers that the owner hasn't confirmed yet. Implement 
 | 82 | Exported variables | `@export("name")` on a top-level variable names its symbol; a `var` is read-only data and a `mut var` writable. On Windows the symbol is `dllexport`, so executables export it, as drivers expect of `NvOptimusEnablement`; elsewhere it's an ordinary global symbol | 19.4 |
 | 83 | Overlapping `mut` arguments | Each `mut` argument is a variable and a path of fields and elements into it. Two overlap when they have the same variable and neither path leaves the other by a different field before reaching an element of a list or map: elements count as the same, since their indexes can be equal and passing one makes the list unique for the call. A mutating method's receiver counts as one of its call's `mut` places. Fields of class objects and places behind pointers aren't checked, as before | 10.2 |
 | 84 | Literals in generic calls | Before a generic call's arguments are bound, its result type is matched with the expected type, giving the type arguments it fixes. A numeric literal argument whose parameter still needs an unknown type argument is bound as that type, if it's numeric; arguments bound earlier win over the expected type, so `largest(x, 1.0)` with an `f64` `x` stays `f64` | 15.2 |
+| 85 | Tasks in generic code | A generic function is checked as it's written, where a value of type `T` isn't known to hold a task. Each copy of it is checked again, so an object, an interface value or a lambda that would hold a task only in the copy for `Task<int>` is CHI0018 at its place in the generic function, and sending a `T` to a task is CHI0017 there in the copy for a plain class. A class whose type argument is a task is reported where that type is written or inferred, if the caller can see it | 15.3, 17.3, 17.4 |
+| 86 | Following what's sent | The check runs on the finished copies of generic functions, on the whole program, so an interface's member stands for what the types that are ever used as that interface have for it. A variable counts as holding everything it's ever given, in whatever order. The result of a function is followed with the arguments of that call; its parameters, once a value is sent from inside it, with those of every call. An `Error` value isn't followed | 14.6, 17.4 |

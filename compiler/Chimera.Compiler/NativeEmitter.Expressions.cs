@@ -397,7 +397,7 @@ internal sealed partial class NativeEmitter
 
     private Value EmitCall(BoundCall call)
     {
-        if (call.Dispatch && call.Arguments[0]?.Type.Kind == TypeKind.Interface) { return DispatchCall(call); }
+        if (Dispatches(call)) { return DispatchCall(call); }
         if (call.Direct?.ExternName is not null) { return ExternCall(call); }
         if (call.Direct?.Intrinsic is not null) { return IntrinsicCall(call); }
         var anchorDepth = current.Anchors.Count;
@@ -759,7 +759,7 @@ internal sealed partial class NativeEmitter
     private string Compare(string left, string right, TypeSymbol type, string op)
     {
         var suffix = op switch { "<" => "lt", ">" => "gt", "<=" => "le", ">=" => "ge", _ => throw new InvalidOperationException("invalid comparison") };
-        if (Override(type, "compareTo", 1) is { } compare && compare.ReturnType == Types.Int)
+        if (B.OrderOf(type) is { } compare)
         {
             var result = CallMember(compare, new(left, type), new Value(right, type));
             return F.Value($"icmp s{suffix} i64 {result.Ir}, 0");
@@ -777,6 +777,13 @@ internal sealed partial class NativeEmitter
             return F.Value($"icmp u{suffix} i32 {first}, {second}");
         }
         return F.Value($"icmp {(type.Unsigned ? "u" : "s")}{suffix} {T(type)} {left}, {right}");
+    }
+    // What `compareTo` returns: -1, 0 or 1, as an integer of the LLVM type `result`.
+    private string Ordering(string left, string right, TypeSymbol type, string result)
+    {
+        var less = Compare(left, right, type, "<");
+        var greater = Compare(left, right, type, ">");
+        return F.Value($"select i1 {less}, {result} -1, {result} {F.Value($"select i1 {greater}, {result} 1, {result} 0")}");
     }
     private Value DefaultValue(TypeSymbol type)
     {

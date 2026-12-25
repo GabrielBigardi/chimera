@@ -1,0 +1,446 @@
+/// The types of a program, in a table: a `TypeId` is a place in it. A type made of others, such as
+/// `int[]`, is in the table once, so most types are the same when their numbers are.
+import { Bound } from bound
+import { EnumCaseSymbol, FieldSymbol, FunctionId, ModuleId, Symbol, TypeId } from symbols
+import syntax
+
+export enum TypeKind
+{
+    Void
+    Never
+    Null
+    Boolean
+    Integer
+    Float
+    Character
+    String
+    Optional
+    List
+    Tuple
+    Function
+    Struct
+    Enum
+    Range
+    Error
+    Interface
+    TypeParameter
+    Map
+    Set
+    Class
+    Pointer
+    Array
+    Task
+}
+
+export class TypeInfo
+{
+    name: string
+    kind: TypeKind
+    /// Numbers the types with names of their own in the order they're found, which programs know errors by.
+    mut number: int = 0
+    bits: int = 0
+    unsigned: bool = false
+    /// What an optional, list, set, task, pointer or array is of.
+    element: TypeId? = null
+    /// A tuple's elements, a map's key and value, or a function's parameters.
+    elements: TypeId[] = []
+    labels: string?[] = []
+    mutableParameters: bool[] = []
+    result: TypeId? = null
+    errors: TypeId[] = []
+    length: int = 0
+
+    // Types with a name of their own
+    module: ModuleId? = null
+    declaration: syntax.Declaration? = null
+    isShared: bool = false
+    mut isError: bool = false
+    mut fields: FieldSymbol[] = []
+    mut cases: EnumCaseSymbol[] = []
+    mut methods: Map<string, FunctionId> = [:]
+    mut statics: Map<string, Symbol> = [:]
+    mut ownConstructor: FunctionId? = null
+    mut ownDestructor: FunctionId? = null
+    mut interfaces: TypeId[] = []
+    mut rawType: TypeId? = null
+    mut packed: bool = false
+    mut cLayout: bool = false
+    /// Whether its declaration failed.
+    mut poisoned: bool = false
+
+    // Generics: a definition lists its parameters; an instance points at its definition.
+    mut typeParameters: TypeId[] = []
+    definition: TypeId? = null
+    arguments: TypeId[] = []
+    mut constraints: TypeId[] = []
+
+    /// The defaults that a struct's fields take when JSON leaves them out.
+    mut jsonDefaults: Map<string, Bound> = [:]
+
+    isNumeric: bool => kind == .Integer || kind == .Float
+    isNominal: bool => kind == .Struct || kind == .Enum || kind == .Class || kind == .Interface
+    isGeneric: bool => !typeParameters.isEmpty
+}
+
+/// The labels of a tuple that has none.
+export function noLabels(count: int): string?[]
+{
+    mut var labels: string?[] = []
+    for (_ in 0..<count)
+    {
+        labels.push(null)
+    }
+    return labels
+}
+
+/// The types with names that are always there, by those names.
+export class Types
+{
+    mut infos: TypeInfo[] = []
+    mut numbered: int = 0
+    mut named: Map<string, TypeId> = [:]
+    /// The types made of others, by what they're made of.
+    mut made: Map<string, TypeId> = [:]
+
+    info(type: TypeId): TypeInfo => infos[type.index]
+    kind(type: TypeId): TypeKind => infos[type.index].kind
+
+    add(info: TypeInfo): TypeId
+    {
+        if (info.isNominal || info.kind == .TypeParameter)
+        {
+            numbered += 1
+            info.number = numbered
+        }
+        infos.push(info)
+        return TypeId(index: infos.length - 1)
+    }
+
+    builtin(name: string): TypeId => named[name] ?? panic("no type `{name}`")
+    nothing: TypeId => TypeId(index: 0)
+    /// `never`, written for a function that doesn't return, such as `process.exit`. Like
+    /// `bottom`, which `panic` and `throw` have, it converts to every type; only `bottom` also marks
+    /// a result still to be worked out.
+    noReturn: TypeId => TypeId(index: 1)
+    boolean: TypeId => TypeId(index: 2)
+    character: TypeId => TypeId(index: 3)
+    text: TypeId => TypeId(index: 4)
+    anyError: TypeId => TypeId(index: 5)
+    byte: TypeId => TypeId(index: 7)
+    integer: TypeId => TypeId(index: 12)
+    real: TypeId => TypeId(index: 17)
+    bottom: TypeId => TypeId(index: 18)
+    /// The type of `null` itself.
+    absent: TypeId => TypeId(index: 19)
+    range: TypeId => TypeId(index: 20)
+
+    addBuiltins()
+    {
+        named["void"] = add({ name: "void", kind: .Void })
+        named["never"] = add({ name: "never", kind: .Never })
+        named["bool"] = add({ name: "bool", kind: .Boolean })
+        named["char"] = add({ name: "char", kind: .Character, bits: 32, unsigned: true })
+        named["string"] = add({ name: "string", kind: .String })
+        named["Error"] = add({ name: "Error", kind: .Error, isError: true })
+        for (bits in [8, 16, 32, 64])
+        {
+            named["i{bits}"] = add({ name: "i{bits}", kind: .Integer, bits: bits })
+            named["u{bits}"] = add({ name: "u{bits}", kind: .Integer, bits: bits, unsigned: true })
+        }
+        named["int"] = builtin("i64")
+        named["isize"] = add({ name: "isize", kind: .Integer, bits: 64 })
+        named["usize"] = add({ name: "usize", kind: .Integer, bits: 64, unsigned: true })
+        named["f32"] = add({ name: "f32", kind: .Float, bits: 32 })
+        named["f64"] = add({ name: "f64", kind: .Float, bits: 64 })
+        named["float"] = builtin("f64")
+        add({ name: "<never>", kind: .Never })
+        add({ name: "null", kind: .Null })
+        add({ name: "range", kind: .Range })
+    }
+
+    /// The type `key` describes: `info`, unless it's in the table already.
+    once(key: string, info: TypeInfo): TypeId
+    {
+        var existing := made[key]
+        if (existing != null)
+        {
+            return existing
+        }
+        var type := add(info)
+        made[key] = type
+        return type
+    }
+
+    optional(element: TypeId): TypeId =>
+        once(
+            "optional {element.index}",
+            { name: "{info(element).name}?",
+                kind: .Optional,
+                element: element },
+        )
+    list(element: TypeId): TypeId =>
+        once(
+            "list {element.index}",
+            { name: "{info(element).name}[]",
+                kind: .List,
+                element: element },
+        )
+    set(element: TypeId): TypeId =>
+        once(
+            "set {element.index}",
+            { name: "Set<{info(element).name}>",
+                kind: .Set,
+                element: element },
+        )
+    task(element: TypeId): TypeId =>
+        once(
+            "task {element.index}",
+            { name: "Task<{info(element).name}>",
+                kind: .Task,
+                element: element },
+        )
+    pointer(element: TypeId): TypeId =>
+        once(
+            "pointer {element.index}",
+            { name: "{info(element).name}*",
+                kind: .Pointer,
+                element: element },
+        )
+    array(element: TypeId, length: int): TypeId =>
+        once(
+            "array {element.index} {length}",
+            { name: "{info(element).name}[{length}]",
+                kind: .Array,
+                element: element,
+                length: length },
+        )
+    map(key: TypeId, value: TypeId): TypeId =>
+        once(
+            "map {key.index} {value.index}",
+            { name: "Map<{info(key).name}, {info(value).name}>",
+                kind: .Map,
+                elements: [key, value] },
+        )
+    tuple(elements: TypeId[], labels: string?[]): TypeId =>
+        once(
+            "tuple {elements.map(element => element.index)} {labels}",
+            { name: "tuple",
+                kind: .Tuple,
+                elements: elements,
+                labels: labels },
+        )
+    /// A tuple without labels.
+    plainTuple(elements: TypeId[]): TypeId => tuple(elements, noLabels(elements.length))
+    callable(parameters: TypeId[], mutable: bool[], result: TypeId, errors: TypeId[]): TypeId =>
+        once(
+            "function {parameters.map(item => item.index)} {mutable} {result.index} {errors.map(item => item.index)}",
+            { name: "function", kind: .Function, elements: parameters, mutableParameters: mutable, result: result, errors: errors },
+        )
+
+    /// Whether two types are one. Types are in the table once, except that functions which throw the
+    /// same errors in another order, and types made of them, are different entries.
+    same(left: TypeId, right: TypeId): bool
+    {
+        if (left == right)
+        {
+            return true
+        }
+        var a := info(left)
+        var b := info(right)
+        if (a.kind != b.kind)
+        {
+            return false
+        }
+        switch (a.kind)
+        {
+            .Optional or .List or .Set or .Task or .Pointer => return sameOptional(
+                a.element,
+                b.element,
+            )
+            .Array => return a.length == b.length && sameOptional(a.element, b.element)
+            .Map => return sameAll(a.elements, b.elements)
+            .Tuple => return a.labels == b.labels && sameAll(a.elements, b.elements)
+            .Function =>
+            {
+                return sameAll(a.elements, b.elements) &&
+                    a.mutableParameters == b.mutableParameters &&
+                    sameOptional(a.result, b.result) &&
+                    a.errors.all(error => b.errors.contains(error)) &&
+                    b.errors.all(error => a.errors.contains(error))
+            }
+            .Struct or .Enum or .Class or .Interface => return a.definition != null &&
+                a.definition == b.definition && sameAll(a.arguments, b.arguments)
+            _ => return false
+        }
+    }
+
+    /// `type?`, or `type` when it's optional already: `T??` isn't a type (6.7).
+    maybe(type: TypeId): TypeId => kind(type) == .Optional ? type : optional(type)
+
+    /// Whether every value of `from` is one of `to` without `as` (6.5).
+    isLossless(from: TypeId, to: TypeId): bool
+    {
+        var a := info(from)
+        var b := info(to)
+        if (same(from, to) || a.kind == .Never) { return true }
+        if (b.kind == .Optional)
+        {
+            return from == absent ||
+                isLossless(a.kind == .Optional ? a.element ?? from : from, b.element ?? to)
+        }
+        if (b.kind == .Interface) { return declaresInterface(from, to) }
+        if (to == anyError && a.isError) { return true }
+        if (!a.isNumeric || !b.isNumeric) { return false }
+        if (a.kind == .Float) { return b.kind == .Float && b.bits > a.bits }
+        if (b.kind == .Float) { return b.bits == 32 ? a.bits <= 16 : a.bits <= 32 }
+        if (a.unsigned == b.unsigned) { return b.bits >= a.bits }
+        return a.unsigned && b.bits > a.bits
+    }
+
+    declaresInterface(type: TypeId, contract: TypeId): bool
+    {
+        var item := info(type)
+        if (item.kind == .TypeParameter)
+        {
+            return item.constraints.any(constraint => same(
+                constraint,
+                contract,
+            ) || declaresInterface(constraint, contract))
+        }
+        return item.interfaces.any(own => same(own, contract)) || item.kind == .Interface &&
+            same(type, contract)
+    }
+
+    sameOptional(left: TypeId?, right: TypeId?): bool =>
+        left != null && right != null && same(left, right)
+
+    sameAll(left: TypeId[], right: TypeId[]): bool
+    {
+        if (left.length != right.length) { return false }
+        for (type, i in left)
+        {
+            if (!same(type, right[i])) { return false }
+        }
+        return true
+    }
+
+    /// A type as messages show it.
+    display(type: TypeId): string
+    {
+        var info := info(type)
+        var element := info.element
+        mut var inner := element == null ? "" : display(element)
+        // In front of `?`, `[]` or `*`, a function type is written in parentheses.
+        if (element != null && kind(element) == .Function && info.kind != .Set &&
+            info.kind != .Task)
+        {
+            inner = "({inner})"
+        }
+        switch (info.kind)
+        {
+            .Optional => return "{inner}?"
+            .List => return "{inner}[]"
+            .Array => return "{inner}[{info.length}]"
+            .Pointer => return "{inner}*"
+            .Set => return "Set<{inner}>"
+            .Task => return "Task<{inner}>"
+            .Map => return "Map<{displayAll(info.elements)}>"
+            .Tuple =>
+            {
+                mut var parts: string[] = []
+                for (item, i in info.elements)
+                {
+                    var label := info.labels[i]
+                    parts.push(label == null ? display(item) : "{label}: {display(item)}")
+                }
+                return "({parts.join(", ")})"
+            }
+            .Function =>
+            {
+                var result := info.result
+                var errors := info.errors.map(error => " or " + display(error)).join("")
+                return "({displayAll(info.elements)}) => {result == null ? "" : display(result)}{errors}"
+            }
+            _ => { }
+        }
+        if (type == named["int"])
+        {
+            return "int"
+        }
+        if (type == named["float"])
+        {
+            return "float"
+        }
+        var definition := info.definition
+        if (definition != null)
+        {
+            return "{declaredName(definition)}<{displayAll(info.arguments)}>"
+        }
+        return declaredName(type)
+    }
+
+    displayAll(types: TypeId[]): string => types.map(type => display(type)).join(", ")
+
+    /// The name a type is declared with, without its module.
+    declaredName(type: TypeId): string
+    {
+        var declaration := info(type).declaration
+        if (declaration == null) { return info(type).name }
+        switch (declaration)
+        {
+            .Struct(structure) => return structure.name
+            .Enum(enumeration) => return enumeration.name
+            .Interface(contract) => return contract.name
+            _ => return info(type).name
+        }
+    }
+
+    /// A type written so that no other type is written the same way.
+    identity(type: TypeId): string
+    {
+        var info := info(type)
+        var element := info.element
+        var inner := element == null ? "" : identity(element)
+        switch (info.kind)
+        {
+            .Optional or .List or .Set or .Task or .Pointer => return "{info.kind}({inner})"
+            .Array => return "array{info.length}({inner})"
+            .Map => return "{info.kind}({identities(info.elements)})"
+            .Tuple =>
+            {
+                mut var parts: string[] = []
+                for (item, i in info.elements)
+                {
+                    parts.push("{info.labels[i] ?? ""}:{identity(item)}")
+                }
+                return "{info.kind}({parts.join(",")})"
+            }
+            .Function =>
+            {
+                mut var parts: string[] = []
+                for (item, i in info.elements)
+                {
+                    parts.push((info.mutableParameters[i] ? "mut " : "") + identity(item))
+                }
+                var result := info.result
+                return "fn({parts.join(",")}){result == null ? "" : identity(result)}{info.errors.map(error => "|" + identity(error)).join("")}"
+            }
+            _ => { }
+        }
+        var definition := info.definition
+        if (definition != null)
+        {
+            return "#{definition.index}<{identities(info.arguments)}>"
+        }
+        return info.isNominal || info.kind == .TypeParameter ? "#{type.index}" : info.name
+    }
+
+    identities(types: TypeId[]): string => types.map(type => identity(type)).join(",")
+}
+
+export function types(): Types
+{
+    var types := Types()
+    types.addBuiltins()
+    return types
+}

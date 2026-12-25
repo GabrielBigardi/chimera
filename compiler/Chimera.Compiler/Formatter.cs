@@ -286,8 +286,9 @@ public static class Formatter
                 if (token.Text is "(" or "[") { depth++; }
                 else if (token.Text is ")" or "]") { depth--; }
                 if (token.Kind is TokenKind.Newline or TokenKind.Semicolon or TokenKind.End) { continue; }
-                // A comma ending a switch arm or enum case is dropped; in a list it separates items.
-                if (token.Text == "," && depth == 0 && index + 1 < tokens.Count && tokens[index + 1].Kind == TokenKind.Newline) { continue; }
+                // Outside brackets, a comma may be dropped after a switch arm or enum case, and in an
+                // object literal a line break may take its place or join it.
+                if (token.Text == "," && depth == 0) { continue; }
                 if (token.Text == ",")
                 {
                     var next = index + 1;
@@ -299,6 +300,9 @@ public static class Formatter
                     : token.Value ?? token.Text;
             }
         }
+        // Where lines break matters too, so the result must still be valid.
+        var result = new SourceText(path, formatted);
+        if (new Parser(result).ParseModule("main").Errors is { Count: > 0 } errors) { throw Refused(result.GetLine(errors[0].Span).Text.Trim()); }
         var before = Significant(path, original).ToArray();
         string[] after;
         try { after = Significant(path, formatted).ToArray(); }
@@ -309,8 +313,9 @@ public static class Formatter
             while (index < before.Length && index < after.Length && before[index] == after[index]) { index++; }
             var near = index < before.Length ? before[index] : "the end of the file";
             if (Environment.GetEnvironmentVariable("CHIMERA_FORMAT_DEBUG") == "1") { Console.Error.WriteLine(formatted); }
-            throw new InvalidOperationException($"{path}: the formatter couldn't keep this file's meaning near `{near}`; it was left unchanged");
+            throw Refused(near);
         }
+        InvalidOperationException Refused(string near) => new($"{path}: the formatter couldn't keep this file's meaning near `{near}`; it was left unchanged");
     }
 
     private static List<Piece> Scan(string text)
@@ -442,6 +447,16 @@ public static class Formatter
             line = [];
             forced = force;
         }
+        // Whether a line ends after the brace before `index`: not when a list goes on after it, nor when
+        // the expression it's in does on the same line, as in `switch (n) { ... } + 1`.
+        bool EndsLine(int index)
+        {
+            var after = pieces.Skip(index).FirstOrDefault(item => item.Kind != Kind.Newline);
+            if (after is null || after.Text is ")" or "," or "]") { return false; }
+            var following = pieces[index];
+            return !(following.Kind == Kind.Symbol && (BinaryOperators.Contains(following.Text) || following.Text is "." or "?." or "?" or ":" or "[" or "(") ||
+                following.Kind == Kind.Word && following.Text is "with" or "as" or "is");
+        }
         Piece? Previous() => line.Count > 0 ? line[^1] : lines.LastOrDefault(item => item.Count > 0)?.LastOrDefault();
         for (var index = 0; index < pieces.Count; index++)
         {
@@ -472,8 +487,7 @@ public static class Formatter
                             line.Add(new(Kind.Symbol, "{ }", line.Count > 0));
                             groups.Pop();
                             index = pieces.IndexOf(next!, index + 1);
-                            var after = pieces.Skip(index + 1).FirstOrDefault(item => item.Kind != Kind.Newline);
-                            if (after is not null && after.Text is not (")" or "," or "]")) { EndLine(true); }
+                            if (EndsLine(index + 1)) { EndLine(true); }
                             continue;
                         }
                         line.Add(piece with { SpaceBefore = false });
@@ -491,7 +505,7 @@ public static class Formatter
                     {
                         if (line.Count > 0) { EndLine(); }
                         line.Add(piece with { SpaceBefore = false });
-                        if (next is not null && next.Text is not (")" or "," or "]")) { EndLine(true); }
+                        if (EndsLine(index + 1)) { EndLine(true); }
                         continue;
                     }
                     line.Add(piece);
@@ -664,7 +678,8 @@ public static class Formatter
     private static bool Space(List<Piece> pieces, int index, HashSet<int> angles)
     {
         if (angles.Contains(index)) { return false; }
-        if (angles.Contains(index - 1)) { return pieces[index - 1].Text != "<" && pieces[index].Kind is Kind.Word or Kind.Text or Kind.Number && pieces[index].SpaceBefore || pieces[index].Text is "=" or ":=" or "{" or "or" or "=>"; }
+        if (angles.Contains(index - 1)) { return pieces[index - 1].Text != "<" && pieces[index].Kind is Kind.Word or Kind.Text or Kind.Number && pieces[index].SpaceBefore ||
+                pieces[index].Text is "=" or ":=" or "{" or "or" or "=>" || pieces[index - 1].Text != "<" && pieces[index].SpaceBefore && BinaryOperators.Contains(pieces[index].Text); }
         var left = pieces[index - 1];
         var right = pieces[index];
         if (right.Kind == Kind.Comment) { return true; }
@@ -686,7 +701,7 @@ public static class Formatter
             if (left.Text is "?" or ":" or "{") { return true; }
             return false;
         }
-        if (right.Text == "[") { return left.Kind is not (Kind.Word or Kind.Text) && left.Text is not (")" or "]" or "?") || left.Text == "?" && left.SpaceBefore || left.Kind == Kind.Word && left.Text is "in" or "return" or "throw" or "await"; }
+        if (right.Text == "[") { return left.Kind is not (Kind.Word or Kind.Text) && left.Text is not (")" or "]" or "?") || left.Text == "?" && left.SpaceBefore || left.Kind == Kind.Word && left.Text is "in" or "return" or "throw" or "await" or "when"; }
         if (right.Text == ":") { return right.SpaceBefore || IsTernaryColon(pieces, index); }
         if (left.Text == ":") { return true; }
         if (right.Text == "{" || left.Text == "{") { return true; }
@@ -694,7 +709,7 @@ public static class Formatter
         if (right.Text is "?" && right.SpaceBefore is false) { return false; }
         if (left.Text == "?" && !left.SpaceBefore) { return right.Kind is Kind.Word or Kind.Number or Kind.Text && right.SpaceBefore; }
         if (IsUnary(pieces, index - 1)) { return false; }
-        if (right.Kind == Kind.Symbol && right.Text is "-" or "*" or "&" && IsUnary(pieces, index)) { return true; }
+        if (right.Kind == Kind.Symbol && right.Text is "-" or "*" or "&" or "!" or "~" && IsUnary(pieces, index)) { return true; }
         if (right.Kind == Kind.Symbol && (BinaryOperators.Contains(right.Text) || right.Text == "?")) { return true; }
         if (left.Kind == Kind.Symbol && (BinaryOperators.Contains(left.Text) || left.Text == "?")) { return true; }
         if (left.Text == "@") { return false; }
@@ -708,7 +723,8 @@ public static class Formatter
         var left = pieces[index - 1];
         if (left.Kind != Kind.Word && left.Text is not (">" or "]" or "*" or "?")) { return false; }
         if (index + 1 >= pieces.Count) { return true; }
-        return pieces[index + 1].Text is ")" or "," or "=" or ">" or "?" or "[" or "*" or "{" or ":=" || pieces[index + 1].Kind == Kind.Comment;
+        return pieces[index + 1].Text is ")" or "," or "=" or ">" or "?" or "[" or "*" or "{" or ":=" or "=>" or "or" or ":" or "==" or "!=" or "&&" or "||" or "??" ||
+            pieces[index + 1].Kind == Kind.Comment;
     }
     private static bool IsUnary(List<Piece> pieces, int index)
     {

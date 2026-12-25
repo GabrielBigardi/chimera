@@ -1,0 +1,385 @@
+/// Statements.
+import { Bound, BoundBlock, BoundIf, BoundStatement } from bound
+import builtins
+import concurrency
+import llvm.arithmetic
+import { Finder, Place, Value } from llvm.code
+import llvm.debugging
+import { Emitter } from llvm.emitter
+import llvm.evaluation
+import llvm.failing
+import llvm.functions
+import llvm.layouts
+import llvm.loops
+import llvm.matching
+import llvm.memory
+import llvm.objects
+import llvm.placing
+import llvm.runtime
+import llvm.tasks
+import { TypeId, VariableId } from symbols
+import syntax
+
+export extension Emitter
+{
+    /// Emits a block; `first` runs once its variables are there, before its statements.
+    runBlock(block: BoundBlock, first: () => void = () => { })
+    {
+        current.scopes.push([])
+        for (variable in block.locals) { allocate(variable) }
+        first()
+        for (statement in block.statements)
+        {
+            if (out.isDead) { break }
+            run(statement)
+        }
+        if (!out.isDead) { cleanUpScopes(current.scopes.length - 1) }
+        current.scopes.pop()
+    }
+
+    /// A statement releases the temporaries it makes before it ends, so once it has ended, exits needn't release
+    /// them: only the temporaries of the statements still running, and the locals in scope, can hold anything.
+    run(statement: BoundStatement)
+    {
+        var before := out.location
+        var temporaries := current.temporaries.length
+        locate(statement.span)
+        runForm(statement)
+        out.location = before
+        var made := current.temporaries.slice(temporaries)
+        current.temporaries = current.temporaries.slice(
+            0,
+            to: temporaries,
+        ) + made.filter(temporary => current.kept.contains(temporary.code))
+    }
+
+    runForm(statement: BoundStatement)
+    {
+        switch (statement.form)
+        {
+            .Block(block) when binder.isTupleAssignment(block) => assignTuple(block)
+            .Block(block) => runBlock(block)
+            .Variable(id, initializer) =>
+            {
+                var isLocked := lockFor([initializer])
+                store(placeOfVariable(id), evaluate(initializer))
+                unlockAfter(isLocked)
+            }
+            .Destructure(variables, initializer) =>
+            {
+                var value := evaluateLocked(initializer)
+                takeApart(value.code, value.type, variables)
+                release(value)
+            }
+            .Function(variable, id) => store(placeOfVariable(variable), closure(id))
+            .Expression(expression) =>
+            {
+                var isLocked := lockFor([expression])
+                release(evaluate(expression))
+                unlockAfter(isLocked)
+            }
+            .Assignment(place, operator, value) =>
+            {
+                var isLocked := lockFor([place, value])
+                assign(place, operator, value)
+                unlockAfter(isLocked)
+            }
+            .Return(value) => runReturn(evaluateLocked(value))
+            .Return(_) => runReturn(null)
+            .If(branch) => runIf(branch)
+            .While(loop) => runWhile(loop, statement)
+            .For(loop) => runFor(loop, statement)
+            .Lock(body) =>
+            {
+                var isLocked := takeLock()
+                runBlock(body)
+                unlockAfter(isLocked)
+            }
+            .Jump(jump) => runJump(jump)
+            .Try(guarded) => emitTry(guarded)
+            .Switch(subject, arms) => runSwitch(subject, arms)
+        }
+    }
+
+    /// The value of an expression that's a step of its own, which takes the lock when it uses protected variables.
+    evaluateLocked(expression: Bound): Value
+    {
+        var isLocked := lockFor([expression])
+        var value := evaluate(expression)
+        unlockAfter(isLocked)
+        return value
+    }
+
+    /// Stores the elements of the tuple `code` in variables, but for those that are skipped.
+    takeApart(code: string, type: TypeId, variables: VariableId?[])
+    {
+        for (variable, i in variables)
+        {
+            if (variable == null) { continue }
+            var own := variableOf(variable).type
+            var part := out.value("extractvalue {llvm(type)} {code}, {i}")
+            retain(part, own)
+            store(placeOfVariable(variable), this.own(part, own))
+        }
+    }
+
+    runReturn(value: Value?)
+    {
+        runCleanups(0)
+        if (out.isDead)
+        {
+            return
+        }
+        var result := value == null ? null : take(value)
+        cleanUp()
+        leaveFunction(result)
+    }
+
+    runIf(branch: BoundIf)
+    {
+        var condition := evaluateLocked(branch.condition)
+        var then := out.fresh("then")
+        var otherwise := out.fresh("else")
+        var end := out.fresh("if.end")
+        var other := branch.otherwise
+        out.branch(condition.code, then, otherwise)
+        out.mark(then)
+        runBlock(branch.then)
+        var thenEnds := !out.isDead
+        out.jump(end)
+        out.mark(otherwise)
+        if (other != null) { run(other) }
+        var otherwiseEnds := !out.isDead
+        out.jump(end)
+        out.mark(end)
+        if (!thenEnds && !otherwiseEnds) { out.emit("unreachable") }
+    }
+
+    runJump(jump: syntax.JumpStatement)
+    {
+        var label := jump.label
+        var loop := current.loops.reversed().find(item => label == null || item.name == label) ??
+            panic("a jump without a loop")
+        var cleanup := current.cleanups.findIndex(item => item.scopes >= loop.scopes)
+        if (cleanup != null)
+        {
+            runCleanups(cleanup)
+        }
+        if (out.isDead)
+        {
+            return
+        }
+        cleanUpScopes(loop.scopes)
+        out.jump(jump.isBreak ? loop.end : loop.next)
+    }
+
+    // Assignments
+
+    /// `(a, b) = value` is one statement, though it runs as a block, so it takes the lock once: from the value on when
+    /// that uses protected variables, and otherwise for assigning the places, because the value may wait for tasks
+    /// that need the lock. Places that `await`, which mustn't hold it (CHI0019), are assigned one by one.
+    assignTuple(block: BoundBlock)
+    {
+        var value := block.statements[0]
+        var places := BoundBlock(
+            statements: block.statements.slice(1),
+            locals: [],
+            span: block.span,
+        )
+        mut var parts: Bound[] = []
+        mut var valueParts: Bound[] = []
+        binder.collectBlock(places, mut parts)
+        binder.collectStatement(value, mut valueParts)
+        if (parts.any(part => part.form is .Await(_))) { runBlock(block) }
+        else if (binder.usesProtected(valueParts))
+        {
+            var isLocked := takeLock()
+            runBlock(block)
+            unlockAfter(isLocked)
+        }
+        else if (binder.usesProtected(parts))
+        {
+            runBlock(block with { statements: [
+                value,
+                BoundStatement(form: .Lock(places), span: block.span),
+            ] })
+        }
+        else
+        {
+            runBlock(block)
+        }
+    }
+
+    assign(place: Bound, operator: string, value: Bound)
+    {
+        if (place.form is .MapEntry(map, key))
+        {
+            assignEntry(map, key, place.type, operator, value)
+            return
+        }
+        if (appendText(place, operator, value)) { return }
+        var anchors := current.anchors.length
+        // A value that can't call anything can't replace the list or object being assigned into, so the place needs
+        // no reference keeping it alive.
+        inertAssignment = operator != "??=" && operator != "+=" && isInert(value) ||
+            operator == "+=" && isScalar(value.type) && isInert(value)
+        var finder := placeBefore(place, [value], usedAtOnce: true)
+        inertAssignment = false
+        var isWeak := place.form is .Field(_, field) && field.isWeak
+        if (operator == "=")
+        {
+            mut var result := evaluate(value)
+            if (isWeak) { result = weakValue(result) }
+            store(find(finder), result)
+        }
+        else if (operator == "??=") { fill(find(finder), finder, value, isWeak) }
+        else
+        {
+            var target := find(finder)
+            if (operator == "+=" && kindOf(target.type) == .List)
+            {
+                // Appends in place, so a loop of `+=` takes time in proportion to what it adds.
+                var items := evaluate(value)
+                runtime("void", "chi_list_append", ["ptr {find(finder).code}", "ptr {items.code}"])
+                release(items)
+            }
+            else
+            {
+                var previous := isWeak ? weakRead(load(target), target.type) : read(target)
+                var change := evaluate(value)
+                var combined := combine(previous, change, target.type, operator)
+                release(previous)
+                release(change)
+                mut var result := own(combined, target.type)
+                if (isWeak)
+                {
+                    result = weakValue(result)
+                }
+                store(find(finder), result)
+            }
+        }
+        releaseAnchors(anchors)
+    }
+
+    /// `place ??= value`: works the value out and stores it only when the place has none.
+    fill(target: Place, finder: Finder, value: Bound, isWeak: bool)
+    {
+        var flag := hasValue(load(target), target.type)
+        var filled := out.fresh("filled")
+        var missing := out.fresh("empty")
+        out.branch(flag, filled, missing)
+        out.mark(missing)
+        var item := evaluate(value)
+        mut var result := own(wrapped(take(item), target.type), target.type)
+        if (isWeak) { result = weakValue(result) }
+        store(find(finder), result)
+        out.jump(filled)
+        out.mark(filled)
+    }
+
+    /// What `place operator= value` stores, from the value there and the change.
+    combine(previous: Value, change: Value, type: TypeId, operator: string): string
+    {
+        if (kindOf(type) == .String)
+        {
+            return runtime("ptr", "chi_string_concat", ["ptr {previous.code}", "ptr {change.code}"])
+        }
+        return arithmetic(
+            previous.code,
+            change.code,
+            type,
+            operator.slice(0, to: operator.length - 1),
+        )
+    }
+
+    /// `text += more` and `text = text + a + b` on a local string append in place when nothing else holds the text, so
+    /// building a string in a loop takes linear time. The pieces are evaluated first, which can't change a local, and
+    /// each is held while it's appended, so appending a string to itself copies it.
+    appendText(place: Bound, operator: string, value: Bound): bool
+    {
+        var id := place.form is .Variable(variable) ? variable : null
+        if (id == null || kindOf(place.type) != .String || variableOf(id).isGlobal ||
+            variableOf(id).isParameter) { return false }
+        var pieces := operator == "+=" ? [value] : operator == "=" ? piecesAdded(id, value) : []
+        if (pieces.isEmpty) { return false }
+        var anchors := current.anchors.length
+        mut var values: Value[] = []
+        for (piece in pieces)
+        {
+            var given := evaluate(piece)
+            if (given.owner == null)
+            {
+                retain(given.code, types.text)
+                values.push(own(given.code, types.text))
+            }
+            else
+            {
+                values.push(given)
+            }
+        }
+        var target := placeOfVariable(id)
+        mut var text := out.value("load ptr, ptr {target.code}")
+        for (given in values)
+        {
+            text = runtime("ptr", "chi_string_append", ["ptr {text}", "ptr {given.code}"])
+            release(given)
+        }
+        out.emit("store ptr {text}, ptr {target.code}")
+        releaseAnchors(anchors)
+        return true
+    }
+
+    /// What `text + a + b` adds to the variable `text`, or nothing when it's something else.
+    piecesAdded(variable: VariableId, value: Bound): Bound[]
+    {
+        mut var pieces: Bound[] = []
+        mut var rest := value
+        while (true)
+        {
+            if (rest.form is .Binary(left, operator, right) && operator == "+" &&
+                kindOf(rest.type) == .String)
+            {
+                pieces.push(right)
+                rest = left
+            }
+            else
+            {
+                break
+            }
+        }
+        return rest.form is .Variable(id) && id == variable ? pieces.reversed() : []
+    }
+
+    /// `map[key] = value` and `map[key] += value`.
+    assignEntry(map: Bound, key: Bound, type: TypeId, operator: string, value: Bound)
+    {
+        var anchors := current.anchors.length
+        var finder := placeBefore(map, [key, value])
+        var place := evaluate(key)
+        mut var result: Value? = null
+        if (operator == "=") { result = evaluate(value) }
+        else
+        {
+            var stored := out.value("load ptr, ptr {find(finder).code}")
+            var found := runtime("ptr", "chi_map_find", ["ptr {stored}", "ptr {addressOf(place)}"])
+            trapIf(out.value("icmp eq ptr {found}, null"), "map key not found")
+            var previous := read(Place(code: found, type: type))
+            var change := evaluate(value)
+            var combined := kindOf(type) == .List ?
+                runtime("ptr", "chi_list_concat", ["ptr {previous.code}", "ptr {change.code}"]) :
+                combine(previous, change, type, operator)
+            release(previous)
+            release(change)
+            result = own(combined, type)
+        }
+        if (result == null) { return }
+        runtime(
+            "void",
+            "chi_map_put",
+            ["ptr {find(finder).code}", "ptr {addressOf(place)}", "ptr {addressOf(result)}"],
+        )
+        release(place)
+        release(result)
+        releaseAnchors(anchors)
+    }
+}

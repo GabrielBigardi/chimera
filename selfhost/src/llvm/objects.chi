@@ -1,0 +1,325 @@
+/// Classes, weak references and interface values with their tables of functions (13.4, 14).
+import { Bound } from bound
+import generics
+import { TableEntry } from generics
+import llvm.aggregates
+import llvm.arithmetic
+import { Place, Value, quoted } from llvm.code
+import llvm.constants
+import llvm.debugging
+import { Emitter } from llvm.emitter
+import llvm.evaluation
+import llvm.formatting
+import llvm.helpers
+import llvm.layouts
+import { addressPair } from llvm.layouts
+import llvm.memory
+import { ClassDestroy, TableToWrite } from llvm.queues
+import llvm.runtime
+import llvm.tasks
+import { Span } from source
+import stored
+import { FieldSymbol, FunctionId, TypeId } from symbols
+
+export extension Emitter
+{
+    fieldAddress(object: string, type: TypeId, index: int): string
+    {
+        var data := runtime("ptr", "chi_data", ["ptr {object}"])
+        return out.value("getelementptr {objectType(type)}, ptr {data}, i32 0, i32 {index + hiddenWords}")
+    }
+
+    objectField(node: Bound, field: FieldSymbol): Value
+    {
+        var receiver := evaluateReceiver(node, [])
+        var address := fieldAddress(receiver.code, node.type, field.index)
+        var value := field.isWeak ? weakRead(
+            load(Place(code: address, type: field.type)),
+            field.type,
+        ) : read(Place(code: address, type: field.type))
+        release(receiver)
+        return value
+    }
+
+    emitNew(node: Bound, nodes: Bound[], order: int[]): Value
+    {
+        var type := node.type
+        var values := evaluateInOrder(nodes, order)
+        var object := runtime(
+            "ptr",
+            "chi_alloc",
+            ["i64 {bytesOfLlvm(objectType(type))}", "ptr {classDestroy(type)}"],
+        )
+        if (!isRelease)
+        {
+            runtime(
+                "void",
+                "chi_leak_track",
+                [
+                    "ptr {object}",
+                    "ptr {text(types.display(type))}",
+                    "ptr {text(creationSite(node.span))}",
+                ],
+            )
+        }
+        var owned := own(object, type)
+        for (value, i in values)
+        {
+            var address := fieldAddress(object, type, i)
+            var field := info(type).fields[i]
+            var stored := field.isWeak ? take(weakValue(value)) : take(value)
+            out.emit("store {llvm(field.type)} {stored}, ptr {address}")
+        }
+        return owned
+    }
+
+    /// Where an object is created, for the leak report: `main.chi:12:16 in makeTree`.
+    creationSite(span: Span): string
+    {
+        var id := current.symbol
+        if (id == null)
+        {
+            return "an unknown place"
+        }
+        var symbol := functionOf(id)
+        var position := positionOf(symbol.module, span)
+        return "{binder.moduleOf(symbol.module).source.path}:{position.line}:{position.column} in {symbol.test?.name ?? binder.displayNameOf(id)}"
+    }
+
+    // Weak references
+
+    /// A weak field stores a reference to the object's weak cell, which the object clears when it is freed. An object
+    /// reference `T?` is a pointer, null for none: a weak one points at the cell instead, and both chi_weak_of and
+    /// chi_weak_load give null for null.
+    weakValue(strong: Value): Value
+    {
+        var cell := runtime("ptr", "chi_weak_of", ["ptr {unwrapped(strong.code, strong.type)}"])
+        release(strong)
+        return own(cell, strong.type)
+    }
+
+    weakRead(stored: string, type: TypeId): Value =>
+        own(runtime("ptr", "chi_weak_load", ["ptr {unwrapped(stored, type)}"]), type)
+
+    // Freeing objects
+
+    classDestroy(type: TypeId): string
+    {
+        var key := typeKey(type)
+        var existing := destroyNames[key]
+        if (existing != null) { return quoted(existing) }
+        var name := "chi.class.destroy.{key}"
+        destroyNames[key] = name
+        destroys.push({ type: type, name: name })
+        return quoted(name)
+    }
+
+    /// Runs the destructor, clears weak references to the object, then releases its fields (14.4, 14.5). In debug builds, the
+    /// leak report also runs it as a dry run that only finds what the fields hold (18.5): the destructor and weak
+    /// clearing are skipped, and each field is named first.
+    emitDestroy(destroy: ClassDestroy)
+    {
+        var type := destroy.type
+        begin(destroy.name, "void", "ptr %object")
+        var fields := out.fresh("fields")
+        if (!isRelease)
+        {
+            var dying := out.fresh("dying")
+            var isTracing := runtime("i32", "chi_leak_tracing")
+            out.branch(out.value("icmp ne i32 {isTracing}, 0"), fields, dying)
+            out.mark(dying)
+        }
+        var own := info(type).ownDestructor
+        if (own != null)
+        {
+            var slot := out.slot("ptr")
+            out.emit("call void {quoted(functionOf(own).linkName)}(ptr null, ptr {slot}, ptr %object, i1 true)")
+            var error := out.value("load ptr, ptr {slot}")
+            runtime("void", "chi_release", ["ptr {error}"])
+        }
+        if (!isRelease)
+        {
+            runtime("void", "chi_leak_untrack", ["ptr %object"])
+        }
+        runtime("void", "chi_weak_clear", ["ptr %object"])
+        out.jump(fields)
+        out.mark(fields)
+        for (field, i in info(type).fields)
+        {
+            if (!needsRelease(field.type))
+            {
+                continue
+            }
+            if (!isRelease)
+            {
+                runtime("void", "chi_leak_field", ["ptr {text(field.name)}"])
+            }
+            var address := fieldAddress("%object", type, i)
+            out.emit("call void {releaseHelper(field.type)}(ptr {address})")
+        }
+        out.emit("ret void")
+        finish()
+    }
+
+    // Interface values
+
+    /// A value as an interface: a box with the value, and the table of its type's functions.
+    boxInterface(value: Value, contract: TypeId): Value
+    {
+        var box := runtime(
+            "ptr",
+            "chi_alloc",
+            ["i64 {bytesOf(value.type)}", "ptr {destroyHelper(value.type)}"],
+        )
+        var data := runtime("ptr", "chi_data", ["ptr {box}"])
+        out.emit("store {llvm(value.type)} {take(value)}, ptr {data}")
+        var table := tableName(value.type, contract)
+        var boxed := out.value("insertvalue {addressPair} zeroinitializer, ptr {box}, 0")
+        return own(out.value("insertvalue {addressPair} {boxed}, ptr {table}, 1"), contract)
+    }
+
+    tableName(type: TypeId, contract: TypeId): string
+    {
+        var key := "{types.identity(type)}|{types.identity(contract)}"
+        var existing := tableNames[key]
+        if (existing != null) { return existing }
+        var index := tableNames.length
+        var name := quoted("chi.vtable.{index}")
+        tableNames[key] = name
+        tablesToWrite.push({ table: binder.tableFor(type, contract), name: name, index: index })
+        return name
+    }
+
+    /// The functions behind a table, each taking the box: first the one that gives the value's text, then one for each member.
+    emitTable(item: TableToWrite)
+    {
+        var table := item.table
+        var prefix := "chi.vtable.item.{item.index}"
+        begin("{prefix}.format", "ptr", "ptr %box")
+        var data := runtime("ptr", "chi_data", ["ptr %box"])
+        var text := asText(Value(code: load(Place(code: data, type: table.type)), type: table.type))
+        var result := take(text)
+        cleanUp()
+        out.emit("ret ptr {result}")
+        finish()
+        mut var names := [quoted("{prefix}.format")]
+        for (entry, i in table.entries)
+        {
+            var name := "{prefix}.{i}"
+            names.push(quoted(name))
+            emitTableEntry(name, table.type, item.name, entry)
+        }
+        globals.push("{item.name} = private constant [{names.length} x ptr] [{names.map(name => "ptr {name}").join(", ")}]")
+    }
+
+    emitTableEntry(name: string, type: TypeId, table: string, entry: TableEntry)
+    {
+        var method := entry.method
+        var field := entry.field
+        if (method == null)
+        {
+            if (field == null) { emitComparison(name, type) }
+            else
+            {
+                emitProperty(name, type, field)
+            }
+            return
+        }
+        var target := functionOf(method)
+        mut var arguments := ""
+        for (parameter, i in target.parameters.slice(1))
+        {
+            // A `mut` parameter takes its argument's address, as the method behind it does (`signature`).
+            var variable := variableOf(parameter)
+            arguments += ", {variable.mutable ? "ptr" : llvm(variable.type)} %a{i}, i1 %h{i}"
+        }
+        var result := target.returnType
+        begin(name, llvm(result), "ptr %env, ptr %error{arguments}", error: "%error")
+        var data := runtime("ptr", "chi_data", ["ptr %env"])
+        var owner := target.ownerType
+        mut var receiver := ""
+        if (owner != null && kindOf(owner) == .Interface)
+        {
+            // A default takes `this` as an interface value.
+            var boxed := out.value("insertvalue {addressPair} zeroinitializer, ptr %env, 0")
+            receiver = "{addressPair} {out.value("insertvalue {addressPair} {boxed}, ptr {table}, 1")}"
+        }
+        // Interface values can't call `mut` methods, but the table still names them: they get the boxed value's address.
+        else if (variableOf(target.parameters[0]).mutable) { receiver = "ptr {data}" }
+        else
+        {
+            receiver = "{llvm(type)} {load(Place(code: data, type: type))}"
+        }
+        var output := callResult(
+            "call {llvm(result)} {quoted(target.linkName)}(ptr null, ptr %error, {receiver}, i1 true{arguments})",
+            result,
+        )
+        out.emit(hasNoValue(result) ? "ret void" : "ret {llvm(result)} {output}")
+        finish()
+    }
+
+    /// The function for `compareTo` of a type that's compared without one of its own.
+    emitComparison(name: string, type: TypeId)
+    {
+        begin(name, "i64", "ptr %env, ptr %error, {llvm(type)} %a0, i1 %h0", error: "%error")
+        var data := runtime("ptr", "chi_data", ["ptr %env"])
+        var value := load(Place(code: data, type: type))
+        out.emit("ret i64 {ordering(value, "%a0", type, "i64")}")
+        finish()
+    }
+
+    /// The function for a property that's a field.
+    emitProperty(name: string, type: TypeId, field: FieldSymbol)
+    {
+        begin(name, llvm(field.type), "ptr %env, ptr %error", error: "%error")
+        var data := runtime("ptr", "chi_data", ["ptr %env"])
+        out.emit("ret {llvm(field.type)} {fieldInBox(data, type, field)}")
+        finish()
+    }
+
+    /// A property that's a field of the boxed value, with a reference for the caller.
+    fieldInBox(data: string, type: TypeId, field: FieldSymbol): string
+    {
+        var value := load(Place(code: data, type: type))
+        if (kindOf(type) == .Class) { return read(Place(
+            code: fieldAddress(value, type, field.index),
+            type: field.type,
+        )).code }
+        var raw := out.value("extractvalue {llvm(type)} {value}, {field.index}")
+        retain(raw, field.type)
+        return raw
+    }
+
+    // Members that replace what's built in
+
+    /// A member a type declares in place of a generated one, such as `toString()` (11.9).
+    replacement(type: TypeId, name: string, parameters: int): FunctionId?
+    {
+        var kind := kindOf(type)
+        if (kind != .Struct && kind != .Enum && kind != .Class) { return null }
+        var member := binder.memberFor(type, name)
+        if (member == null) { return null }
+        var symbol := functionOf(member)
+        var owner := symbol.ownerType
+        if (owner != null && kindOf(owner) == .Interface ||
+            symbol.parameters.length != parameters + 1 ||
+            binder.isGenericInside(member)) { return null }
+        return member
+    }
+
+    callMember(member: FunctionId, receiver: Value, arguments: Value[]): Value
+    {
+        var symbol := functionOf(member)
+        var slot := out.slot("ptr")
+        out.emit("store ptr null, ptr {slot}")
+        mut var written := "ptr null, ptr {slot}, {llvm(receiver.type)} {receiver.code}, i1 true"
+        for (argument in arguments)
+        {
+            written += ", {llvm(argument.type)} {argument.code}, i1 true"
+        }
+        var result := out.value("call {llvm(symbol.returnType)} {quoted(symbol.linkName)}({written})")
+        var error := out.value("load ptr, ptr {slot}")
+        trapIf(out.value("icmp ne ptr {error}, null"), "{symbol.name} threw an error")
+        return own(result, symbol.returnType)
+    }
+}

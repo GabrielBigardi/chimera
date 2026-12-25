@@ -1,0 +1,60 @@
+// Built-in values stored as `Comparable`, which they have no function for (13.4, 13.6).
+enum Level
+{
+    Low
+    High
+}
+
+struct Version impl Comparable<Version>
+{
+    major: int
+    compareTo(other: Version): int => major - other.major
+}
+
+shared class Box impl Comparable<int>
+{
+    size: int
+    compareTo(other: int): int => size - other
+}
+
+struct Limits
+{
+    lowest: Comparable<int>
+    names: Map<string, Comparable<string>>
+}
+
+function sign<T>(value: Comparable<T>, other: T): int => value.compareTo(other)
+
+function limits(): Limits => ({ lowest: 3, names: ["last": "x" + "y"] })
+
+function main()
+{
+    var count: Comparable<int> = 1
+    print("{count}: {count.compareTo(0)} {count.compareTo(1)} {count.compareTo(2)}")
+    var small: Comparable<i8> = -3 as i8
+    print(small.compareTo(4))
+    // As a signed number this would be -1.
+    var greatest: u64 = 18446744073709551615
+    var large: Comparable<u64> = greatest
+    print(large.compareTo(1))
+    var ratio: Comparable<f64> = 2.5
+    print("{ratio.compareTo(2.0)} {ratio.compareTo(0.0 / 0.0)}")
+    var single: Comparable<f32> = 2.5 as f32
+    print(single.compareTo(3.0))
+    var letter: Comparable<char> = 'b'
+    print(letter.compareTo('a'))
+    var text: Comparable<string> = "b" + "a"
+    print("{text}: {text.compareTo("a" + "b")} {text.compareTo("ba")} {text.compareTo("c")}")
+    var level: Comparable<Level> = Level.Low
+    print("{level}: {level.compareTo(.High)} {level.compareTo(Level.Low)}")
+    var version: Comparable<Version> = Version(major: 2)
+    print(version.compareTo(Version(major: 9)))
+
+    // One type compares itself, the other doesn't.
+    var mixed: Comparable<int>[] = [Box(size: 4), 4]
+    print(mixed.map(item => item.compareTo(1)))
+    var found := limits()
+    print("{found.lowest.compareTo(5)} {found.names["last"]?.compareTo("x")}")
+    print("{sign(count, 7)} {sign(text, "a")}")
+    print("{await spawn count.compareTo(5)} {await spawn text.compareTo("a" + "a")} {await spawn mixed[0].compareTo(1)}")
+}

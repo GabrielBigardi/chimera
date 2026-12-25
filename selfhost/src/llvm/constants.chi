@@ -1,0 +1,130 @@
+/// Values known while compiling, written as LLVM constants. Text, lists, maps and enum cases with fields are
+/// objects in the program's data, which are never freed: their reference counts are negative.
+import { Constant } from bound
+import constants
+import { escaped, floatConstant, hex, quoted } from llvm.code
+import { Emitter } from llvm.emitter
+import llvm.helpers
+import llvm.layouts
+import llvm.maps
+import { TypeId } from symbols
+
+export extension Emitter
+{
+    /// A name for a constant that has none.
+    literalName(kind: string): string
+    {
+        literalCount += 1
+        return quoted("chi.{kind}.{literalCount - 1}")
+    }
+
+    /// A string in the program's data.
+    text(value: string): string
+    {
+        var existing := literals[value]
+        if (existing != null) { return existing }
+        var name := literalName("literal")
+        var bytes := value.bytes()
+        var size := bytes.length + 1
+        var written := bytes.map(byte => "\\{hex(byte)}").join("") + "\\00"
+        globals.push("{name} = private constant \{ i64, ptr, i64, i64, [{size} x i8] \} \{ i64 -1, ptr null, i64 {bytes.length}, i64 {value.length}, [{size} x i8] c\"{written}\" \}, align 8")
+        literals[value] = name
+        return name
+    }
+
+    constant(constant: Constant): string
+    {
+        switch (constant.value)
+        {
+            .Null => return "zeroinitializer"
+            .Integer(value) => return value.digits
+            .Boolean(truth) => return "{truth}"
+            .Float(value) => return floatConstant(value)
+            .Text(value) => return text(value)
+            .Present(inner) =>
+            {
+                return isNullable(types.optional(inner.type)) ? this.constant(inner) : "\{ i1 true, {typed(inner)} \}"
+            }
+            .Case(_, tag, fields) => return "\{ i32 {tag}, ptr {payloadConstant(fields)} \}"
+            .Several(values) => return severalConstant(constant.type, values)
+        }
+    }
+
+    /// A constant with its type, as LLVM wants it inside others.
+    typed(value: Constant): string => "{llvm(value.type)} {constant(value)}"
+
+    payloadConstant(fields: Constant[]): string
+    {
+        if (fields.isEmpty) { return "null" }
+        var name := literalName("enum.constant")
+        var body := tupleOf(fields.map(field => field.type))
+        globals.push("{name} = private constant \{ i64, ptr, {body} \} \{ i64 -1, ptr null, {body} \{ {fields.map(field => typed(field)).join(", ")} \} \}")
+        return name
+    }
+
+    severalConstant(type: TypeId, values: Constant[]): string
+    {
+        switch (kindOf(type))
+        {
+            .Map or .Set => return mapConstant(type, values)
+            .List => return listConstant(elementOf(type), values)
+            .Array =>
+            {
+                var element := elementOf(type)
+                return "[{values.map(value => "{llvm(element)} {constant(value)}").join(", ")}]"
+            }
+            _ => return "\{ {values.map(value => typed(value)).join(", ")} \}"
+        }
+    }
+
+    listConstant(element: TypeId, values: Constant[]): string
+    {
+        var data := arrayConstant("list.data", element, values)
+        var name := literalName("list.constant")
+        globals.push("{name} = private constant \{ i64, ptr, i64, i64, i64, ptr, ptr, ptr \} \{ i64 -1, ptr null, i64 {values.length}, i64 {values.length}, i64 {bytesOf(element)}, ptr {retainHelper(element)}, ptr {releaseHelper(element)}, ptr {data} \}")
+        return name
+    }
+
+    arrayConstant(kind: string, element: TypeId, values: Constant[]): string
+    {
+        var name := literalName(kind)
+        globals.push("{name} = private constant [{values.length} x {llvm(element)}] [{values.map(value => "{llvm(element)} {constant(value)}").join(", ")}]")
+        return name
+    }
+
+    /// A constant map or set has no hash index: the runtime searches it one entry after another and makes an
+    /// indexed copy before any change (see chi_map in chi_runtime.h).
+    mapConstant(type: TypeId, values: Constant[]): string
+    {
+        var isMap := kindOf(type) == .Map
+        var keyType := isMap ? info(type).elements[0] : elementOf(type)
+        var valueType: TypeId? = isMap ? info(type).elements[1] : null
+        mut var places: Map<string, int> = [:]
+        mut var keys: Constant[] = []
+        mut var items: Constant[] = []
+        mut var index := 0
+        while (index < values.length)
+        {
+            var key := values[index]
+            var written := binder.format(key, nested: true)
+            var place := places[written]
+            if (place == null)
+            {
+                places[written] = keys.length
+                keys.push(key)
+                if (isMap) { items.push(values[index + 1]) }
+            }
+            else if (isMap) { items[place] = values[index + 1] }
+            index += isMap ? 2 : 1
+        }
+        var keyArray := keys.isEmpty ? "null" : arrayConstant("map.data", keyType, keys)
+        var valueArray := valueType == null ||
+            items.isEmpty ? "null" : arrayConstant("map.data", valueType, items)
+        var name := literalName("map.constant")
+        var keySize := bytesOf(keyType)
+        var valueSize := valueType == null ? "0" : bytesOf(valueType)
+        var pointers := "ptr {retainHelper(keyType)}, ptr {releaseHelper(keyType)}, ptr {valueType == null ? "null" : retainHelper(valueType)}, ptr {valueType == null ? "null" : releaseHelper(valueType)}, ptr {hashFunction(keyType)}, ptr {equalFunction(keyType)}"
+        globals.push("{name} = private constant \{ i64, ptr, i64, i64, i64, i64, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, i64 \} \{ i64 -1, ptr null, i64 {keys.length}, i64 {keys.length}, i64 {keySize}, i64 {valueSize}, {pointers}, ptr {keyArray}, ptr {valueArray}, ptr null, i64 0 \}")
+        return name
+    }
+}

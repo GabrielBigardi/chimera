@@ -1,5 +1,7 @@
 namespace Chimera.Compiler;
 
+// The function or the field behind an interface's member. Values that are compared without a function of their
+// own, such as numbers, have neither for `compareTo` (13.6).
 public sealed record VTableEntry(FunctionSymbol? Method, FieldSymbol? Field);
 public sealed record VTable(TypeSymbol Type, TypeSymbol Interface, IReadOnlyList<VTableEntry> Entries);
 
@@ -27,6 +29,8 @@ public sealed partial class Binder
             for (var index = 0; index < callable.Defaults.Count; index++)
             { if (callable.Defaults[index] is { } value) { callable.Defaults[index] = specializer.Expression(value); } }
         }
+        CheckTasksInCopies();
+        CheckSent();
     }
 
     // A concrete copy of a generic function for these type arguments, created once.
@@ -36,7 +40,8 @@ public sealed partial class Binder
         if (parameters.Count == 0) { return definition; }
         var key = definition.LinkName + "#" + string.Join(",", arguments.Select(TypeIdentity));
         if (specializations.TryGetValue(key, out var existing)) { return existing; }
-        if (specializations.Count > 5000) { throw new CompilationException(new("CHI0099", definition.Span, "generic instantiation doesn't terminate", "avoid generic recursion that creates ever larger types"), definition.Module.Syntax.Source); }
+        // A function that calls itself with ever larger types would need infinitely many copies.
+        if (specializations.Count > 5000 || arguments.Sum(Parts) > 200) { throw new CompilationException(new("CHI0099", definition.Span, "generic instantiation doesn't terminate", "avoid generic recursion that creates ever larger types"), definition.Module.Syntax.Source); }
         var map = Substitution(parameters, arguments);
         var owner = definition.OwnerType is null ? null : Substitute(definition.OwnerType, map);
         var display = string.Join(",", arguments.Select(Display));
@@ -50,9 +55,26 @@ public sealed partial class Binder
         var specializer = new Specializer(this, map);
         specializer.CloneSignature(definition, instance);
         Functions.Add(instance);
-        specializer.CloneNested(definition, instance);
-        if (definition.Body is not null) { instance.Body = (BoundBlock)specializer.Statement(definition.Body); }
+        unspecialized.Enqueue(() =>
+        {
+            specializer.CloneDefaults(definition, instance);
+            specializer.CloneNested(definition, instance);
+            if (definition.Body is not null) { instance.Body = (BoundBlock)specializer.Statement(definition.Body); }
+        });
+        FinishSpecializing();
         return instance;
+    }
+
+    // The copies whose bodies are still to be made. Making one can need others, which wait here instead of
+    // being made within it, so that a long chain of them doesn't use up the stack.
+    private readonly Queue<Action> unspecialized = new();
+    private bool specializing;
+    private void FinishSpecializing()
+    {
+        if (specializing) { return; }
+        specializing = true;
+        while (unspecialized.TryDequeue(out var finish)) { finish(); }
+        specializing = false;
     }
 
     // The function that implements `name` for a concrete type, specialized when the type is generic.
@@ -65,7 +87,7 @@ public sealed partial class Binder
         {
             foreach (var extension in Modules.SelectMany(item => item.Extensions))
             {
-                if (extension.Target is not null && ReferenceEquals(extension.Target, root) && extension.Methods.TryGetValue(name, out var extended)) { found = extended; break; }
+                if (extension.Target is not null && Types.Same(extension.Target, root) && extension.Methods.TryGetValue(name, out var extended)) { found = extended; break; }
             }
         }
         if (found is null || found.Abstract) { return null; }
@@ -74,6 +96,24 @@ public sealed partial class Binder
         if (found.TypeParameters.Count > 0) { return null; }
         return Specialize(found, type.Arguments);
     }
+
+    // The member `compareTo` that decides how a type's values are ordered, everywhere that they're compared (13.6):
+    // one declared for the type itself, not by default, that takes another of its values and returns `int`. Without
+    // one, enums are ordered by their cases. Numbers, characters and strings always have their built-in order.
+    public FunctionSymbol? OrderMember(TypeSymbol type)
+    {
+        if (type.Kind is not (TypeKind.Struct or TypeKind.Enum or TypeKind.Class) ||
+            FindImplementation(type, "compareTo", null) is not { Kind: FunctionKind.Method, Static: false, Mutating: false, TypeParameters.Count: 0, Parameters: [_, { Mutable: false } other] } member)
+        { return null; }
+        return Types.Same(Substitute(other.Type, Substitution(AllTypeParameters(member), type.Arguments)), type) && member.ReturnType == Types.Int ? member : null;
+    }
+    // The same as a function to call, specialized when the type is generic.
+    public FunctionSymbol? OrderOf(TypeSymbol type) =>
+        OrderMember(type) is { } member ? member.Generic ? Specialize(member, type.Arguments) : member : null;
+
+    // The function that a type has for a member of an interface with these type arguments.
+    private FunctionSymbol? Implementation(TypeSymbol type, FunctionSymbol requirement, IReadOnlyList<TypeSymbol> arguments) =>
+        requirement.OwnerType == comparable && Types.Same(arguments[0], type) ? OrderOf(type) : MemberFor(type, requirement.Name);
 
     // Function table for a concrete type stored as an interface value (13.4).
     public VTable VTableFor(TypeSymbol type, TypeSymbol contract)
@@ -84,7 +124,7 @@ public sealed partial class Binder
         var entries = new List<VTableEntry>();
         foreach (var requirement in definition.Methods.Values)
         {
-            var implementation = MemberFor(type, requirement.Name);
+            var implementation = Implementation(type, requirement, contract.Arguments);
             if (implementation is null)
             {
                 var field = type.Fields.FirstOrDefault(field => field.Name == requirement.Name);
@@ -98,6 +138,10 @@ public sealed partial class Binder
         vtables.Add(key, table);
         return table;
     }
+
+    // The type that an interface member's parameter has for a value stored as `contract`.
+    public TypeSymbol ParameterType(VariableSymbol parameter, TypeSymbol contract) =>
+        contract.Definition is { } definition ? Substitute(parameter.Type, Substitution(definition.TypeParameters, contract.Arguments)) : parameter.Type;
 
     private sealed class Specializer(Binder binder, Dictionary<TypeSymbol, TypeSymbol> map)
     {
@@ -129,8 +173,9 @@ public sealed partial class Binder
             foreach (var error in definition.Errors) { instance.Errors.Add(T(error)); }
             foreach (var parameter in definition.ErrorParameters) { instance.ErrorParameters.Add(V(parameter)); }
             instance.Spawns = definition.Spawns;
-            foreach (var value in definition.Defaults) { instance.Defaults.Add(value is null ? null : Expression(value)); }
         }
+        public void CloneDefaults(FunctionSymbol definition, FunctionSymbol instance)
+        { foreach (var value in definition.Defaults) { instance.Defaults.Add(value is null ? null : Expression(value)); } }
         // Lambdas and local functions inside a generic function are specialized with it.
         public void CloneNested(FunctionSymbol definition, FunctionSymbol instance)
         {
@@ -150,6 +195,7 @@ public sealed partial class Binder
                 var clone = functions[child];
                 foreach (var (original, copy) in child.Captures) { clone.Captures.Add((V(original), V(copy))); }
                 CloneSignature(child, clone);
+                CloneDefaults(child, clone);
                 binder.Functions.Add(clone);
                 CloneNested(child, clone);
                 clone.Body = (BoundBlock)Statement(child.Body!);
@@ -157,7 +203,8 @@ public sealed partial class Binder
         }
         private FunctionSymbol F(FunctionSymbol callable, IReadOnlyList<TypeSymbol> typeArguments)
         {
-            if (functions.TryGetValue(callable, out var clone)) { return clone; }
+            // A copy calls itself only for the same type arguments; for others it needs another copy.
+            if (functions.TryGetValue(callable, out var clone) && (typeArguments.Count == 0 || clone.Definition is null)) { return clone; }
             if (!callable.Generic || typeArguments.Count == 0) { return callable; }
             var arguments = typeArguments.Select(T).ToArray();
             if (arguments.Any(ContainsParameter)) { return callable; }
@@ -256,7 +303,7 @@ public sealed partial class Binder
                     var value = Expression(with.Value);
                     return new BoundWith(value, with.Changes.Select(change => (Identity ? change.Field : value.Type.Fields[change.Field.Index], Expression(change.Value))).ToArray(), with.Span);
                 }
-                case BoundSpawn spawned: return new BoundSpawn((BoundCall)Expression(spawned.Call), T(spawned.Type), spawned.Span);
+                case BoundSpawn spawned: return new BoundSpawn(Expression(spawned.Call), T(spawned.Type), spawned.Span);
                 case BoundAwait awaited: return new BoundAwait(Expression(awaited.Task), awaited.Span);
                 default: throw new InvalidOperationException("unsupported expression in specialization: " + expression.GetType().Name);
             }
@@ -273,7 +320,7 @@ public sealed partial class Binder
             if (call.Dispatch && direct is not null && arguments[0] is { } receiver && receiver.Type.Kind is not (TypeKind.Interface or TypeKind.TypeParameter))
             {
                 // A constraint call on a concrete type calls that type's implementation directly.
-                var implementation = binder.MemberFor(receiver.Type, direct.Name);
+                var implementation = binder.Implementation(receiver.Type, direct, call.TypeArguments.Select(T).ToArray());
                 if (implementation is null)
                 {
                     var field = receiver.Type.Fields.FirstOrDefault(field => field.Name == direct.Name);
@@ -297,7 +344,9 @@ public sealed partial class Binder
                 var callee = call.Callee is BoundFunction ? new BoundFunction(target, call.Callee.Span) : Expression(call.Callee);
                 return new BoundCall(callee, target, arguments, call.EvaluationOrder, call.Span, T(call.Type)) { Dispatch = false };
             }
-            return new BoundCall(Expression(call.Callee), direct, arguments, call.EvaluationOrder, call.Span, T(call.Type)) { Dispatch = call.Dispatch };
+            // An interface value's table has the function to call, so the interface's own member, which has no code, isn't copied.
+            var called = call.Dispatch ? new BoundFunction(direct!, call.Callee.Span) : Expression(call.Callee);
+            return new BoundCall(called, direct, arguments, call.EvaluationOrder, call.Span, T(call.Type)) { Dispatch = call.Dispatch };
         }
         private BoundArm Arm(BoundArm arm) =>
             new(arm.Patterns.Select(Pattern).ToArray(), Optional(arm.Guard), Optional(arm.Value), arm.Body is null ? null : Statement(arm.Body), arm.Variables.Select(V).ToArray(), arm.Span);

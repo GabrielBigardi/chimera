@@ -1,0 +1,558 @@
+/// Turns source text into tokens.
+import { Diagnostic, Source, Span, SyntaxError, syntaxError } from source
+
+export enum TokenKind
+{
+    Identifier
+    Integer
+    Float
+    Character
+    String
+    LeftParen
+    RightParen
+    LeftBrace
+    RightBrace
+    Colon
+    Minus
+    Symbol
+    Newline
+    Semicolon
+    End
+}
+
+/// A token as written. `value` is what a string or character means, with its escapes read, and
+/// `pieces` the parts of a string with expressions in it.
+export struct Token
+{
+    kind: TokenKind
+    text: string
+    span: Span
+    value: string? = null
+    pieces: StringPiece[]? = null
+}
+
+/// Text between the expressions of a string, or the tokens of one of them.
+export struct StringPiece
+{
+    text: string?
+    tokens: Token[]?
+    span: Span
+}
+
+var newline: u8 = 0x0A
+var carriageReturn: u8 = 0x0D
+var tab: u8 = 0x09
+var space: u8 = 0x20
+var quote: u8 = 0x22
+var apostrophe: u8 = 0x27
+var backslash: u8 = 0x5C
+var openBrace: u8 = 0x7B
+var closeBrace: u8 = 0x7D
+var slash: u8 = 0x2F
+var star: u8 = 0x2A
+var underscore: u8 = 0x5F
+var zero: u8 = 0x30
+var dot: u8 = 0x2E
+
+function isDigit(byte: u8): bool => byte >= 0x30 && byte <= 0x39
+
+function isLetter(byte: u8): bool => byte >= 0x41 && byte <= 0x5A || byte >= 0x61 && byte <= 0x7A
+
+function isWord(byte: u8): bool => isLetter(byte) || isDigit(byte) || byte == underscore
+
+function isHexDigit(byte: u8): bool =>
+    isDigit(byte) || byte >= 0x41 && byte <= 0x46 || byte >= 0x61 && byte <= 0x66
+
+/// How many bytes the UTF-8 character that starts with `byte` takes.
+function characterLength(byte: u8): int => byte < 0xC0 ? 1 : byte < 0xE0 ? 2 : byte < 0xF0 ? 3 : 4
+
+export class Lexer
+{
+    source: Source
+    mut position: int = 0
+    mut nesting: int = 0
+    /// The problems found. After one, the rest of its line is skipped.
+    mut errors: Diagnostic[] = []
+
+    lex(): Token[]
+    {
+        mut var result: Token[] = []
+        while (position < source.bytes.length)
+        {
+            var start := position
+            var depth := nesting
+            try
+            {
+                var token := readToken()
+                if (token != null)
+                {
+                    result.push(token)
+                }
+            }
+            catch (error: SyntaxError)
+            {
+                errors.push(error.diagnostic)
+                nesting = depth
+                position = position.max(source.lineEnd(start).max((start + 1).min(source.bytes.length)))
+            }
+        }
+        result.push(Token(kind: .End, text: "", span: Span(start: position, length: 0)))
+        return result
+    }
+
+    follows(first: u8, second: u8): bool =>
+        source.at(position) == first && source.at(position + 1) == second
+
+    /// The token of `kind` from `start` to here.
+    token(kind: TokenKind, start: int): Token =>
+        Token(
+            kind: kind,
+            text: source.slice(start, position),
+            span: Span(start: start, length: position - start),
+        )
+
+    skipWord()
+    {
+        while (isWord(source.at(position)))
+        {
+            position += 1
+        }
+    }
+
+    skipDigits()
+    {
+        while (isDigit(source.at(position)) || source.at(position) == underscore) { position += 1 }
+    }
+
+    /// The next token, or null for a space or a comment.
+    readToken(): Token? or SyntaxError
+    {
+        var start := position
+        var current := source.at(position)
+        if (current == space || current == tab || current == carriageReturn)
+        {
+            position += 1
+            return null
+        }
+        if (follows(slash, slash))
+        {
+            position = source.lineEnd(position)
+            return null
+        }
+        if (follows(slash, star))
+        {
+            readComment()
+            return null
+        }
+        if (isLetter(current) || current == underscore)
+        {
+            skipWord()
+            return token(.Identifier, start)
+        }
+        if (isDigit(current))
+        {
+            return readNumber()
+        }
+        if (current == quote)
+        {
+            return follows(quote, quote) &&
+                source.at(position + 2) == quote ? readRawString() : readString(false)
+        }
+        if (current == apostrophe)
+        {
+            return readString(true)
+        }
+        var length := operatorLength()
+        if (length > 0)
+        {
+            position += length
+            return token(.Symbol, start)
+        }
+        var kind: TokenKind = switch (current)
+        {
+            0x28 => .LeftParen
+            0x29 => .RightParen
+            0x7B => .LeftBrace
+            0x7D => .RightBrace
+            0x3A => .Colon
+            0x2D => .Minus
+            0x0A => .Newline
+            0x3B => .Semicolon
+            // = + * / % & | ^ ~ < > ! ? [ ] , . @
+            0x3D or 0x2B or 0x2A or 0x2F or 0x25 or 0x26 or 0x7C or 0x5E or 0x7E or 0x3C or 0x3E or 0x21 or 0x3F or 0x5B or 0x5D or 0x2C or 0x2E or 0x40 => .Symbol
+            _ => throw unexpectedCharacter(start)
+        }
+        position += 1
+        return token(kind, start)
+    }
+
+    unexpectedCharacter(start: int): SyntaxError
+    {
+        var end := (start + characterLength(source.at(start))).min(source.bytes.length)
+        return syntaxError(
+            Span(start: start, length: end - start),
+            "unexpected character `{source.slice(start, end)}`",
+            "use the syntax described in chimera-spec.md",
+        )
+    }
+
+    /// The length of the operator of two or three characters here, or 0.
+    operatorLength(): int
+    {
+        // Every operator's second character is one of these, which few others are.
+        switch (source.at(position + 1))
+        {
+            // = < > ? . + - * & |
+            0x3D or 0x3C or 0x3E or 0x3F or 0x2E or 0x2B or 0x2D or 0x2A or 0x26 or 0x7C => { }
+            _ => return 0
+        }
+        if (source.at(position) >= 0x80) { return 0 }
+        switch (source.slice(position, (position + 3).min(source.bytes.length)))
+        {
+            "===" or "!==" or "<<=" or ">>=" or "??=" or "..<" or "..=" => return 3
+            _ => { }
+        }
+        switch (source.slice(position, position + 2))
+        {
+            ":=" or "=>" or "&+" or "&-" or "&*" or "==" or "!=" or "<=" or ">=" or "&&" or "||" or "??" or "?." => return 2
+            "<<" or ">>" or "+=" or "-=" or "*=" or "/=" or "%=" or "&=" or "|=" or "^=" or ".." => return 2
+            _ => return 0
+        }
+    }
+
+    readNumber(): Token
+    {
+        var start := position
+        if (follows(zero, 0x78) || follows(zero, 0x62) || follows(zero, 0x6F))
+        {
+            skipWord()
+            return token(.Integer, start)
+        }
+        skipDigits()
+        mut var kind: TokenKind = .Integer
+        if (source.at(position) == dot && isDigit(source.at(position + 1)))
+        {
+            kind = .Float
+            position += 1
+            skipDigits()
+        }
+        // An exponent: e or E, and a sign.
+        if (source.at(position) == 0x65 || source.at(position) == 0x45)
+        {
+            kind = .Float
+            position += 1
+            if (source.at(position) == 0x2B || source.at(position) == 0x2D)
+            {
+                position += 1
+            }
+        }
+        skipWord()
+        return token(kind, start)
+    }
+
+    readComment()
+    {
+        var start := position
+        position += 2
+        mut var depth := 1
+        while (position < source.bytes.length && depth > 0)
+        {
+            if (follows(slash, star))
+            {
+                depth += 1
+                position += 2
+            }
+            else if (follows(star, slash))
+            {
+                depth -= 1
+                position += 2
+            }
+            else
+            {
+                position += 1
+            }
+        }
+        if (depth != 0) { throw syntaxError(
+            Span(start: start, length: 2),
+            "block comment isn't closed",
+            "add `*/` to close the comment",
+        ) }
+    }
+
+    readString(character: bool): Token or SyntaxError
+    {
+        nesting += 1
+        if (nesting > 256)
+        {
+            throw syntaxError(
+                Span(start: position, length: 1),
+                "string nesting is too deep",
+                "split the expression into smaller expressions",
+            )
+        }
+        var start := position
+        var closing := character ? apostrophe : quote
+        position += 1
+        mut var textStart := position
+        mut var value: u8[] = []
+        mut var pieces: StringPiece[] = []
+        while (position < source.bytes.length && source.at(position) != closing)
+        {
+            var current := source.at(position)
+            position += 1
+            if (current == newline || current == carriageReturn)
+            {
+                throw syntaxError(
+                    Span(start: start, length: 1),
+                    "a regular string can't contain a line break",
+                    "use `\\n` or a raw string",
+                )
+            }
+            if (!character && current == openBrace)
+            {
+                pieces.push(StringPiece(
+                    text: string.fromUtf8Lossy(value),
+                    tokens: null,
+                    span: Span(start: textStart, length: position - 1 - textStart),
+                ))
+                value = []
+                pieces.push(readInterpolation())
+                textStart = position
+                continue
+            }
+            if (!character && current == closeBrace)
+            {
+                throw syntaxError(
+                    Span(start: position - 1, length: 1),
+                    "a literal closing brace must be escaped",
+                    "write `\\\}`",
+                )
+            }
+            if (current != backslash)
+            {
+                value.push(current)
+                continue
+            }
+            if (position >= source.bytes.length)
+            {
+                break
+            }
+            var escaped := source.at(position)
+            position += 1
+            switch (escaped)
+            {
+                0x75 => value.append(readUnicodeEscape())
+                // A backslash, a quote of either kind or a brace.
+                0x5C or 0x22 or 0x27 or 0x7B or 0x7D => value.push(escaped)
+                0x6E => value.push(newline)
+                0x72 => value.push(carriageReturn)
+                0x74 => value.push(tab)
+                0x30 => value.push(0)
+                _ => throw syntaxError(
+                    Span(start: position - 2, length: 1 + characterLength(escaped)),
+                    "unknown string escape",
+                    "use an escape listed in section 3.6 of chimera-spec.md",
+                )
+            }
+        }
+        if (position >= source.bytes.length)
+        {
+            throw syntaxError(
+                Span(start: start, length: 1),
+                character ? "character isn't closed" : "string isn't closed",
+                "add the closing quote",
+            )
+        }
+        position += 1
+        nesting -= 1
+        var text := string.fromUtf8Lossy(value)
+        if (character && text.length != 1)
+        {
+            throw syntaxError(
+                Span(start: start, length: position - start),
+                "a character must contain one Unicode scalar value",
+                "use a string for more than one character",
+            )
+        }
+        if (!pieces.isEmpty)
+        {
+            pieces.push(StringPiece(
+                text: text,
+                tokens: null,
+                span: Span(start: textStart, length: position - 1 - textStart),
+            ))
+        }
+        return token(
+            character ? .Character : .String,
+            start,
+        ) with { value: text, pieces: pieces.isEmpty ? null : pieces }
+    }
+
+    /// The tokens of an expression in a string, from after its `\{` to after its `\}`.
+    readInterpolation(): StringPiece or SyntaxError
+    {
+        var start := position
+        mut var tokens: Token[] = []
+        mut var depth := 1
+        while (position < source.bytes.length && depth > 0)
+        {
+            var token := readToken()
+            if (token == null) { continue }
+            if (token.kind == .LeftBrace) { depth += 1 }
+            if (token.kind == .RightBrace)
+            {
+                depth -= 1
+                if (depth == 0) { break }
+            }
+            tokens.push(token)
+        }
+        if (depth != 0) { throw syntaxError(
+            Span(start: start - 1, length: 1),
+            "interpolation isn't closed",
+            "add `\}` to close the expression",
+        ) }
+        tokens.push(Token(kind: .End, text: "", span: Span(start: position - 1, length: 0)))
+        return StringPiece(
+            text: null,
+            tokens: tokens,
+            span: Span(start: start, length: position - 1 - start),
+        )
+    }
+
+    /// `"""` and three or more quotes start a raw string: on one line, the content runs to the same
+    /// number of quotes; otherwise the content starts on the next line and ends at a line that starts
+    /// with the quotes (3.6). Raw strings have no escapes and no interpolation.
+    readRawString(): Token or SyntaxError
+    {
+        var start := position
+        while (source.at(position) == quote)
+        {
+            position += 1
+        }
+        var quotes := position - start
+        var opening := Span(start: start, length: quotes)
+        if (position < source.bytes.length && source.at(position) != newline &&
+            source.at(position) != carriageReturn)
+        {
+            var contentStart := position
+            while (position < source.bytes.length && source.at(position) != newline &&
+                source.at(position) != carriageReturn)
+            {
+                if (source.at(position) != quote)
+                {
+                    position += 1
+                    continue
+                }
+                var run := position
+                while (source.at(position) == quote)
+                {
+                    position += 1
+                }
+                // A longer run of quotes ends the string with its last ones, so the content can end in a quote.
+                if (position - run >= quotes)
+                {
+                    return token(
+                        .String,
+                        start,
+                    ) with { value: source.slice(contentStart, position - quotes) }
+                }
+            }
+            throw syntaxError(
+                opening,
+                "a one-line raw string must end on its line",
+                "close it with {quotes} quotes, or start the content on the next line",
+            )
+        }
+        if (source.at(position) != newline)
+        {
+            throw syntaxError(
+                opening,
+                "a raw string must start with a line break",
+                "put its content on the next line",
+            )
+        }
+        position += 1
+        var firstLine := position
+        while (position < source.bytes.length)
+        {
+            var lineStart := position
+            mut var content := lineStart
+            while (source.at(content) == space || source.at(content) == tab)
+            {
+                content += 1
+            }
+            mut var run := content
+            while (run < content + quotes && source.at(run) == quote)
+            {
+                run += 1
+            }
+            if (run == content + quotes)
+            {
+                var value := withoutIndent(firstLine, lineStart, source.slice(lineStart, content))
+                position = run
+                return token(.String, start) with { value: value }
+            }
+            position = (source.lineEnd(position) + 1).min(source.bytes.length)
+        }
+        throw syntaxError(
+            opening,
+            "raw string isn't closed",
+            "add {quotes} closing quotes on a line of their own",
+        )
+    }
+
+    /// The lines of a raw string from `from` to `to`, without the indentation its end has.
+    withoutIndent(from: int, to: int, indent: string): string or SyntaxError
+    {
+        if (to == from) { return "" }
+        mut var lines: string[] = []
+        for (line in source.slice(from, to - 1).split("\n"))
+        {
+            if (line.trim().isEmpty) { lines.push("") }
+            else if (line.startsWith(indent)) { lines.push(line.slice(indent.length)) }
+            else
+            {
+                throw syntaxError(
+                    Span(start: from, length: 1),
+                    "raw string content has less indentation than its closing delimiter",
+                    "align the content with the closing delimiter",
+                )
+            }
+        }
+        return lines.join("\n")
+    }
+
+    /// The character of a `\\u\{...\}` escape, after its `u`.
+    readUnicodeEscape(): u8[] or SyntaxError
+    {
+        var start := position - 2
+        if (source.at(position) != openBrace) { throw syntaxError(
+            Span(start: start, length: 2),
+            "invalid Unicode escape",
+            "write `\\u\{1F600\}`",
+        ) }
+        position += 1
+        var digits := position
+        mut var code := 0
+        while (isHexDigit(source.at(position)))
+        {
+            var byte := source.at(position) as int
+            // More digits than fit are an error, whatever they add up to.
+            if (position - digits < 6) { code = code * 16 + (byte <= 0x39 ? byte - 0x30 : (byte | 0x20) - 0x61 + 10) }
+            position += 1
+        }
+        var count := position - digits
+        var closed := source.at(position) == closeBrace
+        if (count >= 1 && count <= 6 && position < source.bytes.length) { position += 1 }
+        var character := char.fromCode(code)
+        if (count < 1 || count > 6 || !closed || character == null)
+        {
+            throw syntaxError(Span(
+                start: start,
+                length: (position - start).max(2),
+            ), "invalid Unicode scalar value",
+                "use 1 to 6 hex digits representing a Unicode scalar value")
+        }
+        return "{character}".bytes()
+    }
+}

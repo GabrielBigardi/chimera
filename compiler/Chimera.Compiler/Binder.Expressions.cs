@@ -128,7 +128,7 @@ public sealed partial class Binder
                 foreach (var (name, change) in with.Changes.Fields)
                 {
                     var field = value.Type.Fields.SingleOrDefault(field => field.Name == name.Text) ??
-                        throw Error(name.Span, $"`{Display(value.Type)}` has no field `{name.Text}`", "check the field name");
+                        throw ErrorAbout(value.Type, name.Span, $"`{Display(value.Type)}` has no field `{name.Text}`", "check the field name");
                     CheckPrivate(field.Private, value.Type, name.Span, field.Name);
                     if (changes.Any(existing => existing.Field == field)) { throw Error(name.Span, $"field `{name.Text}` is changed twice", "change each field once"); }
                     changes.Add((field, Convert(BindExpression(change, field.Type), field.Type, change.Span)));
@@ -229,7 +229,7 @@ public sealed partial class Binder
                 // Whoever gets the address can read the variable through it, and change a `mut var`,
                 // so what a null check proved about it no longer holds.
                 MarkUsed(place);
-                if (RootVariable(place) is { Mutable: true } changeable) { InvalidateNarrowing(changeable); }
+                if (RootVariable(place) is { Mutable: true }) { InvalidateNarrowing(place); }
                 return new BoundUnary("&", place, Types.Pointer(place.Type), unary.Span);
             }
             case "*":
@@ -346,7 +346,7 @@ public sealed partial class Binder
                 var type = expected?.Kind is TypeKind.Integer or TypeKind.Float ? expected : Types.Int;
                 if (type.Kind == TypeKind.Float)
                 {
-                    var number = type.Bits == 32 ? (double)(float)integer.Value : (double)integer.Value;
+                    var number = ConstantEvaluator.Nearest(integer.Value, type.Bits);
                     if (!double.IsFinite(number)) { throw Error(span, "this literal is too large for its floating-point type", "use a smaller finite literal"); }
                     return new BoundConstant(new(type, number), span);
                 }
@@ -450,7 +450,11 @@ public sealed partial class Binder
         if (type.Kind == TypeKind.Tuple)
         {
             var index = type.Labels.ToList().IndexOf(name);
-            if (index >= 0) { return new BoundField(receiver, new(name, type.Elements[index], null, index), span); }
+            if (index >= 0)
+            {
+                var value = new BoundField(receiver, new(name, type.Elements[index], null, index), span);
+                return NarrowedPlace(value) is { } place && narrowed.Contains(place) ? new BoundUnwrap(value, span) : value;
+            }
         }
         if (FindMethod(type, name) is { } method)
         {
@@ -494,7 +498,7 @@ public sealed partial class Binder
         { return new BoundBuiltin("set." + name, receiver, [], name == "isEmpty" ? Types.Bool : Types.Int, span); }
         if (type.Kind == TypeKind.Enum && type.RawType is not null && name == "rawValue")
         { return new BoundBuiltin("enum.rawValue", receiver, [], type.RawType, span); }
-        throw Error(span, $"`{Display(type)}` has no property `{name}`", "check the member name, or call a method with parentheses");
+        throw ErrorAbout(type, span, $"`{Display(type)}` has no property `{name}`", "check the member name, or call a method with parentheses");
     }
 
     private BoundExpression BindCall(CallExpression call, TypeSymbol? expected)
@@ -612,7 +616,7 @@ public sealed partial class Binder
                         : Error(argument.Span, "this `mut` argument overlaps an earlier one in the call", "pass distinct variables, or distinct fields of one", "CHI0022");
                 }
                 mutablePlaces.Add(path);
-                InvalidateNarrowing(path.Root);
+                InvalidateNarrowing(place);
             }
             return place;
         }
@@ -735,7 +739,7 @@ public sealed partial class Binder
         {
             var contract = Substitute(constraint, map);
             if (!ImplementsInterface(argument, contract))
-            { throw Error(span, $"`{Display(argument)}` doesn't implement `{Display(contract)}`", $"use a type that implements `{Display(contract)}`"); }
+            { throw ErrorAbout(argument, span, $"`{Display(argument)}` doesn't implement `{Display(contract)}`", $"use a type that implements `{Display(contract)}`"); }
         }
     }
     private static bool ContainsAny(TypeSymbol type, HashSet<TypeSymbol> parameters, Dictionary<TypeSymbol, TypeSymbol> map)
@@ -787,14 +791,17 @@ public sealed partial class Binder
                 throw Error(span, $"`{name}` changes its value, so it can't be called through the interface `{Display(receiver.Type)}`",
                     "use the concrete type, or a generic type parameter constrained by the interface");
             }
-            if (method.Mutating && receiverSyntax is not null && receiver is not BoundUnwrap)
+            // A null check doesn't make a variable changeable, so an unwrapped receiver is checked too.
+            if (method.Mutating && receiverSyntax is not null)
             {
                 receiver = BindPlace(receiverSyntax);
                 RequireMutable(receiver, receiverSyntax.Span, true);
                 if (receiver.Type.Kind == TypeKind.Optional) { receiver = new BoundUnwrap(receiver, receiver.Span); }
             }
             else if (method.Mutating && receiver is not BoundUnwrap) { throw Error(span, $"`{name}` changes its value, so it needs a mutable receiver", "call it on a `mut var`", "CHI0003"); }
-            return BindMethodCall(receiver, receiverSyntax, method, arguments, span, expected);
+            var call = BindMethodCall(receiver, receiverSyntax, method, arguments, span, expected);
+            if (method.Mutating) { InvalidateNarrowing(receiver, inside: true); }
+            return call;
         }
         if (receiver.Type.Kind is TypeKind.List or TypeKind.Map or TypeKind.Set && IsMutatingCall(receiver.Type, name) && receiverSyntax is not null)
         {
@@ -848,7 +855,10 @@ public sealed partial class Binder
         foreach (var extension in VisibleExtensions())
         {
             if (extension.Target is not null && (ReferenceEquals(extension.Target, root) || Types.Same(extension.Target, type)) && extension.Methods.TryGetValue(name, out var extended))
-            { return extended; }
+            {
+                MarkImportUsed(extension.Module);
+                return extended;
+            }
         }
         return null;
     }
@@ -859,9 +869,18 @@ public sealed partial class Binder
         foreach (var extension in VisibleExtensions())
         {
             if (extension.Target is not null && (ReferenceEquals(extension.Target, root) || Types.Same(extension.Target, type)) && extension.Statics.TryGetValue(name, out var extended))
-            { return extended; }
+            {
+                MarkImportUsed(extension.Module);
+                return extended;
+            }
         }
         return null;
+    }
+    // An import is used when it's what makes an extension of `owner` apply here (CHI0301).
+    private void MarkImportUsed(ModuleSymbol owner)
+    {
+        foreach (var import in module.Syntax.Imports.Where(import => (import.ResolvedModule ?? import.Module) == owner.Syntax.Key))
+        { module.UsedImports.Add(import.Names.Count == 0 ? import.Alias ?? import.Module.Split('.').Last() : import.Names[0].Text); }
     }
     private IEnumerable<ExtensionSymbol> VisibleExtensions()
     {
@@ -1102,6 +1121,7 @@ public sealed partial class Binder
                     values[index] = Convert(bound, field.Type, value.Span);
                 }
                 (scope, module, function, narrowed) = previous;
+                KeepSpawned(values[index]!);
             }
             else if (optionalDefaults && field.Type.Kind == TypeKind.Optional) { values[index] = DefaultOptional(field.Type, span); }
             else { throw Error(span, $"this value is missing required field `{field.Name}`", $"supply `{field.Name}: value`", "CHI0024"); }

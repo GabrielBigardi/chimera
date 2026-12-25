@@ -45,6 +45,30 @@ public sealed class ToolTests
     }
 
     [Fact]
+    public void WordsBeforeAnOperatorOrBracketKeepTheirSpace()
+    {
+        const string source = "function check(on: bool): bool\n{\n    switch (1)\n    {\n        x when !on => throw !on\n        x when [1].contains(x) => return ~x == -1\n        _ => return !on && !!on\n    }\n}\n";
+        Assert.Equal(source, Formatter.Format("main.chi", source));
+    }
+
+    // Each of these came out as something that doesn't compile.
+    [Theory]
+    [InlineData("function same(p: u8*): u8* => p\n")]
+    [InlineData("function same(p: u8*?): u8*?\n{\n    return p\n}\n")]
+    [InlineData("function read(p: u8*): u8* or IoError => p\n")]
+    [InlineData("function main()\n{\n    var n := switch (1)\n    {\n        1 => 5\n        _ => 6\n    } + 1\n}\n")]
+    [InlineData("function main()\n{\n    var p := switch (1)\n    {\n        _ => origin\n    } with { y: 5 }\n}\n")]
+    [InlineData("function main()\n{\n    print((a as Set<int>) == b, a as Map<string, int> ?? c, p as u8* == q)\n}\n")]
+    public void FormattingKeepsPointersAndWhatFollowsABlock(string source)
+    {
+        Assert.Equal(source, Formatter.Format("main.chi", source));
+        // The same on one line, where a brace's line ends before `else` but not before `+`.
+        const string joined = "function main() { if (a) { b() } else { c() }; var n := switch (1) { _ => 6 } + 1 }";
+        Assert.Equal("function main()\n{\n    if (a)\n    {\n        b()\n    }\n    else\n    {\n        c()\n    }\n    var n := switch (1)\n    {\n        _ => 6\n    } + 1\n}\n",
+            Formatter.Format("main.chi", joined));
+    }
+
+    [Fact]
     public void LongLinesBreakTheirOutermostListIntoOneItemPerLine()
     {
         var source = "function combine(first: string, second: string, third: string, fourth: string, extra: Map<string, int>): string => first\n\n" +

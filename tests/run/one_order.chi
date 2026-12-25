@@ -1,0 +1,100 @@
+// Values of a type have the same order wherever they're compared: `<`, sorting, `min` and `max`, constraints and
+// values stored as `Comparable` (13.6).
+
+// Numbers, characters and strings always have their built-in order. These can still be called by name.
+extension int impl Comparable<int>
+{
+    compareTo(other: int): int => other - this
+}
+
+extension char
+{
+    compareTo(other: char): int => this == other ? 0 : 80
+}
+
+extension string
+{
+    compareTo(other: string): int => this == other ? 0 : 90
+}
+
+// Another interface's default isn't declared for the enum itself, so this one is ordered by its cases.
+interface Ranked
+{
+    compareTo(other: Suit): int => other == Suit.Clubs ? 0 : 70
+}
+
+enum Suit impl Ranked
+{
+    Clubs
+    Spades
+}
+
+// An enum's own order can come from its body or an extension, whatever a default says.
+enum Level impl Comparable<Level>
+{
+    Low
+    High
+
+    compareTo(other: Level): int => rank() - other.rank()
+    rank(): int => this == Level.Low ? 2 : 1
+}
+
+interface Weighed
+{
+    compareTo(other: Size): int => other == Size.Small ? 0 : 60
+}
+
+enum Size impl Weighed
+{
+    Small
+    Large
+}
+
+extension Size
+{
+    compareTo(other: Size): int => rank() - other.rank()
+    rank(): int => this == Size.Small ? 2 : 1
+}
+
+enum Side<T>
+{
+    Left
+    Right
+
+    compareTo(other: Side<T>): int => rank() - other.rank()
+    rank(): int => switch (this)
+    {
+        .Left => 2
+        .Right => 1
+    }
+}
+
+// Without a `compareTo` that decides, comparing cases is still a constant.
+var clubsFirst := Suit.Clubs < Suit.Spades
+
+function order<T impl Comparable<T>>(first: T, second: T): int => first.compareTo(second)
+
+function later<T impl Comparable<T>>(first: T, second: T): int =>
+    await spawn first.compareTo(second)
+
+/// Each way to compare two values, of which the first is the smaller.
+function show<T impl Comparable<T>>(name: string, first: T, second: T, stored: Comparable<T>)
+{
+    var signs := [order(first, second), later(first, second), stored.compareTo(second)]
+    var sorted := [second, first].sorted()
+    print("{name}: {signs} {first < second} {first >= second} {sorted} {[second, first].min()} {[first, second].max()}")
+}
+
+function main()
+{
+    show("int", 2, 3, 2)
+    show("char", 'a', 'b', 'a')
+    show("string", "a" + "a", "b" + "b", "aa")
+    show("suit", Suit.Clubs, Suit.Spades, Suit.Clubs)
+    show("level", Level.High, Level.Low, Level.High)
+    show("size", Size.Large, Size.Small, Size.Large)
+    var right: Side<int> = .Right
+    show("side", right, .Left, right)
+    print("{2.compareTo(3)} {'a'.compareTo('b')} {"a".compareTo("b")} {Suit.Clubs.compareTo(.Spades)}")
+    print("{clubsFirst} {3.min(2)} {2.max(3)}")
+}

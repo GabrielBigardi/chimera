@@ -70,7 +70,7 @@ A server listening for HTTP/1.1 requests. Copies, such as one given to a task, a
 server.
 
 - `port: int`: The port it listens on: the one the system picked when `listen` was given port 0.
-- `serve(handler: (Request) => Response)`: Answers every request with what `handler` returns, serving each connection in a task of its own, until `close()`. A handler can't throw: it answers errors with a response, such as `http.text("...", status: 500)`.
+- `serve(handler: (Request) => Response)`: Answers every request with what `handler` returns, serving each connection in a task of its own, until `close()`. So `handler` can only use what can be sent to a task: values, and objects of a `shared class`. A handler can't throw: it answers errors with a response, such as `http.text("...", status: 500)`.
 - `close()`: Stops listening and closes open connections, so `serve` returns.
 
 ## `export function listen(host: string, port: int, certificate: string = "", key: string = ""): Server or net.NetError`

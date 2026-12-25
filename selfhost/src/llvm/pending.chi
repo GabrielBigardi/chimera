@@ -1,0 +1,62 @@
+/// Emits what the program's functions turned out to need, until nothing more is.
+import llvm.decoding
+import { Emitter } from llvm.emitter
+import llvm.encoding
+import llvm.formatting
+import llvm.helpers
+import llvm.lists
+import llvm.maps
+import llvm.objects
+import llvm.tasks
+
+export extension Emitter
+{
+    /// Returns whether there was anything. The order is part of what makes the same program give the same code every time.
+    emitPending(): bool
+    {
+        mut var progress := false
+        while (emitNext()) { progress = true }
+        return progress
+    }
+
+    emitNext(): bool
+    {
+        if (formattersDone < formatters.length)
+        {
+            formattersDone += 1
+            emitFormatter(formatters[formattersDone - 1])
+            return true
+        }
+        if (helpersDone < helpers.length)
+        {
+            var helper := helpers[helpersDone]
+            helpersDone += 1
+            emitHelpers(helper.type, helper.id)
+            return true
+        }
+        if (destroysDone < destroys.length)
+        {
+            destroysDone += 1
+            emitDestroy(destroys[destroysDone - 1])
+            return true
+        }
+        if (tablesDone < tablesToWrite.length)
+        {
+            tablesDone += 1
+            emitTable(tablesToWrite[tablesDone - 1])
+            return true
+        }
+        return emitHashes() || emitEncoders() || emitDecoders() || emitSpawns() || emitComparator()
+    }
+
+    emitSpawns(): bool
+    {
+        if (spawnsDone >= spawnThunks.length) { return false }
+        while (spawnsDone < spawnThunks.length)
+        {
+            spawnsDone += 1
+            emitSpawnThunk(spawnThunks[spawnsDone - 1])
+        }
+        return true
+    }
+}

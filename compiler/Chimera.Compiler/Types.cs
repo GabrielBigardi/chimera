@@ -242,14 +242,16 @@ public static class Types
         if (type.Kind == TypeKind.TypeParameter) { return type.Constraints.Any(constraint => Same(constraint, contract) || Implements(constraint, contract)); }
         return type.Interfaces.Any(item => Same(item, contract)) || type.Kind == TypeKind.Interface && Same(type, contract);
     }
+    // A type as it's written in front of `?`, `[]` or `*`.
+    private static string Before(TypeSymbol type) => type.Kind == TypeKind.Function ? $"({Display(type)})" : Display(type);
     public static string Display(TypeSymbol type) => type.Kind switch
     {
         _ when type == Int => "int",
         _ when type == Float => "float",
-        TypeKind.Optional => Display(type.Element!) + "?",
-        TypeKind.List => Display(type.Element!) + "[]",
-        TypeKind.Array => Display(type.Element!) + "[" + type.Length + "]",
-        TypeKind.Pointer => Display(type.Element!) + "*",
+        TypeKind.Optional => Before(type.Element!) + "?",
+        TypeKind.List => Before(type.Element!) + "[]",
+        TypeKind.Array => Before(type.Element!) + "[" + type.Length + "]",
+        TypeKind.Pointer => Before(type.Element!) + "*",
         TypeKind.Set => "Set<" + Display(type.Element!) + ">",
         TypeKind.Task => "Task<" + Display(type.Element!) + ">",
         TypeKind.Map => "Map<" + Display(type.Elements[0]) + ", " + Display(type.Elements[1]) + ">",

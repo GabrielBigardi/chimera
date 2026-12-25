@@ -1,0 +1,349 @@
+/// The program as a whole: its variables and functions, and the entry that runs `main` or a test.
+import checks
+import generics
+import { Code, Context, Place, Value, escaped, quoted } from llvm.code
+import llvm.collecting
+import llvm.constants
+import llvm.debugging
+import { Emitter } from llvm.emitter
+import llvm.evaluation
+import llvm.failing
+import llvm.interop
+import llvm.layouts
+import llvm.memory
+import llvm.pending
+import llvm.placing
+import llvm.running
+import llvm.runtime
+import llvm.tasks
+import { BindError, FunctionId, FunctionSymbol, TypeId, VariableId } from symbols
+
+export extension Emitter
+{
+    /// The whole program as LLVM code.
+    emit(): string or BindError
+    {
+        emitProgram()
+        var definitions := typeDefinitions()
+        var bodies := isRelease ? limitInlineCounting(functions) : functions
+        var described := isRelease ? "" : "!llvm.dbg.cu = !\{!{compileUnit}\}\n!llvm.module.flags = !\{{debugFlags.map(id => "!{id}").join(", ")}\}\n{metadata.join("\n")}\n"
+        return "source_filename = \"{escaped(binder.modules[0].source.path)}\"\ntarget triple = \"{target.triple}\"\n{definitions.join("\n")}\n{globals.join("\n")}\n{declarations.values.join("\n")}\n{bodies.join("\n")}\n{described}"
+    }
+
+    emitProgram(): void or BindError
+    {
+        beginDebugging()
+        for (type in binder.declaredTypes)
+        {
+            if (kindOf(type) == .Struct && !info(type).isGeneric) { llvm(type) }
+        }
+        for (id in binder.globals)
+        {
+            var variable := variableOf(id)
+            var value := variable.constant
+            var written := value == null ? "zeroinitializer" : constant(value)
+            // On Windows an exported variable is also in the executable's table of exports, where graphics
+            // drivers look for NvOptimusEnablement and AmdPowerXpressRequestHighPerformance.
+            var storage := variable.exportName != null && target.isWindows ? "dllexport " : ""
+            globals.push("{globalName(id)} = {storage}{variable.mutable ? "global" : "constant"} {llvm(variable.type)} {written}")
+        }
+        var main := binder.findMain(isRequired: false)
+        mut var emitted := 0
+        mut var hasEntry := false
+        mut var goesOn := true
+        // Emitting a function can need more: helpers, and copies of generic functions.
+        while (goesOn)
+        {
+            goesOn = false
+            while (emitted < binder.declaredFunctions.length)
+            {
+                var id := binder.declaredFunctions[emitted]
+                emitted += 1
+                goesOn = true
+                if (functionOf(id).body == null || binder.isTemplate(id) || tests == null &&
+                    isInTest(id)) { continue }
+                emitFunction(id)
+            }
+            var chosen := tests
+            if (!hasEntry && (chosen != null || main != null))
+            {
+                if (chosen != null) { emitTestEntry(chosen) } else if (main != null) { emitEntry(
+                    main,
+                    "chi_main",
+                ) }
+                hasEntry = true
+                goesOn = true
+            }
+            if (emitPending()) { goesOn = true }
+        }
+        for (id in binder.declaredFunctions)
+        {
+            var exported := functionOf(id).exportName
+            if (exported != null && functionOf(id).body != null) { emitForC(id, exported) }
+        }
+        emitCallbacks()
+    }
+
+    isInTest(id: FunctionId): bool
+    {
+        var parent := functionOf(id).parent
+        return functionOf(id).test != null || parent != null && isInTest(parent)
+    }
+
+    /// The name of a top-level or static variable.
+    globalName(id: VariableId): string
+    {
+        var variable := variableOf(id)
+        return quoted(variable.linkName ?? "chi.{binder.moduleOf(variable.module).key}.{variable.name}")
+    }
+
+    /// Every function takes its captured variables, where to leave an error, and each parameter with whether it's
+    /// given.
+    signature(symbol: FunctionSymbol): string
+    {
+        mut var parts := "ptr %env, ptr %error"
+        for (parameter, i in symbol.parameters)
+        {
+            var variable := variableOf(parameter)
+            parts += ", {variable.mutable ? "ptr" : llvm(variable.type)} %p{i}, i1 %has{i}"
+        }
+        return parts
+    }
+
+    emitFunction(id: FunctionId): void or BindError
+    {
+        var symbol := functionOf(id)
+        var body := symbol.body
+        if (body == null)
+        {
+            return
+        }
+        var result := llvm(symbol.returnType)
+        current = Context(
+            symbol: id,
+            out: Code(name: symbol.linkName, result: result, parameters: signature(symbol)),
+            error: "%error",
+        )
+        describeFunction(id)
+        for (captured, i in symbol.captures)
+        {
+            var data := runtime("ptr", "chi_data", ["ptr %env"])
+            var environment := tupleOf(symbol.captures.map(item => variableOf(item.copy).type))
+            var address := out.value("getelementptr {environment}, ptr {data}, i32 0, i32 {i}")
+            current.places[captured.copy] = Place(
+                code: address,
+                type: variableOf(captured.copy).type,
+            )
+            declareVariable(captured.copy, address, atEntry: false)
+        }
+        for (parameter, i in symbol.parameters)
+        {
+            receive(parameter, i)
+        }
+        // Before the defaults, because a task that one of them spawns is the function's own too (17.3).
+        if (symbol.spawns && binder.isConcurrent)
+        {
+            current.scopeMarker = runtime("i64", "chi_scope_enter")
+        }
+        for (value, i in symbol.defaults)
+        {
+            if (value == null)
+            {
+                continue
+            }
+            var compute := out.fresh("default")
+            var ready := out.fresh("provided")
+            out.branch("%has{i}", ready, compute)
+            out.mark(compute)
+            // The caller's statement doesn't show what a default reads, so it takes the lock itself (17.6).
+            var isLocked := lockFor([value])
+            var evaluated := evaluate(value)
+            if (!out.isDead)
+            {
+                store(placeOfVariable(symbol.parameters[i]), evaluated)
+            }
+            unlockAfter(isLocked)
+            if (!out.isDead)
+            {
+                out.jump(ready)
+            }
+            out.mark(ready)
+        }
+        if (locksObject(symbol))
+        {
+            // The caller keeps the object alive for the whole call, after the locals are released.
+            var object := load(placeOfVariable(symbol.parameters[0]))
+            current.sharedThis = object
+            runtime("void", "chi_object_lock", ["ptr {object}"])
+        }
+        runBlock(body)
+        if (!out.isDead && kindOf(symbol.returnType) == .Never)
+        {
+            out.emit("unreachable")
+        }
+        if (!out.isDead)
+        {
+            cleanUp()
+            leaveFunction(kindOf(symbol.returnType) == .Void ? null : "zeroinitializer")
+        }
+        finish()
+    }
+
+    /// Makes a parameter a variable of the function: its own copy, or the caller's place for a `mut` one.
+    receive(parameter: VariableId, index: int)
+    {
+        var variable := variableOf(parameter)
+        if (variable.mutable)
+        {
+            current.places[parameter] = Place(code: "%p{index}", type: variable.type)
+            declareVariable(parameter, "%p{index}", atEntry: true)
+            return
+        }
+        var address := allocate(parameter)
+        retain("%p{index}", variable.type)
+        out.emit("store {llvm(variable.type)} %p{index}, ptr {address}")
+    }
+
+    /// Whether a method holds its object's lock while it runs: one of a `shared class` (14.6).
+    locksObject(symbol: FunctionSymbol): bool
+    {
+        var owner := symbol.ownerType
+        return binder.isConcurrent && symbol.hasThis && symbol.kind != .Destructor &&
+            owner != null && kindOf(owner) == .Class && info(owner).isShared
+    }
+
+    /// Every return leaves the function's task scope and releases a shared object's lock first (17.3, 14.6).
+    leaveFunction(value: string?)
+    {
+        var symbol := current.symbol
+        if (symbol == null) { return }
+        var type := functionOf(symbol).returnType
+        var marker := current.scopeMarker
+        if (marker != null)
+        {
+            leavesError()
+            var failure := runtime("ptr", "chi_scope_exit", ["i64 {marker}"])
+            var pending := out.value("load ptr, ptr {current.error}")
+            var keep := out.value("icmp ne ptr {pending}, null")
+            var chosen := out.value("select i1 {keep}, ptr {pending}, ptr {failure}")
+            out.emit("store ptr {chosen}, ptr {current.error}")
+            var dropped := out.value("select i1 {keep}, ptr {failure}, ptr null")
+            runtime("void", "chi_release", ["ptr {dropped}"])
+            if (value != null && value != "zeroinitializer" && needsRelease(type))
+            {
+                // A task's error takes the place of the value, which the caller never gets then.
+                var failed := out.fresh("return.failed")
+                var ready := out.fresh("return.ready")
+                out.branch(out.value("icmp ne ptr {chosen}, null"), failed, ready)
+                out.mark(failed)
+                releaseCode(value, type)
+                giveBack("zeroinitializer", type)
+                out.mark(ready)
+            }
+        }
+        giveBack(value, type)
+    }
+
+    /// Returns a value to the caller, once nothing else is left to do but to release a shared object's lock.
+    giveBack(value: string?, type: TypeId)
+    {
+        var object := current.sharedThis
+        if (object != null)
+        {
+            runtime("void", "chi_object_unlock", ["ptr {object}"])
+        }
+        out.emit(value == null ? "ret void" : "ret {llvm(type)} {value}")
+    }
+
+    // Entries
+
+    /// A test program's entry runs the test its first argument numbers, each through an entry of its own.
+    emitTestEntry(chosen: FunctionId[])
+    {
+        for (test, i in chosen)
+        {
+            emitEntry(test, "chi.test.{i}")
+        }
+        begin("chi_main", "i64", "")
+        var selected := runtime("i64", "chi_test_index")
+        var labels := chosen.map(_ => out.fresh("test"))
+        var missing := out.fresh("missing")
+        mut var targets := ""
+        for (label, i in labels)
+        {
+            targets += " i64 {i}, label %{label}"
+        }
+        out.emit("switch i64 {selected}, label %{missing} [{targets} ]")
+        for (label, i in labels)
+        {
+            out.mark(label)
+            var code := out.value("call i64 {quoted("chi.test.{i}")}()")
+            out.emit("ret i64 {code}")
+        }
+        out.mark(missing)
+        trap("a test program runs the test whose number is its first argument")
+        finish()
+    }
+
+    emitEntry(entry: FunctionId, name: string)
+    {
+        var symbol := functionOf(entry)
+        var code := Code(name: name, result: "i64", parameters: "")
+        var error := code.slot("ptr")
+        current = Context(symbol: entry, out: code, error: error)
+        // Debug builds report objects still alive when the program ends (18.5).
+        if (!isRelease)
+        {
+            runtime("void", "chi_leak_start")
+        }
+        mut var arguments := "ptr null, ptr {error}"
+        mut var given: Value? = null
+        if (symbol.parameters.length == 1)
+        {
+            var type := variableOf(symbol.parameters[0]).type
+            var value := own(runtime("ptr", "chi_args"), type)
+            arguments += ", {llvm(type)} {value.code}, i1 true"
+            given = value
+        }
+        var call := "call {llvm(symbol.returnType)} {quoted(symbol.linkName)}({arguments})"
+        mut var result := "0"
+        if (kindOf(symbol.returnType) == .Void)
+        {
+            out.emit(call)
+        }
+        else
+        {
+            result = out.value(call)
+        }
+        releaseAll([given])
+        var pending := out.value("load ptr, ptr {error}")
+        var failed := out.fresh("failed")
+        var ready := out.fresh("finished")
+        out.branch(out.value("icmp ne ptr {pending}, null"), failed, ready)
+        out.mark(failed)
+        runtime("void", "chi_error_print", ["ptr {pending}", "i32 {isRelease ? 0 : 1}"])
+        runtime("void", "chi_release", ["ptr {pending}"])
+        cleanUpGlobals()
+        cleanUp()
+        out.emit("ret i64 1")
+        out.mark(ready)
+        cleanUpGlobals()
+        cleanUp()
+        out.emit("ret i64 {result}")
+        finish()
+    }
+
+    /// Releases what the program's variables hold as it ends.
+    cleanUpGlobals()
+    {
+        for (id in binder.globals)
+        {
+            var variable := variableOf(id)
+            if (variable.mutable &&
+                needsRelease(variable.type)) { releaseSlot(Place(
+                    code: globalName(id),
+                    type: variable.type,
+                )) }
+        }
+    }
+}

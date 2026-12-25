@@ -1,0 +1,423 @@
+/// The syntax tree: what a source file says, before anything in it is looked up. Each kind of node
+/// that comes in several forms is a struct of its `form` and its `span`.
+import { Token } from lexer
+import { Diagnostic, Span } from source
+
+/// A whole number as written, which may be too large for any type. The largest that can be right
+/// is a `u64`.
+export struct Whole
+{
+    negative: bool = false
+    magnitude: u64 = 0
+    /// Whether it doesn't fit `magnitude`.
+    large: bool = false
+
+    negated: Whole => this with { negative: !negative && (large || magnitude > 0) }
+    digits: string => (negative ? "-" : "") + "{magnitude}"
+}
+
+export enum Literal
+{
+    Text(value: string)
+    Integer(value: Whole)
+    Float(value: float)
+    Character(value: int)
+    Boolean(value: bool)
+    Null
+}
+
+export struct TypeSyntax
+{
+    form: TypeForm
+    span: Span
+}
+
+export enum TypeForm
+{
+    Named(name: string, arguments: TypeSyntax[])
+    Optional(element: TypeSyntax)
+    List(element: TypeSyntax)
+    Array(element: TypeSyntax, length: int)
+    Pointer(element: TypeSyntax)
+    Tuple(elements: TupleElement[])
+    Function(parameters: TypeSyntax[], result: TypeSyntax, errors: TypeSyntax[])
+}
+
+export struct TupleElement
+{
+    name: string?
+    type: TypeSyntax
+}
+
+/// A source file. One with any `errors` isn't compiled further.
+export struct ModuleSyntax
+{
+    imports: ImportSyntax[]
+    declarations: Declaration[]
+    tests: TestDeclaration[]
+    errors: Diagnostic[]
+}
+
+export struct ImportSyntax
+{
+    module: string
+    alias: string?
+    names: Token[]
+    span: Span
+}
+
+export struct AttributeSyntax
+{
+    name: string
+    arguments: Literal[]
+    span: Span
+}
+
+export struct TypeParameterSyntax
+{
+    name: string
+    constraints: TypeSyntax[]
+    span: Span
+}
+
+export enum Declaration
+{
+    Variable(declaration: VariableDeclaration)
+    Function(declaration: FunctionDeclaration)
+    Struct(declaration: StructDeclaration)
+    Enum(declaration: EnumDeclaration)
+    Interface(declaration: InterfaceDeclaration)
+    Extension(declaration: ExtensionDeclaration)
+}
+
+export struct VariableDeclaration
+{
+    name: string
+    mutable: bool
+    type: TypeSyntax?
+    initializer: Expression?
+    exported: bool
+    span: Span
+    attributes: AttributeSyntax[] = []
+    isPrivate: bool = false
+}
+
+export struct ParameterSyntax
+{
+    name: string
+    type: TypeSyntax?
+    mutable: bool
+    default: Expression?
+    span: Span
+}
+
+export enum FunctionKind
+{
+    Function
+    Method
+    Property
+    Constructor
+    Destructor
+}
+
+export struct FunctionDeclaration
+{
+    name: string
+    parameters: ParameterSyntax[]
+    returnType: TypeSyntax?
+    errors: TypeSyntax[] = []
+    body: Block?
+    expressionBody: Expression?
+    exported: bool = false
+    span: Span
+    attributes: AttributeSyntax[] = []
+    typeParameters: TypeParameterSyntax[] = []
+    kind: FunctionKind = .Function
+    mutating: bool = false
+    isStatic: bool = false
+    isPrivate: bool = false
+}
+
+export struct FieldSyntax
+{
+    name: string
+    type: TypeSyntax
+    default: Expression?
+    span: Span
+    isPrivate: bool = false
+    mutable: bool = false
+    isWeak: bool = false
+}
+
+export struct StructDeclaration
+{
+    name: string
+    fields: FieldSyntax[]
+    isError: bool
+    exported: bool
+    span: Span
+    attributes: AttributeSyntax[]
+    typeParameters: TypeParameterSyntax[]
+    implements: TypeSyntax[]
+    members: FunctionDeclaration[]
+    statics: VariableDeclaration[]
+    isClass: bool
+    isShared: bool
+}
+
+export struct EnumCaseSyntax
+{
+    name: string
+    fields: FieldSyntax[]
+    span: Span
+    rawValue: Expression?
+}
+
+export struct EnumDeclaration
+{
+    name: string
+    cases: EnumCaseSyntax[]
+    isError: bool
+    exported: bool
+    span: Span
+    attributes: AttributeSyntax[]
+    typeParameters: TypeParameterSyntax[]
+    implements: TypeSyntax[]
+    rawType: TypeSyntax?
+    members: FunctionDeclaration[]
+    statics: VariableDeclaration[]
+}
+
+export struct InterfaceDeclaration
+{
+    name: string
+    typeParameters: TypeParameterSyntax[]
+    members: FunctionDeclaration[]
+    properties: FieldSyntax[]
+    exported: bool
+    span: Span
+    attributes: AttributeSyntax[]
+}
+
+export struct ExtensionDeclaration
+{
+    name: string
+    target: TypeSyntax
+    implements: TypeSyntax[]
+    members: FunctionDeclaration[]
+    statics: VariableDeclaration[]
+    exported: bool
+    span: Span
+    attributes: AttributeSyntax[]
+}
+
+export struct TestDeclaration
+{
+    name: string
+    body: Block
+    span: Span
+}
+
+export struct Block
+{
+    statements: Statement[]
+    span: Span
+
+    asStatement: Statement => Statement(form: .Block(statements), span: span)
+}
+
+export struct Statement
+{
+    form: StatementForm
+    span: Span
+}
+
+/// A form with several parts that can be missing holds them in a struct, because a name in a pattern
+/// doesn't match `null`.
+export enum StatementForm
+{
+    Block(statements: Statement[])
+    Variable(declaration: VariableDeclaration)
+    Destructure(names: Token[], mutable: bool, initializer: Expression)
+    Function(declaration: FunctionDeclaration)
+    Expression(expression: Expression)
+    Assignment(target: Expression, operator: string, value: Expression)
+    Return(value: Expression?)
+    If(node: IfStatement)
+    While(node: WhileStatement)
+    For(node: ForStatement)
+    Jump(node: JumpStatement)
+    Try(node: TryStatement)
+    Switch(subject: Expression, arms: SwitchArmSyntax[])
+    Lock(names: Token[], body: Block)
+    Unsafe(body: Block)
+    /// Runs `body` when the enclosing block ends, however it ends (16.6).
+    Defer(body: Statement)
+}
+
+export struct IfStatement
+{
+    condition: Expression
+    then: Block
+    otherwise: Statement?
+}
+
+export struct WhileStatement
+{
+    condition: Expression
+    body: Block
+    isDoWhile: bool
+    label: string?
+}
+
+export struct ForStatement
+{
+    /// `(tuple)` when `names` are the variables a tuple is taken apart into.
+    name: string
+    indexName: string?
+    collection: Expression
+    body: Block
+    label: string?
+    names: Token[]?
+}
+
+export struct JumpStatement
+{
+    isBreak: bool
+    label: string?
+}
+
+export struct TryStatement
+{
+    body: Block
+    catches: CatchSyntax[]
+    cleanup: Block?
+}
+
+export struct CatchSyntax
+{
+    name: string?
+    type: TypeSyntax?
+    body: Block
+    span: Span
+}
+
+export struct Expression
+{
+    form: ExpressionForm
+    span: Span
+}
+
+export enum ExpressionForm
+{
+    Literal(value: Literal)
+    Name(name: string)
+    Unary(operator: string, operand: Expression)
+    Binary(left: Expression, operator: string, right: Expression)
+    Conditional(condition: Expression, then: Expression, otherwise: Expression)
+    Cast(value: Expression, type: TypeSyntax)
+    Member(node: MemberExpression)
+    Index(receiver: Expression, index: Expression)
+    Call(callee: Expression, arguments: ArgumentSyntax[])
+    /// `name<Type>` right before a call's `(`.
+    TypeArguments(target: Expression, arguments: TypeSyntax[])
+    Lambda(node: LambdaExpression)
+    Interpolation(parts: Expression[])
+    List(elements: Expression[])
+    Map(entries: MapEntry[])
+    Tuple(node: TupleExpression)
+    Object(fields: ObjectField[])
+    With(value: Expression, changes: ObjectSyntax)
+    Is(value: Expression, pattern: PatternSyntax)
+    Throw(value: Expression)
+    Switch(subject: Expression, arms: SwitchArmSyntax[])
+}
+
+export struct MemberExpression
+{
+    /// Null for a leading-dot member, such as `.red`.
+    receiver: Expression?
+    name: string
+    /// Whether it's `?.`.
+    optional: bool
+}
+
+export struct LambdaExpression
+{
+    parameters: ParameterSyntax[]
+    returnType: TypeSyntax?
+    body: Block?
+    expressionBody: Expression?
+}
+
+export struct TupleExpression
+{
+    elements: Expression[]
+    /// Each element's label, or null for one without. Null when none has one.
+    labels: string?[]?
+}
+
+export struct ArgumentSyntax
+{
+    name: string?
+    mutable: bool
+    value: Expression
+    span: Span
+}
+
+export struct MapEntry
+{
+    key: Expression
+    value: Expression
+}
+
+export struct ObjectField
+{
+    name: Token
+    value: Expression
+}
+
+export struct ObjectSyntax
+{
+    fields: ObjectField[]
+    span: Span
+}
+
+export struct SwitchArmSyntax
+{
+    patterns: PatternSyntax[]
+    guard: Expression?
+    value: Expression?
+    body: Statement?
+    span: Span
+}
+
+export struct PatternSyntax
+{
+    form: PatternForm
+    span: Span
+}
+
+export enum PatternForm
+{
+    Binding(name: string)
+    Literal(value: Literal)
+    Range(start: Literal, end: Literal, inclusive: bool)
+    Case(node: CasePattern)
+    Tuple(elements: PatternSyntax[])
+}
+
+export struct CasePattern
+{
+    typeName: string?
+    name: string
+    fields: PatternField[]
+    /// A trailing `..`, which matches the fields not written.
+    rest: bool
+}
+
+export struct PatternField
+{
+    name: string?
+    pattern: PatternSyntax
+}

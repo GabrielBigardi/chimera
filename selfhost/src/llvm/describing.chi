@@ -1,0 +1,170 @@
+/// Debug information about types: how each is laid out, so that debuggers can show its values.
+import { escaped } from llvm.code
+import llvm.debugging
+import { Emitter } from llvm.emitter
+import llvm.layouts
+import { TypeId } from symbols
+
+export extension Emitter
+{
+    /// The number of a type's description, which is written the first time.
+    debugType(type: TypeId): int
+    {
+        var key := typeKey(type)
+        var existing := debugTypes[key]
+        if (existing != null) { return existing }
+        var id := reserve()
+        debugTypes[key] = id
+        describeType(id, type, types.display(type))
+        return id
+    }
+
+    describeType(id: int, type: TypeId, name: string)
+    {
+        var item := info(type)
+        switch (item.kind)
+        {
+            .Boolean => metadata[id] = "!{id} = !DIBasicType(name: \"bool\", size: 8, encoding: DW_ATE_boolean)"
+            .Character => metadata[id] = "!{id} = !DIBasicType(name: \"char\", size: 32, encoding: DW_ATE_UTF)"
+            .Integer => metadata[id] = "!{id} = !DIBasicType(name: \"{escaped(name)}\", size: {item.bits}, encoding: {item.unsigned ? "DW_ATE_unsigned" : "DW_ATE_signed"})"
+            .Float => metadata[id] = "!{id} = !DIBasicType(name: \"{escaped(name)}\", size: {item.bits}, encoding: DW_ATE_float)"
+            .String => describeAlias(id, name, describePointer(describeString()))
+            .List => describeAlias(id, name, describePointer(describeList(name, elementOf(type))))
+            .Map or .Set =>
+            {
+                var kind := item.kind == .Map ? "map" : "set"
+                var arguments := name.slice((name.indexOf("<") ?? 0) + 1, to: name.length - 1)
+                var map := reserve()
+                describeStructure(map, "chimera::{kind}<{arguments}>", 24, [member(describeMember(map, "length", types.integer, 16))])
+                describeAlias(id, name, describePointer(map))
+            }
+            .Optional =>
+            {
+                var element := elementOf(type)
+                // An optional reference is the reference's pointer, null for none.
+                if (isNullable(type))
+                {
+                    describeAlias(id, name, debugType(element))
+                    return
+                }
+                var offsets := optionalOffsets(type)
+                var members := [describeMember(id, "present", types.boolean, offsets[0]), describeMember(id, "value", element, offsets[1])]
+                describeStructure(id, name, layoutOf(type).size, members.map(definition => member(definition)))
+            }
+            .Tuple =>
+            {
+                var layout := together(item.elements)
+                mut var members: string[] = []
+                for (element, i in item.elements)
+                {
+                    members.push(member(describeMember(id, "item{i}", element, layout.offsets[i])))
+                }
+                describeStructure(id, name, layout.size, members)
+            }
+            .Struct =>
+            {
+                var layout := together(item.fields.map(field => field.type), isPacked(type))
+                mut var members: string[] = []
+                for (field, i in item.fields)
+                {
+                    members.push(member(describeMember(id, field.name, field.type, layout.offsets[i])))
+                }
+                describeStructure(id, name, layout.size, members)
+            }
+            .Class => describeAlias(id, name, describePointer(describeObject(type, name)))
+            .Enum => describeEnum(id, type, name)
+            .Range =>
+            {
+                var members := [
+                    describeMember(id, "start", types.integer, 0),
+                    describeMember(id, "end", types.integer, 8),
+                    describeMember(id, "inclusive", types.boolean, 16),
+                ]
+                describeStructure(id, "range", 24, members.map(definition => member(definition)))
+            }
+            .Array =>
+            {
+                var element := debugType(elementOf(type))
+                metadata[id] = "!{id} = !DICompositeType(tag: DW_TAG_array_type, baseType: !{element}, size: {layoutOf(type).size * 8}, elements: !\{!DISubrange(count: {item.length})\})"
+            }
+            .Function or .Interface => describePair(id, name, "code", null, "data", 64)
+            .Pointer =>
+            {
+                var element := elementOf(type)
+                describeAlias(id, name, describePointer(hasNoValue(element) ? null : debugType(element)))
+            }
+            _ => describeAlias(id, name, describePointer(null))
+        }
+    }
+
+    /// The offsets of an optional's flag and value.
+    optionalOffsets(type: TypeId): int[] => together([types.boolean, elementOf(type)]).offsets
+
+    /// A string is a pointer to a header, its length in bytes and characters, and its UTF-8 bytes, which end in a
+    /// NUL, so debuggers can show them as text (editors/vscode has formatters).
+    describeString(): int
+    {
+        var known := stringObject
+        if (known != null) { return known }
+        var id := reserve()
+        stringObject = id
+        var text := describe("!DICompositeType(tag: DW_TAG_array_type, baseType: !{debugType(types.byte)}, size: 0, elements: !\{!DISubrange(count: 0)\})")
+        var members := [
+            describeMember(id, "byteLength", types.integer, 16),
+            describeMember(id, "length", types.integer, 24),
+            "!DIDerivedType(tag: DW_TAG_member, name: \"text\", scope: !{id}, baseType: !{text}, size: 0, offset: 256)",
+        ]
+        describeStructure(id, "chimera::string", 32, members.map(definition => member(definition)))
+        return id
+    }
+
+    /// A list's length and capacity follow the header; the elements' address is at byte 56.
+    describeList(name: string, element: TypeId): int
+    {
+        var list := reserve()
+        var length := describeMember(list, "length", types.integer, 16)
+        var capacity := describeMember(list, "capacity", types.integer, 24)
+        var elements := describePointer(debugType(element))
+        var members := [
+            length,
+            capacity,
+            "!DIDerivedType(tag: DW_TAG_member, name: \"elements\", scope: !{list}, baseType: !{elements}, size: 64, offset: 448)",
+        ]
+        describeStructure(list, "chimera::list<{name.slice(0, to: name.length - 2)}>", 64, members.map(definition => member(definition)))
+        return list
+    }
+
+    /// An object in a debug build: a header, then two hidden words (`objectType`) and the fields.
+    describeObject(type: TypeId, name: string): int
+    {
+        var fields := info(type).fields
+        var layout := together([types.integer, types.integer] + fields.map(field => field.type))
+        var object := reserve()
+        mut var members: string[] = []
+        for (field, i in fields) { members.push(member(describeMember(object, field.name, field.type, 16 + layout.offsets[i + 2]))) }
+        describeStructure(object, name, 16 + layout.size, members)
+        return object
+    }
+
+    describeEnum(id: int, type: TypeId, name: string)
+    {
+        mut var cases: string[] = []
+        // The base type comes first: naming the cases needs no description.
+        var base := debugType(types.builtin("i32"))
+        for (choice, i in info(type).cases)
+        {
+            cases.push("!DIEnumerator(name: \"{escaped(choice.name)}\", value: {i})")
+        }
+        var tag := describe("!DICompositeType(tag: DW_TAG_enumeration_type, name: \"{escaped(name)}.Case\", baseType: !{base}, size: 32, elements: !\{{cases.join(", ")}\})")
+        describePair(id, name, "case", tag, "payload", 32)
+    }
+
+    /// A structure of two words: an address, or a number described as `first`, and an address.
+    describePair(id: int, name: string, firstName: string, first: int?, secondName: string, firstSize: int)
+    {
+        var type := first ?? describePointer(null)
+        var firstMember := "!DIDerivedType(tag: DW_TAG_member, name: \"{firstName}\", scope: !{id}, baseType: !{type}, size: {firstSize}, offset: 0)"
+        var secondMember := "!DIDerivedType(tag: DW_TAG_member, name: \"{secondName}\", scope: !{id}, baseType: !{describePointer(null)}, size: 64, offset: 64)"
+        describeStructure(id, name, 16, [member(firstMember), member(secondMember)])
+    }
+}

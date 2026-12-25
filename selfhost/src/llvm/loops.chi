@@ -1,0 +1,370 @@
+/// Loops. Release builds run simple loops over lists the way C runs loops over arrays. Writing an element normally makes
+/// the list unique first (copy-on-write), and every access reads the list's length and elements from memory, which
+/// LLVM can't keep in registers because it can't tell elements from the list itself. In a loop that calls nothing and
+/// never shares, resizes or replaces a list, none of that can change while the loop runs: the list is made unique once
+/// before the loop, and its length and elements are read once, so each access is a range check and a load or store.
+///
+/// An innermost loop over a range that indexes such lists with its counter plus a value the loop doesn't change, as in
+/// `x[i]`, `grid[row * width + i]` or `counts[cells + i]`, is also versioned: one check before the loop tells whether
+/// every index those accesses can reach is inside their lists, and whether working the indexes out can overflow, and if
+/// so, a copy of the loop without their range and overflow checks runs instead. Otherwise the loop runs with them, so it
+/// traps where it always would, and a loop that leaves before reaching a bad index doesn't trap.
+import { Bound, BoundFor, BoundStatement, BoundWhile } from bound
+import { CachedList, LoopLabels, NodeKey, Place, Value, keyOf } from llvm.code
+import llvm.constants
+import { Emitter } from llvm.emitter
+import { Hoisted, Term, findHoistable, listsOf } from llvm.hoisting
+import llvm.layouts
+import llvm.memory
+import llvm.placing
+import llvm.running
+import llvm.runtime
+import llvm.tasks
+import { TypeId, VariableId } from symbols
+
+/// A number worked out before a loop, and whether that overflowed.
+struct Known
+{
+    code: string
+    overflowed: string
+}
+
+export extension Emitter
+{
+    runWhile(loop: BoundWhile, statement: BoundStatement)
+    {
+        var cached := cacheLists(statement)
+        var check := out.fresh("while.check")
+        var body := out.fresh("while.body")
+        var end := out.fresh("while.end")
+        out.jump(loop.isDoWhile ? body : check)
+        out.mark(check)
+        var condition := evaluateLocked(loop.condition)
+        out.branch(condition.code, body, end)
+        out.mark(body)
+        current.loops.push(LoopLabels(name: loop.label, end: end, next: check, scopes: current.scopes.length))
+        runBlock(loop.body)
+        current.loops.pop()
+        out.jump(check)
+        out.mark(end)
+        forgetLists(cached)
+    }
+
+    runFor(loop: BoundFor, statement: BoundStatement)
+    {
+        var cached := cacheLists(statement)
+        var accesses := isRelease && current.inRange == null ? findHoistable(this, loop) : []
+        // Only reading the collection is a step that holds the lock (17.6): the loop goes through the value it read,
+        // whatever happens to the variable, so its body runs without the lock.
+        var collection := evaluateLocked(loop.collection)
+        if (accesses.isEmpty) { runPasses(loop, collection) } else
+        {
+            runVersions(loop, collection, accesses)
+        }
+        forgetLists(cached)
+    }
+
+    /// The loop itself. `collection` can be a range that two copies of the loop share, since a range needs no cleanup.
+    runPasses(loop: BoundFor, collection: Value)
+    {
+        var type := collection.type
+        var kind := kindOf(type)
+        var snapshot := out.slot(llvm(type))
+        out.emit("store {llvm(type)} {take(collection)}, ptr {snapshot}")
+        current.scopes.push([Place(code: snapshot, type: type)])
+        var index := out.slot("i64")
+        out.emit("store i64 0, ptr {index}")
+        var cursor := out.slot("i64")
+        mut var limit := ""
+        mut var inclusive := "false"
+        if (kind == .Range)
+        {
+            var range := out.value("load {llvm(type)}, ptr {snapshot}")
+            var start := out.value("extractvalue {llvm(type)} {range}, 0")
+            out.emit("store i64 {start}, ptr {cursor}")
+            limit = out.value("extractvalue {llvm(type)} {range}, 1")
+            inclusive = out.value("extractvalue {llvm(type)} {range}, 2")
+        }
+        else
+        {
+            out.emit("store i64 0, ptr {cursor}")
+            limit = switch (kind)
+            {
+                .Array => "{info(type).length}"
+                .Map or .Set => runtime("i64", "chi_map_length", ["ptr {collection.code}"])
+                _ => runtime("i64", "chi_list_length", ["ptr {collection.code}"])
+            }
+        }
+        var check := out.fresh("for.check")
+        var body := out.fresh("for.body")
+        var step := out.fresh("for.step")
+        var end := out.fresh("for.end")
+        out.jump(check)
+        out.mark(check)
+        var at := out.value("load i64, ptr {cursor}")
+        var before := out.value("icmp slt i64 {at}, {limit}")
+        var equal := out.value("icmp eq i64 {at}, {limit}")
+        var last := out.value("and i1 {inclusive}, {equal}")
+        out.branch(out.value("or i1 {before}, {last}"), body, end)
+        out.mark(body)
+        current.loops.push(LoopLabels(name: loop.label, end: end, next: step, scopes: current.scopes.length))
+        runBlock(loop.body, () => beginPass(loop, type, snapshot, at, index))
+        current.loops.pop()
+        out.jump(step)
+        out.mark(step)
+        if (kind == .Range)
+        {
+            var advance := out.fresh("range.advance")
+            out.branch(out.value("icmp eq i64 {at}, {limit}"), end, advance)
+            out.mark(advance)
+        }
+        // The cursor is below its limit here (an inclusive range ended above), so adding one can't overflow, and
+        // neither can the index, which counts the same steps from 0.
+        out.emit("store i64 {out.value("add nsw i64 {at}, 1")}, ptr {cursor}")
+        if (loop.index != null)
+        {
+            var counted := out.value("load i64, ptr {index}")
+            out.emit("store i64 {out.value("add nsw i64 {counted}, 1")}, ptr {index}")
+        }
+        out.jump(check)
+        out.mark(end)
+        leaveScope()
+    }
+
+    /// Gives the loop's variables their values for one pass.
+    beginPass(loop: BoundFor, type: TypeId, snapshot: string, at: string, index: string)
+    {
+        store(placeOfVariable(loop.variable), elementAt(type, snapshot, at, variableOf(loop.variable).type))
+        var parts := loop.parts
+        if (parts != null)
+        {
+            var place := placeOfVariable(loop.variable)
+            takeApart(load(place), place.type, parts)
+        }
+        var counter := loop.index
+        if (counter != null)
+        {
+            store(placeOfVariable(counter), integer(out.value("load i64, ptr {index}")))
+        }
+    }
+
+    /// The element that a loop is at, in the collection it keeps in `snapshot`.
+    elementAt(type: TypeId, snapshot: string, at: string, element: TypeId): Value
+    {
+        switch (kindOf(type))
+        {
+            .Range => return integer(at)
+            .Array => return read(Place(code: out.value("getelementptr {llvm(type)}, ptr {snapshot}, i64 0, i64 {at}"), type: element))
+            .Set =>
+            {
+                var set := out.value("load ptr, ptr {snapshot}")
+                return read(Place(code: runtime("ptr", "chi_map_key_at", ["ptr {set}", "i64 {at}"]), type: element))
+            }
+            .Map =>
+            {
+                var map := out.value("load ptr, ptr {snapshot}")
+                var key := read(Place(code: runtime("ptr", "chi_map_key_at", ["ptr {map}", "i64 {at}"]), type: info(type).elements[0]))
+                var value := read(Place(code: runtime("ptr", "chi_map_value_at", ["ptr {map}", "i64 {at}"]), type: info(type).elements[1]))
+                return own(gathered([key, value], element), element)
+            }
+            _ =>
+            {
+                var list := out.value("load ptr, ptr {snapshot}")
+                return read(Place(code: listElement(list, at, elementOf(type)), type: element))
+            }
+        }
+    }
+
+    // Lists read straight from their elements
+
+    /// Caches the lists that a loop only indexes and measures, before it runs; returns those it cached, to forget once
+    /// the loop is done.
+    cacheLists(loop: BoundStatement): VariableId[]
+    {
+        if (!isRelease || out.isDead) { return [] }
+        mut var cached: VariableId[] = []
+        for (used in listsOf(this, loop))
+        {
+            if (current.cachedLists.containsKey(used.variable)) { continue }
+            var place := placeOfVariable(used.variable)
+            if (used.isWritten) { runtime("void", "chi_list_unique", ["ptr {place.code}"]) }
+            var list := out.value("load ptr, ptr {place.code}")
+            var length := runtime("i64", "chi_list_length", ["ptr {list}"])
+            var field := out.value("getelementptr inbounds i8, ptr {list}, i64 {listElementsOffset}")
+            var data := out.value("load ptr, ptr {field}")
+            current.cachedLists[used.variable] = CachedList(list: list, length: length, data: data)
+            cached.push(used.variable)
+        }
+        return cached
+    }
+
+    forgetLists(cached: VariableId[])
+    {
+        for (variable in cached)
+        {
+            current.cachedLists.remove(variable)
+        }
+    }
+
+    /// The cached list that an expression names, if it does.
+    cachedList(receiver: Bound): CachedList? => receiver.form is .Variable(id) ? current.cachedLists[id] : null
+
+    /// The address of a cached list's element; an index out of range traps, as chi_list_at does, unless the loop's check
+    /// showed it can't be.
+    cachedElement(cached: CachedList, index: string, element: TypeId, isKnown: bool): string
+    {
+        if (!isKnown)
+        {
+            declareListAt()
+            var inside := out.fresh("in.range")
+            var outside := out.fresh("out.of.range")
+            out.branch(out.value("icmp ult i64 {index}, {cached.length}"), inside, outside)
+            out.mark(outside)
+            out.emit("call ptr @\"chi_list_at\"(ptr {cached.list}, i64 {index}) noreturn")
+            out.emit("unreachable")
+            out.mark(inside)
+        }
+        var offset := out.value("mul nuw nsw i64 {index}, {bytesOf(element)}")
+        return out.value("getelementptr inbounds i8, ptr {cached.data}, i64 {offset}")
+    }
+
+    /// Whether the check before a versioned loop showed an index inside its list.
+    isInRange(node: Bound): bool
+    {
+        var known := current.inRange
+        return known != null && known.contains(keyOf(node))
+    }
+
+    // Versioned loops
+
+    /// Runs `loop` without the range checks of `accesses` when every index they can reach is inside their lists, from the
+    /// range's start plus the offset to its last index plus the offset, and without the overflow checks of the sums in
+    /// those indexes that involve the counter, when none can overflow: each is the counter or its negation plus a fixed
+    /// amount, so it lies between its values at the range's first and last index.
+    runVersions(loop: BoundFor, range: Value, accesses: Hoisted[])
+    {
+        var type := llvm(range.type)
+        var start := out.value("extractvalue {type} {range.code}, 0")
+        var limit := out.value("extractvalue {type} {range.code}, 1")
+        var inclusive := out.value("extractvalue {type} {range.code}, 2")
+        // The last index: an inclusive range's limit, or the one before an exclusive range's.
+        var previous := checked("-", limit, "1", types.integer)
+        var lastIndex := out.value("select i1 {inclusive}, i64 {limit}, i64 {previous.code}")
+        var exclusive := out.value("xor i1 {inclusive}, true")
+        var wraps := out.value("and i1 {exclusive}, {previous.overflowed}")
+        mut var inside := out.value("xor i1 {wraps}, true")
+        for (access in accesses)
+        {
+            var ends := accessEnds(access, start, limit)
+            mut var overflowed := ends.overflowed
+            for (sum in access.sums)
+            {
+                var offset := offsetOf(sum.terms)
+                var first := sum.isCounterAdded ? Known(code: start, overflowed: "false") : checked("-", "0", start, types.integer)
+                var last := sum.isCounterAdded ? Known(code: lastIndex, overflowed: "false") : checked("-", "0", lastIndex, types.integer)
+                var atStart := checked("+", first.code, offset.code, types.integer)
+                var atLast := checked("+", last.code, offset.code, types.integer)
+                var negations := out.value("or i1 {first.overflowed}, {last.overflowed}")
+                var sums := out.value("or i1 {atStart.overflowed}, {atLast.overflowed}")
+                var any := out.value("or i1 {negations}, {sums}")
+                overflowed = out.value("or i1 {overflowed}, {out.value("or i1 {offset.overflowed}, {any}")}")
+            }
+            var length := current.cachedLists[access.list]?.length ?? "0"
+            // An inclusive range's last index is its limit, an exclusive one's the one before.
+            var below := out.value("icmp slt i64 {ends.last}, {length}")
+            var upTo := out.value("icmp sle i64 {ends.last}, {length}")
+            var fits := out.value("select i1 {inclusive}, i1 {below}, i1 {upTo}")
+            var positive := out.value("icmp sge i64 {ends.first}, 0")
+            var good := out.value("and i1 {positive}, {fits}")
+            var exact := out.value("xor i1 {overflowed}, true")
+            inside = out.value("and i1 {inside}, {out.value("and i1 {good}, {exact}")}")
+        }
+        var fast := out.fresh("loop.unchecked")
+        var slow := out.fresh("loop.checked")
+        var done := out.fresh("loop.done")
+        out.branch(inside, fast, slow)
+        out.mark(fast)
+        mut var known: Set<NodeKey> = []
+        mut var exactSums: Set<NodeKey> = []
+        for (access in accesses)
+        {
+            known.add(keyOf(access.index))
+            for (sum in access.sums) { exactSums.add(keyOf(sum.node)) }
+        }
+        current.inRange = known
+        current.noOverflow = exactSums
+        runPasses(loop, range)
+        current.inRange = null
+        current.noOverflow = null
+        out.jump(done)
+        out.mark(slow)
+        runPasses(loop, range)
+        out.jump(done)
+        out.mark(done)
+    }
+
+    /// The first and last index that an access can reach, and whether working them out overflowed.
+    accessEnds(access: Hoisted, start: string, limit: string): (first: string, last: string, overflowed: string)
+    {
+        if (access.terms.isEmpty)
+        {
+            return (first: start, last: limit, overflowed: "false")
+        }
+        var offset := offsetOf(access.terms)
+        var low := checked("+", start, offset.code, types.integer)
+        var high := checked("+", limit, offset.code, types.integer)
+        var either := out.value("or i1 {low.overflowed}, {high.overflowed}")
+        return (first: low.code, last: high.code, overflowed: out.value("or i1 {offset.overflowed}, {either}"))
+    }
+
+    /// The sum of the terms, worked out before a loop.
+    offsetOf(terms: Term[]): Known
+    {
+        mut var offset: Known = { code: "0", overflowed: "false" }
+        for (term in terms)
+        {
+            var value := invariantValue(term.value)
+            var sum := checked(term.isAdded ? "+" : "-", offset.code, value.code, types.integer)
+            var either := out.value("or i1 {value.overflowed}, {sum.overflowed}")
+            offset = { code: sum.code, overflowed: out.value("or i1 {offset.overflowed}, {either}") }
+        }
+        return offset
+    }
+
+    /// A value the loop doesn't change. When working it out overflows, the loop runs with its checks rather than trap where
+    /// it wouldn't.
+    invariantValue(value: Bound): Known
+    {
+        switch (value.form)
+        {
+            .Constant(constant) => return { code: this.constant(constant), overflowed: "false" }
+            .Variable(id) => return { code: load(Place(code: placeOfVariable(id).code, type: value.type)), overflowed: "false" }
+            .Conversion(inner, _) =>
+            {
+                var known := invariantValue(inner)
+                var widened := out.value("{info(inner.type).unsigned ? "zext" : "sext"} {llvm(inner.type)} {known.code} to {llvm(value.type)}")
+                return { code: widened, overflowed: known.overflowed }
+            }
+            .Binary(left, operator, right) =>
+            {
+                var first := invariantValue(left)
+                var second := invariantValue(right)
+                var result := checked(operator, first.code, second.code, value.type)
+                var parts := out.value("or i1 {first.overflowed}, {second.overflowed}")
+                return { code: result.code, overflowed: out.value("or i1 {parts}, {result.overflowed}") }
+            }
+            _ => panic("a value that a loop can change was taken out of it")
+        }
+    }
+
+    /// `left operator right` with LLVM's overflow intrinsics.
+    checked(operator: string, left: string, right: string, type: TypeId): Known
+    {
+        var name := operator == "+" ? "add" : operator == "-" ? "sub" : "mul"
+        var number := llvm(type)
+        var pairType := "\{ {number}, i1 \}"
+        var pair := runtime(pairType, "llvm.{info(type).unsigned ? "u" : "s"}{name}.with.overflow.{number}", ["{number} {left}", "{number} {right}"])
+        var result := out.value("extractvalue {pairType} {pair}, 0")
+        return { code: result, overflowed: out.value("extractvalue {pairType} {pair}, 1") }
+    }
+}

@@ -1,0 +1,9 @@
+int: [-1, -1, -1] true false [2, 3] 2 3
+char: [-1, -1, -1] true false [a, b] a b
+string: [-1, -1, -1] true false ["aa", "bb"] aa bb
+suit: [-1, -1, -1] true false [Clubs, Spades] Clubs Spades
+level: [-1, -1, -1] true false [High, Low] High Low
+size: [-1, -1, -1] true false [Large, Small] Large Small
+side: [-1, -1, -1] true false [Right, Left] Right Left
+1 80 90 70
+true 2 3

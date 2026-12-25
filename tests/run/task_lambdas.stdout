@@ -1,0 +1,9 @@
+[1, 2, 3]
+[1, 2]
+[3, 6]
+1 4
+task 4
+task 2
+Fault.Missing(name: "lost")
+done
+forgotten: Fault.Missing(name: "lost")

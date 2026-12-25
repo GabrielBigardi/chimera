@@ -1,0 +1,867 @@
+/// Declaring what a module's top level has: types with their fields and members, functions,
+/// variables and extensions.
+import { Binder } from binder
+import constants
+import { fits } from constants
+import conversions
+import expressions
+import names
+import { Span } from source
+import {
+    BindError, EnumCaseSymbol, ExtensionId, ExtensionSymbol, FieldSymbol, FunctionId, FunctionSymbol, Symbol, TypeId, VariableId, VariableSymbol,
+} from symbols
+
+import syntax
+import { TypeKind } from types
+
+/// Whether C code could use a name.
+export function isCSymbolName(name: string): bool
+{
+    var bytes := name.bytes()
+    if (bytes.isEmpty || bytes[0] >= 0x30 && bytes[0] <= 0x39)
+    {
+        return false
+    }
+    return name.chars().all(character => character.isAsciiAlphanumeric || character == '_')
+}
+
+/// The text of an attribute with one string, such as `@export("name")`.
+export function attributeText(attribute: syntax.AttributeSyntax): string?
+{
+    if (attribute.arguments.length == 1 && attribute.arguments[0] is .Text(text)) { return text }
+    return null
+}
+
+function next(value: syntax.Whole): syntax.Whole => value.negative
+? { negative: value.magnitude > 1, magnitude: value.magnitude - 1 }
+: value.large ||
+    value.magnitude == 18446744073709551615 ? { large: true } : { magnitude: value.magnitude + 1 }
+
+export extension Binder
+{
+    declareTopLevel(declaration: syntax.Declaration)
+    {
+        switch (declaration)
+        {
+            .Struct(item) => declare(
+                item.name,
+                item.span,
+                false,
+                () => .Type(
+                    declareType(
+                        declaration,
+                        item.name,
+                        item.isClass ? .Class : .Struct,
+                        item.isError,
+                        item.isShared,
+                    ),
+                    item.name,
+                ),
+            )
+            .Enum(item) => declare(
+                item.name,
+                item.span,
+                false,
+                () => .Type(
+                    declareType(declaration, item.name, .Enum, item.isError, false),
+                    item.name,
+                ),
+            )
+            .Interface(item) => declare(
+                item.name,
+                item.span,
+                false,
+                () => .Type(
+                    declareType(declaration, item.name, .Interface, false, false),
+                    item.name,
+                ),
+            )
+            .Function(item) => declare(
+                item.name,
+                item.span,
+                true,
+                () => .Function(declareFunction(item)),
+            )
+            .Variable(item) => declare(
+                item.name,
+                item.span,
+                false,
+                () => .Variable(declareVariable(item, null)),
+            )
+            .Extension(item) =>
+            {
+                extensions.push(ExtensionSymbol(declaration: item, module: module))
+                current.extensions.push(ExtensionId(index: extensions.length - 1))
+            }
+        }
+    }
+
+    /// Declares `name` in the current module as what `make` gives, or poisons it.
+    declare(name: string, span: Span, isFunction: bool, make: () => Symbol)
+    {
+        recover(() =>
+        {
+            if (current.members.containsKey(name))
+            {
+                var isMain := name == "main" && isFunction
+                throw error(span, "the name `{name}` is declared more than once",
+                    isMain ? "keep exactly one `main` function" : "rename it; Chimera doesn't overload functions", isMain ? "CHI0008" : "CHI0032")
+            }
+            validateName(name, span)
+            current.members[name] = make()
+        }, () =>
+            {
+                if (!current.members.containsKey(name))
+                {
+                    current.members[name] = .Poison
+                }
+            })
+    }
+
+    declareType(
+        declaration: syntax.Declaration,
+        name: string,
+        kind: TypeKind,
+        isError: bool,
+        isShared: bool,
+    ): TypeId
+    {
+        var type := types.add({
+            name: "{current.key}.{name}",
+            kind: kind,
+            module: module,
+            declaration: declaration,
+            isError: isError,
+            isShared: isShared,
+        })
+        declaredTypes.push(type)
+        return type
+    }
+
+    declareFunction(declaration: syntax.FunctionDeclaration): FunctionId
+    {
+        var id := addFunction(FunctionSymbol(
+            name: declaration.name,
+            module: module,
+            declaration: declaration,
+            returnType: types.nothing,
+            linkName: "chi.{current.key}.{declaration.name}",
+        ))
+        declaredFunctions.push(id)
+        return id
+    }
+
+    /// A top-level variable, or a static one of `owner`.
+    declareVariable(declaration: syntax.VariableDeclaration, owner: TypeId?): VariableId
+    {
+        // `@export("name")` names the variable for C, which uses it even if Chimera code doesn't.
+        var isExport := owner == null && declaration.attributes.length == 1 &&
+            declaration.attributes[0].name == "export"
+        var exportName := isExport ? attributeText(declaration.attributes[0]) : null
+        var id := addVariable(VariableSymbol(
+            name: declaration.name,
+            type: types.nothing,
+            mutable: declaration.mutable,
+            span: declaration.span,
+            module: module,
+            declaration: declaration,
+            isGlobal: true,
+            exported: declaration.exported || owner != null,
+            ownerType: owner,
+            exportName: exportName,
+            linkName: owner == null ? exportName : "chi.{current.key}.{types.declaredName(owner)}.{declaration.name}",
+            used: exportName != null,
+        ))
+        globals.push(id)
+        watched.add(id)
+        return id
+    }
+
+    /// Checks the attributes of a module's variables and extensions; other declarations' are checked
+    /// where they apply.
+    checkAttributes(): void or BindError
+    {
+        for (declaration in current.syntax.declarations)
+        {
+            switch (declaration)
+            {
+                .Variable(item) => checkVariableAttributes(item.attributes)
+                .Extension(item) =>
+                {
+                    if (!item.attributes.isEmpty)
+                    {
+                        throw cannotApply(
+                            item.attributes[0],
+                            "use attributes on functions and structs (19.1)",
+                        )
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+
+    cannotApply(attribute: syntax.AttributeSyntax, help: string): BindError =>
+        error(attribute.span, "`@{attribute.name}` can't be applied here", help)
+
+    /// A top-level variable can be exported to C under a name of its own (19.4).
+    checkVariableAttributes(attributes: syntax.AttributeSyntax[]): void or BindError
+    {
+        for (attribute in attributes)
+        {
+            if (attribute.name == "export" && !isCSymbolName(attributeText(attribute) ?? ""))
+            {
+                throw error(attribute.span, "`@export` needs a C symbol name",
+                    "write `@export(\"name\")`, with letters, digits and underscores, starting with a letter or underscore")
+            }
+        }
+        var other := attributes.find(attribute => attribute.name != "export")
+        if (other != null) { throw cannotApply(
+            other,
+            "variables take only `@export(\"name\")` (19.1)",
+        ) }
+        if (attributes.length > 1) { throw error(
+            attributes[1].span,
+            "a variable has one C name",
+            "keep one `@export`",
+        ) }
+    }
+
+    // Types
+
+    typeParametersOf(declaration: syntax.Declaration?): syntax.TypeParameterSyntax[] =>
+        switch (declaration)
+    {
+        .Struct(item) => item.typeParameters
+        .Enum(item) => item.typeParameters
+        .Interface(item) => item.typeParameters
+        _ => []
+    }
+
+    spanOf(type: TypeId): Span => switch (info(type).declaration)
+    {
+        .Struct(item) => item.span
+        .Enum(item) => item.span
+        .Interface(item) => item.span
+        _ => Span(start: 0, length: 0)
+    }
+
+    declareTypeParameters(type: TypeId): void or BindError
+    {
+        for (parameter in typeParametersOf(info(type).declaration))
+        {
+            if (hasParameter(
+                info(type).typeParameters,
+                parameter.name,
+            )) { throw declaredTwice(parameter) }
+            info(type)
+                .typeParameters.push(types.add(
+                    { name: parameter.name,
+                        kind: .TypeParameter,
+                        module: module },
+                ))
+        }
+    }
+
+    hasParameter(parameters: TypeId[], name: string): bool =>
+        parameters.any(existing => info(existing).name == name)
+
+    declaredTwice(parameter: syntax.TypeParameterSyntax): BindError =>
+        error(
+            parameter.span,
+            "type parameter `{parameter.name}` is declared twice",
+            "use distinct names",
+            "CHI0032",
+        )
+
+    bindConstraints(written: syntax.TypeParameterSyntax[], parameters: TypeId[]): void or BindError
+    {
+        enterTypes(parameters)
+        for (parameter, i in written)
+        {
+            for (constraint in parameter.constraints)
+            {
+                var type := resolveType(constraint)
+                if (kindOf(type) != .Interface)
+                {
+                    throw error(
+                        constraint.span,
+                        "`{display(type)}` isn't an interface",
+                        "constrain type parameters with interfaces",
+                    )
+                }
+                info(parameters[i]).constraints.push(type)
+            }
+        }
+        typeScopes.pop()
+    }
+
+    /// `@packed`, `@layout("C")` and `@align(n)` describe a struct's memory layout (19.1, 19.5).
+    applyTypeAttributes(type: TypeId): void or BindError
+    {
+        var attributes: syntax.AttributeSyntax[] = switch (info(type).declaration)
+        {
+            .Struct(item) => item.attributes
+            .Enum(item) => item.attributes
+            .Interface(item) => item.attributes
+            _ => []
+        }
+        for (attribute in attributes)
+        {
+            if (kindOf(type) != .Struct) { throw error(
+                attribute.span,
+                "`@{attribute.name}` can't be applied to this declaration",
+                "use layout attributes on structs",
+            ) }
+            var valid := switch (attribute.name)
+            {
+                "packed" => attribute.arguments.isEmpty
+                "layout" => attributeText(attribute) == "C"
+                "align" => isAlignment(attribute.arguments)
+                _ => throw error(
+                    attribute.span,
+                    "`@{attribute.name}` isn't a struct attribute",
+                    "use an attribute listed in section 19.1",
+                )
+            }
+            if (!valid) { throw error(
+                attribute.span,
+                "`@{attribute.name}` has invalid arguments",
+                "write `@packed`, `@layout(\"C\")` or `@align(8)` with a power of two",
+            ) }
+            if (attribute.name == "packed") { info(type).packed = true }
+            if (attribute.name == "layout") { info(type).cLayout = true }
+        }
+    }
+
+    isAlignment(arguments: syntax.Literal[]): bool
+    {
+        if (arguments.length != 1)
+        {
+            return false
+        }
+        switch (arguments[0])
+        {
+            .Integer(value) => return !value.negative && !value.large && value.magnitude > 0 &&
+                value.magnitude <= 4096 && value.magnitude & (value.magnitude - 1) == 0
+            _ => return false
+        }
+    }
+
+    bindFields(type: TypeId): void or BindError
+    {
+        enterTypes(info(type).typeParameters)
+        switch (info(type).declaration)
+        {
+            .Struct(structure) =>
+            {
+                for (field in structure.fields)
+                {
+                    var symbol := bindField(field, info(type).fields.length)
+                    if (field.isWeak && !isOptionalClass(symbol.type))
+                    {
+                        throw error(
+                            field.span,
+                            "a weak field must have an optional class type",
+                            "declare it as `weak mut parent: Node?`",
+                        )
+                    }
+                    info(type).fields.push(symbol)
+                }
+            }
+            .Enum(enumeration) => bindCases(type, enumeration)
+            _ => { }
+        }
+        if (hasRepeatedNames(info(type).fields)) { throw error(
+            spanOf(type),
+            "a struct has duplicate field names",
+            "give each field a distinct name",
+            "CHI0032",
+        ) }
+        typeScopes.pop()
+    }
+
+    bindField(written: syntax.FieldSyntax, index: int): FieldSymbol or BindError
+    {
+        var type := resolveType(written.type)
+        requireValueType(type, written.span)
+        return FieldSymbol(name: written.name, type: type, syntax: written, index: index)
+    }
+
+    isOptionalClass(type: TypeId): bool
+    {
+        var element := info(type).element
+        return kindOf(type) == .Optional && element != null && kindOf(element) == .Class
+    }
+
+    hasRepeatedNames(fields: FieldSymbol[]): bool
+    {
+        mut var names: Set<string> = []
+        for (field in fields) { names.add(field.name) }
+        return names.length != fields.length
+    }
+
+    bindCases(type: TypeId, enumeration: syntax.EnumDeclaration): void or BindError
+    {
+        var base := enumeration.rawType
+        if (base != null)
+        {
+            var rawType := resolveType(base)
+            info(type).rawType = rawType
+            if (kindOf(rawType) != .Integer)
+            {
+                throw error(
+                    base.span,
+                    "an enum's raw type must be an integer type",
+                    "use a type such as `int` or `u8`",
+                )
+            }
+        }
+        mut var value := syntax.Whole()
+        mut var values: Set<syntax.Whole> = []
+        for (item in enumeration.cases)
+        {
+            if (info(type).cases.any(existing => existing.name == item.name))
+            {
+                throw error(
+                    item.span,
+                    "enum case `{item.name}` is declared twice",
+                    "rename the case",
+                    "CHI0032",
+                )
+            }
+            mut var fields: FieldSymbol[] = []
+            for (field, i in item.fields)
+            {
+                fields.push(bindField(field, i))
+            }
+            if (hasRepeatedNames(fields))
+            {
+                throw error(
+                    item.span,
+                    "an enum case has duplicate field names",
+                    "give each field a distinct name",
+                    "CHI0032",
+                )
+            }
+            var rawType := info(type).rawType
+            var written := item.rawValue
+            if (written != null && rawType == null)
+            {
+                throw error(
+                    item.span,
+                    "this enum has no raw type",
+                    "declare one, such as `enum ExitCode: int`",
+                )
+            }
+            if (rawType == null)
+            {
+                info(type)
+                    .cases.push(EnumCaseSymbol(
+                        name: item.name,
+                        fields: fields,
+                        tag: info(type).cases.length,
+                    ))
+                continue
+            }
+            if (!fields.isEmpty)
+            {
+                throw error(
+                    item.span,
+                    "an enum with raw values can't have associated data",
+                    "remove the data or the raw type",
+                )
+            }
+            if (written != null)
+            {
+                value = wholeOf(evaluate(
+                    convert(bindExpression(written, rawType), rawType, written.span),
+                    "use an integer constant",
+                ))
+            }
+            if (!fits(value, info(rawType)))
+            {
+                var number := value.large ? "18446744073709551616" : "{value.magnitude}"
+                throw error(
+                    item.span,
+                    "the raw value of `{item.name}`, {number}, doesn't fit `{display(rawType)}`",
+                    "write a smaller value, or give the enum a larger raw type",
+                )
+            }
+            if (values.contains(value))
+            {
+                throw error(
+                    item.span,
+                    "two enum cases share a raw value",
+                    "give each case a distinct value",
+                    "CHI0032",
+                )
+            }
+            values.add(value)
+            info(type)
+                .cases.push(EnumCaseSymbol(
+                    name: item.name,
+                    fields: fields,
+                    tag: info(type).cases.length,
+                    rawValue: value,
+                ))
+            value = next(value)
+        }
+        if (enumeration.cases.isEmpty)
+        {
+            throw error(enumeration.span, "an enum needs at least one case", "add an enum case")
+        }
+    }
+
+    /// Structs can't contain themselves, except through what's stored apart from them.
+    checkRecursion(type: TypeId, outer: TypeId[]): void or BindError
+    {
+        if (outer.contains(type))
+        {
+            module = info(type).module ?? module
+            throw error(
+                spanOf(type),
+                "struct `{types.declaredName(type)}` contains itself",
+                "use a list, an enum or a class reference",
+                "CHI0036",
+            )
+        }
+        var visiting := outer + [type]
+        for (field in info(type).fields)
+        {
+            mut var nested := field.type
+            if (kindOf(nested) == .Optional)
+            {
+                nested = info(nested).element ?? nested
+            }
+            while (kindOf(nested) == .Array)
+            {
+                nested = info(nested).element ?? nested
+            }
+            if (kindOf(nested) == .Tuple)
+            {
+                for (element in info(nested).elements)
+                {
+                    if (kindOf(element) == .Struct)
+                    {
+                        checkRecursion(element, visiting)
+                    }
+                }
+            }
+            if (kindOf(nested) == .Struct)
+            {
+                checkRecursion(nested, visiting)
+            }
+        }
+    }
+
+    bindInterfaces(type: TypeId): void or BindError
+    {
+        var written: syntax.TypeSyntax[] = switch (info(type).declaration)
+        {
+            .Struct(item) => item.implements
+            .Enum(item) => item.implements
+            _ => []
+        }
+        enterTypes(info(type).typeParameters)
+        for (item in written)
+        {
+            if (item.form is .Named(name, arguments) && name == "Error" && arguments.isEmpty)
+            {
+                info(type).isError = true
+                continue
+            }
+            var contract := resolveType(item)
+            requireInterface(contract, item.span)
+            if (contract == builtinInterfaces["Equatable"] ||
+                contract == builtinInterfaces["Hashable"])
+            {
+                throw error(
+                    item.span,
+                    "`{display(contract)}` is generated automatically",
+                    "remove it from the `impl` list",
+                )
+            }
+            if (info(type).interfaces.any(existing => types.same(
+                existing,
+                contract,
+            )))
+            {
+                throw error(
+                    item.span,
+                    "this interface is listed twice",
+                    "list it once",
+                    "CHI0032",
+                )
+            }
+            info(type).interfaces.push(contract)
+        }
+        for (instance in instances.values)
+        {
+            if (info(instance).definition != type)
+            {
+                continue
+            }
+            info(instance).interfaces = []
+            fill(instance)
+        }
+        typeScopes.pop()
+    }
+
+    requireInterface(type: TypeId, span: Span): void or BindError
+    {
+        if (kindOf(type) != .Interface)
+        {
+            throw error(
+                span,
+                "`{display(type)}` isn't an interface",
+                "list interfaces after `impl`",
+            )
+        }
+    }
+
+    // Members
+
+    declareMembers(type: TypeId): void or BindError
+    {
+        switch (info(type).declaration)
+        {
+            .Struct(item) => declareWritten(type, item.typeParameters, item.members, item.statics)
+            .Enum(item) => declareWritten(type, item.typeParameters, item.members, item.statics)
+            .Interface(item) =>
+            {
+                var properties := item.properties.map(property => syntax.FunctionDeclaration(
+                    name: property.name,
+                    parameters: [],
+                    returnType: property.type,
+                    body: null,
+                    expressionBody: null,
+                    span: property.span,
+                    kind: .Property,
+                ))
+                declareWritten(type, item.typeParameters, item.members + properties, [])
+            }
+            _ => { }
+        }
+    }
+
+    declareWritten(
+        type: TypeId,
+        typeParameters: syntax.TypeParameterSyntax[],
+        members: syntax.FunctionDeclaration[],
+        statics: syntax.VariableDeclaration[],
+    ): void or BindError
+    {
+        bindConstraints(typeParameters, info(type).typeParameters)
+        for (member in members) { declareMember(type, null, member) }
+        for (variable in statics)
+        {
+            var name := variable.name
+            if (info(type).statics.containsKey(name) || info(type).methods.containsKey(name) ||
+                info(type).fields.any(field => field.name == name))
+            { throw error(
+                variable.span,
+                "`{name}` is already declared in this type",
+                "rename it",
+                "CHI0032",
+            ) }
+            if (!info(type).typeParameters.isEmpty) { throw error(
+                variable.span,
+                "a generic type can't declare static variables",
+                "move the variable to the top level",
+            ) }
+            validateName(name, variable.span)
+            if (!variable.attributes.isEmpty)
+            {
+                throw error(variable.attributes[0].span, "`@{variable.attributes[0].name}` can't be applied to a static variable",
+                    "export a top-level variable instead (19.4)")
+            }
+            info(type).statics[name] = .Variable(declareVariable(variable, type))
+        }
+    }
+
+    /// Declares a method, property, static function, constructor or destructor of `type`, written in
+    /// the type or in `extension_`.
+    declareMember(
+        type: TypeId,
+        extended: ExtensionId?,
+        member: syntax.FunctionDeclaration,
+    ): void or BindError
+    {
+        var typeName := extended == null ? types.declaredName(type) : "extension." + display(type)
+            .replace("<", "(")
+            .replace(">", ")")
+        var symbol := FunctionSymbol(
+            name: member.name,
+            module: module,
+            declaration: member,
+            ownerType: type,
+            extension: extended,
+            kind: member.kind,
+            isStatic: member.isStatic,
+            mutating: member.mutating,
+            isAbstract: kindOf(type) == .Interface && member.body == null &&
+            member.expressionBody == null,
+            returnType: types.nothing,
+            linkName: "chi.{current.key}.{typeName}.{member.name}",
+        )
+        if (member.kind == .Constructor)
+        {
+            if (extended != null || kindOf(type) != .Struct && kindOf(type) != .Class)
+            {
+                throw error(
+                    member.span,
+                    "only structs and classes declare a constructor",
+                    "use a static function to build other values",
+                )
+            }
+            if (info(type).ownConstructor != null)
+            {
+                throw error(
+                    member.span,
+                    "a type may declare one constructor",
+                    "use static functions for other ways to build values",
+                    "CHI0032",
+                )
+            }
+            info(type).ownConstructor = declareOwned(symbol)
+            return
+        }
+        if (member.kind == .Destructor)
+        {
+            if (extended != null || kindOf(type) != .Class)
+            {
+                throw error(
+                    member.span,
+                    "only classes declare a destructor",
+                    "use a class to release resources",
+                )
+            }
+            if (info(type).ownDestructor != null)
+            {
+                throw error(
+                    member.span,
+                    "a class may declare one destructor",
+                    "remove the duplicate",
+                    "CHI0032",
+                )
+            }
+            info(type).ownDestructor = declareOwned(symbol)
+            return
+        }
+        validateName(member.name, member.span)
+        if (isMember(type, extended, member.name))
+        {
+            throw error(
+                member.span,
+                "`{member.name}` is already declared for this type",
+                "rename it; Chimera doesn't overload methods",
+                "CHI0032",
+            )
+        }
+        var id := declareOwned(symbol)
+        if (extended == null)
+        {
+            if (member.isStatic)
+            {
+                info(type).statics[member.name] = .Function(id)
+            }
+            else
+            {
+                info(type).methods[member.name] = id
+            }
+        }
+        else if (member.isStatic)
+        {
+            extensionOf(extended).statics[member.name] = .Function(id)
+        }
+        else
+        {
+            extensionOf(extended).methods[member.name] = id
+        }
+    }
+
+    declareOwned(symbol: FunctionSymbol): FunctionId
+    {
+        var id := addFunction(symbol)
+        declaredFunctions.push(id)
+        return id
+    }
+
+    isMember(type: TypeId, extended: ExtensionId?, name: string): bool
+    {
+        if (info(type).fields.any(field => field.name == name)) { return true }
+        if (extended == null) { return info(type).methods.containsKey(name) || info(type).statics.containsKey(name) }
+        if (extensionOf(extended).methods.containsKey(name) ||
+            extensionOf(extended).statics.containsKey(name)) { return true }
+        if (info(type).methods.containsKey(name)) { return true }
+        switch (info(type).statics[name])
+        {
+            .Function(_) => return true
+            _ => return false
+        }
+    }
+
+    declareExtension(id: ExtensionId): void or BindError
+    {
+        var extended := extensionOf(id)
+        var written := extended.declaration
+        var target := resolveType(written.target)
+        var kind := kindOf(target)
+        if (kind == .Interface || kind == .TypeParameter || kind == .Void)
+        {
+            throw error(written.span, "this type can't be extended", "extend a concrete type")
+        }
+        if (info(target).definition != null)
+        {
+            throw error(
+                written.span,
+                "extensions of generic instances aren't supported",
+                "extend the generic type itself, or a concrete non-generic type",
+            )
+        }
+        extended.target = target
+        extended.typeParameters = info(target).typeParameters
+        enterTypes(extended.typeParameters)
+        for (member in written.members)
+        {
+            declareMember(target, id, member)
+        }
+        for (variable in written.statics)
+        {
+            if (extended.statics.containsKey(variable.name) ||
+                extended.methods.containsKey(variable.name))
+            {
+                throw error(
+                    variable.span,
+                    "`{variable.name}` is already declared in this extension",
+                    "rename it",
+                    "CHI0032",
+                )
+            }
+            var member := addVariable(VariableSymbol(
+                name: variable.name,
+                type: types.nothing,
+                mutable: variable.mutable,
+                span: variable.span,
+                module: module,
+                declaration: variable,
+                isGlobal: true,
+                exported: true,
+                ownerType: target,
+                linkName: "chi.{current.key}.extension.{display(target)}.{variable.name}",
+            ))
+            globals.push(member)
+            watched.add(member)
+            extended.statics[variable.name] = .Variable(member)
+        }
+        for (item in written.implements)
+        {
+            var contract := resolveType(item)
+            requireInterface(contract, item.span)
+            extended.interfaces.push(contract)
+            addExtensionInterface(target, contract)
+        }
+        typeScopes.pop()
+    }
+}

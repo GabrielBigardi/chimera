@@ -83,9 +83,7 @@ internal sealed partial class NativeEmitter
             {
                 var left = EmitExpression(builtin.Receiver!);
                 var right = EmitExpression(builtin.Arguments[0]);
-                var less = Compare(left.Ir, right.Ir, left.Type, "<");
-                var greater = Compare(left.Ir, right.Ir, left.Type, ">");
-                var ordering = F.Value($"select i1 {less}, i64 -1, i64 {F.Value($"select i1 {greater}, i64 1, i64 0")}");
+                var ordering = Ordering(left.Ir, right.Ir, left.Type, "i64");
                 Release(left); Release(right);
                 return new(ordering, Types.Int);
             }

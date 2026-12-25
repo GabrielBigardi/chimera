@@ -1,0 +1,161 @@
+/// Chimera's compiler, written in Chimera. For now it does what the C# compiler does up to LLVM code, which the tests
+/// compare step by step:
+///
+///     selfhost tokens|tree|format files.txt
+///     selfhost signatures|bodies|checks|copies programs.txt std
+///     selfhost debug|release|tests programs.txt std [target]
+///
+/// `files.txt` lists source files, one on each line; each gives a line of JSON. `programs.txt` has a program on each
+/// line, as its modules: `main=src/main.chi`, separated by tabs. `std` is the folder of the standard library, and
+/// `target` a platform, such as `linux-x64`.
+import { binder } from binder
+import bodies
+import checks
+import formatter
+import generics
+import { Lexer } from lexer
+import { readModule, withLibrary } from library
+import { Emitter } from llvm.emitter
+import llvm.functions
+import outline
+import { Depth } from outline
+import parser
+import { Diagnostic, Source, source } from source
+import std.fs
+import { BindError } from symbols
+import { Target, targets } from target
+
+function tokens(source: Source): string
+{
+    var lexer := Lexer(source: source)
+    var tokens := lexer.lex()
+    return "\{\"tokens\":{tokens.toJson()},\"errors\":{lexer.errors.toJson()}\}"
+}
+
+/// What formatting a file gives: its new text, its errors, or the token it would have changed.
+struct Formatted
+{
+    text: string? = null
+    errors: Diagnostic[] = []
+    changed: string? = null
+}
+
+function format(source: Source): Formatted
+{
+    try
+    {
+        return { text: formatter.format(source.text) }
+    }
+    catch (error: formatter.FormatError)
+    {
+        switch (error)
+        {
+            .Invalid(errors) => return { errors: errors }
+            .Changed(near) => return { changed: near }
+        }
+    }
+}
+
+function describe(command: string, source: Source): string? => switch (command)
+{
+    "tokens" => tokens(source)
+    "tree" => parser.parseModule(source).toJson()
+    "format" => format(source).toJson()
+    _ => null
+}
+
+/// What the modules of a program declare, and further what it finds as far as `depth`, or null
+/// when one can't be parsed.
+function bound(line: string, library: string, depth: Depth): string
+{
+    var modules := outline.programParts(line)
+        .map(part => readModule(part.key, part.path, isStandard: part.key.startsWith("std.")))
+    if (modules.any(module => !module.syntax.errors.isEmpty))
+    {
+        return "null"
+    }
+    return binder(withLibrary(modules, library), targets[0]).outline(depth).toJson()
+}
+
+/// The LLVM code of a program, as text in JSON, or its first error, or null when a module can't be parsed. `mode` is
+/// `debug`, `release`, or `tests` for a debug build that runs the program's tests.
+function generated(line: string, library: string, target: Target, mode: string): string
+{
+    var modules := outline.programParts(line)
+        .map(part => readModule(part.key, part.path, isStandard: part.key.startsWith("std.")))
+    if (modules.any(module => !module.syntax.errors.isEmpty))
+    {
+        return "null"
+    }
+    var program := binder(withLibrary(modules, library), target)
+    try
+    {
+        program.bindDeclarations()
+        var isTest := mode == "tests"
+        program.bindBodies(includeTests: isTest)
+        program.checkProgram(requireMain: modules[0].key == "main" && !isTest)
+        program.copyGenerics()
+        var tests := program.declaredFunctions.filter(id => program.functionOf(id).test != null)
+        var emitter := Emitter(
+            binder: program,
+            isRelease: mode == "release",
+            tests: isTest ? tests : null,
+        )
+        return Generated(code: emitter.emit(), needsLargeNumbers: program.needsLargeNumbers)
+            .toJson()
+    }
+    catch (error: BindError)
+    {
+        return Generated(error: error.message, needsLargeNumbers: program.needsLargeNumbers)
+            .toJson()
+    }
+}
+
+/// What compiling a program gives.
+struct Generated
+{
+    code: string? = null
+    error: string? = null
+    needsLargeNumbers: bool
+}
+
+function main(args: string[])
+{
+    if (args.length < 2)
+    {
+        print("usage: selfhost tokens|tree|format files.txt")
+        print("       selfhost signatures|bodies|checks|copies programs.txt std")
+        print("       selfhost debug|release|tests programs.txt std [target]")
+        return
+    }
+    var name := args.get(3) ?? "win-x64"
+    var target := targets.find(target => target.name == name)
+    var depth: Depth? = switch (args[0])
+    {
+        "signatures" => .Declarations
+        "bodies" => .Bodies
+        "checks" => .Checks
+        "copies" => .Copies
+        _ => null
+    }
+    for (written in fs.read(args[1]).split("\n"))
+    {
+        var line := written.trim()
+        if (line.isEmpty)
+        {
+            continue
+        }
+        if (args[0] == "debug" || args[0] == "release" || args[0] == "tests")
+        {
+            print(target == null ? "no target `{name}`" : generated(line, args[2], target, args[0]))
+        }
+        else if (depth != null)
+        {
+            print(bound(line, args[2], depth))
+        }
+        else
+        {
+            print(describe(args[0], source(line, fs.read(line))) ?? "unknown command {args[0]}")
+        }
+    }
+}
