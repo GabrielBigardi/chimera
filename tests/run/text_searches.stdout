@@ -1,0 +1,22 @@
+1 true ["a", "b", "c"] a|b|c
+0 true ["", " café 😀 ", ""] ï café 😀 ï
+0 true ["", "", ""] bb
+1 true ["a", ""] a
+0 true ["", ""] 😀é
+null false ["abc"] abc
+null false [""] 
+0 true ["", "字", ""] 字字字字字
+null false ["ê"] ê
+-a-b- .é.😀. [x]
+["é", "😀"] [] [""]
+[both] [both  ] [  both]
+[é] [é 
+] [	
+ é]
+[wide] [wide ] [　wide]
+[] [] []
+[] [] []
+[none] [none] [none]
+é漢😀 😀z [a, é, 漢, 😀, z] [195, 169, 230] 5 11
+900000 one zwei one zwei 100001 true
+["name 2", "name 3", "name 4"] ["name 98", "name 99"] [] 100

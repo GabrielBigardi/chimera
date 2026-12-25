@@ -89,7 +89,24 @@ void chi_list_insert(chi_list **place, int64_t index, void *element)
     list->length++;
 }
 
-void chi_list_push(chi_list **place, void *element) { chi_list_insert(place, (*place)->length, element); }
+void chi_list_push(chi_list **place, void *element)
+{
+    chi_list *list = *place;
+    /* A shared list, or one with no room left, takes the longer way. */
+    if (list->header.references != 1 || list->length >= list->capacity) { chi_list_insert(place, list->length, element); return; }
+    unsigned char *target = list->elements + (size_t)(list->length * list->element_size);
+    /* The usual sizes are single moves; for others, the C library's copy is called. */
+    switch (list->element_size)
+    {
+        case 0: break;
+        case 1: *target = *(unsigned char *)element; break;
+        case 8: memcpy(target, element, 8); break;
+        case 16: memcpy(target, element, 16); break;
+        default: memcpy(target, element, (size_t)list->element_size); break;
+    }
+    if (list->retain_element) { list->retain_element(target); }
+    list->length++;
+}
 
 /* Appends every element of `items`, which may be the list itself. */
 void chi_list_append(chi_list **place, chi_list *items)
@@ -291,6 +308,16 @@ void chi_list_set(chi_list **place, int64_t index, void *element)
 }
 
 /* A u8[] holding a copy of `length` bytes. */
+/* A list of `count` elements of plain data, for the caller to fill in at `elements`. */
+chi_list *chi_list_unfilled(int64_t count, int64_t size, void **elements)
+{
+    chi_list *list = chi_list_new(size, NULL, NULL);
+    reserve(list, count);
+    list->length = count;
+    *elements = list->elements;
+    return list;
+}
+
 chi_list *chi_bytes_new(const void *bytes, int64_t length)
 {
     chi_list *list = chi_list_new(1, NULL, NULL);
@@ -307,7 +334,15 @@ chi_list *chi_list_slice(chi_list *list, int64_t from, int64_t to)
 {
     if (from < 0 || to < from || to > list->length) { chi_trap("list slice out of range", 23); }
     chi_list *copy = chi_list_new(list->element_size, list->retain_element, list->release_element);
-    for (int64_t i = from; i < to; i++) { chi_list_push(&copy, chi_list_at(list, i)); }
+    if (from == to) { return copy; }
+    reserve(copy, to - from);
+    if (list->element_size != 0)
+    { memcpy(copy->elements, list->elements + (size_t)(from * list->element_size), (size_t)(to - from) * (size_t)list->element_size); }
+    copy->length = to - from;
+    if (copy->retain_element)
+    {
+        for (int64_t i = 0; i < copy->length; i++) { copy->retain_element(copy->elements + (size_t)(i * copy->element_size)); }
+    }
     return copy;
 }
 

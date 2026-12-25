@@ -125,20 +125,27 @@ static void sha256_block(void *context, const unsigned char *block)
         uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
         w[i] = w[i - 16] + s0 + w[i - 7] + s1;
     }
-    uint32_t v[8];
-    memcpy(v, h, sizeof v);
-    for (int i = 0; i < 64; i++)
-    {
-        uint32_t s1 = rotr32(v[4], 6) ^ rotr32(v[4], 11) ^ rotr32(v[4], 25);
-        uint32_t choice = (v[4] & v[5]) ^ (~v[4] & v[6]);
-        uint32_t first = v[7] + s1 + choice + sha256_k[i] + w[i];
-        uint32_t s0 = rotr32(v[0], 2) ^ rotr32(v[0], 13) ^ rotr32(v[0], 22);
-        uint32_t majority = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
-        memmove(v + 1, v, sizeof(uint32_t) * 7);
-        v[4] += first;
-        v[0] = first + s0 + majority;
+    /* Each round's result takes the place of the last of the eight values, so they trade places by name. */
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], last = h[7];
+#define ROUND(a, b, c, d, e, f, g, h, n) \
+    { \
+        uint32_t first = h + (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) + ((e & f) ^ (~e & g)) + sha256_k[i + n] + w[i + n]; \
+        d += first; \
+        h = first + (rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) + ((a & b) ^ (a & c) ^ (b & c)); \
     }
-    for (int i = 0; i < 8; i++) { h[i] += v[i]; }
+    for (int i = 0; i < 64; i += 8)
+    {
+        ROUND(a, b, c, d, e, f, g, last, 0)
+        ROUND(last, a, b, c, d, e, f, g, 1)
+        ROUND(g, last, a, b, c, d, e, f, 2)
+        ROUND(f, g, last, a, b, c, d, e, 3)
+        ROUND(e, f, g, last, a, b, c, d, 4)
+        ROUND(d, e, f, g, last, a, b, c, 5)
+        ROUND(c, d, e, f, g, last, a, b, 6)
+        ROUND(b, c, d, e, f, g, last, a, 7)
+    }
+#undef ROUND
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += last;
 }
 
 static const uint64_t sha512_k[80] = {
@@ -168,20 +175,27 @@ static void sha512_block(void *context, const unsigned char *block)
         uint64_t s1 = rotr64(w[i - 2], 19) ^ rotr64(w[i - 2], 61) ^ (w[i - 2] >> 6);
         w[i] = w[i - 16] + s0 + w[i - 7] + s1;
     }
-    uint64_t v[8];
-    memcpy(v, h, sizeof v);
-    for (int i = 0; i < 80; i++)
-    {
-        uint64_t s1 = rotr64(v[4], 14) ^ rotr64(v[4], 18) ^ rotr64(v[4], 41);
-        uint64_t choice = (v[4] & v[5]) ^ (~v[4] & v[6]);
-        uint64_t first = v[7] + s1 + choice + sha512_k[i] + w[i];
-        uint64_t s0 = rotr64(v[0], 28) ^ rotr64(v[0], 34) ^ rotr64(v[0], 39);
-        uint64_t majority = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
-        memmove(v + 1, v, sizeof(uint64_t) * 7);
-        v[4] += first;
-        v[0] = first + s0 + majority;
+    /* Each round's result takes the place of the last of the eight values, so they trade places by name. */
+    uint64_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], last = h[7];
+#define ROUND(a, b, c, d, e, f, g, h, n) \
+    { \
+        uint64_t first = h + (rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41)) + ((e & f) ^ (~e & g)) + sha512_k[i + n] + w[i + n]; \
+        d += first; \
+        h = first + (rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39)) + ((a & b) ^ (a & c) ^ (b & c)); \
     }
-    for (int i = 0; i < 8; i++) { h[i] += v[i]; }
+    for (int i = 0; i < 80; i += 8)
+    {
+        ROUND(a, b, c, d, e, f, g, last, 0)
+        ROUND(last, a, b, c, d, e, f, g, 1)
+        ROUND(g, last, a, b, c, d, e, f, 2)
+        ROUND(f, g, last, a, b, c, d, e, 3)
+        ROUND(e, f, g, last, a, b, c, d, 4)
+        ROUND(d, e, f, g, last, a, b, c, 5)
+        ROUND(c, d, e, f, g, last, a, b, 6)
+        ROUND(b, c, d, e, f, g, last, a, 7)
+    }
+#undef ROUND
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += last;
 }
 
 /* The digest of a list of bytes with MD5 (0), SHA-1 (1), SHA-256 (2) or SHA-512 (3). */

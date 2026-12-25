@@ -1,0 +1,36 @@
+// Searching, splitting, replacing, trimming and slicing text, with characters of one to four bytes (21.2).
+function show(text: string, part: string, other: string)
+{
+    print("{text.indexOf(part)} {text.contains(part)} {text.split(part)} {text.replace(part, other)}")
+}
+
+function main()
+{
+    show("a, b, c", ", ", "|")
+    show("naïve café 😀 naïve", "naïve", "ï")
+    show("aaaa", "aa", "b")
+    show("aab", "ab", "")
+    show("é", "é", "😀é")
+    show("abc", "abcd", "x")
+    show("", "a", "b")
+    show("漢字漢", "漢", "字字")
+    // Nothing is found where one character ends like another.
+    show("ê", "ª", "x")
+    print("{"ab".replace("", "-")} {"é😀".replace("", ".")} [{"".replace("", "x")}]")
+    print("{"é😀".split("")} {"".split("")} {"".split(",")}")
+
+    for (text in ["  both  ", "\t\n é \n", "\u{3000}wide\u{a0}", "   ", "", "none"])
+    {
+        print("[{text.trim()}] [{text.trimStart()}] [{text.trimEnd()}]")
+    }
+    var mixed := "aé漢😀z"
+    print("{mixed.slice(1, to: 4)} {mixed.slice(3)} {mixed.chars()} {mixed.bytes()[1..<4]} {mixed.length} {mixed.byteLength}")
+
+    // Each replacement doesn't copy the whole text again: this would take minutes.
+    var long := "one two ".repeat(100_000)
+    var changed := long.replace("two", "zwei")
+    print("{changed.length} {changed.slice(0, to: 17)} {changed.split("zwei").length} {changed == "one zwei ".repeat(100_000)}")
+
+    var names := (0..<100).map(i => "name {i}")
+    print("{names[2..<5]} {names.slice(98)} {names[7..<7]} {names.length}")
+}

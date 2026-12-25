@@ -41,7 +41,7 @@ Positions and lengths count characters, not bytes.
 | `length`, `byteLength`, `isEmpty` | the number of characters, the number of UTF-8 bytes, and whether it's `""` |
 | `contains(text)`, `startsWith(text)`, `endsWith(text)` | `bool` |
 | `indexOf(text)` | the position of the first match, or `null` |
-| `slice(from, to)` | the characters from `from` up to `to` (or the end, when `to` is left out); also `text[from..<to]` |
+| `slice(from, to)` | the characters from `from` up to `to` (or the end, when `to` is left out) |
 | `split(separator)` | `string[]` |
 | `replace(old, new)` | every `old` replaced |
 | `trim()`, `trimStart()`, `trimEnd()` | without spaces, tabs and line breaks at the ends |

@@ -79,6 +79,20 @@ static uint32_t decode(const unsigned char *bytes, int64_t length, int64_t *offs
     return value;
 }
 
+/* How many bytes from the start are ASCII, eight at a time: most text is, all the way. */
+static int64_t ascii_run(const char *bytes, int64_t length)
+{
+    int64_t run = 0;
+    for (; run + 8 <= length; run += 8)
+    {
+        uint64_t word;
+        memcpy(&word, bytes + run, 8);
+        if (word & 0x8080808080808080u) { break; }
+    }
+    while (run < length && (unsigned char)bytes[run] < 128) { run++; }
+    return run;
+}
+
 /* The length of the valid UTF-8 sequence at `offset`, or 0 when it isn't valid. */
 static int utf8_sequence(const unsigned char *bytes, int64_t length, int64_t offset)
 {
@@ -102,7 +116,7 @@ static int utf8_sequence(const unsigned char *bytes, int64_t length, int64_t off
 
 int32_t chi_utf8_valid(const char *bytes, int64_t length)
 {
-    for (int64_t offset = 0; offset < length;)
+    for (int64_t offset = ascii_run(bytes, length); offset < length; offset += ascii_run(bytes + offset, length - offset))
     {
         int step = utf8_sequence((const unsigned char *)bytes, length, offset);
         if (step == 0) { return 0; }
@@ -142,9 +156,20 @@ chi_string *chi_string_from_list(chi_list *bytes, int32_t lossy)
 
 static int64_t char_count(const char *bytes, int64_t length)
 {
-    int64_t offset = 0;
-    int64_t count = 0;
-    while (offset < length) { (void)decode((const unsigned char *)bytes, length, &offset); count++; }
+    int64_t offset = ascii_run(bytes, length);
+    int64_t count = offset;
+    while (offset < length)
+    {
+        /* Characters outside ASCII often come together, so runs are only looked for after one inside it. */
+        uint32_t value = decode((const unsigned char *)bytes, length, &offset);
+        count++;
+        if (value < 128)
+        {
+            int64_t run = ascii_run(bytes + offset, length - offset);
+            offset += run;
+            count += run;
+        }
+    }
     return count;
 }
 
@@ -616,28 +641,46 @@ static int64_t byte_offset(chi_string *text, int64_t index)
     return offset;
 }
 
+/* Part of a text, by its bytes. */
+static chi_string *cut(chi_string *text, int64_t from, int64_t to)
+{
+    if (text->byte_length != text->char_length) { return chi_string_new(text->bytes + from, to - from); }
+    chi_string *part = chi_alloc(16 + to - from + 1, NULL);
+    part->byte_length = part->char_length = to - from;
+    memcpy(part->bytes, text->bytes + from, (size_t)(to - from));
+    part->bytes[to - from] = 0;
+    return part;
+}
+
 chi_string *chi_string_slice(chi_string *text, int64_t from, int64_t to)
 {
     if (to == -1) { to = text->char_length; }
     if (to < from) { chi_trap("string slice out of range", 25); }
     int64_t first = byte_offset(text, from);
     int64_t last = byte_offset(text, to);
-    return chi_string_new(text->bytes + first, last - first);
+    return cut(text, first, last);
+}
+
+/* Where `part`, which isn't empty, is at or after a byte of `text`, or -1. UTF-8 can be searched by bytes:
+   no character has another's bytes inside it. */
+static int64_t find(chi_string *text, chi_string *part, int64_t from)
+{
+    int64_t last = text->byte_length - part->byte_length;
+    while (from <= last)
+    {
+        const char *found = memchr(text->bytes + from, part->bytes[0], (size_t)(last - from + 1));
+        if (!found) { return -1; }
+        if (memcmp(found, part->bytes, (size_t)part->byte_length) == 0) { return found - text->bytes; }
+        from = found - text->bytes + 1;
+    }
+    return -1;
 }
 
 int64_t chi_string_index(chi_string *text, chi_string *part)
 {
-    int64_t offset = 0;
-    int64_t index = 0;
-    while (offset <= text->byte_length)
-    {
-        if (part->byte_length <= text->byte_length - offset &&
-            memcmp(text->bytes + offset, part->bytes, (size_t)part->byte_length) == 0) { return index; }
-        if (offset == text->byte_length) { break; }
-        (void)decode((const unsigned char *)text->bytes, text->byte_length, &offset);
-        index++;
-    }
-    return -1;
+    if (part->byte_length == 0) { return 0; }
+    int64_t offset = find(text, part, 0);
+    return offset < 0 || text->byte_length == text->char_length ? offset : char_count(text->bytes, offset);
 }
 
 int32_t chi_string_contains(chi_string *text, chi_string *part, int32_t mode)
@@ -645,7 +688,7 @@ int32_t chi_string_contains(chi_string *text, chi_string *part, int32_t mode)
     if (part->byte_length > text->byte_length) { return 0; }
     if (mode == 1) { return memcmp(text->bytes, part->bytes, (size_t)part->byte_length) == 0; }
     if (mode == 2) { return memcmp(text->bytes + text->byte_length - part->byte_length, part->bytes, (size_t)part->byte_length) == 0; }
-    return chi_string_index(text, part) >= 0;
+    return part->byte_length == 0 || find(text, part, 0) >= 0;
 }
 
 static int whitespace(uint32_t value)
@@ -654,25 +697,26 @@ static int whitespace(uint32_t value)
         (value >= 0x2000 && value <= 0x200a) || value == 0x2028 || value == 0x2029 || value == 0x202f || value == 0x205f || value == 0x3000;
 }
 
+/* With mode 1 only the start is trimmed, and with 2 only the end. */
 chi_string *chi_string_trim(chi_string *text, int32_t mode)
 {
-    int64_t first = 0;
-    int64_t last = text->byte_length;
-    int64_t offset = 0;
-    int leading = 1;
-    while (offset < text->byte_length)
+    const unsigned char *bytes = (const unsigned char *)text->bytes;
+    int64_t first = 0, last = text->byte_length;
+    while (mode != 2 && first < last)
     {
-        int64_t previous = offset;
-        uint32_t value = decode((const unsigned char *)text->bytes, text->byte_length, &offset);
-        if (whitespace(value))
-        {
-            if (leading && mode != 2) { first = offset; }
-            if (mode != 1 && last == text->byte_length) { last = previous; }
-        }
-        else { leading = 0; last = text->byte_length; }
+        int64_t next = first;
+        if (!whitespace(decode(bytes, last, &next))) { break; }
+        first = next;
     }
-    if (last < first) { last = first; }
-    return chi_string_new(text->bytes + first, last - first);
+    while (mode != 1 && last > first)
+    {
+        int64_t previous = last - 1;
+        while ((bytes[previous] & 0xc0) == 0x80) { previous--; }
+        int64_t offset = previous;
+        if (!whitespace(decode(bytes, last, &offset))) { break; }
+        last = previous;
+    }
+    return cut(text, first, last);
 }
 
 chi_string *chi_string_repeat(chi_string *text, int64_t count)
@@ -705,46 +749,61 @@ chi_list *chi_string_split(chi_string *text, chi_string *separator)
         }
         return result;
     }
-    while (offset <= text->byte_length)
+    while ((offset = find(text, separator, start)) >= 0)
     {
-        if (separator->byte_length <= text->byte_length - offset &&
-            memcmp(text->bytes + offset, separator->bytes, (size_t)separator->byte_length) == 0)
-        {
-            chi_string *item = chi_string_new(text->bytes + start, offset - start);
-            chi_list_push(&result, &item); chi_release(item);
-            offset += separator->byte_length; start = offset;
-        }
-        else if (offset == text->byte_length) { break; }
-        else { (void)decode((const unsigned char *)text->bytes, text->byte_length, &offset); }
+        chi_string *item = cut(text, start, offset);
+        chi_list_push(&result, &item); chi_release(item);
+        start = offset + separator->byte_length;
     }
-    chi_string *item = chi_string_new(text->bytes + start, text->byte_length - start);
+    chi_string *item = cut(text, start, text->byte_length);
     chi_list_push(&result, &item); chi_release(item);
     return result;
 }
 
 chi_string *chi_string_replace(chi_string *text, chi_string *old, chi_string *replacement)
 {
-    chi_list *parts = chi_string_split(text, old);
-    chi_string *result = old->byte_length == 0 ? chi_string_new(replacement->bytes, replacement->byte_length) : chi_string_new("", 0);
-    for (int64_t i = 0; i < parts->length; i++)
+    /* An empty `old` is before each character and at the end. */
+    int64_t count = old->byte_length == 0 ? text->char_length + 1 : 0;
+    if (old->byte_length != 0) { for (int64_t at = find(text, old, 0); at >= 0; at = find(text, old, at + old->byte_length)) { count++; } }
+    if (count == 0) { chi_retain(text); return text; }
+    int64_t kept = text->byte_length - (old->byte_length == 0 ? 0 : count * old->byte_length);
+    if (replacement->byte_length > 0 && count > (INT64_MAX - 17 - kept) / replacement->byte_length) { chi_trap("string size overflow", 20); }
+    int64_t length = kept + count * replacement->byte_length;
+    chi_string *result = chi_alloc(16 + length + 1, NULL);
+    result->byte_length = length;
+    result->char_length = text->char_length + count * (replacement->char_length - old->char_length);
+    char *out = result->bytes;
+    int64_t start = 0;
+    for (int64_t i = 0; i < count; i++)
     {
-        if (i > 0) { chi_string *next = chi_string_concat(result, replacement); chi_release(result); result = next; }
-        chi_string *next = chi_string_concat(result, *(chi_string **)chi_list_at(parts, i)); chi_release(result); result = next;
+        int64_t at = start;
+        if (old->byte_length != 0) { at = find(text, old, start); }
+        else if (i > 0) { (void)decode((const unsigned char *)text->bytes, text->byte_length, &at); }
+        memcpy(out, text->bytes + start, (size_t)(at - start));
+        out += at - start;
+        memcpy(out, replacement->bytes, (size_t)replacement->byte_length);
+        out += replacement->byte_length;
+        start = at + old->byte_length;
     }
-    if (old->byte_length == 0) { chi_string *next = chi_string_concat(result, replacement); chi_release(result); result = next; }
-    chi_release(parts);
+    memcpy(out, text->bytes + start, (size_t)(text->byte_length - start));
+    result->bytes[length] = 0;
     return result;
 }
 
+chi_list *chi_list_unfilled(int64_t count, int64_t size, void **elements); /* lists.c */
 chi_list *chi_string_chars(chi_string *text, int32_t bytes)
 {
-    chi_list *result = chi_list_new(bytes ? 1 : 4, NULL, NULL);
+    if (bytes) { return chi_bytes_new(text->bytes, text->byte_length); }
+    void *elements;
+    chi_list *result = chi_list_unfilled(text->char_length, 4, &elements);
+    uint32_t *characters = elements;
     int64_t offset = 0;
-    while (offset < text->byte_length)
+    if (text->byte_length == text->char_length)
     {
-        if (bytes) { unsigned char value = (unsigned char)text->bytes[offset++]; chi_list_push(&result, &value); }
-        else { uint32_t value = decode((const unsigned char *)text->bytes, text->byte_length, &offset); chi_list_push(&result, &value); }
+        for (int64_t i = 0; i < text->char_length; i++) { characters[i] = (unsigned char)text->bytes[i]; }
+        return result;
     }
+    for (int64_t i = 0; i < text->char_length; i++) { characters[i] = decode((const unsigned char *)text->bytes, text->byte_length, &offset); }
     return result;
 }
 
