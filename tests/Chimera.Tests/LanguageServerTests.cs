@@ -5,10 +5,14 @@ using Xunit;
 
 namespace Chimera.Tests;
 
-// `chi lsp` speaks the Language Server Protocol on standard input and output (22.3).
-public sealed class LanguageServerTests
+// `chi lsp` speaks the Language Server Protocol on standard input and output (22.3). The one written in
+// Chimera passes the same tests (SelfHostLanguageServerTests).
+public class LanguageServerTests
 {
-    private sealed class Client : IAsyncDisposable
+    private protected virtual Task<Client> Start(string directory) =>
+        Task.FromResult(new Client(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet", [typeof(Chimera.Cli.Program).Assembly.Location, "lsp"], directory));
+
+    internal sealed class Client : IAsyncDisposable
     {
         private readonly Process process;
         private readonly Stream input;
@@ -16,14 +20,14 @@ public sealed class LanguageServerTests
         private int nextId;
         public List<JsonObject> Notifications { get; } = [];
 
-        public Client(string directory)
+        public Client(string program, string[] arguments, string directory, IReadOnlyDictionary<string, string>? environment = null)
         {
-            var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
+            var start = new ProcessStartInfo(program)
             {
                 UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = directory
             };
-            start.ArgumentList.Add(typeof(Chimera.Cli.Program).Assembly.Location);
-            start.ArgumentList.Add("lsp");
+            foreach (var argument in arguments) { start.ArgumentList.Add(argument); }
+            foreach (var (name, value) in environment ?? new Dictionary<string, string>()) { start.Environment[name] = value; }
             process = Process.Start(start)!;
             process.ErrorDataReceived += (_, _) => { };
             process.BeginErrorReadLine();
@@ -113,19 +117,23 @@ public sealed class LanguageServerTests
         }
     }
 
-    private static JsonObject Document(string uri) => new() { ["textDocument"] = new JsonObject { ["uri"] = uri } };
-    private static JsonObject At(string uri, string text, string marker, int shift = 0)
+    private protected static JsonObject Document(string uri) => new() { ["textDocument"] = new JsonObject { ["uri"] = uri } };
+    private protected static JsonObject At(string uri, string text, string marker, int shift = 0)
     {
         var offset = text.IndexOf(marker, StringComparison.Ordinal) + shift;
         Assert.True(offset >= shift, marker);
+        return At(uri, text, offset);
+    }
+    private protected static JsonObject At(string uri, string text, int offset)
+    {
         var line = text[..offset].Count(character => character == '\n');
         var character = offset - (text.LastIndexOf('\n', Math.Max(0, offset - 1)) + 1);
         if (offset == 0 || text[offset - 1] == '\n') { character = 0; }
         return new JsonObject { ["textDocument"] = new JsonObject { ["uri"] = uri }, ["position"] = new JsonObject { ["line"] = line, ["character"] = character } };
     }
-    private static Task Open(Client client, string uri, string text) =>
+    private protected static Task Open(Client client, string uri, string text) =>
         client.Notify("textDocument/didOpen", new JsonObject { ["textDocument"] = new JsonObject { ["uri"] = uri, ["languageId"] = "chimera", ["version"] = 1, ["text"] = text } });
-    private static Task Change(Client client, string uri, string text, int version) =>
+    private protected static Task Change(Client client, string uri, string text, int version) =>
         client.Notify("textDocument/didChange", new JsonObject
         {
             ["textDocument"] = new JsonObject { ["uri"] = uri, ["version"] = version },
@@ -151,7 +159,7 @@ public sealed class LanguageServerTests
     {
         var (temp, mainUri, _) = await Package();
         using var _ = temp;
-        await using var client = new Client(temp.Path);
+        await using var client = await Start(temp.Path);
         var capabilities = await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
         Assert.True((bool)capabilities!["capabilities"]!["hoverProvider"]!);
         await client.Notify("initialized", new JsonObject());
@@ -181,7 +189,7 @@ public sealed class LanguageServerTests
     {
         var (temp, mainUri, shapesUri) = await Package();
         using var _ = temp;
-        await using var client = new Client(temp.Path);
+        await using var client = await Start(temp.Path);
         await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
         await Open(client, mainUri, Main);
 
@@ -209,6 +217,86 @@ public sealed class LanguageServerTests
         Assert.Equal(0, await client.Stop());
     }
 
+    // Names that are easy to get wrong: in lambdas, generic and local functions, shorthand fields, labels,
+    // `lock`, and members called like what they're members of.
+    private static readonly string Names = """
+        import std.fs
+
+        struct Node
+        {
+            node: int
+            depth: int = 0
+        }
+
+        mut var total := 0
+
+        function twice<T>(value: T, make: (T) => T): T => make(make(value))
+
+        function record(node: int): Node => ({ node })
+
+        function main()
+        {
+            var factor := 3
+            var node := Node(node: 2, depth: 1)
+            function add(first: int, second: int = 1): int => first + second * factor
+            for ((left, right) in [(1, 2)])
+            {
+                print(twice(left, item => item * factor) + add(right, second: 4))
+            }
+            lock (total)
+            {
+                total += node.node
+            }
+            for (item, position in ["a"]) { print("{item} {position} {record(1).node}") }
+            try { print(fs.read("x")) } catch (problem: fs.IoError) { print(problem) }
+        }
+
+        """.Replace("\r\n", "\n", StringComparison.Ordinal);
+
+    [Fact]
+    public async Task EveryNameIsFoundWhereverItsUsed()
+    {
+        using var temp = new TemporaryDirectory();
+        var path = Path.Combine(temp.Path, "main.chi");
+        await File.WriteAllTextAsync(path, Names);
+        var uri = new Uri(path).AbsoluteUri;
+        await using var client = await Start(temp.Path);
+        await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
+        await Open(client, uri, Names);
+        Assert.Empty(await client.Diagnostics(uri));
+        async Task<string?> Hover(string marker, int shift = 0) => (string?)(await client.Request("textDocument/hover", At(uri, Names, marker, shift)))?["contents"]!["value"];
+        Assert.Contains("make: (T) => T", await Hover("make(make"));
+        Assert.Contains("var node: Node", await Hover("node.node"));
+        Assert.Contains("Node.node: int", await Hover("node.node", 5));
+        Assert.Contains("var left: int", await Hover("left, right"));
+        Assert.Contains("var position: int", await Hover("position in"));
+        Assert.Contains("mut var total: int", await Hover("total)"));
+        Assert.Contains("enum IoError", await Hover("IoError"));
+        var type = await client.Request("textDocument/definition", At(uri, Names, "Node(node"));
+        Assert.Equal((2, 7, 11), ((int)type!["range"]!["start"]!["line"]!, (int)type["range"]!["start"]!["character"]!, (int)type["range"]!["end"]!["character"]!));
+
+        // Renaming finds every use, or what's left wouldn't compile.
+        foreach (var (marker, uses) in new[]
+        {
+            ("factor :=", 3), ("left, right", 2), ("second: int", 3), ("total :=", 3), ("item, position", 2), ("position in", 2), ("problem:", 2), ("value: T", 2), ("node: int\n    depth", 5), ("node: int): Node", 2)
+        })
+        {
+            var rename = At(uri, Names, marker.Replace("\\n", "\n", StringComparison.Ordinal));
+            rename["newName"] = "renamed";
+            var edits = (JsonArray)((JsonObject)(await client.Request("textDocument/rename", rename))!["changes"]!).Single().Value!;
+            Assert.True(edits.Count == uses, $"{marker}: {edits.Count} places");
+            // `{ node }` is a field and a parameter, and only one of them changes.
+            if (marker.StartsWith("node: int", StringComparison.Ordinal))
+            { Assert.Contains(edits, edit => (string?)edit!["newText"] == (uses == 2 ? "node: renamed" : "renamed: node")); }
+        }
+        var names = Labels(await client.Request("textDocument/completion", At(uri, Names, "print(twice", 6)));
+        Assert.Contains("right", names);
+        Assert.DoesNotContain("(tuple)", names);
+        Assert.Equal(0, await client.Stop());
+    }
+
+    private static string[] Labels(JsonNode? list) => ((JsonArray)list!["items"]!).Select(item => (string)item!["label"]!).ToArray();
+
     private static List<(string File, int Line, int Character)> Places(JsonNode? locations) =>
         ((JsonArray)locations!).Select(location => (Path.GetFileName(new Uri((string)location!["uri"]!).LocalPath),
             (int)location["range"]!["start"]!["line"]!, (int)location["range"]!["start"]!["character"]!)).OrderBy(place => place.Item1).ThenBy(place => place.Item2).ToList();
@@ -218,7 +306,7 @@ public sealed class LanguageServerTests
     {
         var (temp, mainUri, shapesUri) = await Package();
         using var _ = temp;
-        await using var client = new Client(temp.Path);
+        await using var client = await Start(temp.Path);
         var capabilities = await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
         Assert.True((bool)capabilities!["capabilities"]!["referencesProvider"]!);
         await Open(client, mainUri, Main);
@@ -238,7 +326,7 @@ public sealed class LanguageServerTests
     {
         var (temp, mainUri, shapesUri) = await Package();
         using var _ = temp;
-        await using var client = new Client(temp.Path);
+        await using var client = await Start(temp.Path);
         await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
         await Open(client, mainUri, Main);
         await client.Diagnostics(mainUri);
@@ -246,6 +334,7 @@ public sealed class LanguageServerTests
         var prepared = await client.Request("textDocument/prepareRename", At(mainUri, Main, "start :="));
         Assert.Equal("start", (string?)prepared!["placeholder"]);
         Assert.Null(await client.Request("textDocument/prepareRename", At(mainUri, Main, "print(")));
+        Assert.Null(await client.Request("textDocument/prepareRename", At(mainUri, Main, "shapes.")));
 
         // Renaming a field changes its declaration, the label that sets it, and its uses.
         var rename = At(shapesUri, Shapes, "x: int");
@@ -269,7 +358,7 @@ public sealed class LanguageServerTests
     {
         var (temp, mainUri, _) = await Package();
         using var _ = temp;
-        await using var client = new Client(temp.Path);
+        await using var client = await Start(temp.Path);
         await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
         var text = Main.Replace("    print(sum + start.y)\n", "    print(sum + start.y)\n    print(shapes.Point(x: 1, y: 2))\n", StringComparison.Ordinal);
         await Open(client, mainUri, text);
@@ -288,7 +377,7 @@ public sealed class LanguageServerTests
         var (temp, mainUri, _) = await Package();
         using var directory = temp;
         var main = EditorUri(new Uri(mainUri).LocalPath);
-        await using var client = new Client(temp.Path);
+        await using var client = await Start(temp.Path);
         await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
         await Open(client, main, Main);
         // Only the package's deliberate unused import, not a failure to find the package.
@@ -316,13 +405,18 @@ public sealed class LanguageServerTests
         var text = "import std.fs\n\nfunction main()\n{\n    print(fs.exists(\"x\"))\n}\n";
         await File.WriteAllTextAsync(path, text);
         var uri = new Uri(path).AbsoluteUri;
-        await using var client = new Client(temp.Path);
+        await using var client = await Start(temp.Path);
         await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
         await Open(client, uri, text);
         var definition = await client.Request("textDocument/definition", At(uri, text, "exists"));
         var target = new Uri((string)definition!["uri"]!).LocalPath;
         Assert.EndsWith("fs.chi", target);
-        Assert.Contains("export function exists(path: string): bool", await File.ReadAllTextAsync(target));
+        var copy = await File.ReadAllTextAsync(target);
+        Assert.Contains("export function exists(path: string): bool", copy);
+        // Looking at it doesn't report errors in it, though only the standard library can use what's there.
+        await Open(client, (string)definition["uri"]!, copy);
+        await client.Request("textDocument/documentSymbol", Document(uri));
+        Assert.DoesNotContain(client.Notifications, message => ((string?)message["params"]?["uri"])?.EndsWith("fs.chi", StringComparison.Ordinal) == true);
         Assert.Equal(0, await client.Stop());
     }
 
@@ -331,11 +425,10 @@ public sealed class LanguageServerTests
     {
         var (temp, mainUri, _) = await Package();
         using var _ = temp;
-        await using var client = new Client(temp.Path);
+        await using var client = await Start(temp.Path);
         await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
         await Open(client, mainUri, Main);
 
-        static string[] Labels(JsonNode? list) => ((JsonArray)list!["items"]!).Select(item => (string)item!["label"]!).ToArray();
         var members = Main.Replace("print(sum + start.y)", "print(start.)", StringComparison.Ordinal);
         await Change(client, mainUri, members, 2);
         var fields = Labels(await client.Request("textDocument/completion", At(mainUri, members, "start.)", 6)));
@@ -371,7 +464,7 @@ public sealed class LanguageServerTests
     {
         var (temp, _, shapesUri) = await Package();
         using var _ = temp;
-        await using var client = new Client(temp.Path);
+        await using var client = await Start(temp.Path);
         await client.Request("initialize", new JsonObject { ["capabilities"] = new JsonObject() });
         var messy = Shapes.Replace("    x: int", "  x:int", StringComparison.Ordinal);
         await Open(client, shapesUri, messy);

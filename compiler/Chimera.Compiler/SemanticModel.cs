@@ -16,8 +16,8 @@ internal sealed record BuiltinTarget(string Name, TypeSymbol Type) : SemanticTar
 
 internal sealed record CompletionEntry(string Label, int Kind, string Detail, string Documentation = "");
 
-// Every bound node of a compiled package's own modules, by source file, with the queries the
-// language server needs. Built from a compilation that succeeded.
+// What every name in a compiled package's own modules refers to, by its place in the source, with
+// the queries the language server needs. Built from a compilation that succeeded.
 internal sealed class SemanticModel
 {
     // LSP completion item kinds.
@@ -25,48 +25,397 @@ internal sealed class SemanticModel
         PropertyItem = 10, EnumItem = 13, KeywordItem = 14, EnumMemberItem = 20, StructItem = 22;
 
     private static readonly Dictionary<Type, PropertyInfo[]> Children = [];
-    private readonly Dictionary<string, List<(SourceSpan Span, object Node)>> nodes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Listing> listings = new(StringComparer.Ordinal);
+    // The functions as they're written: generic ones, and no copies of them.
+    private readonly FunctionSymbol[] written;
 
     public CompilationUnit Unit { get; }
     public IReadOnlyDictionary<string, string> Texts { get; }
+
+    // What a name refers to, and the type of the value it gives: for a function that's called, its result's.
+    private sealed record Mention(SemanticTarget Target, TypeSymbol? Type);
+
+    // A source as tokens, and the names in it. A string's expressions are lists of their own after the
+    // one the string is in, and every list ends with an `End`. Places are indexes of tokens, or -1.
+    private sealed class Listing
+    {
+        public SourceText Source { get; }
+        public List<Token> Tokens { get; } = [];
+        public Dictionary<int, Mention> Mentions { get; } = [];
+        // `{ name }` for `{ name: name }`: the field, where the variable is mentioned.
+        public Dictionary<int, SemanticTarget> Shorthands { get; } = [];
+        // The names of the modules it imports.
+        public HashSet<string> Aliases { get; } = new(StringComparer.Ordinal);
+        // The blocks, loops and `catch`es, whose variables are visible inside them.
+        public List<object> Scopes { get; } = [];
+        private readonly Dictionary<int, int> places = [];
+
+        public Listing(SourceText source)
+        {
+            Source = source;
+            Add(new Lexer(source).Lex());
+        }
+
+        private void Add(IReadOnlyList<Token> tokens)
+        {
+            foreach (var token in tokens)
+            {
+                places.TryAdd(token.Span.Start, Tokens.Count);
+                Tokens.Add(token);
+            }
+            if (tokens is not [.., { Kind: TokenKind.End }]) { Tokens.Add(new(TokenKind.End, "", default)); }
+            foreach (var piece in tokens.SelectMany(token => token.Pieces ?? [])) { if (piece.Tokens is { } inner) { Add(inner); } }
+        }
+
+        public int At(int start) => places.GetValueOrDefault(start, -1);
+        public string Text(int index) => index < 0 ? "" : Tokens[index].Text;
+        private int Next(int index)
+        {
+            do { index++; } while (Tokens[index].Kind == TokenKind.Newline);
+            return index;
+        }
+
+        // The bracket that closes the one at `open`, or the list's end.
+        public int Close(int open)
+        {
+            var depth = 0;
+            for (var index = open; ; index++)
+            {
+                if (Tokens[index].Kind == TokenKind.End) { return index; }
+                if (Text(index) is "(" or "[" or "{") { depth++; }
+                else if (Text(index) is ")" or "]" or "}" && --depth == 0) { return index; }
+            }
+        }
+
+        // Where the block that opens at `start` ends. One without braces, as after `=>`, ends with its line.
+        public int BlockEnd(int start)
+        {
+            if (Text(At(start)) == "{") { var close = Tokens[Close(At(start))].Span; return close.Start + close.Length; }
+            var line = Source.Text.IndexOf('\n', start);
+            return line < 0 ? Source.Text.Length : line;
+        }
+
+        // The `>` that closes the type arguments at `open`, or -1 if it's a comparison.
+        private int CloseTypes(int open)
+        {
+            var depth = 0;
+            for (var index = open; ; index++)
+            {
+                var token = Tokens[index];
+                if (token.Text == "<") { depth++; }
+                else if (token.Text.Length > 0 && token.Text.All(character => character == '>')) { if ((depth -= token.Text.Length) <= 0) { return index; } }
+                else if (token.Kind is not (TokenKind.Identifier or TokenKind.Integer or TokenKind.Newline) && token.Text is not ("," or "." or "?" or "*" or "[" or "]" or "(" or ")" or ":" or "=>")) { return -1; }
+            }
+        }
+
+        // The name after the next `.`, past the arguments, indexes and closing brackets before it.
+        private int NextMember(int index)
+        {
+            while (index >= 0)
+            {
+                index = Next(index);
+                switch (Text(index))
+                {
+                    case "(" or "[" or "{": index = Close(index); if (Tokens[index].Kind == TokenKind.End) { return -1; } break;
+                    case ")" or "]" or "}" or "?" or "!": break;
+                    case "<": index = CloseTypes(index); break;
+                    case "." or "?.": index = Next(index); return Tokens[index].Kind == TokenKind.Identifier ? index : -1;
+                    default: return -1;
+                }
+            }
+            return -1;
+        }
+
+        // The place that's called `name`: `index`, or one of the members that follow it, as in `module.Type.name`.
+        public int Along(int index, string name)
+        {
+            if (Text(index) == "." || index >= 0 && Text(index) == name && Aliases.Contains(name) && Text(Next(index)) == ".") { index = Text(index) == "." ? Next(index) : NextMember(index); }
+            while (index >= 0 && Text(index) != name) { index = NextMember(index); }
+            return index;
+        }
+        public int Member(int receiver, string name) => receiver < 0 ? -1 : Along(NextMember(receiver), name);
+
+        // The first place called `name` at or after a declaration's start, such as `for (name in list)`.
+        public int Declared(int start, string name)
+        {
+            var index = At(start);
+            while (index >= 0 && Text(index) != name) { index = Tokens[index].Kind == TokenKind.End ? -1 : index + 1; }
+            return index;
+        }
+
+        // The names with a `:` in the brackets at or right after `index`: `(name: value)` or `{ name: value }`,
+        // and those without one in `{ name }`.
+        public IEnumerable<int> Labels(int index)
+        {
+            if (index < 0) { yield break; }
+            if (Text(index) is not ("(" or "{")) { index = Next(index); }
+            if (Text(index) == "<" && (index = CloseTypes(index)) >= 0) { index = Next(index); }
+            if (index < 0 || Text(index) is not ("(" or "{")) { yield break; }
+            var close = Close(index);
+            index = Next(index);
+            while (index < close)
+            {
+                if (Tokens[index].Kind == TokenKind.Identifier && (Text(Next(index)) == ":" || Text(close) == "}" && Text(Next(index)) is "," or "}")) { yield return index; }
+                while (index < close && Text(index) != ",") { index = (Text(index) is "(" or "[" or "{" ? Close(index) : index) + 1; }
+                if (index < close) { index = Next(index); }
+            }
+        }
+
+        public bool IsShorthand(int label) => Text(Next(label)) != ":";
+
+        // Notes what the name at `index` refers to, and returns its place, or `otherwise` if it isn't written.
+        public int Refer(int index, SemanticTarget target, TypeSymbol? type, int otherwise = -1)
+        {
+            if (index < 0) { return otherwise; }
+            Mentions.TryAdd(Tokens[index].Span.Start, new(target, type));
+            return index;
+        }
+    }
 
     public SemanticModel(CompilationUnit unit, IReadOnlyDictionary<string, string> texts)
     {
         Unit = unit;
         Texts = texts;
-        foreach (var function in unit.Functions.Where(function => !function.Module.Syntax.Standard && function.Definition is null))
+        // The lambdas and local functions in a copy are copies too.
+        static bool Copy(FunctionSymbol function) => function.Definition is not null || function.Parent is { } parent && Copy(parent);
+        written = unit.Functions.Where(function => !Copy(function)).Concat(unit.Templates).ToArray();
+        ListDeclarations();
+        foreach (var function in written.Where(function => !function.Module.Syntax.Standard))
         {
-            var path = function.Module.Syntax.Source.Path;
-            foreach (var parameter in function.Parameters.Where(parameter => !parameter.IsThis)) { Add(path, parameter.Span, new BoundVariable(parameter, parameter.Span)); }
-            if (function.Body is not null) { Walk(path, function.Body); }
+            var file = List(function.Module.Syntax.Source);
+            if (function.Declaration is { } declaration) { file.Refer(file.Declared(declaration.Span.Start, declaration.Name), new FunctionTarget(function), function.ReturnType); }
+            foreach (var parameter in function.Parameters) { Declare(file, parameter); }
+            foreach (var value in function.Defaults) { Walk(file, value); }
+            Walk(file, function.Body);
         }
-        foreach (var global in unit.Globals.Where(global => global.Module is { Syntax.Standard: false } && global.Initializer is not null))
-        { Walk(global.Module!.Syntax.Source.Path, global.Initializer); }
-        foreach (var list in nodes.Values) { list.Sort((left, right) => left.Span.Length.CompareTo(right.Span.Length)); }
+        foreach (var global in unit.Globals.Where(global => global.Module is { Syntax.Standard: false }))
+        {
+            var file = List(global.Module!.Syntax.Source);
+            Declare(file, global);
+            Walk(file, global.Initializer);
+        }
     }
 
-    private void Add(string path, SourceSpan span, object node)
+    private Listing List(SourceText source)
     {
-        if (!nodes.TryGetValue(path, out var list)) { nodes[path] = list = []; }
-        list.Add((span, node));
+        if (!listings.TryGetValue(source.Path, out var listing)) { listings[source.Path] = listing = new(source); }
+        return listing;
     }
 
-    private void Walk(string path, object? value)
+    // The names of types, fields and cases where they're declared, and of what's imported by name.
+    private void ListDeclarations()
+    {
+        foreach (var type in Unit.DeclaredTypes.Where(type => type.Module is { Syntax.Standard: false } && type.Declaration is not null))
+        {
+            var file = List(type.Module!.Syntax.Source);
+            void Fields(IEnumerable<FieldSymbol> fields)
+            {
+                foreach (var field in fields.Where(field => field.Syntax is not null))
+                { file.Refer(file.Declared(field.Syntax!.Span.Start, field.Name), new FieldTarget(field, type), field.Type); }
+            }
+            file.Refer(file.Declared(type.Declaration!.Span.Start, type.Declaration.Name), new TypeTarget(type), null);
+            Fields(type.Fields);
+            foreach (var item in type.Cases)
+            {
+                if (CaseSyntax(item) is { } syntax) { file.Refer(file.Declared(syntax.Span.Start, item.Name), new CaseTarget(item), null); }
+                Fields(item.Fields);
+            }
+        }
+        foreach (var module in Unit.Modules.Where(module => !module.Syntax.Standard))
+        {
+            var file = List(module.Syntax.Source);
+            file.Aliases.UnionWith(module.Imports.Where(pair => pair.Value is ModuleAliasSymbol).Select(pair => pair.Key));
+            // `lock (name, other)` isn't in the bound tree with its names.
+            for (var index = 0; index + 1 < file.Tokens.Count; index++)
+            {
+                if (file.Text(index) != "lock" || file.Text(index + 1) != "(") { continue; }
+                for (index += 2; file.Tokens[index].Kind == TokenKind.Identifier || file.Text(index) == ","; index++)
+                { if (module.Members.GetValueOrDefault(file.Text(index)) is VariableSymbol variable) { file.Refer(index, new VariableTarget(variable, module.Syntax.Source), variable.Type); } }
+            }
+            foreach (var name in module.Syntax.Imports.SelectMany(import => import.Names))
+            {
+                SemanticTarget? target = module.Imports.GetValueOrDefault(name.Text) switch
+                {
+                    FunctionSymbol function => new FunctionTarget(function),
+                    VariableSymbol variable => new VariableTarget(variable, module.Syntax.Source),
+                    TypeNameSymbol type => new TypeTarget(type.Type.Root),
+                    _ => null
+                };
+                if (target is not null) { file.Refer(file.At(name.Span.Start), target, null); }
+            }
+        }
+    }
+
+    // Variables the binder adds, such as a loop's `(tuple)`, have names that can't be written.
+    private static bool Hidden(VariableSymbol variable) => variable.IsThis || !(char.IsAsciiLetter(variable.Name[0]) || variable.Name[0] == '_');
+
+    private static void Declare(Listing file, VariableSymbol? variable)
+    {
+        if (variable is null || Hidden(variable)) { return; }
+        file.Refer(file.Declared(variable.Span.Start, variable.Name), new VariableTarget(variable, file.Source), variable.Type);
+    }
+
+    private void Walk(Listing file, object? value)
     {
         switch (value)
         {
             case null or string: return;
-            case BoundExpression or BoundStatement or BoundPattern or BoundArm or BoundCatch:
-                var span = (SourceSpan)value.GetType().GetProperty("Span")!.GetValue(value)!;
-                Add(path, span, value);
-                foreach (var property in ChildProperties(value.GetType())) { Walk(path, property.GetValue(value)); }
-                return;
+            case BoundExpression expression: Place(file, expression); return;
             case ITuple tuple:
-                for (var index = 0; index < tuple.Length; index++) { Walk(path, tuple[index]); }
+                for (var index = 0; index < tuple.Length; index++) { Walk(file, tuple[index]); }
                 return;
             case IEnumerable items:
-                foreach (var item in items) { Walk(path, item); }
+                foreach (var item in items) { Walk(file, item); }
                 return;
+            case BoundBlock: file.Scopes.Add(value); break;
+            case BoundVariableStatement statement: Declare(file, statement.Variable); break;
+            case BoundFunctionStatement local: file.Refer(file.Declared(local.Span.Start, local.Variable.Name), new FunctionTarget(local.Function), local.Function.ReturnType); break;
+            case BoundDestructure destructure: foreach (var variable in destructure.Variables) { Declare(file, variable); } break;
+            case BoundFor loop:
+                file.Scopes.Add(loop);
+                Declare(file, loop.Variable);
+                Declare(file, loop.Index);
+                foreach (var variable in loop.Destructure ?? []) { Declare(file, variable); }
+                break;
+            case BoundCatch handler:
+                file.Scopes.Add(handler);
+                Declare(file, handler.Variable);
+                break;
+            case BoundBindingPattern { Variable: { } variable } binding:
+                file.Refer(file.Declared(binding.Span.Start, variable.Name), new VariableTarget(variable, file.Source), variable.Type);
+                break;
+            case BoundCasePattern pattern:
+                Labels(file, file.Refer(file.Along(file.At(pattern.Span.Start), pattern.Case.Name), new CaseTarget(pattern.Case), null), pattern.Case.Fields, pattern.Case.Type);
+                break;
+            case BoundStatement or BoundPattern or BoundArm: break;
+            default: return;
+        }
+        foreach (var property in ChildProperties(value.GetType())) { Walk(file, property.GetValue(value)); }
+    }
+
+    // Notes the names in an expression, and returns the place it ends with, before its arguments or
+    // index: a member's name comes after that of its receiver.
+    private int Place(Listing file, BoundExpression expression)
+    {
+        var start = file.At(expression.Span.Start);
+        switch (expression)
+        {
+            case BoundConstant: return file.Text(start) == "-" ? start + 1 : start;
+            case BoundVariable { Variable: var variable }:
+                return file.Refer(variable.Global ? file.Along(start, variable.Name) : file.Text(start) == variable.Name ? start : -1, new VariableTarget(variable, file.Source), variable.Type, start);
+            case BoundFunction { Function: var function }:
+                return function.Declaration is null ? start : file.Refer(file.Along(start, function.Declaration.Name), new FunctionTarget(function), function.Type, start);
+            case BoundField field:
+                return Member(file, field.Receiver, start, field.Field.Name, new FieldTarget(field.Field, Unwrapped(field.Receiver.Type)), field.Type);
+            case BoundBuiltin builtin:
+            {
+                var name = builtin.Name[(builtin.Name.LastIndexOf('.') + 1)..];
+                var target = new BuiltinTarget(name, builtin.Type);
+                var place = builtin.Receiver is { } receiver ? Member(file, receiver, start, name, target, builtin.Type) : file.Refer(file.Along(start, name), target, builtin.Type, start);
+                Walk(file, builtin.Arguments);
+                return place;
+            }
+            case BoundCall call: return Call(file, call, start);
+            case BoundEnum choice:
+            {
+                var place = file.Refer(file.Along(start, choice.Case.Name), new CaseTarget(choice.Case), choice.Type, start);
+                Labels(file, place, choice.Case.Fields, choice.Case.Type);
+                Walk(file, choice.Values);
+                return place;
+            }
+            case BoundNew or BoundAggregate { Type.Kind: TypeKind.Struct }:
+            {
+                var place = start;
+                if (file.Text(start) != "{") { place = file.Refer(file.Along(start, ShortName(expression.Type)), new TypeTarget(expression.Type.Root), expression.Type, start); }
+                Labels(file, place, expression.Type.Fields, expression.Type);
+                Walk(file, expression is BoundNew created ? created.Values : ((BoundAggregate)expression).Values);
+                return file.Text(place) == "{" ? file.Close(place) : place;
+            }
+            case BoundAggregate or BoundInterpolation:
+                foreach (var property in ChildProperties(expression.GetType())) { Walk(file, property.GetValue(expression)); }
+                return file.Text(start) is "(" or "[" or "{" ? file.Close(start) : start;
+            case BoundWith with:
+            {
+                var place = file.Declared(file.Tokens[Math.Max(0, Place(file, with.Value))].Span.Start, "with");
+                Labels(file, place, Unwrapped(with.Value.Type).Fields, Unwrapped(with.Value.Type));
+                foreach (var (_, value) in with.Changes) { Walk(file, value); }
+                return place;
+            }
+            case BoundIndex index: Walk(file, index.Index); return Place(file, index.Receiver);
+            case BoundMapEntry entry: Walk(file, entry.Key); return Place(file, entry.Receiver);
+            // The access has the receiver in it.
+            case BoundOptionalAccess optional: return Place(file, optional.Access);
+            case BoundSwitch choice:
+                Walk(file, choice.Subject);
+                Walk(file, choice.Arms);
+                return start;
+            default:
+            {
+                var place = start;
+                foreach (var property in ChildProperties(expression.GetType()))
+                {
+                    if (property.GetValue(expression) is BoundExpression part) { place = Math.Max(place, Place(file, part)); }
+                    else { Walk(file, property.GetValue(expression)); }
+                }
+                return place;
+            }
+        }
+    }
+
+    private int Member(Listing file, BoundExpression receiver, int start, string name, SemanticTarget target, TypeSymbol type)
+    {
+        var self = receiver;
+        while (self is BoundConversion or BoundUnwrap) { self = self is BoundConversion conversion ? conversion.Value : ((BoundUnwrap)self).Value; }
+        // Without `this.`, the name is where the expression starts.
+        if (self is BoundVariable { Variable.IsThis: true } && file.Text(start) == name) { return file.Refer(start, target, type); }
+        var place = Place(file, receiver);
+        return file.Refer(file.Member(place, name), target, type, place);
+    }
+
+    private int Call(Listing file, BoundCall call, int start)
+    {
+        var function = call.Direct?.Definition ?? call.Direct;
+        if (function?.Declaration is not { } declaration)
+        {
+            var callee = Place(file, call.Callee);
+            var local = call.Callee switch { BoundVariable { Variable: var closure } => LocalFunction(closure), BoundFunction { Function: var own } => own, _ => null };
+            if (local is not null) { Labels(file, callee, local.Definition ?? local); }
+            Walk(file, call.Arguments);
+            return callee;
+        }
+        int place;
+        IEnumerable<BoundExpression?> arguments = call.Arguments;
+        if (function is { Kind: FunctionKind.Constructor, OwnerType: { } built })
+        { place = file.Refer(file.Along(start, ShortName(built)), new TypeTarget(built.Root), call.Type, start); }
+        else if (function.HasThis && call.Arguments is [{ } receiver, ..])
+        {
+            place = Member(file, receiver, start, declaration.Name, new FunctionTarget(function), call.Type);
+            arguments = arguments.Skip(1);
+        }
+        else { place = file.Refer(file.Along(start, declaration.Name), new FunctionTarget(function), call.Type, start); }
+        Labels(file, place, function);
+        Walk(file, arguments);
+        return place;
+    }
+
+    // `name:` in a call names a parameter.
+    private static void Labels(Listing file, int place, FunctionSymbol function)
+    {
+        foreach (var label in file.Labels(place))
+        {
+            if (function.Parameters.FirstOrDefault(parameter => !parameter.IsThis && parameter.Name == file.Text(label)) is { } parameter)
+            { file.Refer(label, new VariableTarget(parameter, function.Module.Syntax.Source), parameter.Type); }
+        }
+    }
+
+    // `name:` where a struct, class or enum case is built or matched names one of its fields.
+    private static void Labels(Listing file, int place, IReadOnlyList<FieldSymbol> fields, TypeSymbol owner)
+    {
+        foreach (var label in file.Labels(place))
+        {
+            if (fields.FirstOrDefault(field => field.Name == file.Text(label)) is not { } field) { continue; }
+            if (file.IsShorthand(label)) { file.Shorthands[file.Tokens[label].Span.Start] = new FieldTarget(field, owner); }
+            else { file.Refer(label, new FieldTarget(field, owner), field.Type); }
         }
     }
 
@@ -89,7 +438,7 @@ internal sealed class SemanticModel
     // The identifier at or just before `offset`.
     public static SourceSpan? WordAt(string text, int offset)
     {
-        static bool Part(char character) => char.IsLetterOrDigit(character) || character == '_';
+        static bool Part(char character) => char.IsAsciiLetterOrDigit(character) || character == '_';
         var start = Math.Clamp(offset, 0, text.Length);
         if ((start == text.Length || !Part(text[start])) && start > 0 && Part(text[start - 1])) { start--; }
         if (start >= text.Length || !Part(text[start])) { return null; }
@@ -99,114 +448,16 @@ internal sealed class SemanticModel
         return char.IsDigit(text[start]) ? null : new SourceSpan(start, end - start);
     }
 
-    // The symbol name a node refers to. Spans in the bound tree are anchors: a call or a field
-    // access starts at its receiver, a block at its `{`, a declaration at its name.
-    private static IEnumerable<string> Names(object node) => node switch
-    {
-        BoundVariable variable => [variable.Variable.Name],
-        BoundVariableStatement statement => [statement.Variable.Name],
-        BoundFunctionStatement local => [local.Variable.Name],
-        BoundFunction function when function.Function.Declaration is { } declaration => [declaration.Name],
-        BoundCall { Direct: { } direct } when (direct.Definition ?? direct).Declaration is { } declaration => [declaration.Name],
-        BoundField field => [field.Field.Name],
-        BoundEnum value => [value.Case.Name],
-        BoundCasePattern pattern => [pattern.Case.Name],
-        BoundBindingPattern { Variable: { } variable } => [variable.Name],
-        BoundAggregate aggregate when aggregate.Type.Kind is TypeKind.Struct => [ShortName(aggregate.Type)],
-        BoundNew created => [ShortName(created.Type)],
-        BoundBuiltin builtin => [builtin.Name[(builtin.Name.LastIndexOf('.') + 1)..]],
-        BoundFor loop => new[] { loop.Variable.Name, loop.Index?.Name }.OfType<string>(),
-        BoundCatch { Variable: { } variable } => [variable.Name],
-        BoundDestructure destructure => destructure.Variables.OfType<VariableSymbol>().Select(variable => variable.Name),
-        BoundWith with => with.Changes.Select(change => change.Field.Name),
-        _ => []
-    };
-
     // A type's name as its declaration writes it: a type from another module is known as `module.Name`.
     private static string ShortName(TypeSymbol type) => type.Root.Declaration?.Name ?? type.Root.Name[(type.Root.Name.LastIndexOf('.') + 1)..];
-
-    // Whether only a member chain, such as `a.b(x)[i]?.`, lies between a node's anchor and a name.
-    private static bool Chain(string text, int anchor, int name)
-    {
-        if (anchor == name) { return true; }
-        var depth = 0;
-        for (var index = anchor; index < name; index++)
-        {
-            var character = text[index];
-            if (character is '(' or '[') { depth++; }
-            else if (character is ')' or ']') { if (--depth < 0) { return false; } }
-            else if (character == '"' && depth > 0) { index = SkipString(text, index) - 1; }
-            else if (depth == 0 && !(char.IsLetterOrDigit(character) || character is '_' or '.' or '?' or '!' || char.IsWhiteSpace(character))) { return false; }
-        }
-        return depth == 0 && text[anchor..name].TrimEnd().EndsWith('.');
-    }
-
-    // The node that refers to the name at `word`, nearest anchor first.
-    private object? NodeFor(string path, string text, SourceSpan word)
-    {
-        var name = text.Substring(word.Start, word.Length);
-        object? best = null;
-        var bestAnchor = -1;
-        foreach (var (span, node) in nodes.GetValueOrDefault(path) ?? [])
-        {
-            if (span.Start > word.Start || span.Start < bestAnchor || !Names(node).Contains(name) || !Chain(text, span.Start, word.Start)) { continue; }
-            if (span.Start == bestAnchor && best is BoundExpression && node is not BoundExpression) { continue; }
-            best = node;
-            bestAnchor = span.Start;
-        }
-        return best;
-    }
 
     // What the identifier at `offset` refers to.
     public (SemanticTarget? Target, SourceSpan Word, TypeSymbol? Type) Resolve(string path, int offset)
     {
-        var source = Source(path);
-        if (source is null || WordAt(source.Text, offset) is not { } word) { return (null, default, null); }
-        var name = source.Text.Substring(word.Start, word.Length);
-        var node = NodeFor(path, source.Text, word);
-        SemanticTarget? target = node switch
-        {
-            BoundVariable variable => new VariableTarget(variable.Variable, source),
-            BoundVariableStatement statement => new VariableTarget(statement.Variable, source),
-            BoundDestructure destructure => new VariableTarget(destructure.Variables.First(variable => variable?.Name == name)!, source),
-            BoundFor loop => new VariableTarget(loop.Variable.Name == name ? loop.Variable : loop.Index!, source),
-            BoundCatch handler => new VariableTarget(handler.Variable!, source),
-            BoundBindingPattern binding => new VariableTarget(binding.Variable!, source),
-            BoundFunctionStatement local => new FunctionTarget(local.Function),
-            BoundFunction function => new FunctionTarget(function.Function),
-            BoundCall call => new FunctionTarget(call.Direct!.Definition ?? call.Direct),
-            BoundField field => new FieldTarget(field.Field, Unwrapped(field.Receiver.Type)),
-            BoundWith with => new FieldTarget(with.Changes.First(change => change.Field.Name == name).Field, Unwrapped(with.Value.Type)),
-            BoundEnum value => new CaseTarget(value.Case),
-            BoundCasePattern pattern => new CaseTarget(pattern.Case),
-            BoundAggregate aggregate => new TypeTarget(aggregate.Type.Root),
-            BoundNew created => new TypeTarget(created.Type.Root),
-            BoundBuiltin builtin => new BuiltinTarget(name, builtin.Type),
-            _ => null
-        };
-        var type = node switch { BoundExpression expression => expression.Type, BoundVariableStatement statement => statement.Variable.Type, _ => null };
-        return (target ?? Declared(path, name, word.Start) ?? Label(path, source.Text, word, name), word, type);
-    }
-
-    // `name:` in an argument list names a parameter of the function called, or a field of the
-    // struct or class built, so hover, references and rename treat it as that.
-    private SemanticTarget? Label(string path, string text, SourceSpan word, string name)
-    {
-        var after = word.Start + word.Length;
-        while (after < text.Length && text[after] == ' ') { after++; }
-        if (after >= text.Length || text[after] != ':' || after + 1 < text.Length && text[after + 1] is ':' or '=') { return null; }
-        if (EnclosingCall(text, word.Start) is not { } call || WordAt(text, call.Open) is not { } callee) { return null; }
-        return Resolve(path, callee.Start).Target switch
-        {
-            FunctionTarget { Function: var function } => Parameter(function, name),
-            VariableTarget { Variable: var variable } when LocalFunction(variable) is { } local => Parameter(local, name),
-            TypeTarget { Type: var type } when type.Fields.FirstOrDefault(field => field.Name == name) is { } field => new FieldTarget(field, type),
-            CaseTarget { Case: var item } when item.Fields.FirstOrDefault(field => field.Name == name) is { } field => new FieldTarget(field, item.Type),
-            _ => null
-        };
-        SemanticTarget? Parameter(FunctionSymbol function, string parameter) =>
-            (function.Definition ?? function).Parameters.FirstOrDefault(item => !item.IsThis && item.Name == parameter) is { } found
-                ? new VariableTarget(found, Source(path)!) : null;
+        if (Module(path) is not { } module || WordAt(module.Syntax.Source.Text, offset) is not { } word) { return (null, default, null); }
+        var file = List(module.Syntax.Source);
+        var mention = file.Mentions.GetValueOrDefault(word.Start);
+        return (mention?.Target ?? Declared(file, module, word.Start, file.Source.Text.Substring(word.Start, word.Length)), word, mention?.Type);
     }
 
     // The `(` of the call whose argument list holds `offset`, and how many of its commas come before it.
@@ -236,71 +487,42 @@ internal sealed class SemanticModel
         return null;
     }
 
-    private Dictionary<VariableSymbol, FunctionSymbol>? closures;
+    private Dictionary<(string, SourceSpan, string), FunctionSymbol>? closures;
 
     // The local function whose closure `variable` holds, if it holds one.
     private FunctionSymbol? LocalFunction(VariableSymbol variable)
     {
+        static (string, SourceSpan, string) Key(VariableSymbol variable) => (variable.Module?.Syntax.Source.Path ?? "", variable.Span, variable.Name);
         if (closures is null)
         {
-            closures = new Dictionary<VariableSymbol, FunctionSymbol>(ReferenceEqualityComparer.Instance);
-            foreach (var function in Unit.Functions) { if (function.LocalVariable is { } held) { closures.TryAdd(held, function); } }
+            closures = [];
+            foreach (var function in written) { if (function.LocalVariable is { } held) { closures.TryAdd(Key(held), function); } }
         }
-        return closures.GetValueOrDefault(variable);
+        return closures.GetValueOrDefault(Key(variable));
     }
 
-    // What makes two targets the same symbol, whatever generic instance or closure names it.
-    private object? Identity(SemanticTarget target) => target switch
+    // Every place in the package's own source that names `target`: its declaration, its uses, and
+    // labels for it, including names inside string interpolations. Two names are of the same thing if
+    // it's declared in one place, whatever generic copy or closure they go through. `Written` is what
+    // to write for a new name, `$`: in `{ name }`, which is a field and a variable, only one changes.
+    public List<(SourceText Source, SourceSpan Span, string Written)> References(SemanticTarget target)
     {
-        VariableTarget { Variable: var variable } => LocalFunction(variable) is { } local ? local.Definition ?? local : variable,
-        FunctionTarget { Function: var function } => function.Definition ?? function,
-        FieldTarget { Field: var field, Owner: var owner } => (object?)field.Syntax ?? (owner.Root, field.Name),
-        CaseTarget { Case: var item } => (item.Type.Root, item.Name),
-        TypeTarget { Type: var type } => type.Root,
-        ModuleTarget { Module: var module } => module,
-        _ => null
-    };
-
-    // Every place in the package's own source that names `target`: its declaration, its uses,
-    // and argument labels for it, including names inside string interpolations.
-    public List<(SourceText Source, SourceSpan Span)> References(SemanticTarget target)
-    {
-        var found = new List<(SourceText, SourceSpan)>();
-        if (Identity(target) is not { } identity) { return found; }
-        var name = target switch
-        {
-            VariableTarget { Variable: var variable } => variable.Name,
-            FunctionTarget { Function: var function } => function.Declaration?.Name ?? function.Name,
-            FieldTarget { Field: var field } => field.Name,
-            CaseTarget { Case: var item } => item.Name,
-            TypeTarget { Type: var type } => ShortName(type),
-            ModuleTarget { Module: var module } => module.Syntax.Name.Split('.')[^1],
-            _ => ""
-        };
+        var found = new List<(SourceText, SourceSpan, string)>();
+        if (Location(target) is not var (declared, place)) { return found; }
+        var name = target is ModuleTarget { Module: var named } ? named.Syntax.Name.Split('.')[^1] : declared.Text.Substring(place.Start, place.Length);
         foreach (var module in Unit.Modules.Where(module => !module.Syntax.Standard))
         {
-            var source = module.Syntax.Source;
-            IReadOnlyList<Token> tokens;
-            try { tokens = new Lexer(source).Lex(); }
-            catch (CompilationException) { continue; }
-            foreach (var token in Identifiers(tokens).Where(token => token.Text == name))
+            var file = List(module.Syntax.Source);
+            foreach (var token in file.Tokens.Where(token => token.Kind == TokenKind.Identifier && token.Text == name).OrderBy(token => token.Span.Start))
             {
-                if (Resolve(source.Path, token.Span.Start).Target is { } other && Equals(Identity(other), identity)) { found.Add((source, token.Span)); }
+                bool Same(SemanticTarget? other) =>
+                    other is not null && other is ModuleTarget == target is ModuleTarget && Location(other) is var (source, span) && source.Path == declared.Path && span == place;
+                var field = file.Shorthands.GetValueOrDefault(token.Span.Start);
+                if (Same(file.Mentions.GetValueOrDefault(token.Span.Start)?.Target ?? Declared(file, module, token.Span.Start, name))) { found.Add((file.Source, token.Span, field is null ? "$" : name + ": $")); }
+                else if (Same(field)) { found.Add((file.Source, token.Span, "$: " + name)); }
             }
         }
         return found;
-    }
-
-    private static IEnumerable<Token> Identifiers(IEnumerable<Token> tokens)
-    {
-        foreach (var token in tokens)
-        {
-            if (token.Kind == TokenKind.Identifier) { yield return token; }
-            foreach (var piece in token.Pieces ?? [])
-            {
-                foreach (var inner in Identifiers(piece.Tokens ?? [])) { yield return inner; }
-            }
-        }
     }
 
     // A call's signature for parameter hints: the label, and each parameter's place in it.
@@ -336,35 +558,14 @@ internal sealed class SemanticModel
         };
     }
 
-    // Names the bound tree doesn't record: declarations themselves, type annotations and modules.
-    private SemanticTarget? Declared(string path, string name, int offset)
+    // Names the bound tree doesn't record: types in annotations, and modules.
+    private SemanticTarget? Declared(Listing file, ModuleSymbol module, int start, string name)
     {
-        var module = Module(path);
-        if (module is null) { return null; }
-        bool At(SourceSpan span) => offset >= span.Start && offset <= span.Start + span.Length;
-        foreach (var declaration in module.Syntax.Declarations)
+        var index = file.At(start);
+        if (index > 0 && file.Text(index - 1) == ".")
         {
-            var type = Unit.DeclaredTypes.FirstOrDefault(candidate => ReferenceEquals(candidate.Declaration, declaration));
-            IEnumerable<FunctionDeclaration> members = declaration switch
-            {
-                StructDeclaration owner => owner.Members, EnumDeclaration enumeration => enumeration.Members, InterfaceDeclaration contract => contract.Members,
-                ExtensionDeclaration extension => extension.Members, _ => []
-            };
-            if (members.FirstOrDefault(member => At(member.Span) && member.Name == name) is { } method &&
-                Unit.Functions.FirstOrDefault(function => ReferenceEquals(function.Declaration, method)) is { } methodSymbol)
-            { return new FunctionTarget(methodSymbol); }
-            if (declaration is StructDeclaration structure && type is not null &&
-                structure.Fields.FirstOrDefault(field => At(field.Span) && field.Name == name) is { } fieldSyntax &&
-                type.Fields.FirstOrDefault(field => ReferenceEquals(field.Syntax, fieldSyntax)) is { } fieldSymbol)
-            { return new FieldTarget(fieldSymbol, type); }
-            if (declaration is EnumDeclaration enumDeclaration && type is not null && enumDeclaration.Cases.Any(item => At(item.Span) && item.Name == name))
-            { return new CaseTarget(type.Cases.First(item => item.Name == name)); }
-            if (declaration.Name == name && At(declaration.Span))
-            {
-                if (type is not null) { return new TypeTarget(type); }
-                if (Unit.Functions.FirstOrDefault(function => ReferenceEquals(function.Declaration, declaration)) is { } function) { return new FunctionTarget(function); }
-                if (Unit.Globals.FirstOrDefault(global => ReferenceEquals(global.Declaration, declaration)) is { } global) { return new VariableTarget(global, module.Syntax.Source); }
-            }
+            return index > 1 && module.Imports.GetValueOrDefault(file.Text(index - 2)) is ModuleAliasSymbol owner && owner.Module.Members.GetValueOrDefault(name) is TypeNameSymbol type
+                ? new TypeTarget(type.Type.Root) : null;
         }
         if (module.Imports.GetValueOrDefault(name) is ModuleAliasSymbol alias) { return new ModuleTarget(alias.Module); }
         return TypeNamed(module, name) is { } named ? new TypeTarget(named) : null;
@@ -407,15 +608,7 @@ internal sealed class SemanticModel
             end = open;
         }
         if (WordAt(text, end - 1) is not { } word || word.Start + word.Length != end) { return null; }
-        var type = NodeFor(path, text, word) switch
-        {
-            BoundExpression expression => expression.Type,
-            BoundVariableStatement statement => statement.Variable.Type,
-            BoundFor loop => text.Substring(word.Start, word.Length) == loop.Variable.Name ? loop.Variable.Type : loop.Index?.Type,
-            BoundCatch handler => handler.Variable?.Type,
-            BoundBindingPattern binding => binding.Variable?.Type,
-            _ => null
-        };
+        var type = List(source).Mentions.GetValueOrDefault(word.Start)?.Type;
         if (type is null || !element) { return type; }
         type = Unwrapped(type);
         return type.Kind switch { TypeKind.List or TypeKind.Array => type.Element, TypeKind.Map => type.Elements[1], TypeKind.String => Types.Char, _ => null };
@@ -426,10 +619,10 @@ internal sealed class SemanticModel
     {
         var source = Source(path);
         if (source is null) { yield break; }
-        var text = source.Text;
-        bool Inside(BoundBlock block) => offset > block.Span.Start && offset < BlockEnd(text, block.Span.Start);
+        var file = List(source);
+        bool Inside(BoundBlock block) => offset > block.Span.Start && offset < file.BlockEnd(block.Span.Start);
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var (_, node) in nodes.GetValueOrDefault(path) ?? [])
+        foreach (var node in file.Scopes)
         {
             var declared = node switch
             {
@@ -438,60 +631,13 @@ internal sealed class SemanticModel
                 BoundCatch { Variable: { } variable } handler when Inside(handler.Body) => [variable],
                 _ => []
             };
-            foreach (var variable in declared.Where(variable => !variable.IsThis && seen.Add(variable.Name))) { yield return variable; }
+            foreach (var variable in declared.Where(variable => !Hidden(variable) && seen.Add(variable.Name))) { yield return variable; }
         }
-        foreach (var function in Unit.Functions.Where(function => !function.Module.Syntax.Standard && function.Definition is null &&
+        foreach (var function in written.Where(function => !function.Module.Syntax.Standard &&
             function.Module.Syntax.Source.Path == path && function.Body is { } body && Inside(body)))
         {
             foreach (var parameter in function.Parameters.Where(parameter => !parameter.IsThis && seen.Add(parameter.Name))) { yield return parameter; }
         }
-    }
-
-    // Where a block that starts with `{` at `start` ends: after its matching `}`.
-    private static int BlockEnd(string text, int start)
-    {
-        if (start >= text.Length || text[start] != '{') { var line = text.IndexOf('\n', start); return line < 0 ? text.Length : line; }
-        var depth = 0;
-        for (var index = start; index < text.Length; index++)
-        {
-            var character = text[index];
-            if (character == '"') { index = SkipString(text, index) - 1; }
-            else if (character == '\'' && index + 2 < text.Length) { var quote = text.IndexOf('\'', index + 2); index = quote >= 0 ? quote : text.Length; }
-            else if (character == '/' && index + 1 < text.Length && text[index + 1] == '/') { var line = text.IndexOf('\n', index); index = line >= 0 ? line : text.Length; }
-            else if (character == '{') { depth++; }
-            else if (character == '}' && --depth == 0) { return index + 1; }
-        }
-        return text.Length;
-    }
-
-    // The index after a string literal starting at `start`, through any `{...}` interpolations.
-    private static int SkipString(string text, int start)
-    {
-        if (string.CompareOrdinal(text, start, "\"\"\"", 0, 3) == 0)
-        {
-            var close = text.IndexOf("\"\"\"", start + 3, StringComparison.Ordinal);
-            return close < 0 ? text.Length : close + 3;
-        }
-        for (var index = start + 1; index < text.Length; index++)
-        {
-            switch (text[index])
-            {
-                case '\\': index++; break;
-                case '"': return index + 1;
-                case '\n': return index;
-                case '{':
-                    var depth = 1;
-                    for (index++; index < text.Length && depth > 0; index++)
-                    {
-                        if (text[index] == '"') { index = SkipString(text, index) - 1; }
-                        else if (text[index] == '{') { depth++; }
-                        else if (text[index] == '}') { depth--; }
-                    }
-                    index--;
-                    break;
-            }
-        }
-        return text.Length;
     }
 
     // Members reachable with `.` on a value of `type`.
@@ -523,7 +669,7 @@ internal sealed class SemanticModel
     public IEnumerable<CompletionEntry> StaticMembers(TypeSymbol type)
     {
         var root = type.Root;
-        foreach (var item in root.Cases) { yield return new(item.Name, EnumMemberItem, $"{root.Name}.{item.Name}" + (item.Fields.Count == 0 ? "" : $"({string.Join(", ", item.Fields.Select(field => $"{field.Name}: {Types.Display(field.Type)}"))})")); }
+        foreach (var item in root.Cases) { yield return new(item.Name, EnumMemberItem, $"{ShortName(root)}.{item.Name}" + (item.Fields.Count == 0 ? "" : $"({string.Join(", ", item.Fields.Select(field => $"{field.Name}: {Types.Display(field.Type)}"))})")); }
         foreach (var (name, symbol) in root.Statics.OrderBy(pair => pair.Key, StringComparer.Ordinal))
         {
             yield return symbol switch
@@ -587,6 +733,7 @@ internal sealed class SemanticModel
         string WithComment(string code, string comment) => comment.Length == 0 ? Code(code) : Code(code) + "\n\n" + comment;
         return target switch
         {
+            VariableTarget { Variable: var variable } when LocalFunction(variable) is { } local => WithComment(Signature(local), Comment(local)),
             VariableTarget { Variable: var variable } => WithComment(
                 variable.Parameter ? $"{(variable.Mutable ? "mut " : "")}{variable.Name}: {Types.Display(variable.Type)}" :
                     $"{(variable.Global ? (variable.Mutable ? "mut var " : "var ") : variable.Mutable ? "mut var " : "var ")}{variable.Name}: {Types.Display(variable.Type)}",
@@ -610,33 +757,26 @@ internal sealed class SemanticModel
     private static string Comment(FunctionSymbol function) => function.Declaration is null ? "" : Documentation.Comment(function.Module.Syntax.Source, function.Declaration.Span);
     private static string Doc(TypeSymbol owner, SourceSpan? span) => span is { } found && owner.Module is not null ? Documentation.Comment(owner.Module.Syntax.Source, found) : "";
     private static string CaseComment(EnumCaseSymbol item) =>
-        item.Type.Root.Declaration is EnumDeclaration declaration && item.Type.Root.Module is not null && declaration.Cases.FirstOrDefault(syntax => syntax.Name == item.Name) is { } syntax
-            ? Documentation.Comment(item.Type.Root.Module.Syntax.Source, syntax.Span) : "";
+        CaseSyntax(item) is { } syntax && item.Type.Root.Module is { } module ? Documentation.Comment(module.Syntax.Source, syntax.Span) : "";
+    private static EnumCaseSyntax? CaseSyntax(EnumCaseSymbol item) => (item.Type.Root.Declaration as EnumDeclaration)?.Cases.FirstOrDefault(syntax => syntax.Name == item.Name);
 
     // Where a target is declared: the source and the span of its name.
-    public static (SourceText Source, SourceSpan Name)? Location(SemanticTarget target, ModuleSymbol? current)
+    public (SourceText Source, SourceSpan Name)? Location(SemanticTarget target)
     {
         (SourceText, SourceSpan)? Named(SourceText? source, SourceSpan? span, string name)
         {
             if (source is null || span is not { } found) { return null; }
-            var text = source.Text;
-            for (var index = text.IndexOf(name, found.Start, StringComparison.Ordinal); index >= 0 && index < found.Start + found.Length;
-                index = text.IndexOf(name, index + 1, StringComparison.Ordinal))
-            {
-                var before = index == 0 || !(char.IsLetterOrDigit(text[index - 1]) || text[index - 1] == '_');
-                var after = index + name.Length >= text.Length || !(char.IsLetterOrDigit(text[index + name.Length]) || text[index + name.Length] == '_');
-                if (before && after) { return (source, new SourceSpan(index, name.Length)); }
-            }
-            return (source, new SourceSpan(found.Start, 0));
+            var file = List(source);
+            var place = file.Declared(found.Start, name);
+            return place < 0 ? null : (source, file.Tokens[place].Span);
         }
         return target switch
         {
-            VariableTarget { Variable: var variable, Source: var source } => Named(variable.Module?.Syntax.Source ?? source, variable.Span, variable.Name),
-            FunctionTarget { Function: var function } => Named(function.Module.Syntax.Source, function.Declaration?.Span ?? function.Span, function.Declaration?.Name ?? function.Name),
+            VariableTarget { Variable: { IsThis: false } variable, Source: var source } => Named(variable.Module?.Syntax.Source ?? source, variable.Span, variable.Name),
+            FunctionTarget { Function: var function } => Named(function.Module.Syntax.Source, function.Declaration?.Span, function.Declaration?.Name ?? ""),
             FieldTarget { Field: var field, Owner: var owner } => Named(owner.Root.Module?.Syntax.Source, field.Syntax?.Span, field.Name),
-            CaseTarget { Case: var item } when item.Type.Root.Declaration is EnumDeclaration declaration =>
-                Named(item.Type.Root.Module?.Syntax.Source, declaration.Cases.FirstOrDefault(syntax => syntax.Name == item.Name)?.Span, item.Name),
-            TypeTarget { Type: var type } => Named(type.Module?.Syntax.Source, type.Declaration?.Span, type.Name),
+            CaseTarget { Case: var item } => Named(item.Type.Root.Module?.Syntax.Source, CaseSyntax(item)?.Span, item.Name),
+            TypeTarget { Type: var type } => Named(type.Module?.Syntax.Source, type.Declaration?.Span, ShortName(type)),
             ModuleTarget { Module: var module } => (module.Syntax.Source, new SourceSpan(0, 0)),
             _ => null
         };

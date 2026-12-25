@@ -78,6 +78,8 @@ public sealed class CompilationUnit
 {
     public IReadOnlyList<ModuleSymbol> Modules { get; }
     public IReadOnlyList<FunctionSymbol> Functions { get; }
+    // The generic functions that `Functions` has copies of, and interfaces' members.
+    internal IReadOnlyList<FunctionSymbol> Templates { get; }
     public IReadOnlyList<VariableSymbol> Globals { get; }
     public IReadOnlyList<TypeSymbol> DeclaredTypes { get; }
     public IReadOnlyList<DiagnosticWithSource> Diagnostics { get; }
@@ -94,6 +96,7 @@ public sealed class CompilationUnit
         binder.Bind(requireMain, includeTests);
         Modules = binder.Modules;
         Functions = binder.Functions;
+        Templates = binder.RemovedGeneric;
         Globals = binder.Globals;
         DeclaredTypes = binder.DeclaredTypes;
         Diagnostics = binder.Diagnostics;

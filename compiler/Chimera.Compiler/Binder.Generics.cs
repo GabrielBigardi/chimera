@@ -12,6 +12,7 @@ public sealed partial class Binder
     private readonly Dictionary<string, FunctionSymbol> specializations = new(StringComparer.Ordinal);
     private readonly Dictionary<string, VTable> vtables = new(StringComparer.Ordinal);
     private readonly List<FunctionSymbol> removedGeneric = [];
+    internal IReadOnlyList<FunctionSymbol> RemovedGeneric => removedGeneric;
     internal IReadOnlyDictionary<string, VTable> VTables => vtables;
     internal TypeSymbol? JsonErrorType => Modules.FirstOrDefault(item => item.Syntax.Key == "std.json")?.Members.GetValueOrDefault("JsonError") is TypeNameSymbol error ? error.Type : null;
     private TypeSymbol? OutcomeType => Modules.FirstOrDefault(item => item.Syntax.Key == "std.prelude")?.Members.GetValueOrDefault("Outcome") is TypeNameSymbol outcome ? outcome.Type : null;

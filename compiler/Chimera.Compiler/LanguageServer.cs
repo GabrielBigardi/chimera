@@ -185,6 +185,7 @@ public sealed class LanguageServer
     // Compiles the package with the editor's unsaved text and publishes its diagnostics.
     private void Analyze(string root)
     {
+        if (PathComparer.Equals(Path.GetDirectoryName(root), StandardCopies)) { return; }
         if (!analyses.TryGetValue(root, out var analysis)) { analyses[root] = analysis = new(); }
         var diagnostics = new Dictionary<string, (SourceText Source, JsonArray Items)>(PathComparer);
         void Report(SourceText? source, Diagnostic diagnostic)
@@ -315,11 +316,11 @@ public sealed class LanguageServer
         if (SemanticModel.WordAt(text, offset) is not { } word || ModelFor(path, text, word.Start + word.Length) is not { } model) { return null; }
         var module = model.Unit.Modules.FirstOrDefault(item => !item.Syntax.Standard && PathComparer.Equals(Path.GetFullPath(item.Syntax.Source.Path), path));
         if (module is null) { return null; }
-        var (target, found, type) = model.Resolve(module.Syntax.Source.Path, offset);
+        var (target, _, type) = model.Resolve(module.Syntax.Source.Path, offset);
         if (target is null && type is null) { return null; }
         var markdown = model.Describe(target, type);
         if (markdown.Length == 0) { return null; }
-        return new JsonObject { ["contents"] = new JsonObject { ["kind"] = "markdown", ["value"] = markdown }, ["range"] = Range(text, found) };
+        return new JsonObject { ["contents"] = new JsonObject { ["kind"] = "markdown", ["value"] = markdown }, ["range"] = Range(text, word) };
     }
 
     private JsonNode? Definition(string path, string text, int offset)
@@ -328,7 +329,7 @@ public sealed class LanguageServer
         var module = model.Unit.Modules.FirstOrDefault(item => !item.Syntax.Standard && PathComparer.Equals(Path.GetFullPath(item.Syntax.Source.Path), path));
         if (module is null) { return null; }
         var (target, _, _) = model.Resolve(module.Syntax.Source.Path, offset);
-        if (target is null || SemanticModel.Location(target, module) is not var (source, name)) { return null; }
+        if (target is null || model.Location(target) is not var (source, name)) { return null; }
         var file = source.Path.StartsWith('<') ? StandardSource(source) : Path.GetFullPath(source.Path);
         return new JsonObject { ["uri"] = UriOf(file), ["range"] = Range(source.Text, name) };
     }
@@ -348,16 +349,16 @@ public sealed class LanguageServer
     {
         if (TargetAt(path, text, offset, false) is not var (model, target, _)) { return null; }
         var locations = new JsonArray();
-        foreach (var (source, span) in model.References(target))
+        foreach (var (source, span, _) in model.References(target))
         { locations.Add(new JsonObject { ["uri"] = UriOf(Path.GetFullPath(source.Path)), ["range"] = Range(source.Text, span) }); }
         return locations;
     }
 
-    // Only names declared in the package's own source can be renamed, while it compiles.
+    // Only names declared in the package's own source can be renamed, while it compiles. A module has its file's name.
     private JsonNode? PrepareRename(string path, string text, int offset)
     {
-        if (TargetAt(path, text, offset, true) is not var (_, target, word)) { return null; }
-        if (target is BuiltinTarget || SemanticModel.Location(target, null) is not var (source, _) || source.Path.StartsWith('<')) { return null; }
+        if (TargetAt(path, text, offset, true) is not var (model, target, word)) { return null; }
+        if (target is BuiltinTarget or ModuleTarget || model.Location(target) is not var (source, _) || source.Path.StartsWith('<')) { return null; }
         return new JsonObject { ["range"] = Range(text, word), ["placeholder"] = text.Substring(word.Start, word.Length) };
     }
 
@@ -367,20 +368,20 @@ public sealed class LanguageServer
         { throw new InvalidOperationException($"`{newName}` can't be a name: use letters, digits and `_`, and not a keyword or built-in type"); }
         if (TargetAt(path, text, offset, true) is not var (model, target, _))
         { throw new InvalidOperationException("there's nothing to rename here, or the package doesn't compile yet"); }
-        if (target is BuiltinTarget || SemanticModel.Location(target, null) is not var (declared, _) || declared.Path.StartsWith('<'))
-        { throw new InvalidOperationException("only names declared in this package can be renamed"); }
-        var edits = new Dictionary<string, List<(SourceSpan Span, SourceText Source)>>(PathComparer);
-        foreach (var (source, span) in model.References(target))
+        if (target is BuiltinTarget or ModuleTarget || model.Location(target) is not var (declared, _) || declared.Path.StartsWith('<'))
+        { throw new InvalidOperationException(target is ModuleTarget ? "a module is named after its file; rename the file" : "only names declared in this package can be renamed"); }
+        var edits = new Dictionary<string, List<(SourceSpan Span, string Text, SourceText Source)>>(PathComparer);
+        foreach (var (source, span, written) in model.References(target))
         {
             var file = Path.GetFullPath(source.Path);
             if (!edits.TryGetValue(file, out var list)) { edits[file] = list = []; }
-            list.Add((span, source));
+            list.Add((span, written.Replace("$", newName, StringComparison.Ordinal), source));
         }
         // The renamed package must still compile: a new name can't collide with another.
         var renamed = edits.ToDictionary(pair => pair.Key, pair =>
         {
             var builder = new System.Text.StringBuilder(pair.Value[0].Source.Text);
-            foreach (var (span, _) in pair.Value.OrderByDescending(item => item.Span.Start)) { builder.Remove(span.Start, span.Length).Insert(span.Start, newName); }
+            foreach (var (span, changed, _) in pair.Value.OrderByDescending(item => item.Span.Start)) { builder.Remove(span.Start, span.Length).Insert(span.Start, changed); }
             return builder.ToString();
         }, PathComparer);
         var (check, error) = CompileWith(Root(path), renamed);
@@ -393,7 +394,7 @@ public sealed class LanguageServer
         foreach (var (file, list) in edits)
         {
             changes[UriOf(file)] = new JsonArray(list.Select(item => (JsonNode)new JsonObject
-                { ["range"] = Range(item.Source.Text, item.Span), ["newText"] = newName }).ToArray());
+                { ["range"] = Range(item.Source.Text, item.Span), ["newText"] = item.Text }).ToArray());
         }
         return new JsonObject { ["changes"] = changes };
     }
@@ -417,19 +418,20 @@ public sealed class LanguageServer
         return new JsonObject { ["signatures"] = new JsonArray(signature), ["activeSignature"] = 0, ["activeParameter"] = Math.Max(0, active) };
     }
 
-    // `std` lives inside the compiler; a read-only copy on disk lets editors open it.
+    // `std` lives inside the compiler; a read-only copy on disk lets editors open it. A copy isn't
+    // checked, since only the standard library itself may use what's in it.
+    private static readonly string StandardCopies = Path.Combine(Path.GetTempPath(), "chimera-std", Toolchain.Version);
     private static string StandardSource(SourceText source)
     {
-        var directory = Path.Combine(Path.GetTempPath(), "chimera-std", typeof(LanguageServer).Assembly.GetName().Version?.ToString() ?? "0");
-        Directory.CreateDirectory(directory);
-        var file = Path.Combine(directory, source.Path.Trim('<', '>') + ".chi");
+        Directory.CreateDirectory(StandardCopies);
+        var file = Path.Combine(StandardCopies, source.Path.Trim('<', '>') + ".chi");
         if (!File.Exists(file) || File.ReadAllText(file) != source.Text) { File.WriteAllText(file, source.Text); }
         return file;
     }
 
     private JsonNode? Completion(string path, string text, int offset)
     {
-        static bool Part(char character) => char.IsLetterOrDigit(character) || character == '_';
+        static bool Part(char character) => char.IsAsciiLetterOrDigit(character) || character == '_';
         var start = offset;
         while (start > 0 && Part(text[start - 1])) { start--; }
         var entries = new List<CompletionEntry>();
@@ -478,7 +480,7 @@ public sealed class LanguageServer
         while (index > 0)
         {
             var character = text[index - 1];
-            if (char.IsLetterOrDigit(character) || character is '_' or '.' or '?' or '!') { index--; continue; }
+            if (char.IsAsciiLetterOrDigit(character) || character is '_' or '.' or '?' or '!') { index--; continue; }
             if (character is ')' or ']')
             {
                 var depth = 0;
@@ -505,7 +507,7 @@ public sealed class LanguageServer
         string formatted;
         try { formatted = Formatter.Format(path, text); }
         catch (Exception error) when (error is CompilationException or InvalidOperationException) { return new JsonArray(); }
-        if (formatted == document.Text) { return new JsonArray(); }
+        if (formatted == text) { return new JsonArray(); }
         return new JsonArray(new JsonObject { ["range"] = Range(text, new SourceSpan(0, text.Length)), ["newText"] = formatted });
     }
 
@@ -544,7 +546,7 @@ public sealed class LanguageServer
                 EnumDeclaration enumeration => Symbol(declaration.Name, 10, declaration.Span, signature,
                     new JsonArray([.. enumeration.Cases.Select(item => (JsonNode)Symbol(item.Name, 22, item.Span)), .. Members(enumeration.Members)])),
                 InterfaceDeclaration contract => Symbol(declaration.Name, 11, declaration.Span, signature, new JsonArray([.. Members(contract.Members)])),
-                ExtensionDeclaration extension => Symbol("extension " + declaration.Name, 3, declaration.Span, signature, new JsonArray([.. Members(extension.Members)])),
+                ExtensionDeclaration extension => Symbol(signature.Replace("export ", "", StringComparison.Ordinal).Split(" impl ")[0], 3, declaration.Span, signature, new JsonArray([.. Members(extension.Members)])),
                 _ => Symbol(declaration.Name, 13, declaration.Span, signature)
             });
         }
