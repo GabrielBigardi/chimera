@@ -138,7 +138,7 @@ With the prerequisites below in place, install `chi` from this repository:
 ```
 
 This `chi` is the compiler written in Chimera ([`selfhost/`](selfhost)), as in every release
-after 0.6.0. The C# compiler builds it first, and then it builds itself; the two must be the same. The script
+since 0.7.0. The C# compiler builds it first, and then it builds itself; the two must be the same. The script
 also builds the runtime, puts both into `~/.chimera/bin` with the standard library and LLVM 20's
 library, records where clang is in `~/.chimera/bin/toolchain.json`, checks that the
 installed `chi` builds a program with no `CHIMERA_*` variables set, and adds

@@ -112,6 +112,9 @@ jobs:
         run: |
           $version = (Select-String -LiteralPath compiler/Chimera.Compiler/Toolchain.cs -Pattern 'Version = "([^"]+)"').Matches[0].Groups[1].Value
           if ($env:TAG -ne "v$version") { throw "the tag $env:TAG doesn't match chi's version $version in Toolchain.cs" }
+          foreach ($file in 'selfhost/chi/src/toolchain.chi', 'selfhost/chi/chimera.toml') {
+            if (!(Select-String -LiteralPath $file -Pattern "^(export var )?version :?= `"$([regex]::Escape($version))`"$" -Quiet)) { throw "$file doesn't have chi's version $version" }
+          }
           if (!(Test-Path -LiteralPath ".github/releases/$env:TAG.md")) { throw "there are no release notes in .github/releases/$env:TAG.md" }
 
       - name: Install .NET 10

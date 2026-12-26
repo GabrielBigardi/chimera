@@ -10,7 +10,7 @@ import std.json
 import std.path
 import std.process
 
-export var version := "0.6.0"
+export var version := "0.7.0"
 
 /// A short hash of the runtime's interface (runtime/include/chi_runtime.h) that chi generates code for. Target kits record
 /// that of the runtime they hold, so a kit from other sources isn't linked. The tests check that it's up to date.

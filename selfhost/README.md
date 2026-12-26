@@ -1,9 +1,8 @@
 # The compiler in Chimera
 
 Chimera's compiler, rewritten in Chimera: the `chi` that `scripts/install.ps1` installs and that every
-release after 0.6.0 has. It builds programs, itself
-included, into the same machine code as the C# one in [`compiler`](../compiler), which is still what
-builds it first and what the tests compare it with.
+release since 0.7.0 has. It builds programs, itself included, into the same machine code as the C# one
+in [`compiler`](../compiler), which is still what builds it first and what the tests compare it with.
 
 It's two packages. This folder has the compiler up to LLVM's code, which needs nothing but Chimera.
 [`chi`](chi) has the `chi` command, which links LLVM's C library to make machine code.
