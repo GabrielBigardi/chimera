@@ -1,7 +1,9 @@
 # The compiler in Chimera
 
-Chimera's compiler, rewritten in Chimera. It builds programs, itself included, into the same machine code
-as the C# one in [`compiler`](../compiler), which stays the reference and the one that's released.
+Chimera's compiler, rewritten in Chimera: the `chi` that `scripts/install.ps1` installs and that every
+release after 0.6.0 has. It builds programs, itself
+included, into the same machine code as the C# one in [`compiler`](../compiler), which is still what
+builds it first and what the tests compare it with.
 
 It's two packages. This folder has the compiler up to LLVM's code, which needs nothing but Chimera.
 [`chi`](chi) has the `chi` command, which links LLVM's C library to make machine code.
@@ -71,19 +73,20 @@ is made of.
 
 ## The `chi` command
 
-Building it needs something to link LLVM's C library with, which a script makes in `chi/llvm`:
-`link-llvm.ps1` on Windows, and `link-llvm.sh` elsewhere, which takes the path of LLVM 20's shared
-library:
+[`scripts/build-chi.ps1`](../scripts/build-chi.ps1) builds it, with the C# compiler and then with itself,
+and [`scripts/install.ps1`](../scripts/install.ps1) installs it. To build it by hand while working on it,
+first make what linking LLVM's C library needs in `chi/llvm`, with `link-llvm.ps1` on Windows or
+`link-llvm.sh` elsewhere:
 
 ```powershell
 ./selfhost/chi/link-llvm.ps1
 chi build selfhost/chi --release -o build/selfhost/chi.exe
 ```
 
-The program needs that library when it runs as well: next to it or on `PATH` on Windows, and where the
-system looks for libraries elsewhere. It finds clang, the runtime and the standard library as the C#
-one does, so set `CHIMERA_CLANG`, `CHIMERA_RUNTIME_LIBRARY` and `CHIMERA_STD` when it isn't in an
-installed toolchain. `chi doctor` shows what it found.
+The program loads LLVM 20's library when it starts, so put it next to the program as `LLVM-C.dll`,
+`libLLVM-C.so` or `libLLVM-C.dylib`; on Windows, a folder on `PATH` does as well. Unless the runtime and
+the standard library are there too, set `CHIMERA_RUNTIME_LIBRARY` and `CHIMERA_STD`. `chi doctor` shows
+what it found.
 
 `SelfHostCommandTests` runs both commands on two copies of the same folder. They must print the same,
 exit with the same code and make the same files: objects, programs for other systems, lock files,

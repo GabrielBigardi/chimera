@@ -67,6 +67,8 @@ jobs:
       DOTNET_NOLOGO: '1'
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       CHIMERA_EXPECTED_RID: ${{ matrix.platform.rid }}
+      # chi and its runtime work on macOS 14 and later, not only on the runner's.
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
       # The tests fail, rather than skip the WebAssembly programs, if they can't run them.
       # macOS has no kits yet, so chi can't link there (TargetKitTests.cs).
       CHIMERA_REQUIRE_WASI: ${{ !startsWith(matrix.platform.rid, 'osx-') && '1' || '' }}

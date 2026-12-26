@@ -85,7 +85,7 @@ if [ "${CHIMERA_NO_PATH:-}" != "1" ]; then
 fi
 
 # Check that programs build, without settings meant for a development copy of chi.
-unset CHIMERA_CLANG CHIMERA_LLVM_LIBRARY CHIMERA_RUNTIME_LIBRARY CHIMERA_AR
+unset CHIMERA_CLANG CHIMERA_LLVM_LIBRARY CHIMERA_RUNTIME_LIBRARY CHIMERA_AR CHIMERA_STD CHIMERA_TARGETS
 echo
 healthy=1
 "$bin/chi" doctor || healthy=0

@@ -63,13 +63,19 @@ export function doctor(): int
 
 function showLlvm(): bool
 {
+    // chi loads it by this name when it starts: from its own folder, or from where the system looks for libraries.
+    var name := isWindows() ? "LLVM-C.dll" : env.os == "macos" ? "libLLVM-C.dylib" : "libLLVM-C.so"
+    var beside := path.join(homeFolder(), name)
+    var isBeside := fs.exists(beside)
+    var place := isBeside ? native(beside) : name
+    var source := isBeside ? "next to chi" : "found by the system"
     try
     {
-        return show("LLVM", "", "linked", true, ", version {startLlvm()}")
+        return show("LLVM", place, source, true, ", version {startLlvm()}")
     }
     catch (error: BackendError)
     {
-        return show("LLVM", "", error.message, false)
+        return show("LLVM", place, source, false, ": {error.message}")
     }
 }
 

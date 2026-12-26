@@ -3,11 +3,12 @@
 Builds chi from this repository and installs it, so `chi` works from any terminal and editor.
 
 .DESCRIPTION
-Builds the C runtime with CMake, publishes a self-contained chi for this machine into
-<Prefix>/bin, records where clang and LLVM 20 are in <Prefix>/bin/toolchain.json, checks the
-installed chi with no CHIMERA_* variables set, and adds <Prefix>/bin to your PATH. Run it
-again after pulling changes to update chi. It needs the .NET 10 SDK, CMake, Ninja and LLVM 20
-(on Windows, scripts/setup-llvm-windows.ps1 downloads LLVM into .tools).
+Builds the C runtime with CMake and chi with scripts/build-chi.ps1, puts them into <Prefix>/bin
+(replacing what was there) with the standard library and LLVM's library, records where clang is
+in <Prefix>/bin/toolchain.json, checks the installed chi with no CHIMERA_* variables set, and adds
+<Prefix>/bin to your PATH. Run it again after pulling changes to update chi. It needs the .NET 10
+SDK for the C# compiler that builds chi first, CMake, Ninja and LLVM 20 (on Windows,
+scripts/setup-llvm-windows.ps1 downloads LLVM into .tools). chi itself doesn't need .NET.
 
 It also builds the target kits this machine can build, for chi build --target (the Windows kits on
 Windows, this machine's Linux kit on Linux), and installs them in <Prefix>/bin/targets with any
@@ -78,11 +79,12 @@ if (!$clang) {
 }
 $clang = (Resolve-Path -LiteralPath $clang).Path
 
-# LLVM's shared C library: CHIMERA_LLVM_LIBRARY, or next to clang. Elsewhere, chi searches the system.
-# On Windows on ARM64, LLVM's release can't generate WebAssembly, so chi uses the one published beside it.
+# LLVM's shared C library: CHIMERA_LLVM_LIBRARY, or the one that comes with clang. chi gets a copy of it on
+# Windows and a link to it elsewhere. LLVM's release for Windows on ARM64 can't generate WebAssembly, so
+# there chi gets the one that release packages have.
 $llvm = $env:CHIMERA_LLVM_LIBRARY
-$bundled = $rid -eq 'win-arm64' -and !$llvm
-if (!$llvm -and !$bundled) {
+if (!$llvm -and $rid -eq 'win-arm64') { $llvm = & (Join-Path $PSScriptRoot 'fetch-llvm.ps1') -RuntimeIdentifier $rid }
+if (!$llvm) {
     $clangDirectory = Split-Path -Parent $clang
     if (!$onWindows) {
         # /usr/bin/clang-20 links to the LLVM install that holds the library.
@@ -93,7 +95,8 @@ if (!$llvm -and !$bundled) {
     $libraryDirectory = if ($onWindows) { $clangDirectory } else { Join-Path $clangDirectory '../lib' }
     $llvm = $names | ForEach-Object { Join-Path $libraryDirectory $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 }
-if ($llvm) { $llvm = (Resolve-Path -LiteralPath $llvm).Path }
+if (!$llvm) { throw "LLVM 20's shared library wasn't found with $clang; set CHIMERA_LLVM_LIBRARY to its full path" }
+$llvm = (Resolve-Path -LiteralPath $llvm).Path
 
 # CMake and Ninja, from PATH or, on Windows, from Visual Studio.
 if (!(Get-Command cmake -ErrorAction SilentlyContinue) -or !(Get-Command ninja -ErrorAction SilentlyContinue)) {
@@ -108,7 +111,7 @@ if (!(Get-Command cmake -ErrorAction SilentlyContinue) -or !(Get-Command ninja -
 
 Write-Host "Installing chi $rid into $binPath"
 Write-Host "  clang: $clang"
-Write-Host "  LLVM:  $(if ($llvm) { $llvm } elseif ($bundled) { 'the copy published with chi' } else { 'found by the system when chi runs' })"
+Write-Host "  LLVM:  $llvm"
 
 # CMake also needs LLVM's other tools, such as llvm-rc on Windows, from beside clang.
 $env:PATH = (Split-Path -Parent $clang) + [IO.Path]::PathSeparator + $env:PATH
@@ -118,13 +121,11 @@ Push-Location $repoPath
 try {
     Invoke-Checked cmake @('-S', $repoPath, '-B', $buildPath, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_C_COMPILER=$clang", '-DBUILD_TESTING=OFF')
     Invoke-Checked cmake @('--build', $buildPath, '--parallel')
-    try {
-        Invoke-Checked dotnet @('publish', 'compiler/Chimera.Cli/Chimera.Cli.csproj', '-c', 'Release', '-r', $rid, '--self-contained', 'true',
-            '-o', $binPath, "-p:NuGetLockFilePath=packages.$rid.lock.json", '-p:RestoreLockedMode=false', '-nologo', '-v', 'quiet')
-    }
-    catch { throw "$($_.Exception.Message). If an editor is running ``chi lsp`` from $binPath, close it and run this again." }
-    Copy-Item -LiteralPath (Join-Path $buildPath "lib/$runtimeName") -Destination (Join-Path $binPath $runtimeName) -Force
-    [ordered]@{ clang = $clang; llvm = $llvm } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $binPath 'toolchain.json') -Encoding utf8
+    # Everything is made in a folder of its own, which then takes the place of the installed one.
+    $stagePath = Join-Path $buildPath 'bin'
+    if (Test-Path -LiteralPath $stagePath) { Remove-Item -LiteralPath $stagePath -Recurse -Force }
+    & (Join-Path $PSScriptRoot 'build-chi.ps1') -Output $stagePath -Runtime (Join-Path $buildPath "lib/$runtimeName") -Llvm $llvm -LinkLlvm -Clang $clang
+    [IO.File]::WriteAllText((Join-Path $stagePath 'toolchain.json'), ([ordered]@{ clang = $clang } | ConvertTo-Json))
 
     # Target kits, for chi build --target: those this machine builds, and any others already in build/targets.
     $kitsPath = Join-Path $repoPath 'build/targets'
@@ -134,18 +135,30 @@ try {
     elseif (!$IsMacOS) {
         Invoke-Checked env @("CHIMERA_CLANG=$clang", 'bash', (Join-Path $PSScriptRoot 'build-target-kit.sh'), $rid)
     }
-    $installedKits = Join-Path $binPath 'targets'
-    if (Test-Path -LiteralPath $installedKits) { Remove-Item -LiteralPath $installedKits -Recurse -Force }
     foreach ($kit in Get-ChildItem -LiteralPath $kitsPath -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'kit.txt') }) {
-        New-Item -ItemType Directory -Force -Path $installedKits | Out-Null
-        Copy-Item -LiteralPath $kit.FullName -Destination (Join-Path $installedKits $kit.Name) -Recurse
+        New-Item -ItemType Directory -Force -Path (Join-Path $stagePath 'targets') | Out-Null
+        Copy-Item -LiteralPath $kit.FullName -Destination (Join-Path $stagePath "targets/$($kit.Name)") -Recurse
         Write-Host "  kit:   $($kit.Name)"
     }
+
+    # The old folder makes room under another name, which works even while an editor runs `chi lsp` from it. What
+    # can't be deleted yet is deleted by the next installation.
+    $parentPath = Split-Path -Parent $binPath
+    New-Item -ItemType Directory -Force -Path $parentPath | Out-Null
+    $oldPath = $null
+    if (Test-Path -LiteralPath $binPath) {
+        $oldPath = "$binPath.old-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+        try { Move-Item -LiteralPath $binPath -Destination $oldPath }
+        catch { throw "$binPath couldn't be replaced, and is as it was: $($_.Exception.Message) If a terminal or a program is working in it, close that and run this again." }
+    }
+    Move-Item -LiteralPath $stagePath -Destination $binPath
+    foreach ($old in Get-ChildItem -LiteralPath $parentPath -Directory -Filter 'bin.old-*') { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($oldPath -and (Test-Path -LiteralPath $oldPath)) { Write-Host 'An editor still runs the chi that was there; restart it to use this one.' }
 
     # The installed chi must work without the development variables.
     $chi = Join-Path $binPath "chi$exe"
     $saved = @{}
-    foreach ($name in 'CHIMERA_CLANG', 'CHIMERA_LLVM_LIBRARY', 'CHIMERA_RUNTIME_LIBRARY', 'CHIMERA_AR') {
+    foreach ($name in 'CHIMERA_CLANG', 'CHIMERA_LLVM_LIBRARY', 'CHIMERA_RUNTIME_LIBRARY', 'CHIMERA_AR', 'CHIMERA_STD', 'CHIMERA_TARGETS') {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name)
         [Environment]::SetEnvironmentVariable($name, $null)
     }
@@ -155,7 +168,7 @@ try {
         $output = & $chi run (Join-Path $repoPath 'tests/run/hello.chi') -o $program
         if ($LASTEXITCODE -ne 0 -or ($output -join "`n") -ne 'Hello, world!') { throw 'the installed chi failed to build and run tests/run/hello.chi' }
         # A build with this machine's kit runs here too.
-        if (Test-Path (Join-Path $installedKits "$rid/kit.txt")) {
+        if (Test-Path (Join-Path $binPath "targets/$rid/kit.txt")) {
             $kitProgram = Join-Path $buildPath "hello-kit$exe"
             Invoke-Checked $chi @('build', (Join-Path $repoPath 'tests/run/hello.chi'), '--target', $rid, '-o', $kitProgram)
             $output = & $kitProgram

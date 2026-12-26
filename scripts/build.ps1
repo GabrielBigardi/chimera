@@ -40,16 +40,11 @@ try {
     if ($RuntimeIdentifier) { $env:CHIMERA_EXPECTED_RID = $RuntimeIdentifier }
     $env:CHIMERA_TEST_CONFIGURATION = $Configuration
 
-    # LLVM's release for Windows on ARM64 can't generate WebAssembly. The libLLVM package that chi is
-    # published with can, so chi and its tests use the library from there.
+    # LLVM's release for Windows on ARM64 can't generate WebAssembly. The library that chi's packages have
+    # there can, so the tests use that one too.
     if ($runtimeName.EndsWith('.lib') -and $architecture -eq 'arm64' -and !$env:CHIMERA_LLVM_LIBRARY) {
-        Invoke-Checked dotnet @('restore', 'compiler/Chimera.Cli/Chimera.Cli.csproj', '-r', "win-$architecture",
-            "-p:NuGetLockFilePath=packages.win-$architecture.lock.json", '-p:RestoreLockedMode=false')
-        $packages = (& dotnet nuget locals global-packages --list) -replace '^global-packages:\s*', ''
-        $library = Get-ChildItem -Path (Join-Path $packages.Trim() "libllvm.runtime.win-$architecture") -Filter 'libLLVM.dll' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (!$library) { throw "libLLVM.dll wasn't found in the libLLVM.runtime.win-$architecture package under $packages" }
-        $env:CHIMERA_LLVM_LIBRARY = $library.FullName
-        Write-Host "Using LLVM from $($library.FullName)"
+        $env:CHIMERA_LLVM_LIBRARY = & (Join-Path $PSScriptRoot 'fetch-llvm.ps1') -RuntimeIdentifier 'win-arm64'
+        Write-Host "Using LLVM from $env:CHIMERA_LLVM_LIBRARY"
     }
     Invoke-Checked dotnet @('restore', 'Chimera.slnx', '--locked-mode')
     Invoke-Checked dotnet @('build', 'Chimera.slnx', '-c', $Configuration, '--no-restore')
@@ -59,20 +54,23 @@ try {
     if ($Publish) {
         if (!$RuntimeIdentifier) { throw '-Publish requires -RuntimeIdentifier' }
         $publishPath = Join-Path $repoPath "artifacts/publish/$RuntimeIdentifier"
-        Invoke-Checked dotnet @('publish', 'compiler/Chimera.Cli/Chimera.Cli.csproj', '-c', $Configuration,
-            '-r', $RuntimeIdentifier, '--self-contained', 'true', '-o', $publishPath,
-            "-p:NuGetLockFilePath=packages.$RuntimeIdentifier.lock.json", '-p:RestoreLockedMode=false')
-        Copy-Item -LiteralPath $env:CHIMERA_RUNTIME_LIBRARY -Destination (Join-Path $publishPath $runtimeName)
+        if (Test-Path -LiteralPath $publishPath) { Remove-Item -LiteralPath $publishPath -Recurse -Force }
+        # LLVM as people get it: LLVM's own on Windows x64, and elsewhere one that needs nothing else.
+        $llvm = if ($RuntimeIdentifier -eq 'win-x64') { Join-Path (Split-Path -Parent $clangPath) 'LLVM-C.dll' }
+            else { & (Join-Path $PSScriptRoot 'fetch-llvm.ps1') -RuntimeIdentifier $RuntimeIdentifier }
+        & (Join-Path $PSScriptRoot 'build-chi.ps1') -Output $publishPath -Runtime $env:CHIMERA_RUNTIME_LIBRARY -Llvm $llvm -Clang $clangPath
         Copy-Item -LiteralPath (Join-Path $repoPath 'LICENSE') -Destination (Join-Path $publishPath 'LICENSE.txt')
         Copy-Item -LiteralPath (Join-Path $repoPath 'README.md') -Destination $publishPath
         Copy-Item -LiteralPath (Join-Path $repoPath 'chimera-spec.md') -Destination $publishPath
         Copy-Item -LiteralPath (Join-Path $repoPath 'runtime/UNICODE-LICENSE.txt') -Destination $publishPath
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'release/LLVM-LICENSE.txt') -Destination $publishPath
         $executableName = if ($runtimeName.EndsWith('.lib')) { 'chi.exe' } else { 'chi' }
         $publishedCompiler = Join-Path $publishPath $executableName
         Invoke-Checked $publishedCompiler @('--version')
-        # Exercise the bundled runtime path, without the development override.
-        $developmentRuntime = $env:CHIMERA_RUNTIME_LIBRARY
+        # Exercise what the folder holds, without the development overrides.
+        $development = @{ CHIMERA_RUNTIME_LIBRARY = $env:CHIMERA_RUNTIME_LIBRARY; CHIMERA_STD = $env:CHIMERA_STD }
         $env:CHIMERA_RUNTIME_LIBRARY = $null
+        $env:CHIMERA_STD = $null
         try {
             $programPath = Join-Path $buildPath $(if ($runtimeName.EndsWith('.lib')) { 'published-hello.exe' } else { 'published-hello' })
             $output = & $publishedCompiler run tests/run/hello.chi -o $programPath
@@ -89,9 +87,9 @@ try {
                 throw 'Published compiler failed the Chimera test runner smoke test'
             }
         } finally {
-            $env:CHIMERA_RUNTIME_LIBRARY = $developmentRuntime
+            foreach ($name in $development.Keys) { [Environment]::SetEnvironmentVariable($name, $development[$name]) }
         }
-        # Tar preserves the Unix apphost's executable permission in Actions artifacts.
+        # Tar preserves chi's executable permission in Actions artifacts.
         Invoke-Checked tar @('-czf', (Join-Path $repoPath "artifacts/chi-$RuntimeIdentifier.tar.gz"), '-C', $publishPath, '.')
     }
 } finally {

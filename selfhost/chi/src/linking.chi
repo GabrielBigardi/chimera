@@ -224,6 +224,11 @@ function linkHere(wanted: Build, objects: string[], cache: string): Linked
     {
         // std.http loads libcurl with dlopen.
         arguments.append(env.os == "linux" ? ["-lm", "-pthread", "-ldl"] : ["-lm", "-pthread"])
+        // As on Windows, a program finds the shared libraries that it brings next to itself.
+        if (!options.libraryPaths.isEmpty)
+        {
+            arguments.push("-Wl,-rpath,{env.os == "linux" ? "$ORIGIN" : "@executable_path"}")
+        }
     }
     arguments.append(["-o", wanted.output])
     var clang := findClang().path
@@ -405,6 +410,10 @@ function elfArguments(wanted: Build, objects: string[], kit: string): string[]
         inKit(kit, "start.o"),
     ])
     arguments.append(objects + [inKit(kit, "libchimera_runtime.a")] + unixLibraries(wanted.native))
+    if (!wanted.native.libraryPaths.isEmpty)
+    {
+        arguments.append(["-rpath", "$ORIGIN"])
+    }
     arguments.append(helpersIn(
         kit,
         "libclang_rt.builtins.a",

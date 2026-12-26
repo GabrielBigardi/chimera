@@ -97,6 +97,8 @@ jobs:
         shell: pwsh
     env:
       CHIMERA_EXPECTED_RID: ${{ matrix.platform.rid }}
+      # chi and its runtime work on macOS 14 and later, not only on the runner's.
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
       # The tests fail, rather than skip the WebAssembly programs, if they can't run them.
       CHIMERA_REQUIRE_WASI: ${{ !startsWith(matrix.platform.rid, 'osx-') && '1' || '' }}
 
@@ -171,7 +173,7 @@ jobs:
 
       - name: Install the package with its installer and build a program
         run: |
-          foreach ($name in 'CHIMERA_CLANG', 'CHIMERA_LLVM_LIBRARY', 'CHIMERA_RUNTIME_LIBRARY', 'CHIMERA_AR') { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
+          foreach ($name in 'CHIMERA_CLANG', 'CHIMERA_LLVM_LIBRARY', 'CHIMERA_RUNTIME_LIBRARY', 'CHIMERA_AR', 'CHIMERA_STD', 'CHIMERA_TARGETS') { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
           $prefix = Join-Path $env:RUNNER_TEMP 'chimera'
           if ($IsWindows) {
             ./scripts/release/install.ps1 -Archive 'artifacts/release/chi-${{ matrix.platform.rid }}.zip' -Prefix $prefix -NoPath

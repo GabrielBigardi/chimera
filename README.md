@@ -11,8 +11,9 @@ of the standard library. Every example in them is compiled and run by the test s
 The compiler implements the language described in the specification, from variables
 and functions through structs, enums, interfaces, generics, classes, errors and
 concurrency, plus modules, local packages, the `std` library and the `chi` tools.
-It uses C# on .NET 10, LLVMSharp.Interop 20.1.2 and the LLVM 20 C API. The
-runtime is C11. LLVM's major version is checked before code generation; Windows
+It's written in Chimera itself, in [`selfhost/`](selfhost), and uses the LLVM 20 C API. The
+runtime is C11. The first compiler, in C# on .NET 10 ([`compiler/`](compiler)), still builds it
+the first time and checks it in the tests. LLVM's major version is checked before code generation; Windows
 uses LLVM 20.1.8 and verifies downloaded archives against the official release's
 SHA-256 digest. Linux and macOS install the LLVM 20 packages, allowing patch updates
 within that major version.
@@ -59,7 +60,7 @@ Supported features include:
 - `chi fmt` (canonical style, `--check` for CI), `chi doc` (Markdown from `///`) and
   `chi lsp`, a language server, with a [VS Code extension](editors/vscode).
 
-The standard library lives in [`std/`](std) as Chimera source embedded in the compiler,
+The standard library lives in [`std/`](std) as Chimera source that comes with the compiler,
 on top of C runtime functions:
 
 | Module | What it does |
@@ -136,18 +137,22 @@ With the prerequisites below in place, install `chi` from this repository:
 ./scripts/install.ps1
 ```
 
-It builds the runtime, publishes a self-contained `chi` into `~/.chimera/bin`, records
-where clang and LLVM 20 are in `~/.chimera/bin/toolchain.json`, checks that the
+This `chi` is the compiler written in Chimera ([`selfhost/`](selfhost)), as in every release
+after 0.6.0. The C# compiler builds it first, and then it builds itself; the two must be the same. The script
+also builds the runtime, puts both into `~/.chimera/bin` with the standard library and LLVM 20's
+library, records where clang is in `~/.chimera/bin/toolchain.json`, checks that the
 installed `chi` builds a program with no `CHIMERA_*` variables set, and adds
 `~/.chimera/bin` to your user `PATH` on Windows (on Linux and macOS it prints the line
 to add to your shell profile). Run it again after pulling changes; `-Prefix` installs
 elsewhere, `-NoPath` leaves `PATH` alone, and `-Uninstall` removes it. On Windows, run
 `./scripts/setup-llvm-windows.ps1` first if LLVM 20 isn't installed.
 
-`chi doctor` shows where `chi` found clang, llvm-ar, LLVM and the runtime. Without
-`toolchain.json`, it looks for them in the `CHIMERA_*` variables, next to `chi`, in the
+`chi doctor` shows where `chi` found clang, llvm-ar, LLVM, the runtime and the standard
+library. It looks for clang in `CHIMERA_CLANG`, `toolchain.json`, its own folder, the
 usual LLVM 20 install locations (`Program Files/LLVM`, Homebrew's `llvm@20`,
-`/usr/lib/llvm-20`) and on `PATH`.
+`/usr/lib/llvm-20`) and on `PATH`; for the runtime and the standard library in
+`CHIMERA_RUNTIME_LIBRARY` and `CHIMERA_STD`, and then in its own folder. LLVM is loaded when
+`chi` starts, as `LLVM-C.dll`, `libLLVM-C.so` or `libLLVM-C.dylib` from that folder.
 
 ## Building for other systems
 
@@ -244,8 +249,8 @@ the C API DLL match the requested architecture. Otherwise it uses the verified
 repository cache or downloads the pinned archive with visible progress, a
 three-minute limit per attempt and one retry. CI limits the setup step to ten minutes.
 LLVM's own ARM64 release can't generate WebAssembly, so on ARM64 the scripts leave
-`CHIMERA_LLVM_LIBRARY` unset and use the LLVM library from the libLLVM package instead,
-the one `chi` is published with.
+`CHIMERA_LLVM_LIBRARY` unset and use the library that `scripts/fetch-llvm.ps1` downloads
+instead, the one `chi`'s release packages have.
 
 On Linux, install `clang-20`, `llvm-20`, `libllvm20` and `ninja-build` from
 [apt.llvm.org](https://apt.llvm.org/). On macOS, use `brew install llvm@20 ninja`.
@@ -260,11 +265,11 @@ Set these variables to your installed files before invoking `scripts/build.ps1`:
 The build script compiles and tests the C runtime, restores locked NuGet packages,
 builds the compiler with warnings treated as errors, and runs every xUnit test.
 There are no optional skips for a missing LLVM installation. `-Publish` also builds
-a compiler with a self-contained .NET runtime, includes the C runtime archive,
-and uses that published compiler to run Hello, world!, a local package, and its
-Chimera tests. It writes
-`artifacts/chi-<RID>.tar.gz`. LLVM, Clang and the platform C SDK are external
-prerequisites for the published compiler.
+`chi`, the compiler in Chimera, with [`scripts/build-chi.ps1`](scripts/build-chi.ps1): a folder
+with everything it needs besides Clang and the platform C SDK, and nothing of .NET. It uses
+that `chi` to run Hello, world!, a local package, and its Chimera tests, and writes
+`artifacts/chi-<RID>.tar.gz`. Except on Windows x64, which has LLVM's own release, LLVM's library
+comes from the libLLVM package on nuget.org, which needs nothing else from the system.
 
 For example, after building on Windows:
 
@@ -350,7 +355,8 @@ c-runtime = "dynamic"
 `[native.windows]`, `[native.linux]` and `[native.macos]` add libraries for one
 operating system; macOS can list `frameworks`, and Windows can choose
 `subsystem = "windows"` for a program without a console and `c-runtime = "dynamic"`
-for libraries built for the DLL C runtime (most prebuilt MSVC libraries).
+for libraries built for the DLL C runtime (most prebuilt MSVC libraries). A shared library
+from `library-paths` goes next to the program, which finds it there on every system.
 `@layout("C")` structs cross C calls by value, following the C calling convention of
 each supported platform. A function-typed parameter of an `@extern` function, such as
 `compare: (u8*, u8*) => i32`, takes a Chimera function or a lambda without captures as

@@ -5,10 +5,9 @@ artifacts/release/chi-<rid>.tar.gz elsewhere.
 
 .DESCRIPTION
 Run scripts/build.ps1 -Configuration Release -RuntimeIdentifier <rid> -Publish first. The archive
-holds what goes in <prefix>/bin: chi, its runtime library, and the LLVM it generates code with
-(from the libLLVM package, published with chi). On Windows it also holds clang, lld-link and
-llvm-ar from LLVM 20, found beside CHIMERA_CLANG or in .tools, so linking needs nothing else but
-Visual Studio's C++ libraries. On Linux and macOS, the system's clang links. The archive's names
+holds what goes in <prefix>/bin: chi, its runtime library, the standard library and the LLVM it
+generates code with. On Windows it also holds clang, lld-link and llvm-ar from LLVM 20, found
+beside CHIMERA_CLANG or in .tools, so linking needs nothing else but Visual Studio's C++ libraries. On Linux and macOS, the system's clang links. The archive's names
 carry no version, so a release's assets can be linked as releases/latest/download/<name>.
 
 Every archive also holds the target kits in artifacts/targets (or build/targets), in
@@ -36,12 +35,6 @@ $stagePath = Join-Path $releasePath "stage-$RuntimeIdentifier"
 if (Test-Path -LiteralPath $stagePath) { Remove-Item -LiteralPath $stagePath -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stagePath | Out-Null
 Copy-Item -Path (Join-Path $publishPath '*') -Destination $stagePath -Recurse
-
-# The LLVM license covers the libLLVM published with chi, and on Windows clang and lld too.
-$packages = (& dotnet nuget locals global-packages --list) -replace '^global-packages:\s*', ''
-$license = Get-ChildItem -Path (Join-Path $packages.Trim() 'libllvm') -Filter 'LICENSE.TXT' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-if (!$license) { throw "LLVM's LICENSE.TXT wasn't found in the libLLVM package under $packages; run dotnet restore" }
-Copy-Item -LiteralPath $license.FullName -Destination (Join-Path $stagePath 'LLVM-LICENSE.txt')
 
 if ($windows) {
     $architecture = $RuntimeIdentifier.Split('-')[1]

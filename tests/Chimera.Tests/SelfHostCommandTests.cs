@@ -23,21 +23,12 @@ public sealed class SelfHostCommandTests(SelfHostCommandTests.Command chi)
         public Command() => program = new(Build);
         public Task<string> Program => program.Value;
 
-        public Dictionary<string, string> Environment
+        public Dictionary<string, string> Environment => new()
         {
-            get
-            {
-                var library = Path.GetDirectoryName(Path.GetFullPath(LlvmLibrary))!;
-                var search = OperatingSystem.IsWindows() ? "PATH" : OperatingSystem.IsMacOS() ? "DYLD_LIBRARY_PATH" : "LD_LIBRARY_PATH";
-                return new()
-                {
-                    [search] = library + Path.PathSeparator + System.Environment.GetEnvironmentVariable(search),
-                    ["CHIMERA_STD"] = Path.Combine(AppContext.BaseDirectory, "std"),
-                    ["CHIMERA_CLANG"] = Toolchain.Clang,
-                    ["CHIMERA_RUNTIME_LIBRARY"] = Toolchain.FindRuntimeLibrary().Path,
-                };
-            }
-        }
+            ["CHIMERA_STD"] = Path.Combine(AppContext.BaseDirectory, "std"),
+            ["CHIMERA_CLANG"] = Toolchain.Clang,
+            ["CHIMERA_RUNTIME_LIBRARY"] = Toolchain.FindRuntimeLibrary().Path,
+        };
 
         private static string LlvmLibrary
         {
@@ -53,18 +44,15 @@ public sealed class SelfHostCommandTests(SelfHostCommandTests.Command chi)
         {
             var package = Path.Combine(folder.Path, "selfhost");
             TestSupport.CopyDirectory(Path.Combine(AppContext.BaseDirectory, "selfhost"), package);
-            // What link-llvm.ps1 and link-llvm.sh do.
-            var link = Directory.CreateDirectory(Path.Combine(package, "chi", "llvm")).FullName;
-            if (OperatingSystem.IsWindows())
-            {
-                var functions = Regex.Matches(File.ReadAllText(Path.Combine(package, "chi", "src", "backend.chi")), "@extern\\(\"C\", \"(\\w+)\"\\)").Select(match => match.Groups[1].Value);
-                var definition = Path.Combine(link, "LLVM-C.def");
-                File.WriteAllLines(definition, ["LIBRARY " + Path.GetFileNameWithoutExtension(LlvmLibrary), "EXPORTS", .. functions]);
-                var (lld, arguments, _) = Toolchain.FindLld("link");
-                var made = await TestSupport.Run(lld, [.. arguments, "/lib", "/def:" + definition, "/machine:" + (TargetPlatform.Host.IsX64 ? "x64" : "arm64"), "/out:" + Path.Combine(link, "LLVM-C.lib")]);
-                Assert.True(made.ExitCode == 0, made.Output + made.Error);
-            }
-            else { File.CreateSymbolicLink(Path.Combine(link, OperatingSystem.IsMacOS() ? "libLLVM-C.dylib" : "libLLVM-C.so"), Path.GetFullPath(LlvmLibrary)); }
+            var script = Path.Combine(package, "chi", OperatingSystem.IsWindows() ? "link-llvm.ps1" : "link-llvm.sh");
+            var made = await (OperatingSystem.IsWindows()
+                ? TestSupport.Run("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-Llvm", Path.GetDirectoryName(Toolchain.FindLld("link").Path)!,
+                    "-Architecture", TargetPlatform.Host.IsX64 ? "x64" : "arm64"])
+                : TestSupport.Run("bash", [script], environment: new Dictionary<string, string> { ["CHIMERA_CLANG"] = Toolchain.Clang }));
+            Assert.True(made.ExitCode == 0, made.Output + made.Error);
+            // chi loads LLVM from its own folder, by this name.
+            if (OperatingSystem.IsWindows()) { File.Copy(LlvmLibrary, Path.Combine(folder.Path, "LLVM-C.dll")); }
+            else { File.CreateSymbolicLink(Path.Combine(folder.Path, OperatingSystem.IsMacOS() ? "libLLVM-C.dylib" : "libLLVM-C.so"), Path.GetFullPath(LlvmLibrary)); }
             var path = Path.Combine(folder.Path, "chi" + (OperatingSystem.IsWindows() ? ".exe" : ""));
             var build = await TestSupport.Cli(["build", Path.Combine(package, "chi"), "-o", path, .. TestSupport.BuildOptions], seconds: 300);
             Assert.True(build.ExitCode == 0, build.Output + build.Error);

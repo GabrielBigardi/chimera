@@ -66,12 +66,19 @@ try {
     [IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked)
     if (!(Test-Path -LiteralPath (Join-Path $unpacked 'chi.exe'))) { throw "$name has no chi.exe" }
 
+    # The old folder makes room under another name, which works even while an editor runs `chi lsp` from it. What
+    # can't be deleted yet is deleted by the next installation.
+    $parentPath = Split-Path -Parent $binPath
+    New-Item -ItemType Directory -Force -Path $parentPath | Out-Null
+    $oldPath = $null
     if (Test-Path -LiteralPath $binPath) {
-        try { Remove-Item -LiteralPath $binPath -Recurse -Force }
-        catch { throw "$binPath couldn't be replaced: $($_.Exception.Message). If an editor is running ``chi lsp`` from it, close the editor and run this again." }
+        $oldPath = "$binPath.old-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+        try { Move-Item -LiteralPath $binPath -Destination $oldPath }
+        catch { throw "$binPath couldn't be replaced, and is as it was: $($_.Exception.Message) If a terminal or a program is working in it, close that and run this again." }
     }
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $binPath) | Out-Null
     Move-Item -LiteralPath $unpacked -Destination $binPath
+    foreach ($old in Get-ChildItem -LiteralPath $parentPath -Directory -Filter 'bin.old-*') { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($oldPath -and (Test-Path -LiteralPath $oldPath)) { Write-Host 'An editor still runs the chi that was there; restart it to use this one.' }
     $chi = Join-Path $binPath 'chi.exe'
     Write-Host "Installed $(& $chi --version) in $binPath"
 
@@ -84,7 +91,7 @@ try {
     }
 
     # Check that programs build, without settings meant for a development copy of chi.
-    foreach ($variable in 'CHIMERA_CLANG', 'CHIMERA_LLVM_LIBRARY', 'CHIMERA_RUNTIME_LIBRARY', 'CHIMERA_AR') { Remove-Item "Env:$variable" -ErrorAction SilentlyContinue }
+    foreach ($variable in 'CHIMERA_CLANG', 'CHIMERA_LLVM_LIBRARY', 'CHIMERA_RUNTIME_LIBRARY', 'CHIMERA_AR', 'CHIMERA_STD', 'CHIMERA_TARGETS') { Remove-Item "Env:$variable" -ErrorAction SilentlyContinue }
     Write-Host ''
     & $chi doctor
     $healthy = $LASTEXITCODE -eq 0

@@ -305,6 +305,8 @@ public static class Program
         string[] platformOptions = OperatingSystem.IsWindows() ? ["-fuse-ld=lld", .. subsystem, .. cRuntime, "-Xlinker", "shell32.lib"] :
             OperatingSystem.IsLinux() ? ["-lm", "-pthread", "-ldl"] : ["-lm", "-pthread"];
         if (!release && OperatingSystem.IsWindows()) { platformOptions = [.. platformOptions, "-Xlinker", "/debug"]; }
+        // As on Windows, a program finds the shared libraries that it brings next to itself.
+        if (!OperatingSystem.IsWindows() && native.LibraryPaths.Count > 0) { platformOptions = [.. platformOptions, "-Wl,-rpath," + (OperatingSystem.IsLinux() ? "$ORIGIN" : "@executable_path")]; }
         var nativeOptions = new List<string>();
         foreach (var directory in native.LibraryPaths)
         {
@@ -384,6 +386,7 @@ public static class Program
                 "-dynamic-linker", arm ? "/lib/" + loader : "/lib64/" + loader, "-o", outputPath, Kit("start.o"), .. objects, Kit("libchimera_runtime.a")]);
             arguments.AddRange(native.LibraryPaths.Select(directory => "-L" + directory));
             arguments.AddRange(native.Libraries.Select(name => "-l" + name));
+            if (native.LibraryPaths.Count > 0) { arguments.AddRange(["-rpath", "$ORIGIN"]); }
             arguments.AddRange([.. Builtins("libclang_rt.builtins.a"), "--as-needed", Kit("libm.so.6"), Kit("libc.so.6"), Kit(loader)]);
         }
         else

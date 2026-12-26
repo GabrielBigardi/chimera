@@ -50,6 +50,35 @@ public sealed class CInteropTests
         Assert.Equal("42\n", result.Output);
     }
 
+    // A program that brings a shared library finds it next to itself, on every system, and also when it's linked for
+    // this system with a kit.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ASharedLibraryNextToTheProgramIsFound(bool withKit)
+    {
+        var host = TargetPlatform.Host.RuntimeIdentifier;
+        if (withKit && !File.Exists(Path.Combine(Toolchain.FindTargetKit(TargetPlatform.Host).Path, "kit.txt"))) { return; }
+        using var temp = new TemporaryDirectory();
+        var library = Directory.CreateDirectory(Path.Combine(temp.Path, "c")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(library, "answer.c"), (OperatingSystem.IsWindows() ? "__declspec(dllexport) " : "") + "int answer(void) { return 42; }\n");
+        var (file, options) = OperatingSystem.IsWindows() ? ("answer.dll", new[] { "-fuse-ld=lld" }) : OperatingSystem.IsMacOS() ?
+            ("libanswer.dylib", ["-Wl,-install_name,@rpath/libanswer.dylib"]) : ("libanswer.so", ["-fPIC", "-Wl,-soname,libanswer.so"]);
+        var made = await TestSupport.Run(TestSupport.Clang, ["-shared", .. options, Path.Combine(library, "answer.c"), "-o", Path.Combine(library, file)]);
+        Assert.True(made.ExitCode == 0, made.Error);
+        Package(temp.Path, "app", "[native]\nlibraries = [\"answer\"]\nlibrary-paths = [\"c\"]\n");
+        Source(temp.Path, "main", "@extern(\"C\", \"answer\")\nfunction answer(): i32\n\nfunction main()\n{\n    unsafe { print(answer()) }\n}\n");
+        var program = Path.Combine(temp.Path, "out", "app" + (OperatingSystem.IsWindows() ? ".exe" : ""));
+        string[] target = withKit ? ["--target", host] : [];
+        var build = await TestSupport.Cli(["build", .. TestSupport.BuildOptions, .. target, "-o", program], temp.Path);
+        Assert.True(build.ExitCode == 0, build.Output + build.Error);
+        // Only next to the program, which runs from another folder.
+        File.Move(Path.Combine(library, file), Path.Combine(temp.Path, "out", file));
+        var result = await TestSupport.Run(program, [], library);
+        Assert.True(result.ExitCode == 0, result.Error);
+        Assert.Equal("42\n", result.Output.Replace("\r\n", "\n", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task ACFunctionCanHaveADifferentChimeraName()
     {
