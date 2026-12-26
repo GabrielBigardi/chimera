@@ -220,7 +220,7 @@ public sealed class SelfHostTests(SelfHostTests.Compiler compiler) : IClassFixtu
 
         var list = Path.Combine(temporary.Path, "programs.txt");
         await File.WriteAllLinesAsync(list, programs.Select(item => string.Join('\t', item.Modules.Select(module => $"{module.Key}={module.Path}"))));
-        var (bound, skipped, clean) = (0, 0, 0);
+        var (bound, clean) = (0, 0);
         var differences = await Differences(program, platform is null ? [command, list, library] : [command, list, library, platform], programs.Count, (index, line) =>
         {
             var (name, modules) = programs[index];
@@ -232,7 +232,6 @@ public sealed class SelfHostTests(SelfHostTests.Compiler compiler) : IClassFixtu
                 if (name.StartsWith("generated", StringComparison.Ordinal) || name.StartsWith("written", StringComparison.Ordinal) && !name.Contains("disturbed", StringComparison.Ordinal)) { return $"{name} doesn't parse: {parsed.First(module => module.Errors.Count > 0).Errors[0].Message}"; }
                 return actual.RootElement.ValueKind == JsonValueKind.Null ? null : $"{name}: should have syntax errors";
             }
-            if (actual.RootElement.GetProperty("needsLargeNumbers").GetBoolean()) { Interlocked.Increment(ref skipped); return null; }
             if (platform is not null)
             {
                 Interlocked.Increment(ref bound);
@@ -249,7 +248,7 @@ public sealed class SelfHostTests(SelfHostTests.Compiler compiler) : IClassFixtu
         Assert.True(differences.IsEmpty, $"{differences.Count} of {programs.Count} programs differ:\n{string.Join("\n", differences.Order(StringComparer.Ordinal)
             .GroupBy(item => System.Text.RegularExpressions.Regex.Replace(item[(item.IndexOf(": .", StringComparison.Ordinal) + 2)..], "[0-9]+", "#")).OrderByDescending(group => group.Count()).Take(12).Select(group => $"{group.Count()} like {group.First()}"))}");
         var (programsBound, withoutErrors, withErrors) = platform is not null ? copies == 0 ? (130, 110, 10) : (480, 170, 250) : command == "copies" ? (300, 100, 100) : (900, 200, 400);
-        Assert.True(bound > programsBound && clean > withoutErrors && bound - clean > withErrors && skipped < 40, $"{bound} bound, {clean} of them without errors, {skipped} skipped");
+        Assert.True(bound > programsBound && clean > withoutErrors && bound - clean > withErrors, $"{bound} bound, {clean} of them without errors");
     }
 
     // The same choices for a file every time, and in every run of the tests.
@@ -283,6 +282,7 @@ public sealed class SelfHostTests(SelfHostTests.Compiler compiler) : IClassFixtu
             vary(name, text, Add);
         }
         for (var seed = 1; seed <= Programs; seed++) { Add($"generated program {seed}", Generate(new Random(seed), onlyValid)); }
+        foreach (var (text, index) in SelfHostPrograms.Deep.Select((text, index) => (text, index))) { Add($"deep source {index}", text + "\nfunction main() { }\n"); }
         Assert.True(sources.Count > 1000, $"only {sources.Count} sources");
         var list = Path.Combine(temporary.Path, "sources.txt");
         await File.WriteAllLinesAsync(list, sources.Select(source => source.Path));
@@ -846,8 +846,12 @@ public sealed class SelfHostTests(SelfHostTests.Compiler compiler) : IClassFixtu
                     Same($"{bytes[span.Start]}+{bytes[end] - bytes[span.Start]}", $"{actual.GetProperty("start")}+{actual.GetProperty("length")}", path);
                     return;
                 case BigInteger number:
-                    var large = BigInteger.Abs(number) > ulong.MaxValue;
-                    Same(large ? "large" : BigInteger.Abs(number).ToString(), actual.GetProperty("large").GetBoolean() ? "large" : actual.GetProperty("magnitude").ToString(), path);
+                    // The first 64 bits of a number that's longer, the last one set if any after them is.
+                    var size = BigInteger.Abs(number);
+                    var dropped = (int)Math.Max(size.GetBitLength() - 64, 0);
+                    var first = size >> dropped;
+                    if (first << dropped != size) { first |= 1; }
+                    Same($"{first} and {dropped} bits", $"{actual.GetProperty("magnitude")} and {actual.GetProperty("dropped")} bits", path);
                     Same(number.Sign < 0, actual.GetProperty("negative").GetBoolean(), path + ".negative");
                     return;
                 case ITuple tuple:
@@ -967,7 +971,6 @@ public sealed class SelfHostTests(SelfHostTests.Compiler compiler) : IClassFixtu
                 }),
                 problems = binder.Problems.Select(Problem),
                 aborted = stopped is null ? null : Problem(stopped.Errors[0]),
-                needsLargeNumbers = false,
                 bodies = command is "bodies" or "copies" ? new TreeWriter(Describe).Bodies(binder) : [],
                 tables = Tables.Select(table => $"{Describe(table.Type)} as {Describe(table.Interface)}: {string.Join(", ", table.Entries.Select(entry => $"{entry.Method?.LinkName ?? "-"} {entry.Field?.Name ?? "-"}"))}"),
                 warnings = binder.Diagnostics.Select(Problem)

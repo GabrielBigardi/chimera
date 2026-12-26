@@ -3,16 +3,19 @@
 import { Token } from lexer
 import { Diagnostic, Span } from source
 
-/// A whole number as written, which may be too large for any type. The largest that can be right
-/// is a `u64`.
+/// A whole number as written, of any size. The largest that an integer type holds is a `u64`'s; larger ones can only be
+/// rounded, to a floating-point type.
 export struct Whole
 {
     negative: bool = false
+    /// The number without its sign, or the first 64 bits of one that's larger. If any of the bits after those is set, so is
+    /// the last of these, which is enough to round it right.
     magnitude: u64 = 0
-    /// Whether it doesn't fit `magnitude`.
-    large: bool = false
+    /// How many bits come after `magnitude`.
+    dropped: int = 0
 
-    negated: Whole => this with { negative: !negative && (large || magnitude > 0) }
+    large: bool => dropped > 0
+    negated: Whole => this with { negative: !negative && magnitude > 0 }
     digits: string => (negative ? "-" : "") + "{magnitude}"
 }
 

@@ -8,6 +8,7 @@ import std.env
 import std.fs
 import std.json
 import std.path
+import std.process
 
 export var version := "0.6.0"
 
@@ -43,6 +44,24 @@ export function hostTarget(): Target
 
 /// The folder that chi is in.
 export function homeFolder(): string => path.parent(path.normalize(env.programPath)) ?? "."
+
+/// How many processors this computer has.
+export function processorCount(): int
+{
+    var known := int.parse(env.get("NUMBER_OF_PROCESSORS") ?? "")
+    if (known != null)
+    {
+        return known
+    }
+    try
+    {
+        return int.parse(process.run("getconf", ["_NPROCESSORS_ONLN"]).output.trim()) ?? 4
+    }
+    catch (_: process.ProcessError)
+    {
+        return 4
+    }
+}
 
 function executable(name: string): string => isWindows() ? "{name}.exe" : name
 

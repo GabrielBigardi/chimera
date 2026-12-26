@@ -40,14 +40,17 @@ function wrapped(bits: u64, type: TypeInfo): syntax.Whole
 function whole(negative: bool, magnitude: u64): syntax.Whole =>
     syntax.Whole(negative: negative && magnitude > 0, magnitude: magnitude)
 
-/// The exact sum, `large` when it doesn't fit 64 bits and a sign.
+/// What's in place of a result that needs more than 64 bits and a sign, which no integer type holds.
+export function tooLarge(negative: bool): syntax.Whole => syntax.Whole(negative: negative, magnitude: 1, dropped: 64)
+
+/// The exact sum, or `tooLarge`.
 function sum(a: syntax.Whole, b: syntax.Whole): syntax.Whole
 {
     if (a.negative == b.negative)
     {
         if (a.magnitude > 18446744073709551615 - b.magnitude)
         {
-            return syntax.Whole(negative: a.negative, large: true)
+            return tooLarge(a.negative)
         }
         return whole(a.negative, a.magnitude + b.magnitude)
     }
@@ -59,7 +62,7 @@ function product(a: syntax.Whole, b: syntax.Whole): syntax.Whole
     var negative := a.negative != b.negative
     if (a.magnitude > 0 && b.magnitude > 18446744073709551615 / a.magnitude)
     {
-        return syntax.Whole(negative: negative, large: true)
+        return tooLarge(negative)
     }
     return whole(negative, a.magnitude * b.magnitude)
 }
@@ -77,12 +80,20 @@ function isLess(a: syntax.Whole, b: syntax.Whole): bool
     return a.negative ? a.magnitude > b.magnitude : a.magnitude < b.magnitude
 }
 
-/// The floating-point number nearest to an integer.
+/// The number of a floating-point type nearest to a whole one, which `isFinite` says whether the type has.
 export function nearest(value: syntax.Whole, bits: int): float
 {
-    var size := bits == 32 ? value.magnitude as f32 as float : value.magnitude as float
+    mut var size := bits == 32 ? value.magnitude as f32 as float : value.magnitude as float
+    // Doubling is exact, so the number is rounded only once.
+    for (_ in 0..<value.dropped)
+    {
+        size *= 2.0
+    }
     return value.negative ? -size : size
 }
+
+/// Whether a number that's rounded to a floating-point type isn't too large for it.
+export function isFinite(value: float, bits: int): bool => bits == 32 ? isSmall(value) : value - value == 0.0
 
 /// Whether an `f32` holds `value` without becoming infinite, when it isn't already.
 export function fitsF32(value: float): bool => isSmall(value) || value.abs() > 1.7976931348623157e308 || value != value

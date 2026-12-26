@@ -93,13 +93,51 @@ function runTest(file: string, number: int, timeout: float): Ended
     {
         if (clock.seconds > timeout)
         {
-            child.kill()
+            endAll(child)
             child.wait()
             return { exitCode: 1, output: await output, errors: "test timed out after {timeout.format(0)} seconds\n" + await errors }
         }
         time.sleep(2)
     }
     return { exitCode: child.wait(), output: await output, errors: await errors }
+}
+
+/// Ends a program and those that it has started, which could go on forever and keep its output open.
+function endAll(child: process.Child)
+{
+    try
+    {
+        if (isWindows())
+        {
+            process.run("taskkill", ["/T", "/F", "/PID", "{child.id}"])
+        }
+        else
+        {
+            // Each line has a program and the one that started it.
+            var running := process.run("ps", ["-A", "-o", "pid=,ppid="])
+                .output
+                .split("\n")
+                .map(line => line.split(" ").filter(part => !part.isEmpty))
+                .filter(parts => parts.length == 2)
+            mut var family := ["{child.id}"]
+            mut var i := 0
+            while (i < family.length)
+            {
+                for (parts in running)
+                {
+                    if (parts[1] == family[i] && !family.contains(parts[0]))
+                    {
+                        family.push(parts[0])
+                    }
+                }
+                i += 1
+            }
+            process.run("kill", ["-9"] + family)
+        }
+    }
+    catch (_: process.ProcessError)
+    { }
+    child.kill()
 }
 
 function readAll(child: process.Child, isErrors: bool): string

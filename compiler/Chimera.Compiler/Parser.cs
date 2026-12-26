@@ -645,8 +645,9 @@ public sealed class Parser
             }
             type = new NamedTypeSyntax(name, arguments, start);
         }
-        while (true)
+        for (var suffixes = 0; ; suffixes++)
         {
+            if (suffixes > 256) { throw Error(Current.Span, "type is too deeply nested", "use a simpler type"); }
             if (Match("?")) { type = new OptionalTypeSyntax(type, type.Span); }
             else if (At("*") && Previous.Span.Start + Previous.Span.Length == Current.Span.Start) { Take(); type = new PointerTypeSyntax(type, type.Span); }
             else if (At("[") && (Peek(1).Text == "]" || Peek(1).Kind == TokenKind.Integer && Peek(2).Text == "]"))
@@ -793,9 +794,11 @@ public sealed class Parser
         return new ExpressionStatement(expression, expression.Span);
     }
 
-    private IfStatement ParseIf()
+    // `before` is how many `if`s came before this one, each in the `else` of the last.
+    private IfStatement ParseIf(int before = 0)
     {
         var start = Expect("if");
+        if (before > 256) { throw Error(start.Span, "too many `else if`s in a row", "use a `switch`, or split the code into functions"); }
         var condition = Parenthesized();
         var then = ParseBlock();
         Statement? otherwise = null;
@@ -803,7 +806,7 @@ public sealed class Parser
         {
             SkipLines();
             Take();
-            otherwise = At("if") ? ParseIf() : ParseBlock();
+            otherwise = At("if") ? ParseIf(before + 1) : ParseBlock();
         }
         return new(condition, then, otherwise, start.Span);
     }

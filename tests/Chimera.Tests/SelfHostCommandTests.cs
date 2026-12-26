@@ -186,8 +186,10 @@ public sealed class SelfHostCommandTests(SelfHostCommandTests.Command chi)
         twins.SameFile("app/src/main.chi");
         await twins.Run("app", ["test", .. mode]);
         twins.SameObjects(Path.Combine("app", "build", ".chi-cache", TestSupport.Release ? "tests.release" : "tests.debug"));
-        twins.Write("app/src/more.chi", "import std.time\n\ntest \"fails\"\n{\n    assertEqual([1], [2])\n}\n\ntest \"traps\"\n{\n    print(\"before\")\n    panic(\"stop\")\n}\n\n" +
-            "test \"sleeps é\"\n{\n    time.sleep(60_000)\n}\n\ntest \"passes\"\n{\n    print(\"quiet\")\n}\n");
+        twins.Write("app/src/more.chi", "import std.env\nimport std.process\nimport std.time\n\ntest \"fails\"\n{\n    assertEqual([1], [2])\n}\n\ntest \"traps\"\n{\n    print(\"before\")\n    panic(\"stop\")\n}\n\n" +
+            "test \"sleeps é\"\n{\n    time.sleep(60_000)\n}\n\ntest \"passes\"\n{\n    print(\"quiet\")\n}\n\n" +
+            // What a test starts ends with it, or `chi test` would wait for that too.
+            "test \"starts another\"\n{\n    var other := process.start(env.programPath(), [\"3\"])\n    print(other.running())\n    time.sleep(200_000)\n}\n");
         Assert.Equal(1, (await twins.Run("app", ["test", "--timeout", "3", .. mode])).ExitCode);
         Assert.Equal(0, (await twins.Run("app", ["test", "--filter", "asses", .. mode])).ExitCode);
         Assert.Equal(0, (await twins.Run("app", ["test", "--filter", "no such test", .. mode])).ExitCode);

@@ -19,7 +19,7 @@ import std.hash
 import std.path
 import std.process
 import std.random
-import { findLibrary, isWindows, version } from toolchain
+import { findLibrary, isWindows, processorCount, version } from toolchain
 
 /// Thrown when a command can't do its work, with what to show the user.
 export struct CommandError impl Error
@@ -129,10 +129,6 @@ export function bind(
         program.bindDeclarations()
         program.bindBodies(includeTests)
         program.checkProgram(requireMain)
-        if (program.needsLargeNumbers)
-        {
-            throw CommandError(message: "a whole number too large for a u64 is needed as a float, which this compiler can't work out yet")
-        }
         var functions := program.declaredFunctions
         // Some mistakes, such as generic functions that need endless copies, only show in the copies.
         program.copyGenerics()
@@ -248,12 +244,12 @@ function compileTo(code: string, target: Target, object: string, isRelease: bool
 /// chi, which compile it at the same time.
 function compileMissing(missing: Missing[], target: Target, isRelease: bool)
 {
-    var workers := (int.parse(env.get("NUMBER_OF_PROCESSORS") ?? "") ?? 4)
-        .min(16)
-        .min(missing.length)
     // Optimizing takes longer, so less code is worth starting processes for.
     var worthwhile := isRelease ? 300_000 : 2_000_000
-    if (workers < 2 || missing.map(item => item.text.byteLength).sum() < worthwhile)
+    var isWorthwhile := missing.length > 1 &&
+        missing.map(item => item.text.byteLength).sum() >= worthwhile
+    var workers := isWorthwhile ? processorCount().min(16).min(missing.length) : 1
+    if (workers < 2)
     {
         for (item in missing)
         {

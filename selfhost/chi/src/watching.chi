@@ -1,0 +1,233 @@
+/// `chi lsp` keeps working after a mistake in the compiler. Such a mistake, an index out of range for example, ends the
+/// program that has it, so the server is a process of its own, `chi --serve`, and this one passes messages between it and
+/// the editor. When the server ends, what the editor still waits for is answered with an error, and with the editor's next
+/// message a new server starts, which gets the open files again.
+import {
+    Json, find, idOf, messageOf, methodOf, readBody, readMessageBody, textAt, writeBody, writeMessage,
+} from protocol
+
+import std.env
+import { JsonValue } from std.json
+import std.process
+
+/// The request that a new server answers once it has read the open files.
+var readyRequest := "chi-ready"
+
+/// What the two tasks know about the server that runs now.
+shared class Status
+{
+    /// The requests that it hasn't answered, by their text.
+    private mut waiting: Map<string, Json> = [:]
+    private mut isRunning: bool = false
+    /// Whether it has read the open files without ending.
+    mut isReady: bool = false
+    mut isClosing: bool = false
+
+    begin()
+    {
+        isRunning = true
+        isReady = false
+    }
+
+    /// Notes a request, if there is one, for the server that's running, or returns false when none is.
+    ask(id: Json?): bool
+    {
+        if (isRunning && id != null) { waiting[id.text] = id }
+        return isRunning
+    }
+
+    answered(id: Json)
+    {
+        if (id.text == Json.Text(readyRequest).text)
+        {
+            isReady = true
+        }
+        waiting.remove(id.text)
+    }
+
+    /// The server is gone: gives the requests that it leaves without an answer.
+    end(): Json[]
+    {
+        isRunning = false
+        var left := waiting.keys.map(text => waiting[text] ?? .Null)
+        waiting = [:]
+        return left
+    }
+
+    close() { isClosing = true }
+}
+
+/// Runs the server for the editor on standard input and output, and returns the exit code.
+export function watch(): int
+{
+    var status := Status()
+    /// The text of each open file, by its address.
+    mut var files: Map<string, string> = [:]
+    /// The file that was opened or changed last.
+    mut var latest := ""
+    /// How many servers in a row ended while reading the same files.
+    mut var failures := 0
+    mut var server: process.Child? = null
+    mut var listening: Task<void>[] = []
+    while (true)
+    {
+        var body := readMessageBody()
+        if (body == null)
+        {
+            break
+        }
+        var message := messageOf(body)
+        var method := methodOf(message)
+        var changed := changedFile(method, message)
+        if (changed != null)
+        {
+            files[changed.uri] = changed.text
+            latest = changed.uri
+            failures = 0
+        }
+        if (method == "textDocument/didClose")
+        {
+            files.remove(textAt(message, ["params", "textDocument", "uri"]))
+        }
+        if (method == "exit")
+        {
+            status.close()
+        }
+        var id := idOf(message)
+        if (!status.ask(id))
+        {
+            failures = server == null || status.isReady || changed != null ? 0 : failures + 1
+            if (failures > 2)
+            {
+                throw process.ProcessError.Failed("chi lsp", "the server ends each time it starts")
+            }
+            var started := process.start(env.programPath(), ["--serve"])
+            server = started
+            status.begin()
+            listening.push(spawn listen(started, status))
+            // A file that the server can't read is left out the next time: the last one that changed, or else all of them.
+            for (uri in files.keys)
+            {
+                if (failures == 2 || failures == 1 && uri == latest)
+                {
+                    continue
+                }
+                send(started, opening(uri, files[uri] ?? ""))
+            }
+            send(started, "\{\"jsonrpc\":\"2.0\",\"id\":\"{readyRequest}\",\"method\":\"initialize\"\}")
+            status.ask(id)
+            // The new server has this file already.
+            if (changed != null)
+            {
+                continue
+            }
+        }
+        if (server != null)
+        {
+            send(server, body)
+        }
+        if (method == "exit")
+        {
+            break
+        }
+    }
+    status.close()
+    var last := server
+    if (last == null)
+    {
+        return 1
+    }
+    last.closeInput()
+    for (task in listening)
+    {
+        await task
+    }
+    return last.wait()
+}
+
+/// A server that has just ended can't be written to, which `listen` deals with.
+function send(server: process.Child, body: string)
+{
+    try
+    {
+        server.writeText("Content-Length: {body.byteLength}\r\n\r\n{body}")
+    }
+    catch (_: process.ProcessError)
+    { }
+}
+
+/// Passes on what a server writes, until it ends.
+function listen(server: process.Child, status: Status)
+{
+    while (true)
+    {
+        var body := readBody(() => server.readLine(), count => bytesOf(server, count))
+        if (body == null)
+        {
+            break
+        }
+        var message := messageOf(body)
+        var id := methodOf(message) == "" ? idOf(message) : null
+        if (id != null)
+        {
+            status.answered(id)
+        }
+        if (id == null || id.text != Json.Text(readyRequest).text)
+        {
+            writeBody(body.trim())
+        }
+    }
+    var left := status.end()
+    if (status.isClosing)
+    {
+        return
+    }
+    printError("chi lsp: the server ended because of a mistake in chi (exit code {server.wait()}), and starts again")
+    for (id in left)
+    {
+        writeMessage(["id": id, "error": .Object([
+            "code": .Whole(-32603),
+            "message": .Text("a mistake in chi ended the language server, which starts again"),
+        ])])
+    }
+}
+
+function bytesOf(server: process.Child, count: int): u8[]
+{
+    mut var bytes: u8[] = []
+    while (bytes.length < count)
+    {
+        var part := server.read(limit: count - bytes.length)
+        if (part.isEmpty)
+        {
+            break
+        }
+        bytes.append(part)
+    }
+    return bytes
+}
+
+function opening(uri: string, text: string): string => Json.Object([
+    "jsonrpc": .Text("2.0"),
+    "method": .Text("textDocument/didOpen"),
+    "params": .Object(["textDocument": .Object(["uri": .Text(uri), "text": .Text(text)])]),
+]).text
+
+/// The file that a message opens or changes, with its new text.
+function changedFile(method: string, message: JsonValue?): (uri: string, text: string)?
+{
+    var file := ["params", "textDocument"]
+    switch (method)
+    {
+        "textDocument/didOpen" => return (textAt(message, file + ["uri"]), textAt(message, file + ["text"]))
+        "textDocument/didChange" =>
+        {
+            if (find(message, ["params", "contentChanges"]) is .Array(changes) && !changes.isEmpty)
+            {
+                return (textAt(message, file + ["uri"]), textAt(changes.last, ["text"]))
+            }
+        }
+        _ => { }
+    }
+    return null
+}

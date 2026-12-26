@@ -73,8 +73,6 @@ export class Binder
     mut problems: Located[] = []
     /// How many statements and declarations have failed, with a report or silently.
     mut failures: int = 0
-    /// Whether a number too large for a `u64` was needed as a `float`, which isn't worked out yet.
-    mut needsLargeNumbers: bool = false
 
     // What's being bound in a function's body
     mut scope: Scope? = null

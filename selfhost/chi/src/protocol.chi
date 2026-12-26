@@ -7,6 +7,7 @@ import std.io
 import std.json
 import { JsonValue } from std.json
 import std.path
+import std.process
 
 /// Thrown when a request can't be answered, with one of the protocol's error codes.
 export struct ServerError impl Error
@@ -36,23 +37,51 @@ export enum Json
     }
 }
 
-/// The next message, or null when the client is gone.
-export function readMessage(): JsonValue?
+/// The JSON of the next message, or null when the client is gone.
+export function readMessageBody(): string? => readBody(io.readLine, io.readBytes)
+
+/// The JSON of the next message from what gives the next line, and up to as many bytes as it's asked for.
+export function readBody(
+    readLine: () => string? or process.ProcessError,
+    readBytes: (int) => u8[] or process.ProcessError,
+): string?
 {
     mut var length := -1
     while (true)
     {
-        var line := io.readLine()
+        var line := readLine()
         if (line == null) { return null }
-        if (line.isEmpty) { break }
+        if (line.trim().isEmpty) { break }
         if (line.toLower().startsWith("content-length:"))
         {
             length = int.parse(line.slice("content-length:".length).trim()) ?? -1
         }
     }
     if (length < 0) { throw ServerError(message: "a message needs a Content-Length header") }
-    var body := io.readBytes(length)
-    return body.length < length ? null : json.parse(string.fromUtf8Lossy(body))
+    var body := readBytes(length)
+    return body.length < length ? null : string.fromUtf8Lossy(body)
+}
+
+/// A message, or null for text that isn't JSON.
+export function messageOf(body: string): JsonValue?
+{
+    try
+    {
+        return json.parse(body)
+    }
+    catch (_: json.JsonError) { return null }
+}
+
+/// What a message asks for or says, empty for an answer.
+export function methodOf(message: JsonValue?): string =>
+    find(message, ["method"]) is .Text(name) ? name : ""
+
+/// What names a request in its answer, or null for a message that needs none.
+export function idOf(message: JsonValue?): Json? => switch (find(message, ["id"]))
+{
+    .Number(number) => .Whole(number as int)
+    .Text(text) => .Text(text)
+    _ => null
 }
 
 export function writeMessage(message: Map<string, Json>)
@@ -62,7 +91,11 @@ export function writeMessage(message: Map<string, Json>)
     {
         all[name] = message[name] ?? .Null
     }
-    var body := Json.Object(all).text
+    writeBody(Json.Object(all).text)
+}
+
+export function writeBody(body: string)
+{
     // `print` ends it with a line break, which is part of the JSON as far as the client can tell.
     print("Content-Length: {body.byteLength + 1}\r\n\r\n{body}")
 }

@@ -109,12 +109,11 @@ function generated(line: string, library: string, target: Target, mode: string):
         var code := mode == "modules" || mode == "units" ? emitter.emitModules(unitSize: 5_000)
             .map(module => "; {module.name}\n{module.text}")
             .join("") : emitter.emit()
-        return Generated(code: code, needsLargeNumbers: program.needsLargeNumbers).toJson()
+        return Generated(code: code).toJson()
     }
     catch (error: BindError)
     {
-        return Generated(error: error.message, needsLargeNumbers: program.needsLargeNumbers)
-            .toJson()
+        return Generated(error: error.message).toJson()
     }
 }
 
@@ -154,10 +153,15 @@ struct Generated
 {
     code: string? = null
     error: string? = null
-    needsLargeNumbers: bool
 }
 
 function main(args: string[])
+{
+    // Deeply nested code needs more stack than the main thread has on Windows. A task has enough.
+    await spawn run(args)
+}
+
+function run(args: string[])
 {
     if (args.length < 2)
     {

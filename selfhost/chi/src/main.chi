@@ -12,6 +12,7 @@ import std.path
 import std.process
 import { runTests } from testing
 import { hostTarget, version } from toolchain
+import { watch } from watching
 
 var usage := """
     usage: chi <check|build|run|test> [file.chi|package] [--release]
@@ -52,7 +53,8 @@ function main(args: string[]): int
 {
     try
     {
-        return run(args)
+        // Deeply nested code needs more stack than the main thread has on Windows. A task has enough.
+        return await spawn run(args)
     }
     catch (_: InvalidProgram)
     {
@@ -122,8 +124,10 @@ function run(args: string[]): int
             {
                 throw CommandError(message: "usage: chi lsp")
             }
-            return serve()
+            return watch()
         }
+        // What `chi lsp` starts to do the work.
+        "--serve" => return serve()
         _ => throw CommandError(message: "unknown command {args[0]}; use chi --help")
     }
     return 0

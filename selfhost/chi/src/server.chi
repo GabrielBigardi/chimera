@@ -17,10 +17,13 @@ import { ModuleId } from compiler.symbols
 import compiler.syntax
 import { types } from compiler.types
 import {
-    Json, ServerError, find, markdown, offsetAt, pathOf, range, readMessage, textAt, uriOf, writeMessage,
+    Json, ServerError, find, idOf, markdown, messageOf, methodOf, offsetAt, pathOf, range, readMessageBody, textAt, uriOf,
+    writeMessage,
 } from protocol
 
+import std.env
 import std.fs
+import std.json
 import { JsonValue } from std.json
 import std.path
 import { findLibrary, hostTarget, version } from toolchain
@@ -114,16 +117,12 @@ class Server
     {
         while (true)
         {
-            var message := readMessage()
-            if (message == null) { break }
-            var method := find(message, ["method"]) is .Text(name) ? name : ""
+            var body := readMessageBody()
+            if (body == null) { break }
+            var message := messageOf(body)
+            var method := methodOf(message)
             if (method == "exit") { break }
-            var id: Json? = switch (find(message, ["id"]))
-            {
-                .Number(number) => .Whole(number as int)
-                .Text(text) => .Text(text)
-                _ => null
-            }
+            var id := idOf(message)
             try
             {
                 var result := handle(method, find(message, ["params"]), isRequest: id != null)
@@ -151,6 +150,7 @@ class Server
 
     handle(method: string, parameters: JsonValue?, isRequest: bool): Json
     {
+        failOnPurpose(method, parameters)
         switch (method)
         {
             "initialize" => return capabilities
@@ -220,12 +220,26 @@ class Server
         "serverInfo": .Object(["name": .Text("chi"), "version": .Text(version)]),
     ])
 
+    /// Ends the server as a mistake in it would, when a test asks for one: at a method, or at a text in a file.
+    failOnPurpose(method: string, parameters: JsonValue?)
+    {
+        var fault := env.get("CHIMERA_TEST_SERVER_FAULT")
+        if (fault == null) { return }
+        if (method == fault || method.startsWith("textDocument/did") && json.format(parameters ?? .Null).contains(fault))
+        {
+            panic("a test asked for a mistake")
+        }
+    }
+
     // Files
 
     open(uri: string, text: string)
     {
         var file := pathOf(uri)
-        if (file == null) { return }
+        if (file == null)
+        {
+            return
+        }
         documents[placeOf(file)] = { uri: uri, path: file, source: source(native(file), text) }
         analyze(rootOf(file))
     }
@@ -250,20 +264,32 @@ class Server
         for (place in documents.keys)
         {
             var document := documents[place]
-            if (document != null) { open[place] = { path: document.path, text: document.source.text } }
+            if (document != null)
+            {
+                open[place] = { path: document.path, text: document.source.text }
+            }
         }
         for (place in replaced.keys)
         {
             var file := replaced[place]
-            if (file != null) { open[place] = file }
+            if (file != null)
+            {
+                open[place] = file
+            }
         }
         try
         {
             var package := loadPackage(native(root), fetching: .None, open: open)
             return .Good(bind(package.modules, hostTarget(), requireMain: false, includeTests: true))
         }
-        catch (error: ProgramError) { return .Wrong(error.problems) }
-        catch (error: Error) { return .Unloaded(error.message) }
+        catch (error: ProgramError)
+        {
+            return .Wrong(error.problems)
+        }
+        catch (error: Error)
+        {
+            return .Unloaded(error.message)
+        }
     }
 
     modelOf(compiled: Compiled): Model? => switch (compiled)

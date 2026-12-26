@@ -24,7 +24,7 @@ It's two packages. This folder has the compiler up to LLVM's code, which needs n
 | Linking, and finding the tools for it | `Chimera.Cli`, `Toolchain.cs` | [`linking.chi`](chi/src/linking.chi), [`toolchain.chi`](chi/src/toolchain.chi) |
 | The `chi` command | `Chimera.Cli` | [`main.chi`](chi/src/main.chi), [`projects.chi`](chi/src/projects.chi), [`testing.chi`](chi/src/testing.chi), [`doctor.chi`](chi/src/doctor.chi), [`reporting.chi`](chi/src/reporting.chi) |
 | `chi doc` | `Documentation.cs` | [`documentation.chi`](src/documentation.chi) |
-| `chi lsp`: what names refer to, and the server | `SemanticModel.cs`, `LanguageServer.cs` | [`model.chi`](src/model.chi), [`server.chi`](chi/src/server.chi), [`protocol.chi`](chi/src/protocol.chi) |
+| `chi lsp`: what names refer to, and the server | `SemanticModel.cs`, `LanguageServer.cs` | [`model.chi`](src/model.chi), [`server.chi`](chi/src/server.chi), [`watching.chi`](chi/src/watching.chi), [`protocol.chi`](chi/src/protocol.chi) |
 
 `SelfHostTests` builds it and gives both compilers the same sources: every `.chi` file in this
 repository, damaged and untidy copies of them and generated programs. Tokens, trees, formatted text
@@ -93,9 +93,9 @@ programs, whole, broken and half typed, and asks them the same questions. What's
 - `chi add` keeps the comments and layout of `chimera.toml`; the C# one writes the file again.
 - "Go to definition" opens the standard library's own files. The C# one, which has the library inside
   it, opens copies.
+- A mistake in the compiler that a `catch` can't stop, such as an index out of range, would end the
+  language server, so `chi lsp` runs it as a process of its own and starts another when it ends.
 - What tells `chi` that a program doesn't need linking again is the hash of its files, not their times.
-- A whole number above a `u64`'s largest can't be written where a float is expected yet; this one refuses
-  it with a message.
 
 Types and symbols are kept in tables and refer to each other by number, not by reference: they form
 cycles, which reference counting would never free.

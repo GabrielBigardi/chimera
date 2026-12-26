@@ -18,7 +18,6 @@ export struct Outline
     problems: ProblemOutline[]
     /// The error that stopped everything, if one did.
     aborted: ProblemOutline?
-    needsLargeNumbers: bool
     /// Each function's typed tree and each variable's value, when they're asked for.
     bodies: string[]
     warnings: ProblemOutline[]
@@ -145,7 +144,6 @@ export extension Binder
             )),
             problems: problems.map(problem => describeProblem(problem)),
             aborted: aborted,
-            needsLargeNumbers: needsLargeNumbers,
             bodies: depth == .Bodies || depth == .Copies ? writeBodies() : [],
             tables: tables.values.map(table => writeTable(table)),
             warnings: warnings.map(problem => describeProblem(problem)),

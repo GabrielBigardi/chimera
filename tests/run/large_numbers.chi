@@ -1,0 +1,28 @@
+// Whole numbers too large for any integer type, as the nearest floating-point numbers.
+var googol: float = 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+var negative: f32 = -0xFFFF_FFFF_FFFF_FFFF_FFFF
+
+function kind(value: float): string => switch (value)
+{
+    18446744073709551616 => "one more than the largest u64"
+    100000000000000000000000..=200000000000000000000000 => "large"
+    _ => "something else"
+}
+
+function main()
+{
+    print(googol)
+    print(negative)
+    // Halfway between two floats, and on either side of it.
+    var below: float = 36893488147419107327
+    var half: float = 36893488147419107328
+    var above: float = 36893488147419107329
+    print("{below} {half} {above}")
+    // An f32 is rounded from the whole number, not from the float nearest to it.
+    var single: f32 = 0x8_0000_0800_0000_0001
+    print(single)
+    // The largest numbers that round to a finite one.
+    var most: f32 = 340282356779733661637539395458142568447
+    print(most)
+    print("{kind(18446744073709551616)}, {kind(1.5e23)}, {kind(1.0)}")
+}

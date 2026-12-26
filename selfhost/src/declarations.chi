@@ -2,7 +2,7 @@
 /// variables and extensions.
 import { Binder } from binder
 import constants
-import { fits } from constants
+import { fits, tooLarge } from constants
 import conversions
 import expressions
 import names
@@ -35,7 +35,7 @@ export function attributeText(attribute: syntax.AttributeSyntax): string?
 function next(value: syntax.Whole): syntax.Whole => value.negative
 ? { negative: value.magnitude > 1, magnitude: value.magnitude - 1 }
 : value.large ||
-    value.magnitude == 18446744073709551615 ? { large: true } : { magnitude: value.magnitude + 1 }
+    value.magnitude == 18446744073709551615 ? tooLarge(false) : { magnitude: value.magnitude + 1 }
 
 export extension Binder
 {

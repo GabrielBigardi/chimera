@@ -43,6 +43,52 @@ public sealed partial class SelfHostLanguageServerTests(SelfHostCommandTests.Com
         return string.Join("\n", last.Select(pair => pair.Key + "\n" + pair.Value));
     }
 
+    // A mistake in the compiler, such as an index out of range, ends the process that has it. `chi lsp` answers for
+    // that one, starts another and gives it the open files again, without the last one that changed if it can't be read.
+    [Fact]
+    public async Task CarriesOnAfterAMistakeInTheCompiler()
+    {
+        using var temporary = new TemporaryDirectory();
+        string Write(string name, string text)
+        {
+            var path = Path.Combine(temporary.Path, name);
+            File.WriteAllText(path, text);
+            return new Uri(path).AbsoluteUri;
+        }
+        const string First = "function twice(n: int): int => n * 2\nfunction main() { print(twice(4)) }\n";
+        const string Second = "function thrice(n: int): int => n * 3\nfunction main() { print(thrice(4)) }\n";
+        var (first, second) = (Write("first.chi", First), Write("second.chi", Second));
+        async Task Knows(Client client, string uri, string text, string name) => Assert.Contains($"function {name}(n: int): int",
+            (await client.Request("textDocument/hover", At(uri, text, name + "(4)")))!["contents"]!["value"]!.ToString(), StringComparison.Ordinal);
+
+        await using (var client = await Start(temporary.Path, new Dictionary<string, string> { ["CHIMERA_TEST_SERVER_FAULT"] = "textDocument/references" }))
+        {
+            await client.Request("initialize");
+            await Open(client, first, First);
+            await Knows(client, first, First, "twice");
+            Assert.Contains("a mistake in chi", await client.Fails("textDocument/references", At(first, First, "twice")), StringComparison.Ordinal);
+            await Knows(client, first, First, "twice");
+            Assert.Equal(0, await client.Stop());
+        }
+        await using (var client = await Start(temporary.Path, new Dictionary<string, string> { ["CHIMERA_TEST_SERVER_FAULT"] = "faulty" }))
+        {
+            await client.Request("initialize");
+            await Open(client, first, First);
+            await Open(client, second, Second);
+            await Knows(client, second, Second, "thrice");
+            await Change(client, second, Second + "// faulty\n", 2);
+            await client.Fails("textDocument/hover", At(first, First, "twice(4)"));
+            // The next server can't read the file either, and the one after that goes without it.
+            await client.Fails("textDocument/hover", At(first, First, "twice(4)"));
+            await Knows(client, first, First, "twice");
+            var better = Second.Replace("thrice", "triple", StringComparison.Ordinal);
+            await Change(client, second, better, 3);
+            await Knows(client, second, better, "triple");
+            await Knows(client, first, First, "twice");
+            Assert.Equal(0, await client.Stop());
+        }
+    }
+
     [Fact]
     public async Task AnswersTheSameQuestions()
     {

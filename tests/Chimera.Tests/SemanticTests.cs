@@ -349,6 +349,8 @@ public sealed class SemanticTests
     [InlineData("var a: f32 = 1152921573326323713", 1152921642045800448.0)]
     [InlineData("var a := 1152921573326323713 as f32", 1152921642045800448.0)]
     [InlineData("var a: float = -9007199254740995", -9007199254740996.0)]
+    [InlineData("var a: float = 36893488147419107329", 36893488147419111424.0)]
+    [InlineData("var a: f32 = 0x8_0000_0800_0000_0001", 147573970181862457344.0)]
     public void AnIntegerConstantBecomesTheNearestFloat(string declaration, double expected)
     {
         var unit = new Parser(new SourceText("main.chi", declaration + "\nfunction main() { print(a) }")).Parse();
@@ -621,5 +623,9 @@ public sealed class SemanticTests
         Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", "function main()\n{\nprint(" + expression + ")\n}")).Parse());
         var type = new string('(', 1000) + "int" + new string(')', 1000);
         Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", "function main()\n{\nvar x: " + type + " = 1\n}")).Parse());
+        type = "int" + string.Concat(Enumerable.Repeat("[]", 5000));
+        Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", "function main()\n{\nvar x: " + type + " = []\n}")).Parse());
+        var branches = string.Join(" else ", Enumerable.Repeat("if (true) { }", 5000));
+        Assert.Throws<CompilationException>(() => new Parser(new SourceText("main.chi", "function main()\n{\n" + branches + "\n}")).Parse());
     }
 }

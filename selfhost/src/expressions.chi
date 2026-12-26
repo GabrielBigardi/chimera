@@ -5,7 +5,7 @@ import bodies
 import { Bound, BoundChange, Constant, ConstantValue } from bound
 import builtins
 import calls
-import { fits, fitsF32, nearest, rounded } from constants
+import { fits, fitsF32, isFinite, nearest, rounded } from constants
 import conversions
 import { made } from conversions
 import names
@@ -101,11 +101,12 @@ export extension Binder
                 var type := kind == .Integer || kind == .Float ? expected : types.integer
                 if (kindOf(type) == .Float)
                 {
-                    if (value.large)
+                    var number := nearest(value, info(type).bits)
+                    if (!isFinite(number, info(type).bits))
                     {
-                        needsLargeNumbers = true
+                        throw error(span, "this literal is too large for its floating-point type", "use a smaller finite literal")
                     }
-                    return constantNode(type, .Float(nearest(value, info(type).bits)), span)
+                    return constantNode(type, .Float(number), span)
                 }
                 if (!fits(value, info(type)))
                 {
