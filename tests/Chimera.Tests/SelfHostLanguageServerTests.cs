@@ -70,16 +70,21 @@ public sealed partial class SelfHostLanguageServerTests(SelfHostCommandTests.Com
             await Knows(client, first, First, "twice");
             Assert.Equal(0, await client.Stop());
         }
-        await using (var client = await Start(temporary.Path, new Dictionary<string, string> { ["CHIMERA_TEST_SERVER_FAULT"] = "faulty" }))
+        // The next question can come before `chi lsp` has seen that the server ended, or after.
+        foreach (var wait in new[] { 0, 500 })
         {
+            await using var client = await Start(temporary.Path, new Dictionary<string, string> { ["CHIMERA_TEST_SERVER_FAULT"] = "faulty" });
             await client.Request("initialize");
             await Open(client, first, First);
             await Open(client, second, Second);
             await Knows(client, second, Second, "thrice");
             await Change(client, second, Second + "// faulty\n", 2);
-            await client.Fails("textDocument/hover", At(first, First, "twice(4)"));
-            // The next server can't read the file either, and the one after that goes without it.
-            await client.Fails("textDocument/hover", At(first, First, "twice(4)"));
+            await Task.Delay(wait);
+            // The server that ends may get the question, and the next one, which can't read the file either, does. The one
+            // after that goes without the file.
+            var failures = 0;
+            while (await client.Failure("textDocument/hover", At(first, First, "twice(4)")) is not null) { failures++; }
+            Assert.InRange(failures, 1, 2);
             await Knows(client, first, First, "twice");
             var better = Second.Replace("thrice", "triple", StringComparison.Ordinal);
             await Change(client, second, better, 3);

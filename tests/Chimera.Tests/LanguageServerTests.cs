@@ -74,21 +74,24 @@ public class LanguageServerTests
             }
         }
 
-        // The error message a request fails with.
-        public async Task<string> Fails(string method, JsonObject? parameters = null)
+        // The error message a request fails with, or null when it has an answer.
+        public async Task<string?> Failure(string method, JsonObject? parameters = null)
         {
             var id = ++nextId;
             await Send(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters });
             while (true)
             {
                 var message = await Receive();
-                if (message["id"] is { } received && (int)received == id)
-                {
-                    Assert.NotNull(message["error"]);
-                    return (string)message["error"]!["message"]!;
-                }
+                if (message["id"] is { } received && (int)received == id) { return (string?)message["error"]?["message"]; }
                 Notifications.Add(message);
             }
+        }
+
+        public async Task<string> Fails(string method, JsonObject? parameters = null)
+        {
+            var failure = await Failure(method, parameters);
+            Assert.NotNull(failure);
+            return failure;
         }
 
         public Task Notify(string method, JsonObject parameters) => Send(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = method, ["params"] = parameters });
