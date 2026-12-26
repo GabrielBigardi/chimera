@@ -163,10 +163,9 @@ optimized and leave both out.
 Rebuilds are quick. A debug build compiles each module of your program, and each module of the
 standard library it uses, on its own and in parallel, and keeps what it compiled in `.chi-cache`
 beside the program. The next build compiles only the modules whose code changed, and if none
-did, it doesn't link either. A release build optimizes the whole program at once, so any change
-compiles all of it again, but one with no changes is reused too. You can delete `.chi-cache` at
-any time. `chi test` builds one program with every test, and runs each test in a process of its
-own.
+did, it doesn't link either. A release build works the same way for a large program, and optimizes
+a small one as a whole, which takes less than a second. You can delete `.chi-cache` at any time.
+`chi test` builds one program with every test, and runs each test in a process of its own.
 
 `--target` builds for Linux or Windows, on x64 or ARM64 processors, from any machine:
 `chi build --target win-x64` on Linux writes `build/win-x64/<name>.exe`, and

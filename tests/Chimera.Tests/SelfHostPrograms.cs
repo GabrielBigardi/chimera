@@ -641,7 +641,14 @@ internal static class SelfHostPrograms
     ];
 
     public static IEnumerable<(string Name, (string Key, string Text)[] Modules)> ForCode() =>
-        ForCopies().Concat(Emitted.Select((text, index) => ($"written program {index}", new[] { ("main", text) })));
+        ForCopies().Concat(Emitted.Select((text, index) => ($"written program {index}", new[] { ("main", text) }))).Concat(
+        [
+            ("exports of several modules", [("main", "import other\n@export(\"start\")\nfunction start(): i32 => other.next(1)\nfunction unused(): int => other.unused()\n" +
+                "@export(\"ready\")\nmut var ready: i32 = 0\nfunction main()\n{\n    ready = other.limit\n    print(start(), ready, other.sizes().length)\n}\n"),
+                ("other", "@export(\"limit\")\nexport var limit: i32 = 9\nexport mut var calls := 0\nexport function next(value: i32): i32\n{\n    calls += 1\n    return value + limit\n}\n" +
+                "export function unused(): int => 1\nexport function sizes(): int[] => [1, 2].map(value => value + calls)\n")]),
+            ("a library", [("library", "export var name := \"library\"\nexport function shout(text: string): string => text.toUpper() + helper()\nfunction helper(): string => \"!\"\n")]),
+        ]);
 
     // Manifests, right and wrong.
     public static readonly string[] Manifests =

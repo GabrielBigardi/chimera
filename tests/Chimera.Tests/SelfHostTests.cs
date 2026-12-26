@@ -131,6 +131,8 @@ public sealed class SelfHostTests(SelfHostTests.Compiler compiler) : IClassFixtu
     [InlineData("release", "win-x64")]
     [InlineData("tests", "win-x64")]
     [InlineData("modules", "win-x64")]
+    [InlineData("units", "win-x64")]
+    [InlineData("units", "linux-x64")]
     [InlineData("debug", "linux-x64")]
     [InlineData("release", "osx-arm64")]
     [InlineData("release", "wasi-wasm")]
@@ -139,11 +141,11 @@ public sealed class SelfHostTests(SelfHostTests.Compiler compiler) : IClassFixtu
         foreach (var (name, modules) in SelfHostPrograms.ForCode()) { add(name, modules); }
     }, vary: true, platform);
 
-    // The LLVM modules that a debug build is split into, one after another.
+    // The LLVM modules that a debug build is split into, or a release build with units this small, one after another.
     private static string Modules(object program)
     {
         var split = typeof(Binder).Assembly.GetType("Chimera.Compiler.IrPartitioner")!.GetMethod("Split")!;
-        var parts = ((System.Collections.IEnumerable)split.Invoke(null, BindingFlags.DoNotWrapExceptions, null, [program], null)!).Cast<object>();
+        var parts = ((System.Collections.IEnumerable)split.Invoke(null, BindingFlags.DoNotWrapExceptions, null, [program, 5_000], null)!).Cast<object>();
         string Read(object part, string name) => (string)part.GetType().GetProperty(name)!.GetValue(part)!;
         return string.Concat(parts.Select(part => $"; {Read(part, "Name")}\n{Read(part, "Text")}"));
     }
@@ -156,9 +158,9 @@ public sealed class SelfHostTests(SelfHostTests.Compiler compiler) : IClassFixtu
         {
             var unit = new CompilationUnit(modules, modules[0].Key == "main" && mode != "tests", mode == "tests", target);
             var type = typeof(Binder).Assembly.GetType("Chimera.Compiler.NativeEmitter")!;
-            var emitter = Activator.CreateInstance(type, unit, target, mode == "release", mode == "tests" ? unit.Tests : null);
-            var made = type.GetMethod(mode == "modules" ? "GenerateProgram" : "Generate")!.Invoke(emitter, BindingFlags.DoNotWrapExceptions, null, null, null)!;
-            code = (mode == "modules" ? Modules(made) : (string)made).Replace("\r\n", "\n", StringComparison.Ordinal);
+            var emitter = Activator.CreateInstance(type, unit, target, mode is "release" or "units", mode == "tests" ? unit.Tests : null);
+            var made = type.GetMethod(mode is "modules" or "units" ? "GenerateProgram" : "Generate")!.Invoke(emitter, BindingFlags.DoNotWrapExceptions, null, null, null)!;
+            code = (mode is "modules" or "units" ? Modules(made) : (string)made).Replace("\r\n", "\n", StringComparison.Ordinal);
             Interlocked.Increment(ref clean);
         }
         catch (CompilationException problem) { error = problem.Errors[0].Diagnostic.Message; }
@@ -172,7 +174,7 @@ public sealed class SelfHostTests(SelfHostTests.Compiler compiler) : IClassFixtu
     private async Task CompareBinding(string command, Func<string, Random, string> disturb, Action<Action<string, (string Key, string Text)[]>> generate, bool vary = false, string? platform = null)
     {
         // Copies with changes are for this computer's kind of program; for others the programs as they are do.
-        var copies = platform is "win-x64" or null && command is not ("tests" or "modules") ? vary ? 4 : 8 : 0;
+        var copies = platform is "win-x64" or null && command is not ("tests" or "modules" or "units") ? vary ? 4 : 8 : 0;
         using var temporary = new TemporaryDirectory();
         var program = await compiler.Program;
         var programs = new List<(string Name, (string Key, string Path, string Text)[] Modules)>();

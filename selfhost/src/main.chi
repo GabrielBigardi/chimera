@@ -4,7 +4,7 @@
 ///     selfhost tokens|tree|format files.txt
 ///     selfhost packages folders.txt [windows|linux|macos]
 ///     selfhost signatures|bodies|checks|copies programs.txt std
-///     selfhost debug|modules|release|tests programs.txt std [target]
+///     selfhost debug|modules|release|units|tests programs.txt std [target]
 ///
 /// `files.txt` lists source files, one on each line; each gives a line of JSON. `programs.txt` has a program on each
 /// line, as its modules: `main=src/main.chi`, separated by tabs. `std` is the folder of the standard library, and
@@ -80,7 +80,8 @@ function bound(line: string, library: string, depth: Depth): string
 }
 
 /// The LLVM code of a program, as text in JSON, or its first error, or null when a module can't be parsed. `mode` is
-/// `debug`, `modules` for a debug build split into one LLVM module for each of the program's, `release`, or `tests` for a
+/// `debug`, `modules` for a debug build split into one LLVM module for each of the program's, `release`, `units` for a
+/// release build split into small units, or `tests` for a
 /// debug build that runs the program's tests.
 function generated(line: string, library: string, target: Target, mode: string): string
 {
@@ -101,10 +102,11 @@ function generated(line: string, library: string, target: Target, mode: string):
         var tests := program.declaredFunctions.filter(id => program.functionOf(id).test != null)
         var emitter := Emitter(
             binder: program,
-            isRelease: mode == "release",
+            isRelease: mode == "release" || mode == "units",
             tests: isTest ? tests : null,
         )
-        var code := mode == "modules" ? emitter.emitModules()
+        // Small units, so that the tests' programs have several.
+        var code := mode == "modules" || mode == "units" ? emitter.emitModules(unitSize: 5_000)
             .map(module => "; {module.name}\n{module.text}")
             .join("") : emitter.emit()
         return Generated(code: code, needsLargeNumbers: program.needsLargeNumbers).toJson()
@@ -162,7 +164,7 @@ function main(args: string[])
         print("usage: selfhost tokens|tree|format files.txt")
         print("       selfhost packages folders.txt [windows|linux|macos]")
         print("       selfhost signatures|bodies|checks|copies programs.txt std")
-        print("       selfhost debug|modules|release|tests programs.txt std [target]")
+        print("       selfhost debug|modules|release|units|tests programs.txt std [target]")
         return
     }
     var name := args.get(3) ?? "win-x64"
@@ -186,7 +188,7 @@ function main(args: string[])
         {
             print(describePackage(line, args.get(2)).toJson())
         }
-        else if (["debug", "modules", "release", "tests"].contains(args[0]))
+        else if (["debug", "modules", "release", "units", "tests"].contains(args[0]))
         {
             print(target == null ? "no target `{name}`" : generated(line, args[2], target, args[0]))
         }

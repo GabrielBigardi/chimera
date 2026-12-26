@@ -1,0 +1,192 @@
+/// Splits a release build into units, which LLVM optimizes and compiles in parallel, and which a rebuild takes from the
+/// cache when their code is the same. A unit is one of the program's modules, or part of a large one. A program that fits
+/// in one unit stays whole.
+///
+/// What optimizing the whole program at once does across modules still happens. A unit has copies of the small functions
+/// and constants of others that its code uses, for LLVM to inline: `available_externally` ones, which it doesn't compile
+/// again. Code that nothing reaches is in no unit, and the small functions that only one unit uses are private to it, so
+/// LLVM drops them once they're inlined everywhere. Larger ones stay visible in the program: LLVM inlines a private
+/// function with a single caller however large it is, and runs out of registers in the huge functions that makes.
+import { ModuleCode, Program, Splitter, Unit, unitName } from llvm.splitting
+
+/// How many bytes of code a unit has before the next one starts. A function is never split.
+var unitSize := 1_000_000
+
+/// How many lines of code a function has at most to be copied for inlining or made private. LLVM inlines functions of up
+/// to about 45 instructions, which are several times as many before it has optimized them.
+var smallLines := 600
+
+/// How many bytes a line of such a function has at most on average, and how many a constant has.
+var smallLine := 60
+var smallConstant := 400
+
+/// The units of a program, of about `size` bytes each.
+export function splitRelease(program: Program, size: int = unitSize): ModuleCode[]
+{
+    var splitter := Splitter(program: program)
+    splitter.read()
+    var definitions := program.globals.length + program.functions.length
+    var units := Divider(splitter: splitter, definitions: definitions).divide(size)
+    return units.map(unit => splitter.assemble(unit))
+}
+
+class Divider
+{
+    splitter: Splitter
+    /// How many of the texts are functions and globals, which come first.
+    definitions: int
+    /// The unit each of them is in, or -1 for helpers and constants that each unit has its own copies of.
+    mut unitOf: int[] = []
+    /// Which names are visible outside their own unit, for others to use or because they're large.
+    mut isShared: bool[] = []
+    mut units: Unit[] = []
+
+    divide(size: int): Unit[]
+    {
+        for (_ in 0..<definitions) { unitOf.push(-1) }
+        for (_ in splitter.known) { isShared.push(false) }
+        makeUnits(findUsed(), size)
+        for (unit, i in units) { findImports(unit, i) }
+        splitter.isShared = isShared
+        return units
+    }
+
+    /// Which texts are reached from the program's entry and what C can use. A library without either keeps everything, and
+    /// all of it visible.
+    findUsed(): bool[]
+    {
+        mut var isUsed := splitter.texts.map(_ => false)
+        mut var queue: int[] = []
+        var hasEntry := splitter.owners.contains("")
+        for (item, name in splitter.known)
+        {
+            if (item.owner == null || hasEntry && !item.isVisible)
+            {
+                continue
+            }
+            isShared[name] = true
+            queue.push(item.text)
+        }
+        mut var next := 0
+        while (next < queue.length)
+        {
+            var text := queue[next]
+            next += 1
+            if (isUsed[text])
+            {
+                continue
+            }
+            isUsed[text] = true
+            for (name in splitter.namesIn(text))
+            {
+                var used := splitter.known[name].text
+                if (used >= 0 && !isUsed[used])
+                {
+                    queue.push(used)
+                }
+            }
+        }
+        return isUsed
+    }
+
+    makeUnits(isUsed: bool[], size: int)
+    {
+        mut var total := 0
+        for (i in 0..<definitions)
+        {
+            if (isUsed[i]) { total += splitter.texts[i].byteLength }
+        }
+        if (total <= size)
+        {
+            mut var whole := Unit(name: unitName(""))
+            for (owner in splitter.owners)
+            {
+                whole.globals.append(splitter.globalsOf[owner] ?? [])
+                whole.functions.append(splitter.functionsOf[owner] ?? [])
+            }
+            whole.globals = whole.globals.filter(text => isUsed[text])
+            whole.functions = whole.functions.filter(text => isUsed[text])
+            add(whole)
+            return
+        }
+        for (owner in splitter.owners)
+        {
+            var functions := (splitter.functionsOf[owner] ?? []).filter(text => isUsed[text])
+            mut var unit := Unit(
+                name: unitName(owner),
+                globals: (splitter.globalsOf[owner] ?? []).filter(text => isUsed[text]),
+            )
+            mut var length := 0
+            mut var part := 1
+            for (text in functions)
+            {
+                if (length >= size)
+                {
+                    add(unit)
+                    part += 1
+                    unit = Unit(name: "{unitName(owner)}.{part}")
+                    length = 0
+                }
+                unit.functions.push(text)
+                length += splitter.texts[text].byteLength
+            }
+            if (!unit.globals.isEmpty || !unit.functions.isEmpty) { add(unit) }
+        }
+    }
+
+    add(unit: Unit)
+    {
+        for (text in unit.globals + unit.functions)
+        {
+            unitOf[text] = units.length
+        }
+        units.push(unit)
+    }
+
+    /// Finds the small functions and constants of others that a unit's code uses, those that these use in turn, and what
+    /// else it shares with other units.
+    findImports(unit: Unit, number: int)
+    {
+        for (text in unit.functions)
+        {
+            if (!isSmall(text, true)) { isShared[splitter.definedBy[text]] = true }
+        }
+        mut var seen: Set<int> = []
+        mut var queue := unit.globals + unit.functions
+        mut var next := 0
+        while (next < queue.length)
+        {
+            var text := queue[next]
+            next += 1
+            for (name in splitter.namesIn(text))
+            {
+                var item := splitter.known[name]
+                if (!item.isDefinition || seen.contains(name)) { continue }
+                seen.add(name)
+                if (item.owner == null)
+                {
+                    queue.push(item.text)
+                    continue
+                }
+                if (unitOf[item.text] == number) { continue }
+                isShared[name] = true
+                if (!item.isVisible && isSmall(item.text, item.isFunction))
+                {
+                    unit.imported.push(item.text)
+                    queue.push(item.text)
+                }
+            }
+        }
+    }
+
+    isSmall(text: int, isFunction: bool): bool
+    {
+        var code := splitter.texts[text]
+        if (!isFunction)
+        {
+            return code.byteLength < smallConstant && code.contains(" = constant ")
+        }
+        return code.byteLength < smallLines * smallLine &&
+            code.split("\n").length <= smallLines
+    }
+}

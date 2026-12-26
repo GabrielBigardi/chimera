@@ -19,6 +19,7 @@ It's two packages. This folder has the compiler up to LLVM's code, which needs n
 | LLVM code | `NativeEmitter*.cs`, `CAbi.cs` | [`llvm`](src/llvm), where [`emitter.chi`](src/llvm/emitter.chi) says what each file does |
 | Packages, their manifests and git dependencies | `Packages.cs`, `GitPackages.cs`, the Tomlyn library | [`packages.chi`](src/packages.chi), [`gitpackages.chi`](src/gitpackages.chi), [`toml.chi`](src/toml.chi) |
 | One piece of LLVM code per module, for debug builds | `IrPartitioner.cs` | [`splitting.chi`](src/llvm/splitting.chi) |
+| Units that LLVM optimizes on their own, for release builds | `IrUnits.cs` | [`units.chi`](src/llvm/units.chi) |
 | Machine code | `LlvmBackend.cs` | [`backend.chi`](chi/src/backend.chi), [`compiling.chi`](chi/src/compiling.chi) |
 | Linking, and finding the tools for it | `Chimera.Cli`, `Toolchain.cs` | [`linking.chi`](chi/src/linking.chi), [`toolchain.chi`](chi/src/toolchain.chi) |
 | The `chi` command | `Chimera.Cli` | [`main.chi`](chi/src/main.chi), [`projects.chi`](chi/src/projects.chi), [`testing.chi`](chi/src/testing.chi), [`doctor.chi`](chi/src/doctor.chi), [`reporting.chi`](chi/src/reporting.chi) |
@@ -64,8 +65,9 @@ the calling conventions of Windows, Linux, macOS on ARM64 and WebAssembly:
 chi run selfhost -- release programs.txt std linux-x64
 ```
 
-`modules` writes the pieces that a debug build compiles on their own, and `packages` what each package
-in a list of folders is made of.
+`modules` writes the pieces that a debug build compiles on their own, `units` those of a release build,
+made small so that small programs have several, and `packages` what each package in a list of folders
+is made of.
 
 ## The `chi` command
 

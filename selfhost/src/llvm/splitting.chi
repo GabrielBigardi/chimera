@@ -12,6 +12,8 @@ export struct Piece
     owner: string? = null
     /// How other modules declare it, when that isn't what its first line says.
     declaration: string? = null
+    /// Whether C can use it by name.
+    isExported: bool = false
 }
 
 /// A program's LLVM code in pieces.
@@ -33,7 +35,7 @@ export struct ModuleCode
 }
 
 /// What a name stands for in a program's code.
-struct Known
+export struct Known
 {
     /// Its text, or -1 for a name that's only used, such as a C function that something else declares.
     text: int = -1
@@ -42,7 +44,26 @@ struct Known
     form: Form = .Unknown
     /// How modules other than its own declare it.
     declaration: string? = null
+    isExported: bool = false
+
+    isDefinition: bool => form == .Global || form == .Function
+    isFunction: bool => form == .Function
+    /// Whether something outside the program's own code can use it: C, or the runtime, which calls the entry.
+    isVisible: bool => isExported || owner == ""
 }
+
+/// The texts that one LLVM module defines.
+export class Unit
+{
+    name: string
+    mut globals: int[] = []
+    mut functions: int[] = []
+    /// In a release build, those of other units that it has copies of for LLVM to inline.
+    mut imported: int[] = []
+}
+
+/// What a module is called in LLVM code. What belongs to none, such as the entry, is the program's.
+export function unitName(owner: string): string => owner.isEmpty ? "program" : owner
 
 enum Form
 {
@@ -57,12 +78,16 @@ export function split(program: Program): ModuleCode[]
 {
     var splitter := Splitter(program: program)
     splitter.read()
-    return splitter.owners.map(owner => splitter.assemble(owner))
+    return splitter.owners.map(owner => splitter.assemble(Unit(
+        name: unitName(owner),
+        globals: splitter.globalsOf[owner] ?? [],
+        functions: splitter.functionsOf[owner] ?? [],
+    )))
 }
 
 /// Reads the names in each piece of code once, however many modules use it, and gives them numbers, so that putting the
 /// modules together only compares numbers.
-class Splitter
+export class Splitter
 {
     program: Program
 
@@ -88,6 +113,8 @@ class Splitter
     mut owners: string[] = []
     mut globalsOf: Map<string, int[]> = [:]
     mut functionsOf: Map<string, int[]> = [:]
+    /// Which names are visible outside their own unit, in a release build. A debug build makes everything visible.
+    mut isShared: bool[]? = null
 
     // The module that's being put together, by number, and the names and debug information it's known to use: those
     // marked with that number.
@@ -154,7 +181,7 @@ class Splitter
         var name := numberOf(mut globals, nameIn(piece.text))
         texts.push(piece.text)
         definedBy.push(name)
-        known[name] = { text: texts.length - 1, owner: piece.owner, form: form, declaration: piece.declaration }
+        known[name] = { text: texts.length - 1, owner: piece.owner, form: form, declaration: piece.declaration, isExported: piece.isExported }
     }
 
     numberOf(mut names: Map<string, int>, name: string): int
@@ -226,14 +253,29 @@ class Splitter
         firstUses.push(uses.length)
     }
 
+    /// The numbers of the globals and types a text uses, the one it defines first.
+    namesIn(text: int): int[]
+    {
+        mut var names: int[] = []
+        mut var i := firstUses[text] + 2
+        while (i < firstUses[text + 1])
+        {
+            if (uses[i] >= 0) { names.push(uses[i] / 2) }
+            i += 3
+        }
+        return names
+    }
+
     /// One module: its own code, and copies or declarations of what it uses.
-    assemble(owner: string): ModuleCode
+    assemble(unit: Unit): ModuleCode
     {
         module += 1
-        var globals := globalsOf[owner] ?? []
-        var functions := functionsOf[owner] ?? []
-        for (text in globals + functions) { usedBy[definedBy[text]] = module }
-        mut var queue := [namedMetadata] + globals + functions
+        var defined := unit.globals + unit.functions + unit.imported
+        for (text in defined)
+        {
+            usedBy[definedBy[text]] = module
+        }
+        mut var queue := [namedMetadata] + defined
         mut var used := Used()
         mut var next := 0
         while (next < queue.length)
@@ -249,7 +291,10 @@ class Splitter
                 if (meaning < 0)
                 {
                     var id := -1 - meaning
-                    if (describedBy[id] == module) { continue }
+                    if (describedBy[id] == module)
+                    {
+                        continue
+                    }
                     describedBy[id] = module
                     numbers[id] = used.metadata.length
                     used.metadata.push(id)
@@ -259,22 +304,36 @@ class Splitter
                 {
                     usedBy[meaning / 2] = module
                     var found := use(meaning / 2, mut used)
-                    if (found >= 0) { queue.push(found) }
+                    if (found >= 0)
+                    {
+                        queue.push(found)
+                    }
                 }
             }
         }
-        var name := owner.isEmpty ? "program" : owner
-        parts = ["source_filename = \"{name}\"\ntarget triple = \"{program.triple}\"\n"]
-        for (text in used.types + globals + used.globals + used.declarations + used.external + functions)
+        parts = ["source_filename = \"{unit.name}\"\ntarget triple = \"{program.triple}\"\n"]
+        writeAll(used.types)
+        for (text in unit.globals)
         {
-            write(text)
-            parts.push("\n")
+            writeDefinition(text)
+        }
+        writeAll(used.globals + used.declarations + used.external)
+        for (text in unit.functions)
+        {
+            writeDefinition(text)
+        }
+        for (text in unit.imported)
+        {
+            writeDefinition(text, linkage: "available_externally hidden ")
         }
         // Each module has its own copy of a helper, so the copies are internal.
         for (text in used.functions)
         {
             var isInternal := texts[text].startsWith("define internal ")
-            if (!isInternal) { parts.push("define internal ") }
+            if (!isInternal)
+            {
+                parts.push("define internal ")
+            }
             write(text, from: isInternal ? 0 : "define ".length)
             parts.push("\n")
         }
@@ -289,10 +348,44 @@ class Splitter
                 parts.push("\n")
             }
         }
-        for (id in used.renamed) { renamed[id] = "" }
+        for (id in used.renamed)
+        {
+            renamed[id] = ""
+        }
         var code := parts.join("")
         parts = []
-        return { name: name, text: code }
+        return { name: unit.name, text: code }
+    }
+
+    writeAll(all: int[])
+    {
+        for (text in all)
+        {
+            write(text)
+            parts.push("\n")
+        }
+    }
+
+    /// Adds a function or global of the module's own, or one it has a copy of. In a release build it's visible in the
+    /// program only when other units use it or it's large, and never outside.
+    writeDefinition(text: int, linkage: string? = null)
+    {
+        var name := definedBy[text]
+        var item := known[name]
+        var others := isShared
+        if (others == null || item.isVisible)
+        {
+            write(text)
+        }
+        else
+        {
+            // Linkage comes after `define`, or after `@name =`.
+            var before := item.isFunction ? "define ".length : (texts[text].indexOf(" = ") ?? 0) + " = ".length
+            parts.push(texts[text].slice(0, to: before))
+            parts.push(linkage ?? (others[name] ? "hidden " : "internal "))
+            write(text, from: before)
+        }
+        parts.push("\n")
     }
 
     /// Notes a name the module uses for the first time, and returns the text that brings in, or -1.
@@ -331,7 +424,8 @@ class Splitter
     {
         if (declared[id] < 0)
         {
-            var text := known[id].declaration ?? declarationOf(texts[known[id].text])
+            var visible := known[id].declaration ?? declarationOf(texts[known[id].text])
+            var text := isShared == null || known[id].isVisible ? visible : hidden(visible)
             declared[id] = texts.length
             texts.push(text)
             readNames(text)
@@ -398,6 +492,18 @@ function declarationOf(definition: string): string
     return "declare " + pieces.slice(0, to: pieces.length - 1)
         .join(")")
         .slice("define ".length) + ")"
+}
+
+/// A declaration of what only the program's own code can use, which LLVM then uses directly, not through a table that
+/// other libraries can change.
+function hidden(declaration: string): string
+{
+    var start := "declare "
+    if (declaration.startsWith(start))
+    {
+        return start + "hidden " + declaration.slice(start.length)
+    }
+    return declaration.replace(" = external ", " = external hidden ")
 }
 
 /// The name after the first `@` of a definition or declaration.

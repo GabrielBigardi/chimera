@@ -5,9 +5,10 @@ namespace Chimera.Compiler;
 
 // A program's LLVM IR in the pieces NativeEmitter makes: function and global definitions, each
 // with the module it belongs to (IrPiece.Owner, null for helpers and private constants that any
-// module may need), and what every module shares: types, declarations and debug metadata.
-internal sealed record IrPiece(string Text, string? Owner, string? Declaration);
-internal sealed record ProgramIr(string SourcePath, string Triple, IReadOnlyList<string> TypeDefinitions, IReadOnlyList<IrPiece> Globals,
+// module may need), and what every module shares: types, declarations and debug metadata. C can use an
+// exported piece by name.
+internal sealed record IrPiece(string Text, string? Owner, string? Declaration, bool Exported = false);
+internal sealed record ProgramIr(string SourcePath, string Triple, bool Release, IReadOnlyList<string> TypeDefinitions, IReadOnlyList<IrPiece> Globals,
     IReadOnlyList<string> Declarations, IReadOnlyList<IrPiece> Functions, IReadOnlyList<string> Metadata, string NamedMetadata);
 
 // Splits a debug build into one LLVM module per Chimera module, so modules compile in parallel and a
@@ -15,8 +16,9 @@ internal sealed record ProgramIr(string SourcePath, string Triple, IReadOnlyList
 // functions and globals, declarations of what it uses from other modules, and private copies of the
 // helpers, constants, types and debug metadata it uses. The copies are numbered in the order the
 // module first uses them, so a module's text, and the object it compiles to, change only when its
-// own code does, not when another module adds a string or a type.
-internal static class IrPartitioner
+// own code does, not when another module adds a string or a type. A release build is split in much the
+// same way, into units (IrUnits.cs).
+internal static partial class IrPartitioner
 {
     public sealed record Partition(string Name, string Text);
 
@@ -24,33 +26,86 @@ internal static class IrPartitioner
     {
         public IrPiece Piece { get; } = piece;
         public bool Function { get; } = function;
-    }
-
-    public static IReadOnlyList<Partition> Split(ProgramIr program)
-    {
-        var definitions = new Dictionary<string, Definition>(StringComparer.Ordinal);
-        foreach (var piece in program.Globals) { definitions[NameAfterAt(piece.Text)] = new(piece, function: false); }
-        foreach (var piece in program.Functions) { definitions[NameAfterAt(piece.Text)] = new(piece, function: true); }
-        var declarations = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var declaration in program.Declarations) { declarations[NameAfterAt(declaration)] = declaration; }
-        var types = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var type in program.TypeDefinitions) { types[TypeName(type)] = type; }
-        var metadata = new Dictionary<int, string>();
-        foreach (var line in program.Metadata)
+        public string Name { get; } = NameAfterAt(piece.Text);
+        // Whether something outside the program's own code can use it: C, or the runtime, which calls the entry.
+        public bool Visible => Piece.Exported || Piece.Owner == NativeEmitter.ProgramOwner;
+        private string[]? uses;
+        // The globals its text names, each once, in the order it first does.
+        public string[] Uses => uses ??= FindUses(Piece.Text);
+        private static string[] FindUses(string text)
         {
-            var separator = line.IndexOf(" = ", StringComparison.Ordinal);
-            metadata[int.Parse(line.AsSpan(1, separator - 1), CultureInfo.InvariantCulture)] = line[(separator + 3)..];
+            var names = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            Scan(text, (kind, name) => { if (kind == '@' && seen.Add(name)) { names.Add(name); } });
+            return [.. names];
         }
-        var owners = program.Functions.Concat(program.Globals).Select(piece => piece.Owner).OfType<string>().Distinct(StringComparer.Ordinal).ToList();
-        // One at a time: as a parallel query, this crashed .NET 10 itself about once in 300 builds.
-        return owners.Select(owner => Assemble(program, owner, definitions, declarations, types, metadata)).ToArray();
     }
 
-    private static Partition Assemble(ProgramIr program, string owner, Dictionary<string, Definition> definitions,
-        Dictionary<string, string> declarations, Dictionary<string, string> types, Dictionary<int, string> metadata)
+    // A program's code by name.
+    private sealed class Code
     {
-        var ownGlobals = program.Globals.Where(piece => piece.Owner == owner).ToList();
-        var ownFunctions = program.Functions.Where(piece => piece.Owner == owner).ToList();
+        private readonly ILookup<string, Definition> globalsOf, functionsOf;
+        public ProgramIr Program { get; }
+        public Dictionary<string, Definition> Definitions { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, string> Declarations { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, string> Types { get; } = new(StringComparer.Ordinal);
+        public Dictionary<int, string> Metadata { get; } = [];
+        public IReadOnlyList<string> Owners { get; }
+        public Code(ProgramIr program)
+        {
+            Program = program;
+            var globals = program.Globals.Select(piece => new Definition(piece, function: false)).ToArray();
+            var functions = program.Functions.Select(piece => new Definition(piece, function: true)).ToArray();
+            foreach (var definition in globals.Concat(functions)) { Definitions[definition.Name] = definition; }
+            foreach (var declaration in program.Declarations) { Declarations[NameAfterAt(declaration)] = declaration; }
+            foreach (var type in program.TypeDefinitions) { Types[TypeName(type)] = type; }
+            foreach (var line in program.Metadata)
+            {
+                var separator = line.IndexOf(" = ", StringComparison.Ordinal);
+                Metadata[int.Parse(line.AsSpan(1, separator - 1), CultureInfo.InvariantCulture)] = line[(separator + 3)..];
+            }
+            globalsOf = globals.Where(definition => definition.Piece.Owner is not null).ToLookup(definition => definition.Piece.Owner!, StringComparer.Ordinal);
+            functionsOf = functions.Where(definition => definition.Piece.Owner is not null).ToLookup(definition => definition.Piece.Owner!, StringComparer.Ordinal);
+            Owners = [.. program.Functions.Concat(program.Globals).Select(piece => piece.Owner).OfType<string>().Distinct(StringComparer.Ordinal)];
+        }
+        public IEnumerable<Definition> GlobalsOf(string owner) => globalsOf[owner];
+        public IEnumerable<Definition> FunctionsOf(string owner) => functionsOf[owner];
+    }
+
+    // What one LLVM module defines.
+    private sealed record Unit(string Name)
+    {
+        public List<Definition> Globals { get; } = [];
+        public List<Definition> Functions { get; } = [];
+        // In a release build, those of other units that it has copies of for LLVM to inline.
+        public List<Definition> Imported { get; } = [];
+    }
+
+    // What a module is called in LLVM code. What belongs to none, such as the entry, is the program's.
+    private static string UnitName(string owner) => owner.Length == 0 ? "program" : owner;
+
+    // `unitSize` is about how large a release build's units are, for tests.
+    public static IReadOnlyList<Partition> Split(ProgramIr program, int unitSize = UnitSize)
+    {
+        var code = new Code(program);
+        // One at a time: as a parallel query, this crashed .NET 10 itself about once in 300 builds.
+        if (program.Release)
+        {
+            var shared = new HashSet<string>(StringComparer.Ordinal);
+            return Divide(code, unitSize, shared).Select(unit => Assemble(code, unit, shared)).ToArray();
+        }
+        return code.Owners.Select(owner =>
+        {
+            var unit = new Unit(UnitName(owner));
+            unit.Globals.AddRange(code.GlobalsOf(owner));
+            unit.Functions.AddRange(code.FunctionsOf(owner));
+            return Assemble(code, unit, null);
+        }).ToArray();
+    }
+
+    // `shared` are the names visible outside their own unit in a release build. A debug build makes everything visible.
+    private static Partition Assemble(Code code, Unit unit, HashSet<string>? shared)
+    {
         var sharedGlobals = new List<IrPiece>();
         var sharedFunctions = new List<IrPiece>();
         var renamed = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -60,9 +115,12 @@ internal static class IrPartitioner
         var metadataOrder = new Dictionary<int, int>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var queue = new Queue<string>();
-        foreach (var piece in ownGlobals.Concat(ownFunctions)) { seen.Add("@" + NameAfterAt(piece.Text)); }
-        queue.Enqueue(program.NamedMetadata);
-        foreach (var piece in ownGlobals.Concat(ownFunctions)) { queue.Enqueue(piece.Text); }
+        queue.Enqueue(code.Program.NamedMetadata);
+        foreach (var definition in unit.Globals.Concat(unit.Functions).Concat(unit.Imported))
+        {
+            seen.Add("@" + definition.Name);
+            queue.Enqueue(definition.Piece.Text);
+        }
         while (queue.Count > 0)
         {
             Scan(queue.Dequeue(), (kind, token) =>
@@ -72,16 +130,16 @@ internal static class IrPartitioner
                     var id = int.Parse(token, CultureInfo.InvariantCulture);
                     if (metadataOrder.ContainsKey(id)) { return; }
                     metadataOrder[id] = metadataOrder.Count;
-                    queue.Enqueue(metadata[id]);
+                    queue.Enqueue(code.Metadata[id]);
                     return;
                 }
                 if (!seen.Add(kind + token)) { return; }
                 if (kind == '%')
                 {
-                    if (types.TryGetValue(token, out var type)) { usedTypes.Add(type); queue.Enqueue(type); }
+                    if (code.Types.TryGetValue(token, out var type)) { usedTypes.Add(type); queue.Enqueue(type); }
                     return;
                 }
-                if (definitions.TryGetValue(token, out var definition))
+                if (code.Definitions.TryGetValue(token, out var definition))
                 {
                     if (definition.Piece.Owner is null)
                     {
@@ -93,37 +151,47 @@ internal static class IrPartitioner
                     else
                     {
                         var declaration = definition.Piece.Declaration ?? DeclarationOf(definition.Piece.Text);
+                        if (shared is not null && !definition.Visible) { declaration = Hidden(declaration); }
                         external.Add(declaration);
                         queue.Enqueue(declaration);
                     }
                     return;
                 }
-                if (declarations.TryGetValue(token, out var declared)) { usedDeclarations.Add(declared); queue.Enqueue(declared); }
+                if (code.Declarations.TryGetValue(token, out var declared)) { usedDeclarations.Add(declared); queue.Enqueue(declared); }
             });
         }
         var text = new StringBuilder();
-        var name = owner.Length == 0 ? "program" : owner;
-        text.Append("source_filename = \"").Append(name).Append("\"\ntarget triple = \"").Append(program.Triple).Append("\"\n");
+        text.Append("source_filename = \"").Append(unit.Name).Append("\"\ntarget triple = \"").Append(code.Program.Triple).Append("\"\n");
         foreach (var type in usedTypes) { text.Append(type).Append('\n'); }
-        foreach (var piece in ownGlobals) { text.Append(piece.Text).Append('\n'); }
+        // In a release build, what a unit defines is visible in the program only when other units use it or it's large, and never outside.
+        void Define(Definition definition, string? linkage = null)
+        {
+            var piece = definition.Piece.Text;
+            if (shared is null || definition.Visible) { text.Append(piece).Append('\n'); return; }
+            // Linkage comes after `define`, or after `@name =`.
+            var before = definition.Function ? "define ".Length : piece.IndexOf(" = ", StringComparison.Ordinal) + " = ".Length;
+            text.Append(piece, 0, before).Append(linkage ?? (shared.Contains(definition.Name) ? "hidden " : "internal ")).Append(piece, before, piece.Length - before).Append('\n');
+        }
+        foreach (var definition in unit.Globals) { Define(definition); }
         foreach (var piece in sharedGlobals) { text.Append(piece.Text).Append('\n'); }
         foreach (var line in usedDeclarations.Concat(external)) { text.Append(line).Append('\n'); }
-        foreach (var piece in ownFunctions) { text.Append(piece.Text).Append('\n'); }
+        foreach (var definition in unit.Functions) { Define(definition); }
+        foreach (var definition in unit.Imported) { Define(definition, "available_externally hidden "); }
         // Each module has its own copy of a helper, so the copies are internal.
         foreach (var piece in sharedFunctions)
         {
             text.Append(piece.Text.StartsWith("define internal ", StringComparison.Ordinal) ? piece.Text : "define internal " + piece.Text["define ".Length..]).Append('\n');
         }
-        if (program.NamedMetadata.Length != 0)
+        if (code.Program.NamedMetadata.Length != 0)
         {
-            text.Append(program.NamedMetadata);
+            text.Append(code.Program.NamedMetadata);
             // In the order of their new numbers, which Rewrite gives them.
             foreach (var id in metadataOrder.OrderBy(pair => pair.Value).Select(pair => pair.Key))
             {
-                text.Append('!').Append(id.ToString(CultureInfo.InvariantCulture)).Append(" = ").Append(metadata[id]).Append('\n');
+                text.Append('!').Append(id.ToString(CultureInfo.InvariantCulture)).Append(" = ").Append(code.Metadata[id]).Append('\n');
             }
         }
-        return new(name, Rewrite(text.ToString(), renamed, metadataOrder));
+        return new(unit.Name, Rewrite(text.ToString(), renamed, metadataOrder));
     }
 
     // `declare` for a function another module defines, from its definition's first line, such as
@@ -133,6 +201,12 @@ internal static class IrPartitioner
         var header = definition[..definition.IndexOf('\n', StringComparison.Ordinal)];
         return "declare " + header["define ".Length..(header.LastIndexOf(')') + 1)];
     }
+
+    // A declaration of what only the program's own code can use, which LLVM then uses directly, not through
+    // a table that other libraries can change.
+    private static string Hidden(string declaration) => declaration.StartsWith("declare ", StringComparison.Ordinal)
+        ? "declare hidden " + declaration["declare ".Length..]
+        : declaration.Replace(" = external ", " = external hidden ", StringComparison.Ordinal);
 
     // The name after the first `@` of a definition or declaration.
     private static string NameAfterAt(string text)

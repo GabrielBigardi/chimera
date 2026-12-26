@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -63,17 +64,17 @@ public static unsafe class LlvmBackend
         return Compile(text, target, outputPath, release, print: true)!;
     }
 
-    // The program's objects, for linking: in debug builds, one for each module, compiled in
-    // parallel; in release builds, one for the whole program, so LLVM optimizes across modules.
-    // Each is kept in `cache` under a hash of its IR, and a build compiles only what isn't there
-    // yet, so a rebuild compiles just the modules whose code changed. Objects this build doesn't
-    // use are removed from `cache`. `tests` makes a `chi test` program.
+    // The program's objects, for linking, compiled in parallel: in debug builds, one for each module;
+    // in release builds, one for each unit, which is a module, part of a large one, or all of a small
+    // program. Each is kept in `cache` under a hash of its IR, and a build compiles only what isn't there
+    // yet, so a rebuild compiles just the modules whose code changed. Objects this build doesn't use are
+    // removed from `cache`. `tests` makes a `chi test` program, and `unitSize` is for testing small units.
     public static IReadOnlyList<string> EmitObjects(CompilationUnit unit, TargetPlatform target, string cache, bool release = false,
-        IReadOnlyList<FunctionSymbol>? tests = null)
+        IReadOnlyList<FunctionSymbol>? tests = null, int? unitSize = null)
     {
         _ = Version;
-        var emitter = new NativeEmitter(unit, target, release, tests);
-        IReadOnlyList<IrPartitioner.Partition> modules = release ? [new("program", emitter.Generate())] : IrPartitioner.Split(emitter.GenerateProgram());
+        var program = new NativeEmitter(unit, target, release, tests).GenerateProgram();
+        var modules = unitSize is { } size ? IrPartitioner.Split(program, size) : IrPartitioner.Split(program);
         Directory.CreateDirectory(cache);
         if (Environment.GetEnvironmentVariable("CHIMERA_DUMP_IR") == "1")
         {
@@ -84,7 +85,9 @@ public static unsafe class LlvmBackend
         var options = new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount };
         try
         {
-            Parallel.For(0, modules.Count, options, index =>
+            // The largest first, one at a time to whichever thread is free, so that none is left with a large one at the end.
+            var order = Enumerable.Range(0, modules.Count).OrderByDescending(index => modules[index].Text.Length).ToArray();
+            Parallel.ForEach(Partitioner.Create(order, EnumerablePartitionerOptions.NoBuffering), options, index =>
             {
                 var text = modules[index].Text;
                 var key = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(

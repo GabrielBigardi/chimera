@@ -15,8 +15,9 @@ import llvm.pending
 import llvm.placing
 import llvm.running
 import llvm.runtime
-import { ModuleCode, split } from llvm.splitting
+import { ModuleCode, Program, split } from llvm.splitting
 import llvm.tasks
+import { splitRelease } from llvm.units
 import { BindError, FunctionId, FunctionSymbol, TypeId, VariableId } from symbols
 
 export extension Emitter
@@ -26,25 +27,27 @@ export extension Emitter
     {
         emitProgram()
         var definitions := typeDefinitions()
-        var texts := functions.map(item => item.text)
-        var bodies := isRelease ? limitInlineCounting(texts) : texts
+        var bodies := limitInlineCounting().map(item => item.text)
         var described := isRelease ? "" : "{namedMetadata}{metadata.join("\n")}\n"
         return "source_filename = \"{escaped(binder.modules[0].source.path)}\"\ntarget triple = \"{target.triple}\"\n{definitions.join("\n")}\n{globals.map(item => item.text).join("\n")}\n{declarations.values.join("\n")}\n{bodies.join("\n")}\n{described}"
     }
 
-    /// The program's modules as LLVM code, each on its own, which debug builds compile (`splitting`).
-    emitModules(): ModuleCode[] or BindError
+    /// The program as LLVM modules that compile on their own: in a debug build one for each of its modules (`splitting`),
+    /// in a release build one for each unit (`units`), of `unitSize` bytes if that's given.
+    emitModules(unitSize: int? = null): ModuleCode[] or BindError
     {
         emitProgram()
-        return split({
+        var program := Program(
             triple: target.triple,
             types: typeDefinitions(),
             globals: globals,
             declarations: declarations.values,
-            functions: functions,
-            metadata: metadata,
+            functions: limitInlineCounting(),
+            metadata: isRelease ? [] : metadata,
             namedMetadata: isRelease ? "" : namedMetadata,
-        })
+        )
+        if (!isRelease) { return split(program) }
+        return unitSize == null ? splitRelease(program) : splitRelease(program, size: unitSize)
     }
 
     /// What LLVM looks for by name in the debug information.
@@ -56,7 +59,10 @@ export extension Emitter
         beginDebugging()
         for (type in binder.declaredTypes)
         {
-            if (kindOf(type) == .Struct && !info(type).isGeneric) { llvm(type) }
+            if (kindOf(type) == .Struct && !info(type).isGeneric)
+            {
+                llvm(type)
+            }
         }
         for (id in binder.globals)
         {
@@ -71,6 +77,7 @@ export extension Emitter
                 text: "{globalName(id)} = {storage}{kind} {llvm(variable.type)} {written}",
                 owner: binder.moduleOf(variable.module).key,
                 declaration: "{globalName(id)} = external {kind} {llvm(variable.type)}",
+                isExported: variable.exportName != null,
             })
         }
         var main := binder.findMain(isRequired: false)
@@ -87,7 +94,10 @@ export extension Emitter
                 emitted += 1
                 goesOn = true
                 if (functionOf(id).body == null || binder.isTemplate(id) || tests == null &&
-                    isInTest(id)) { continue }
+                    isInTest(id))
+                {
+                    continue
+                }
                 owner = binder.moduleOf(functionOf(id).module).key
                 emitFunction(id)
                 owner = null
@@ -97,19 +107,31 @@ export extension Emitter
             {
                 // The entry and what C calls belong to no module, but to the program.
                 owner = ""
-                if (chosen != null) { emitTestEntry(chosen) }
-                else if (main != null) { emitEntry(main, "chi_main") }
+                if (chosen != null)
+                {
+                    emitTestEntry(chosen)
+                }
+                else if (main != null)
+                {
+                    emitEntry(main, "chi_main")
+                }
                 owner = null
                 hasEntry = true
                 goesOn = true
             }
-            if (emitPending()) { goesOn = true }
+            if (emitPending())
+            {
+                goesOn = true
+            }
         }
         owner = ""
         for (id in binder.declaredFunctions)
         {
             var exported := functionOf(id).exportName
-            if (exported != null && functionOf(id).body != null) { emitForC(id, exported) }
+            if (exported != null && functionOf(id).body != null)
+            {
+                emitForC(id, exported)
+            }
         }
         owner = null
         emitCallbacks()

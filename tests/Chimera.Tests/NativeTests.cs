@@ -97,6 +97,60 @@ public sealed class NativeTests
         }
     }
 
+    // Release builds split large programs into units (IrUnits), here small ones for small programs. Units share
+    // functions, copy each other's small ones to inline them, and leave out what nothing uses.
+    [Theory]
+    [MemberData(nameof(Targets))]
+    public void ReleaseProgramsSplitIntoUnitsOnEveryTarget(string runtimeIdentifier)
+    {
+        using var temporary = new TemporaryDirectory();
+        var target = TargetPlatform.Get(runtimeIdentifier);
+        foreach (var name in new[] { "tour", "standard_library", "c_interop", "concurrency" })
+        {
+            IReadOnlyList<string> Emit(int? unitSize) => LlvmBackend.EmitObjects(new Parser(Packages.ReadSource(Path.Combine(AppContext.BaseDirectory, "run", name + ".chi"))).Parse(),
+                target, Path.Combine(temporary.Path, name + unitSize), release: true, unitSize: unitSize);
+            Assert.Single(Emit(null));
+            var objects = Emit(2_000);
+            Assert.True(objects.Count > 1, $"{name} has {objects.Count} objects");
+            var written = objects.ToDictionary(path => path, File.GetLastWriteTimeUtc);
+            Assert.Equal(objects, Emit(2_000));
+            Assert.All(objects, path => Assert.Equal(written[path], File.GetLastWriteTimeUtc(path)));
+        }
+    }
+
+    // A change to a function compiles its unit again and those with a copy of it to inline, and nothing else.
+    [Fact]
+    public void ReleaseRebuildsCompileOnlyTheUnitsThatChanged()
+    {
+        using var temporary = new TemporaryDirectory();
+        // With units this small each function has its own: the entry, `main`, and what the others say.
+        HashSet<string> Emit(string first, string second)
+        {
+            var modules = new[]
+            {
+                ("main", "import first\nimport second\nfunction main()\n{\n    print(first.describe(3))\n    print(second.describe(4))\n    second.repeat(3)\n}\n"),
+                ("first", first), ("second", second),
+            }.Select(module => new Parser(new SourceText(module.Item1 + ".chi", module.Item2)).ParseModule(module.Item1)).ToArray();
+            return [.. LlvmBackend.EmitObjects(new CompilationUnit(StandardLibrary.With(modules), true, false, TargetPlatform.Host), TargetPlatform.Host,
+                Path.Combine(temporary.Path, "cache"), release: true, unitSize: 1)];
+        }
+        string Describe(string text) => $"export function describe(value: int): string => \"{text}\"\n";
+        // Too large to copy.
+        string Repeat(string text) => "export function repeat(times: int)\n{\n" + string.Concat(Enumerable.Repeat($"    if (times > 2) {{ print(\"{text}\" + \"{{times}}\") }}\n", 60)) + "}\n";
+        var before = Emit(Describe("one"), Describe("two") + Repeat("again"));
+        Assert.Equal(5, before.Count);
+        // Only the function itself is compiled again when nothing has a copy of it.
+        var large = Emit(Describe("one"), Describe("two") + Repeat("and again"));
+        Assert.Single(large.Except(before));
+        Assert.Equal(5, large.Count);
+        // `main` has a copy of a small one, and the entry has one of `main` with it.
+        var small = Emit(Describe("one"), Describe("three") + Repeat("and again"));
+        Assert.Equal(3, small.Except(large).Count());
+        Assert.Equal(5, small.Count);
+        // What nothing uses is in no unit.
+        Assert.Equal(small, Emit(Describe("one") + "export function unused(): int => 1\n", Describe("three") + Repeat("and again")));
+    }
+
     [Theory]
     [MemberData(nameof(Targets))]
     public void ComplexNativeProgramsVerifyOnEveryTarget(string runtimeIdentifier)

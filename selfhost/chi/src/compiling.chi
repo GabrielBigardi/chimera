@@ -8,7 +8,6 @@ import compiler.generics
 import { withLibrary } from compiler.library
 import { Emitter } from compiler.llvm.emitter
 import compiler.llvm.functions
-import { ModuleCode } from compiler.llvm.splitting
 import { native } from compiler.packages
 import { Target } from compiler.target
 import { report } from reporting
@@ -170,10 +169,10 @@ struct Missing
     object: string
 }
 
-/// The program's objects, for linking: in debug builds, one for each module; in release builds, one for the whole program,
-/// so LLVM optimizes across modules. Each is kept in `cache` under a hash of its code, and a build compiles only what
-/// isn't there yet, so a rebuild compiles just the modules whose code changed. Objects this build doesn't use are removed
-/// from `cache`. `tests` makes a `chi test` program.
+/// The program's objects, for linking: in debug builds, one for each module; in release builds, one for each unit, which
+/// is a module, part of a large one, or all of a small program. Each is kept in `cache` under a hash of its code, and a
+/// build compiles only what isn't there yet, so a rebuild compiles just the modules whose code changed. Objects this
+/// build doesn't use are removed from `cache`. `tests` makes a `chi test` program.
 export function emitObjects(
     program: Program,
     cache: string,
@@ -183,10 +182,7 @@ export function emitObjects(
 ): string[]
 {
     var emitter := emitter(program, isRelease, tests)
-    var modules := isRelease ? [ModuleCode(
-        name: "program",
-        text: emitter.emit(),
-    )] : emitter.emitModules()
+    var modules := emitter.emitModules()
     var ending := program.binder.target.isWindows ? ".obj" : ".o"
     fs.createDirectory(cache)
     mut var objects: string[] = []
@@ -255,7 +251,9 @@ function compileMissing(missing: Missing[], target: Target, isRelease: bool)
     var workers := (int.parse(env.get("NUMBER_OF_PROCESSORS") ?? "") ?? 4)
         .min(16)
         .min(missing.length)
-    if (workers < 2 || missing.map(item => item.text.byteLength).sum() < 2_000_000)
+    // Optimizing takes longer, so less code is worth starting processes for.
+    var worthwhile := isRelease ? 300_000 : 2_000_000
+    if (workers < 2 || missing.map(item => item.text.byteLength).sum() < worthwhile)
     {
         for (item in missing)
         {

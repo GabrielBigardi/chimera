@@ -120,7 +120,7 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         public string? Owner { get; set; }
         public int Count => items.Count;
         public void Add(string text) => items.Add(new(text, Owner, null));
-        public void Add(string text, string owner, string declaration) => items.Add(new(text, owner, declaration));
+        public void Add(string text, string owner, string declaration, bool exported) => items.Add(new(text, owner, declaration, exported));
         public IReadOnlyList<IrPiece> Pieces => items;
         public IEnumerator<string> GetEnumerator() => items.Select(item => item.Text).GetEnumerator();
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
@@ -130,10 +130,9 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
     public string Generate()
     {
         var program = GenerateProgram();
-        IEnumerable<string> bodies = release ? LimitInlineReferenceCounting() : functions;
         return $"source_filename = \"{Escape(program.SourcePath)}\"\ntarget triple = \"{program.Triple}\"\n" +
             string.Join('\n', program.TypeDefinitions) + "\n" + string.Join('\n', program.Globals.Select(global => global.Text)) + "\n" +
-            string.Join('\n', program.Declarations) + "\n" + string.Join('\n', bodies) + "\n" +
+            string.Join('\n', program.Declarations) + "\n" + string.Join('\n', program.Functions.Select(function => function.Text)) + "\n" +
             (program.NamedMetadata.Length == 0 ? "" : program.NamedMetadata + string.Join('\n', program.Metadata) + "\n");
     }
 
@@ -149,7 +148,7 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             // On Windows an exported variable is also in the executable's table of exports, where
             // graphics drivers look for NvOptimusEnablement and AmdPowerXpressRequestHighPerformance.
             var storage = variable.ExportName is not null && target.ObjectFormat == "COFF" ? "dllexport " : "";
-            globals.Add($"{name} = {storage}{kind} {T(variable.Type)} {value}", variable.Module!.Syntax.Key, $"{name} = external {kind} {T(variable.Type)}");
+            globals.Add($"{name} = {storage}{kind} {T(variable.Type)} {value}", variable.Module!.Syntax.Key, $"{name} = external {kind} {T(variable.Type)}", variable.ExportName is not null);
         }
         var emitted = 0;
         var entry = false;
@@ -186,7 +185,7 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
             .Concat(classTypes.Select(pair => pair.Value + " = type { ptr" + (release ? "" : ", i64") + string.Concat(pair.Key.Fields.Select(field => ", " + T(field.Type))) + " }")).ToArray();
         // Some declarations are written in this source over several lines, whose line breaks are those it was checked out with.
         var declared = declarations.Values.Select(text => text.Replace("\r\n", "\n", StringComparison.Ordinal)).ToArray();
-        return new(unit.Modules[0].Syntax.Source.Path, target.Triple, definitions, globals.Pieces, declared, functions.Pieces,
+        return new(unit.Modules[0].Syntax.Source.Path, target.Triple, release, definitions, globals.Pieces, declared, release ? LimitInlineReferenceCounting() : functions.Pieces,
             release ? [] : metadata.ToArray(), release ? "" : $"!llvm.dbg.cu = !{{!{compileUnit}}}\n!llvm.module.flags = !{{{string.Join(", ", debugFlags.Select(id => "!" + id))}}}\n");
     }
 
@@ -214,13 +213,13 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
     private static readonly Regex DebugAttachment = new(@",? !dbg !\d+", RegexOptions.CultureInvariant);
     private static string CallingRuntime(string function) => ReferenceCountingCall.Replace(function, match =>
         match.Groups["fast"].Success ? $"@\"{match.Groups["fast"].Value}\"(" : $"@\"chi.{match.Groups["helper"].Value}.runtime.{match.Groups["id"].Value}\"(");
-    private List<string> LimitInlineReferenceCounting()
+    private List<IrPiece> LimitInlineReferenceCounting()
     {
-        var result = functions.Select(function => ReferenceCountingCall.Count(function) > InlineReferenceCountLimit ? CallingRuntime(function) : function).ToList();
+        var result = functions.Pieces.Select(piece => ReferenceCountingCall.Count(piece.Text) > InlineReferenceCountLimit ? piece with { Text = CallingRuntime(piece.Text) } : piece).ToList();
         // The copies are internal, so LLVM drops those that nothing calls.
         foreach (var helper in functions.Where(function => HelperDefinition.IsMatch(function)))
         {
-            result.Add(DebugAttachment.Replace(CallingRuntime(helper), "").Replace("define void ", "define internal void ", StringComparison.Ordinal));
+            result.Add(new(DebugAttachment.Replace(CallingRuntime(helper), "").Replace("define void ", "define internal void ", StringComparison.Ordinal), null, null));
         }
         return result;
     }

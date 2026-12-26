@@ -91,8 +91,8 @@ public sealed class PackageAndTestTests
 
     // Debug builds compile each module to an object of its own, kept in .chi-cache beside the
     // program: a rebuild compiles only the modules whose code changed, even when the change adds
-    // strings and lambdas, and links only when an object did. Release builds optimize the whole
-    // program as one object.
+    // strings and lambdas, and links only when an object did. Release builds optimize a program
+    // this small as one object.
     [Fact]
     public async Task RebuildsCompileOnlyTheModulesThatChanged()
     {

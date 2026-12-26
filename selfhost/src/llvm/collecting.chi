@@ -1,5 +1,6 @@
 /// Keeps inline reference counting within bounds.
 import { Emitter } from llvm.emitter
+import { Piece } from llvm.splitting
 
 /// How many references a function counts inline at most.
 var inlineLimit := 128
@@ -10,14 +11,18 @@ export extension Emitter
     /// (chi.retain.N, chi.release.N), which LLVM inlines into their callers. Every one adds a branch, and in a function with
     /// hundreds of them that slows LLVM down far more than it speeds the program up. Such a function calls copies of the
     /// helpers that call the runtime instead.
-    limitInlineCounting(functions: string[]): string[]
+    limitInlineCounting(): Piece[]
     {
-        mut var result := functions.map(body => countsReferences(body) > inlineLimit ? callingRuntime(body) : body)
+        if (!isRelease) { return functions }
+        mut var result := functions.map(item => countsReferences(item.text) > inlineLimit
+            ? item with { text: callingRuntime(item.text) }
+            : item)
         // The copies are internal, so LLVM drops those that nothing calls.
-        for (helper in functions)
+        for (item in functions)
         {
-            if (!isCountingHelper(helper)) { continue }
-            result.push("define internal void " + callingRuntime(helper).slice("define void ".length))
+            if (!isCountingHelper(item.text)) { continue }
+            var body := callingRuntime(item.text).slice("define void ".length)
+            result.push({ text: "define internal void " + body })
         }
         return result
     }
