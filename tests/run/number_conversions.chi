@@ -1,0 +1,50 @@
+/// Each number type to the others with `as`, and arithmetic in the narrow ones.
+function half(value: float): f32 => (-value) as f32
+
+function same(value: f32): f32 => (-(value as float)) as f32
+
+function every(a: i8, b: u8, c: i16, d: u32, e: i64, f: u64, g: f32, h: f64)
+{
+    print(b as i8)
+    print(a as u8)
+    print(c as i8)
+    print(d as i32)
+    print(e as u64)
+    print(f as i64)
+    print(f as u8)
+    print(e as u32)
+    print(g as i8)
+    print(g as u64)
+    print(h as i64)
+    print(h as u64)
+    print(h as u32)
+    print(h as i16)
+    print(g as i64)
+    print(h as f32)
+    print(a as f64)
+    print(f as f32)
+    print((a << 2) + (a >> b))
+    print((d << e) | (d >> 3) ^ (d & 7))
+    print(f << d)
+    print(~a)
+    print(a &+ 1)
+    print(e &- 1)
+    print(f &* 3)
+    print(e / 3 + e % 7)
+    print(f / 3 + f % 7)
+    print(g % 2 + g / 3)
+    print(-e)
+    print(-g)
+    print(+h)
+    print(a.abs() + 1)
+    print(g.abs() + 1)
+    print(f.abs())
+    print(c.min(3).max(1))
+    print(g.min(3).max(1))
+}
+
+function main()
+{
+    every(1, 2, 3, 4, 5, 6, 7, 8)
+    print(half(2.5) + same(1.5))
+}

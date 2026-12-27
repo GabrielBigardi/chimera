@@ -1,0 +1,46 @@
+/// JSON of a struct with every kind of field, which the text here lacks.
+import std.json
+
+struct Entry
+{
+    point: (int, string)
+    corners: float[2]
+    tags: Set<string>
+    scores: Map<string, int?>
+    letter: char = 'x'
+    small: i8
+    wide: u64 = 5
+    narrow: f32?
+    names: string[] = ["a"]
+    size: Size
+    flag: bool
+}
+
+enum Size
+{
+    Small
+    Large
+}
+
+enum Event
+{
+    Start
+    Move(by: (int, int), how: string?)
+    Stop(size: Size)
+}
+
+function main()
+{
+    try
+    {
+        var entry := Entry.fromJson("[]")
+        print(entry.toJson())
+        var event := Event.fromJson("\{\"case\":\"Start\"\}")
+        print("{event} {event.toJson()}")
+        print("done")
+    }
+    catch (error: json.JsonError)
+    {
+        print(error.message)
+    }
+}

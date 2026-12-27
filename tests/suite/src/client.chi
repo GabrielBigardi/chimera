@@ -189,7 +189,13 @@ export function place(
     {
         fail("the text has no {marker}")
     }
-    var before := text.slice(0, to: found + shift).split("\n")
+    return placeAt(uri, text, found + shift, more: more)
+}
+
+/// The same for the place after so many characters.
+export function placeAt(uri: string, text: string, offset: int, more: string = ""): string
+{
+    var before := text.slice(0, to: offset).split("\n")
     var position := Position(line: before.length - 1, character: before.last?.length ?? 0)
     var question := Question(textDocument: Document(uri: uri), position: position).toJson()
     return more.isEmpty ? question : "{question.slice(0, to: question.length - 1)},{more}\}"

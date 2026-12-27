@@ -276,7 +276,7 @@ There are two sets of tests while the C# compiler is still here. The newer one i
 Chimera, in [`tests/suite`](tests/suite), and tries `chi` from the outside: it builds and runs
 programs, checks what's said about their mistakes, links with target kits and C libraries, makes
 HTTP requests and talks to the editor server. The rules of the language are programs in
-[`tests/rules`](tests/rules), Markdown pages by topic whose comments say what's wrong where. The build
+[`tests/rules`](tests/rules), Markdown pages by topic, and by message, whose comments say what's wrong where. The build
 script runs these tests too, and they can run by themselves once the runtime is built, with a `chi` made
 from the sources first or with another one:
 

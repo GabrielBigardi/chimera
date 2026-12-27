@@ -1,0 +1,24 @@
+/// Shapes. They have areas,
+/// é too.
+
+export enum Shape: int impl Hashable
+{
+    /// Round.
+    Circle = 1
+    Square
+    private hidden(): int => 1
+    static var count: int = 2
+}
+
+/// Joined
+/// lines.
+@intrinsic("none")
+export function long(
+    first: (int) => int = value => value,
+    second: string = "a) => \{ b",
+): string => second
+
+export var limits := [1, 2]
+
+function unseen()
+{ }

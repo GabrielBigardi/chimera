@@ -1,0 +1,1465 @@
+/// Statements of every kind, in `body` functions that `main` calls in turn. What they print is what the first compiler, in
+/// C#, made of them.
+import other
+import std.c
+import std.env
+import std.fs
+import std.math as numbers
+import std.time
+import tools
+import { Vault, Safe } from other
+
+interface Describable
+{
+    describe(): string
+    size: int
+    twice(): int => size * 2
+}
+
+struct Point impl Describable, Comparable<Point>
+{
+    x: int
+    y: int = 2
+    label: string? = null
+
+    total(): int => x + y
+    half: int => x / 2
+    size: int => 2
+    describe(): string => "{x}, {y}"
+    compareTo(other: Point): int => x - other.x
+    mut move(by: int, times: int = 1) { x += by * times }
+    mut grow(mut by: int) { by += x }
+    private secret(): int => 1
+    static origin(): Point => Point(x: 0)
+    static zero: int => 0
+    static mut var made: int = 3
+    private static var hidden: int = 4
+}
+
+class Node
+{
+    value: int
+    mut next: Node? = null
+    weak mut parent: Node? = null
+    mut tags: string[] = []
+    mut place: Point = Point(x: 1)
+
+    grow(by: int): int
+    {
+        tags.push("{by}")
+        return value + by
+    }
+}
+
+class Account
+{
+    mut owner: string
+    mut balance: float
+    mut limits: (low: int, high: int)
+
+    constructor(owner: string, start: float = 0.5)
+    {
+        this.owner = owner
+        balance = start
+        limits = (1, 2)
+    }
+}
+
+shared class Counter
+{
+    mut count: int = 0
+}
+
+enum Shape
+{
+    Circle(radius: float)
+    Square(side: int, name: string)
+    Group(parts: Shape[])
+    Empty
+
+    area(): float
+    {
+        switch (this)
+        {
+            .Circle(radius) => return radius * radius
+            .Square(side, _) => return (side * side) as float
+            _ => return 0
+        }
+    }
+}
+
+enum Level: u8
+{
+    Low
+    Middle = 5
+    High
+}
+
+enum Fault impl Error
+{
+    Missing
+    Broken(code: int)
+}
+
+enum Tree<T>
+{
+    Leaf(value: T)
+    Fork(left: Tree<T>, right: Tree<T>)
+}
+
+struct Box<T>
+{
+    value: T
+    spare: T? = null
+
+    get(): T => value
+    static of(value: T): Box<T> => Box(value: value)
+}
+
+struct Countdown impl Iterator<int>
+{
+    left: int
+
+    mut next(): int?
+    {
+        if (left == 0) { return null }
+        left -= 1
+        return left
+    }
+}
+
+interface Resettable
+{
+    mut reset()
+    private hidden(): int => 1
+}
+
+struct Dial impl Resettable
+{
+    turns: int = 0
+    mut reset() { turns = 0 }
+}
+
+struct Pairs impl Iterator<(string, int)>
+{
+    mut next(): (string, int)? => null
+}
+
+@layout("C")
+struct Native
+{
+    a: i32
+    b: f32
+}
+
+extension int[]
+{
+    second: int? => get(1)
+    doubled(): int[] => map(item => item * 2)
+}
+
+extension Shape
+{
+    isEmpty: bool => this is .Empty
+}
+
+@extern("C")
+function callBack(action: (i32) => i32, value: i32): i32
+
+@extern("C")
+function fill(target: u8*, size: usize)
+
+mut var total: int = 0
+mut var names: string[] = ["a"]
+var limit := 10
+var ratio: f32 = 1.5
+var origin := Point(x: 1, y: limit * 2)
+var shapes: Shape[] = [.Circle(radius: 2), .Empty]
+var greeting: string = "limit {limit}, {origin} and {shapes}"
+var missing: string? = null
+var counter := limit > 5 ? limit - 5 : 0
+var masks := (0xFF & ~0x0F, 1 << 4, -7 / 2, -7 % 3, 250 &+ 10, !(limit == 3))
+var byKey: Map<string, int> = ["one": 1, "two": 2]
+
+function add(a: int, b: int = 2, c: int = 3): int => a + b + c
+
+function risky(n: int): int or Fault => n > 3 ? throw Fault.Broken(code: n) : n
+
+function unknown(n: int): int => risky(n)
+
+function risky2(): int or Fault => 1
+
+function risky3(): void or Fault
+{
+    throw Fault.Missing
+}
+
+function stop(): never
+{
+    panic("stop")
+}
+
+function swap(mut a: int, mut b: int)
+{
+    (a, b) = (b, a)
+}
+
+function bump(mut point: Point)
+{
+    point.x += 1
+}
+
+function largest<T impl Comparable<T>>(items: T[]): T?
+{
+    mut var best: T? = null
+    for (item in items)
+    {
+        if (best == null || item > best) { best = item }
+    }
+    return best
+}
+
+function apply<T, R>(value: T, change: (T) => R): R => change(value)
+
+function fillWith<T>(count: int, value: T): T[] => (0..<count).map(_ => value)
+
+function show(item: Describable): string => "{item.describe()} {item.twice()}"
+
+function shown<T impl Describable>(item: T): string => item.describe()
+
+function changeAll<T>(mut items: T[], value: T)
+{
+    items.push(value)
+}
+
+function pick(point: Point?, shape: Shape): Point? => point
+
+function work(n: int): int => n
+
+function forget(mut n: int?): bool
+{
+    n = null
+    return true
+}
+
+function makeNode(): Node => Node(value: 1)
+var maybeLimit: int? = 3
+mut var maybeTotal: int? = 3
+
+enum Snag impl Error
+{
+    Bad
+}
+
+interface Copyable
+{
+    copy(): Copyable
+    merged(other: Copyable): int => 1
+}
+
+struct Stamp impl Copyable
+{
+    ink: int = limit
+    boxes: Box<int> = Box(value: counter)
+    press: (int) => int = n => n + limit
+    node: Node? = null
+
+    copy(): Copyable => this
+    merged(other: Copyable): int => ink
+    mut clear() { node = null }
+    mut wiped(): bool
+    {
+        node = null
+        return true
+    }
+}
+
+class Cell<T>
+{
+    mut value: T
+    links: Cell<T>[] = []
+}
+
+extension Dial impl Iterator<int>
+{
+    mut next(): int? => turns > 3 ? null : turns
+}
+
+function dup<T impl Copyable>(item: T): Copyable => item.copy()
+
+function later<T>(make: () => T, then: (T) => int): int => then(make())
+
+function second<A, B>(pair: (A, B)): B => pair is (_, last) ? last : panic("")
+
+function keysOf<K impl Hashable, V>(map: Map<K, V>): K[] => map.keys
+
+function find(): Node? => null
+
+function wipe(mut stamp: Stamp)
+{
+    stamp.clear()
+}
+
+function takeTree(tree: Tree<int>)
+{ }
+
+extension Level
+{
+    static adder: (int) => int => n => n + 1
+}
+
+function body0()
+{
+    print(other.outside() + other.open + 3.tripled() + Vault().open)
+    other.shared1 = 3
+    Safe().outer = 3
+    mut var dial := Dial()
+    dial.reset()
+    other.shared1 += 1
+}
+
+function body1()
+{
+    var a := 1
+    mut var b := a + 2 * 3
+    b += a
+    b = -b
+    print(b)
+}
+
+function body2()
+{
+    var p := Point(3)
+    var q := p with { y: 4, label: "q" }
+    print(q.total() + q.half + Point.zero + Point.made)
+}
+
+function body3()
+{
+    mut var p: Point = { x: 1 }
+    p.move(2, times: 3)
+    p.move(times: 1, by: 2)
+    bump(mut p)
+    p.x = 3
+    print(p < Point.origin())
+}
+
+function body4()
+{
+    mut var n := 1
+    mut var p := Point(x: 1)
+    p.grow(mut n)
+    swap(mut p.x, mut p.y)
+    swap(mut n, mut p.x)
+}
+
+function body5()
+{
+    var node := Node(value: 1)
+    node.next = Node(value: 2)
+    if (node.next !== null)
+    {
+        print(1)
+    }
+    node.tags.push("x")
+    node.place.x = 4
+    print(node.next?.value ?? 0)
+    print(node.next?.grow(by: 2) ?? 1)
+    print(node === node.next)
+}
+
+function body6()
+{
+    var node: Node? = Node(value: 1)
+    if (node != null && node.value > 1)
+    {
+        print(node.value)
+    }
+    if (node == null)
+    {
+        return
+    }
+    print(node.grow(1))
+}
+
+function body7()
+{
+    var account := Account("me")
+    account.balance += 2
+    print(account.limits.low + account.limits.high)
+}
+
+function body8()
+{
+    var shape: Shape = .Square(side: 2, name: "s")
+    switch (shape)
+    {
+        .Circle(r) when r > 2.0 => print(r)
+        .Circle(_) or .Empty => { }
+        .Square(name: n, side: s) => print("{n} {s}")
+        .Group(..) => print(shape.area())
+    }
+}
+
+function body9()
+{
+    var level := Level.High
+    print(level.rawValue)
+    print(level as int)
+    print(Level.fromRaw(5) ?? .Low)
+    print(level > .Low)
+}
+
+function body10()
+{
+    var text := switch (limit)
+    {
+        0 => "zero"
+        1..<5 or 7 => "few"
+        n when n > 100 => "{n}"
+        _ => "many"
+    }
+    print(text.length)
+}
+
+function body11()
+{
+    var maybe: int? = 3
+    var word := switch (maybe)
+    {
+        null => "none"
+        1 => "one"
+        n => "{n}"
+    }
+    print(word)
+    print(maybe is null)
+    if (maybe is 3)
+    {
+        print(maybe + 1)
+    }
+}
+
+function body12()
+{
+    var pair := (1, "a")
+    var (a, b) := pair
+    var (c, _) := (a: 1, b: 2)
+    print(a + c)
+    print(b)
+    var named: (a: int, b: f32) = (a: 1, b: 2)
+    print(named.b)
+    if (pair is (1, name))
+    {
+        print(name)
+    }
+}
+
+function body13()
+{
+    mut var a := 1
+    mut var b := 2
+    mut var items := [1, 2]
+    (a, b) = (b, a)
+    (a, items[0]) = (3, 4)
+    (a, _) = (b, "skipped")
+    var whole := (5, 6)
+    (a, b) = whole
+}
+
+function body14()
+{
+    for (i in 0..<3)
+    {
+        print(i)
+    }
+    for (item, i in [1.5, 2])
+    {
+        print(item * (i as float))
+    }
+    for ((key, value) in byKey)
+    {
+        print("{key}{value}")
+    }
+    for ((_, value), i in byKey)
+    {
+        print(value + i)
+    }
+}
+
+function body15()
+{
+    for (n in Countdown(left: 3))
+    {
+        if (n == 1)
+        {
+            continue
+        }
+        print(n)
+    }
+    for ((name, count), i in Pairs())
+    {
+        print(name)
+        print(count + i)
+        break
+    }
+}
+
+function body16()
+{
+    outer: for (i in 1..=3)
+    {
+        mut var n := i
+        while (true)
+        {
+            n += 1
+            if (n > 5)
+            {
+                continue outer
+            }
+            if (n == 3)
+            {
+                break outer
+            }
+        }
+    }
+}
+
+function body17()
+{
+    mut var n := 0
+    do
+    {
+        n += 1
+        var once := n
+    }
+    while (n < 3)
+    while (n > 0)
+    {
+        n -= 1
+    }
+}
+
+function body18()
+{
+    try
+    {
+        print(risky(5))
+    }
+    catch (error: Fault)
+    {
+        print(error.message)
+    }
+    catch
+    {
+        print("other")
+    }
+    finally
+    {
+        print("done")
+    }
+}
+
+function body19()
+{
+    defer print("last")
+    mut var n := 1
+    defer
+    {
+        for (i in 0..<n)
+        {
+            if (i == 1)
+            {
+                break
+            }
+        }
+    }
+    n = 2
+}
+
+function body20()
+{
+    var double := (n: int) => n * 2
+    var three: (int, int) => int = (a, b) => a + b
+    print(double(2) + three(1, 2))
+    print(apply(3, n => n + 1))
+    print(apply("a", (text) =>
+    {
+        return text.length
+    }))
+}
+
+function body21()
+{
+    var items := [3, 1, 2]
+    print(items.map(n => "{n}").join(", "))
+    print(items.filter(n => n > limit).sortBy(n => -n, descending: true))
+    print(items.reduce(0.5, (sum, n) => sum + (n as float)))
+    print(items.sum() + (items.min() ?? 0) + (items.second ?? 0))
+    print(items.doubled()[0..<1])
+    print(items.slice(1))
+}
+
+function body22()
+{
+    mut var items: string[] = []
+    items.push("a")
+    items.append(["b"])
+    items.insert(at: 0, value: "c")
+    print(items.pop() ?? "")
+    print(items.removeAt(0))
+    print(items.first ?? "none")
+    items.clear()
+}
+
+function body23()
+{
+    mut var map: Map<string, int[]> = [:]
+    map["a"] = [1]
+    map["a"] = (map["a"] ?? []) + [2]
+    print(map.get("a")?.length ?? 0)
+    print(map.remove("a"))
+    print(map.keys.contains("b"))
+}
+
+function body24()
+{
+    mut var set: Set<int> = [1, 2]
+    set.add(3)
+    print(set.contains(1) && !set.isEmpty)
+    print(set.union([5]).length)
+    var arrays: int[3] = [1, 2, 3]
+    print(arrays[0] + arrays.length)
+    var zeros: f32[4] = .filled(0.5)
+    print(zeros)
+}
+
+function body25()
+{
+    var text := "hello"
+    print(text.slice(1, to: 3).toUpper() + text.padStart(8))
+    print(text.chars()[0].isDigit)
+    print((text.indexOf("l") ?? 0) + text.bytes().length)
+    print('a'.code)
+    print(char.fromCode(97) ?? 'b')
+    print(string.fromUtf8([104]) ?? "")
+}
+
+function body26()
+{
+    print(int.parse("3") ?? 0)
+    print((float.parse("3") ?? 0.0).format(decimals: 2))
+    print((-3).abs() + 3.max(4))
+    print(255.format(radix: 16))
+    print(3.7 as int)
+    print([1, 2] as float[])
+    print((3 as u8) as f32)
+}
+
+function body27()
+{
+    var small: u8 = 200
+    var wide: i32 = small
+    var huge: u64 = 18446744073709551615
+    var single: f32 = 0.1
+    var sum := single + 2
+    var both := wide + 1
+    print(huge &+ 1)
+    print(sum * single)
+    print(both << 2)
+    print(small ^ 3)
+}
+
+function body28()
+{
+    var box := Box(value: 3)
+    var other: Box<float> = Box(value: 3)
+    var made := Box<string>(value: "a")
+    print(box.get() + 1)
+    print(other.get())
+    print(made.spare ?? made.value)
+    var tree := Tree.Fork(left: Tree.Leaf(value: 1), right: .Leaf(value: 2))
+    if (tree is .Fork(.Leaf(a), _))
+    {
+        print(a)
+    }
+}
+
+function body29()
+{
+    print(largest([1, 2]) ?? 0)
+    print(largest<float>([1, 2]) ?? 0.0)
+    var fs32: f32[] = fillWith(3, 0.5)
+    print(fs32)
+    mut var words := ["a"]
+    changeAll(mut words, "b")
+    print(show(Point(x: 1)))
+    print(shown(Point(x: 1)))
+}
+
+function body30()
+{
+    var stored: Describable = Point(x: 1)
+    var maybe: Describable? = Point(x: 2)
+    print(stored.size + stored.twice())
+    print(maybe?.describe() ?? "")
+    var errors: Error[] = [Fault.Missing]
+    print(errors[0].message)
+}
+
+function body31()
+{
+    unsafe
+    {
+        mut var n: i32 = 3
+        var p := &n
+        *p = 4
+        print(*(p + 0))
+        print(p[0])
+        p[0] = 5
+        var room := c.strlen("a".cString)
+        var q := p as u8*
+        print(q == null)
+        print(p as usize > 0)
+    }
+}
+
+function body33()
+{
+    function inner(n: int, by: int = limit): int
+    {
+        if (n == 0)
+        {
+            return by
+        }
+        return inner(n - 1)
+    }
+    print(inner(3))
+    print(inner(by: 2, n: 3))
+    var saved := inner
+    print(saved(1, 2))
+}
+
+function body34()
+{
+    var outside := 3
+    var box := Box(value: 1)
+    var nested := () => () => outside + box.value
+    print(nested()())
+    function local(): int => outside + limit
+    print(local())
+}
+
+function body35()
+{
+    var task := spawn work(3)
+    var other := spawn risky(1)
+    print(await task)
+    try
+    {
+        print(await other)
+    }
+    catch
+    { }
+    var shared1 := Counter()
+    spawn work(shared1.count)
+}
+
+function body36()
+{
+    lock (total, names)
+    {
+        total += 1
+        names.push("b")
+    }
+    total = total + 1
+    Point.made = 4
+    Point.made += total
+}
+
+function body38()
+{
+    print(origin.toJson())
+    print(Point.fromJson("") == origin)
+    print(origin.toString())
+    print(byKey.toString())
+    print(numbers.pi)
+    print(fs.exists("a"))
+    print(false ? 1.5 : 2)
+}
+
+function body39()
+{
+    var x: int? = limit > 3 ? 4 : null
+    mut var y: int? = null
+    y ??= 3
+    print((x ?? y) ?? 0)
+    if (x == null || x > 3)
+    {
+        print("big")
+    }
+    if (!(x == null))
+    {
+        print(x + 1)
+    }
+    var z := x != null ? x : 0
+    print(z)
+}
+
+function body40()
+{
+    mut var p: Point? = Point(x: 1)
+    if (p != null)
+    {
+        p.move(3)
+        print(p.x)
+        p.x = 3
+        p = null
+    }
+    print(p?.total() ?? 0)
+    p?.move(by: 2)
+}
+
+function body41()
+{
+    var kind: Shape = .Empty
+    if (kind is .Circle(r) && r > 2.0)
+    {
+        print(r)
+    }
+    if (!(kind is .Square(s, _)))
+    {
+        return
+    }
+    print(s)
+    print(kind.isEmpty)
+}
+
+function body42()
+{
+    var point: (x: int, y: (a: int, b: int)?) = (x: 1, y: (a: 2, b: 3))
+    print(point.y?.b ?? 0)
+    var held := point.y
+    if (held != null)
+    {
+        print(held.a)
+    }
+    if (limit == 3)
+    {
+        stop()
+    }
+    else
+    {
+        throw Fault.Missing
+    }
+}
+
+function body44()
+{
+    var limit := "local"
+    var s := Stamp()
+    print(s.ink + s.press(2) + s.boxes.value)
+    print(limit.length)
+}
+
+function body45()
+{
+    print(Stamp().copy().merged(Stamp()) + dup(Stamp()).merged(Stamp()))
+    var c: Copyable = Stamp()
+    print(c.merged(Stamp()) + Stamp().merged(Stamp()))
+}
+
+function body46()
+{
+    print(later(() => 1, n => n))
+    print(later(make: () => "a", then: t => t.length))
+    print(later(then: (n: int) => n + 1, make: () => 1))
+    print(apply(3, work))
+    print([1].map(work))
+}
+
+function body47()
+{
+    print(second((1, "a")))
+    print(keysOf(byKey))
+    print(keysOf([1: "a"])[0])
+}
+
+function body48()
+{
+    mut var c := Cell(value: 1)
+    c.value = 2
+    var d := Cell<float>(value: 1)
+    var e: Cell<string> = Cell(value: "a", links: [])
+    print(c.value + e.links.length)
+    print(d.value)
+}
+
+function body49()
+{
+    var b: Box<int> = .of(value: 1)
+    var p: Point = .origin()
+    print(b.value + p.x)
+}
+
+function body50()
+{
+    mut var arr: int[3] = [1, 2, 3]
+    arr[0] = 2
+    arr[1] += arr[0]
+    print(arr as float[3])
+    unsafe
+    {
+        print(arr.pointer[0])
+        print((3 as usize) as u8* == null)
+    }
+}
+
+function body52()
+{
+    lock (total)
+    {
+        total += 1
+    }
+    print(await spawn work(1))
+    unsafe
+    {
+        print(1)
+    }
+}
+
+function body53()
+{
+    var tree: Tree<int> = .Leaf(value: 1)
+    spawn takeTree(tree)
+    print(Shape.Empty.toJson())
+    print(Shape.fromJson(""))
+    print(tree == .Leaf(value: 1))
+}
+
+function body54()
+{
+    var f: float = switch (limit)
+    {
+        1 => 1
+        _ => 2.5
+    }
+    var o: int? = switch (limit)
+    {
+        1 => null
+        _ => 3
+    }
+    var d: Describable = switch (limit)
+    {
+        1 => panic("")
+        _ => origin
+    }
+    print(f)
+    print(o ?? d.size)
+}
+
+function body55()
+{
+    var stored: Describable = origin
+    var one: Describable? = null
+    var two: Describable? = stored
+    var three: Describable? = two
+    var four: Describable = stored
+    print((one ?? two ?? three ?? four).size)
+}
+
+function body56()
+{
+    var e: Error = Fault.Missing
+    var g: Error? = Fault.Missing
+    print(e.message)
+    print(limit > 1 ? null : 3)
+    print(limit > 1 ? 3 : null)
+}
+
+function body57()
+{
+    print([ratio, 1.5])
+    print([1.5, 2, limit as float])
+    print([limit as i32, limit])
+    var some: int?[] = [null, 1, null]
+    print(some)
+    print(-ratio + 2)
+    print(2 - -limit)
+}
+
+function body59()
+{
+    mut var p: Point? = Point(x: 1)
+    if (p == null)
+    {
+        return
+    }
+    p.x = 3
+    p.move(1)
+    print(p.x)
+    if (p != null)
+    {
+        print(p.y)
+    }
+}
+
+function body60()
+{
+    mut var pair := (a: find(), b: find())
+    if (pair.a == null)
+    {
+        return
+    }
+    pair.b = null
+    print(pair.a.value)
+    print(pair.a != null)
+}
+
+function body61()
+{
+    mut var l: int[]? = [1]
+    if (l == null)
+    {
+        return
+    }
+    l.push(2)
+    l[0] = 3
+    l[0] += 1
+    print(l.length)
+}
+
+function body62()
+{
+    mut var m: Map<string, Point>? = [:]
+    if (m == null)
+    {
+        return
+    }
+    m["a"] = origin
+    print(m.length)
+}
+
+function body63()
+{
+    var a: int? = 1
+    if (null != a)
+    {
+        print(a)
+    }
+    if (null == a)
+    {
+        return
+    }
+    print(a)
+}
+
+function body65()
+{
+    switch ('c')
+    {
+        'a'..='z' => print(1)
+        '0'..<'9' or '_' => print(2)
+        _ => print(3)
+    }
+    var o: Shape? = .Empty
+    switch (o)
+    {
+        .Empty or null => print(1)
+        _ => print(2)
+    }
+}
+
+function body66()
+{
+    print(capture(risky2))
+    var held: () => int or Fault = () => risky(1)
+    print(capture(held))
+    print(capture(() => Point.fromJson("")))
+    print(capture(() => limit > 1 ? risky(1) : 0))
+}
+
+function body67()
+{
+    mut var a: int? = 1
+    mut var b: int? = 2
+    if (a != null && b != null)
+    {
+        print(a + b)
+    }
+    if (a == null || b == null)
+    {
+        return
+    }
+    print(a + b)
+    a = null
+    print(a ?? 0)
+}
+
+function body68()
+{
+    mut var a: int? = 1
+    while (a != null)
+    {
+        print(a + 1)
+        a = null
+    }
+}
+
+function body69()
+{
+    var a: int? = 1
+    var b := a != null ? a + 1 : 0
+    var c := a == null ? 0 : a + 1
+    var d := a != null && a > 1 || a == null
+    print(b + c)
+    print(d)
+    print(!(a == null) && a > 2)
+}
+
+function body70()
+{
+    var held := Point(x: 1, label: "a")
+    if (held.label != null)
+    {
+        print(held.label.length)
+    }
+    if (held.label == null)
+    {
+        return
+    }
+    print(held.label.length)
+}
+
+function body71()
+{
+    mut var a: int? = 1
+    if (a == null)
+    {
+        a = 2
+    }
+    else
+    {
+        print(a + 1)
+        return
+    }
+    print(a ?? 1)
+}
+
+function body72()
+{
+    var a: int? = 1
+    if (a == null)
+    {
+        throw Fault.Missing
+    }
+    print(a + 1)
+    for (i in 0..<a)
+    {
+        print(a)
+    }
+    print(a)
+}
+
+function body73()
+{
+    mut var a: int? = 1
+    if (a == null)
+    {
+        return
+    }
+    try
+    {
+        print(a + 1)
+    }
+    catch
+    {
+        print(a + 1)
+    }
+    finally
+    {
+        print(a + 1)
+    }
+}
+
+function body74()
+{
+    var a: int? = 1
+    switch (limit)
+    {
+        1 =>
+        {
+            if (a == null)
+            {
+                return
+            }
+        }
+        _ =>
+        {
+            if (a == null)
+            {
+                return
+            }
+        }
+    }
+    print(a + 1)
+}
+
+function body75()
+{
+    if (maybeLimit != null)
+    {
+        print(maybeLimit + 1)
+    }
+    var s: Shape? = .Empty
+    if (s is .Circle(r))
+    {
+        print(s.area() + r)
+    }
+    if (s != null && s is .Empty)
+    {
+        print(s.area())
+    }
+}
+
+function body76()
+{
+    makeNode().tags.push("a")
+    makeNode().place.x = 2
+    makeNode().next = null
+    mut var l := [Point(x: 1), Point(x: 2)]
+    mut var n := 1
+    swap(mut l[0].x, mut n)
+    l[0].y += 2
+    print(l[1].x)
+}
+
+function body77()
+{
+    print(capture(() =>
+    {
+        for (i in [risky(1)])
+        {
+            return i
+        }
+        while (limit > 9)
+        {
+            return risky(2)
+        }
+        switch (limit)
+        {
+            1 => throw Fault.Missing
+            _ => { }
+        }
+        if (limit > 2)
+        {
+            return 3
+        }
+        return 1
+    }))
+    print(capture(() => limit > 1 ? throw Fault.Missing : 1))
+    print(capture(() =>
+    {
+        try
+        {
+            return risky(1)
+        }
+        catch
+        {
+            throw Snag.Bad
+        }
+    }))
+}
+
+function body78()
+{
+    print(Level.adder(1))
+    print(Level.High as u8)
+    print(Level.High as float)
+    print((0..<3).map(n => n * 2).length + (1..=3).sum())
+    print([[1], [2, 3]].flatten())
+    print([1.5].map(n => (n, "a"))[0])
+    spawn add(limit)
+}
+
+function body79()
+{
+    print([1, 2, 3].any(n => n > 2) && [1].all(n => n == 1))
+    print([1].find(n => n > 0) ?? 0)
+    print(["b", "a"].sorted())
+    print([1, 2].count(n => n > 1) + ([1].findIndex(n => n == 1) ?? 0))
+    print([1].contains(1))
+    print([1].reversed().last ?? 0)
+}
+
+function main()
+{
+    print("-- 0")
+    body0()
+    print("-- 1")
+    body1()
+    print("-- 2")
+    body2()
+    print("-- 3")
+    body3()
+    print("-- 4")
+    body4()
+    print("-- 5")
+    body5()
+    print("-- 6")
+    body6()
+    print("-- 7")
+    body7()
+    print("-- 8")
+    body8()
+    print("-- 9")
+    body9()
+    print("-- 10")
+    body10()
+    print("-- 11")
+    body11()
+    print("-- 12")
+    body12()
+    print("-- 13")
+    body13()
+    print("-- 14")
+    body14()
+    print("-- 15")
+    body15()
+    print("-- 16")
+    body16()
+    print("-- 17")
+    body17()
+    print("-- 18")
+    body18()
+    print("-- 19")
+    body19()
+    print("-- 20")
+    body20()
+    print("-- 21")
+    body21()
+    print("-- 22")
+    body22()
+    print("-- 23")
+    body23()
+    print("-- 24")
+    body24()
+    print("-- 25")
+    body25()
+    print("-- 26")
+    body26()
+    print("-- 27")
+    body27()
+    print("-- 28")
+    body28()
+    print("-- 29")
+    body29()
+    print("-- 30")
+    body30()
+    print("-- 31")
+    body31()
+    print("-- 33")
+    body33()
+    print("-- 34")
+    body34()
+    print("-- 35")
+    body35()
+    print("-- 36")
+    body36()
+    print("-- 38")
+    try
+    {
+        body38()
+    }
+    catch (error: Error)
+    {
+        print(error.message)
+    }
+    print("-- 39")
+    body39()
+    print("-- 40")
+    body40()
+    print("-- 41")
+    body41()
+    print("-- 42")
+    try
+    {
+        body42()
+    }
+    catch (error: Error)
+    {
+        print(error.message)
+    }
+    print("-- 44")
+    body44()
+    print("-- 45")
+    body45()
+    print("-- 46")
+    body46()
+    print("-- 47")
+    body47()
+    print("-- 48")
+    body48()
+    print("-- 49")
+    body49()
+    print("-- 50")
+    body50()
+    print("-- 52")
+    body52()
+    print("-- 53")
+    try
+    {
+        body53()
+    }
+    catch (error: Error)
+    {
+        print(error.message)
+    }
+    print("-- 54")
+    body54()
+    print("-- 55")
+    body55()
+    print("-- 56")
+    body56()
+    print("-- 57")
+    body57()
+    print("-- 59")
+    body59()
+    print("-- 60")
+    body60()
+    print("-- 61")
+    body61()
+    print("-- 62")
+    body62()
+    print("-- 63")
+    body63()
+    print("-- 65")
+    body65()
+    print("-- 66")
+    body66()
+    print("-- 67")
+    body67()
+    print("-- 68")
+    body68()
+    print("-- 69")
+    body69()
+    print("-- 70")
+    body70()
+    print("-- 71")
+    body71()
+    print("-- 72")
+    body72()
+    print("-- 73")
+    body73()
+    print("-- 74")
+    body74()
+    print("-- 75")
+    body75()
+    print("-- 76")
+    body76()
+    print("-- 77")
+    body77()
+    print("-- 78")
+    body78()
+    print("-- 79")
+    body79()
+}

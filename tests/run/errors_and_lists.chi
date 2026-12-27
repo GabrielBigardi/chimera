@@ -1,0 +1,142 @@
+/// Errors with messages of their own, extensions of lists, and `assertThrows`.
+import std.json
+import std.math
+
+struct Named
+{
+    name: string
+    parts: string[]
+}
+
+interface Shown
+{
+    name: string
+}
+
+extension Named impl Shown
+{ }
+
+struct Broken impl Error
+{
+    reason: string
+    message: string => "broken: {reason}"
+    toString(): string => "Broken!"
+}
+
+struct Odd impl Error
+{
+    code: int
+    toString(): string => "odd {code}"
+}
+
+struct Lists
+{
+    byName: Map<string, string[]>
+    pairs: (int, int)[]
+}
+
+function twice(value: int): int => value * 2
+
+function make(): int[] => [4, 5]
+
+function fail(which: bool)
+{
+    if (which)
+    {
+        throw Broken(reason: "x")
+    }
+    throw Odd(code: 3)
+}
+
+function scan(values: int[], roots: float[], limit: int, start: i32, flag: bool): int
+{
+    mut var list := values
+    mut var sum := 0
+    mut var shift: i32 = 0
+    mut var real := 0.0
+    for (i, n in 0..<limit)
+    {
+        sum += list[n] + list[n + 0] - i
+    }
+    for (i in 0..<limit)
+    {
+        sum += list[i + (start as int)]
+    }
+    for (i in 0..<limit)
+    {
+        shift = 0
+        sum += list[i + (shift as int)]
+    }
+    for (i in 0..<limit)
+    {
+        real += math.sqrt(roots[i]) + math.floor(roots[limit - 1 - i])
+    }
+    for (i in 0..<limit)
+    {
+        list[i] = flag ? twice(list[i]) : 0
+    }
+    for (i in 0..<limit)
+    {
+        list[i] = flag ? 1 : twice(list[i])
+    }
+    for (i in 0..<limit)
+    {
+        list[i] += make()[i % 2]
+    }
+    for (i in 0..<limit)
+    {
+        list[i] += twice(i)
+    }
+    for (i in 0..<limit)
+    {
+        var other := list
+        list[i] = other.length
+    }
+    for (i in 0..<limit)
+    {
+        if (flag)
+        {
+            sum += list[i - start as int]
+        }
+        else
+        {
+            sum -= list[i]
+        }
+    }
+    list[0] += make()[1]
+    list[make().length - 2] = make()[0]
+    return sum + (real as int)
+}
+
+function main()
+{
+    var maybe: Named? = Named(name: "a" + "b", parts: ["c"])
+    mut var shown: Shown? = null
+    if (maybe != null)
+    {
+        shown = maybe
+    }
+    print(shown?.name ?? "none")
+    for (which in [true, false])
+    {
+        try
+        {
+            fail(which)
+        }
+        catch (error: Error)
+        {
+            print("{error} {error.message}")
+        }
+    }
+    var error: Error = Broken(reason: "x")
+    assertThrows(error, () => fail(true))
+    assertThrows(Odd(code: 3), () => fail(false))
+    print(Lists.fromJson("\{\"byName\":\{\"a\":[\"b\",\"c\"]\},\"pairs\":[[1,2]]\}").toJson())
+    print(scan([1, 2, 3], [1.0, 4, 9], 3, 0, true))
+}
+
+test "café and \"quotes\""
+{
+    assertEqual(twice(2), 4)
+    assert(scan([1], [1.0], 1, 0, false) > 0, "small")
+}

@@ -345,6 +345,45 @@ function main()
 { }
 ```
 
+An interface's own name in its members means the interface, not the type that implements it, or a call through the
+interface could give the method something else.
+
+```chimera shared
+interface Copyable
+{
+    copy(): Copyable
+    merged(other: Copyable): int
+}
+
+...
+```
+
+```chimera
+struct Stamp impl Copyable
+{
+    ink: int
+    copy(): Stamp => this // error CHI0037: `copy` doesn't match `Copyable`
+    merged(other: Copyable): int => 1
+}
+```
+
+```chimera
+struct Stamp impl Copyable
+{
+    ink: int
+    copy(): Copyable => this
+    merged(other: Stamp): int => other.ink // error CHI0037: `merged` doesn't match `Copyable`
+}
+```
+
+```chimera each
+function twice<T impl Copyable>(item: T): T => item.copy() // error CHI0021: `Copyable` can't convert automatically to `T`
+
+function twice<T impl Copyable>(item: T): Copyable => item.copy().copy()
+```
+
+A constructor assigns every field that has no default.
+
 ```chimera
 struct T
 {

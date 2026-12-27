@@ -2,6 +2,7 @@
 /// there says how they're written.
 import { Block, blocksOf } from docs
 import { Settings, Test, Work, fail, filesIn, textOf } from harness
+import std.fs
 import std.path
 
 /// A line of a program, and which line of the page it is, or 0 when it's shared code.
@@ -10,6 +11,19 @@ struct Line
     text: string
     number: int
 }
+
+/// The files of a program by the names of their modules, `main` first.
+struct Program
+{
+    files: Map<string, Line[]>
+
+    lines: Line[] => files["main"] ?? []
+    text: string =>
+        files.keys.map(name => (files.length > 1 ? "// {name}.chi\n" : "") + textOfLines(files[name] ?? []))
+        .join("\n")
+}
+
+function textOfLines(lines: Line[]): string => lines.map(line => line.text).join("\n") + "\n"
 
 /// Something that chi says, or that a page says it should.
 struct Finding
@@ -43,67 +57,92 @@ export function tests(settings: Settings): Test[]
     for (page in filesIn(root, ".md"))
     {
         var name := (path.relative(page, root) ?? "").replace("\\", "/")
-        if (name == "README.md")
+        if (name == "README.md" || path.fileName(page) == "shared.md")
         {
             continue
         }
-        for (program in programsOf(blocksOf(textOf(page))))
+        // What the pages of a folder share is in a file of its own.
+        var folder := path.join(path.parent(page) ?? root, "shared.md")
+        mut var reader := Reader()
+        if (fs.exists(folder))
         {
-            var line := program.find(item => item.number > 0)?.number ?? 0
-            all.push(
-                { name: "rules/{path.stem(name)}:{line}",
-                    run: work => check(work, program, name) },
-            )
+            reader.read(blocksOf(textOf(folder)))
+        }
+        for (program in reader.read(blocksOf(textOf(page))))
+        {
+            var line := program.lines.find(item => item.number > 0)?.number ?? 0
+            all.push({ name: "rules/{path.withExtension(name, "")}:{line}", run: work => check(work, program, name) })
         }
     }
     return all
 }
 
-/// The programs of a page, whole.
-function programsOf(blocks: Block[]): Line[][]
+/// Puts the programs of a page together, each with what it shares.
+struct Reader
 {
-    mut var programs: Line[][] = []
-    mut var ofPage: string[] = ["..."]
-    mut var ofSection: string[] = ["..."]
-    mut var section := 0
-    for (block in blocks)
+    ofPage: string[] = ["..."]
+    ofSection: string[] = ["..."]
+    filesOfPage: Map<string, Line[]> = [:]
+    filesOfSection: Map<string, Line[]> = [:]
+
+    mut read(blocks: Block[]): Program[]
     {
-        if (block.language != "chimera")
+        mut var programs: Program[] = []
+        mut var section := 0
+        for (block in blocks)
         {
-            continue
-        }
-        if (block.section != section)
-        {
-            section = block.section
-            ofSection = ["..."]
-        }
-        mut var lines: Line[] = []
-        for (text, i in block.code.trimEnd().split("\n"))
-        {
-            lines.push(Line(text: text, number: block.line + 1 + i))
-        }
-        switch (block.flags)
-        {
-            "shared" when section == 0 => ofPage = lines.map(line => line.text)
-            "shared" => ofSection = lines.map(line => line.text)
-            "whole" => programs.push(lines)
-            "each" =>
+            if (block.language != "chimera") { continue }
+            if (block.section != section)
             {
-                for (paragraph in paragraphsOf(lines))
+                section = block.section
+                ofSection = ["..."]
+                filesOfSection = [:]
+            }
+            mut var lines: Line[] = []
+            for (text, i in block.code.trimEnd().split("\n")) { lines.push(Line(text: text, number: block.line + 1 + i)) }
+            if (block.flags.startsWith("file "))
+            {
+                var name := path.withExtension(block.flags.slice(5), "").replace("/", ".")
+                if (section == 0) { filesOfPage[name] = lines }
+                else
                 {
-                    programs.push(around(ofPage, around(ofSection, paragraph)))
+                    filesOfSection[name] = lines
                 }
+                continue
             }
-            "" =>
+            switch (block.flags)
             {
-                var hasMain := lines.any(line => line.text.startsWith("function main("))
-                programs.push(around(ofPage, hasMain ? lines : around(ofSection, lines)))
+                "shared" when section == 0 => ofPage = lines.map(line => line.text)
+                "shared" => ofSection = lines.map(line => line.text)
+                "whole" => programs.push(together(lines, [:]))
+                "each" => programs.append(paragraphsOf(lines).map(paragraph => inPage(around(ofSection, paragraph))))
+                "in main" => programs.append(paragraphsOf(lines).map(paragraph => inPage(around(mainAround, paragraph))))
+                "" => programs.push(inPage(hasMain(lines) ? lines : around(ofSection, lines)))
+                _ => fail("line {block.line} has a block that's neither shared, each, in main, whole nor a file: {block.flags}")
             }
-            _ => fail("line {block.line} has a block that's neither shared, each nor whole: {block.flags}")
         }
+        return programs
     }
-    return programs
+
+    /// A program with what the page shares, and an empty `main` if there's none.
+    inPage(lines: Line[]): Program
+    {
+        var all := around(ofPage, lines)
+        return together(hasMain(all) ? all : all + [Line(text: "function main() \{ \}", number: 0)], filesOfPage)
+    }
+
+    together(main: Line[], others: Map<string, Line[]>): Program
+    {
+        mut var files: Map<string, Line[]> = ["main": main]
+        for ((name, lines) in others) { files[name] = lines }
+        for ((name, lines) in filesOfSection) { files[name] = lines }
+        return Program(files: files)
+    }
 }
+
+var mainAround := ["function main()", "\{", "    ...", "\}"]
+
+function hasMain(lines: Line[]): bool => lines.any(line => line.text.startsWith("function main("))
 
 function paragraphsOf(lines: Line[]): Line[][]
 {
@@ -144,11 +183,28 @@ function around(outer: string[], lines: Line[]): Line[]
     return all
 }
 
-function check(work: Work, program: Line[], page: string)
+function check(work: Work, program: Program, page: string)
 {
-    work.write("main.chi", program.map(line => line.text).join("\n") + "\n")
-    var checked := work.chi(["check", "main.chi"])
-    var wanted := wantedIn(program)
+    var isPackage := program.files.length > 1
+    if (isPackage)
+    {
+        mut var modules: Map<string, string> = [:]
+        for ((name, lines) in program.files)
+        {
+            modules[name] = textOfLines(lines)
+        }
+        work.package("app", modules)
+    }
+    else
+    {
+        work.write("main.chi", textOfLines(program.lines))
+    }
+    var checked := work.chi(isPackage ? ["check"] : ["check", "main.chi"])
+    mut var wanted: Finding[] = []
+    for (name in program.files.keys)
+    {
+        wanted.append(wantedIn(program.files[name] ?? []))
+    }
     var found := foundIn(checked.errors, program)
     // Code that several programs share can have variables that not all of them use.
     var relevant := found.filter(item => item.severity == "error" || item.severity == "warning" && item.line > 0)
@@ -172,7 +228,7 @@ function check(work: Work, program: Line[], page: string)
     {
         report += "\nit said {checked.errors}"
     }
-    fail("{report}\nin {program.map(line => line.text).join("\n")}")
+    fail("{report}\nin {program.text}")
 }
 
 function described(item: Finding): string =>
@@ -228,8 +284,9 @@ function wantedIn(program: Line[]): Finding[]
     return wanted
 }
 
-/// What chi said: `main.chi:3:5: error CHI0002: ...`, with a line for the help further down.
-function foundIn(errors: string, program: Line[]): Finding[]
+/// What chi said: `main.chi:3:5: error CHI0002: ...`, or `src/main.chi` for a package, with a line for the help further
+/// down.
+function foundIn(errors: string, program: Program): Finding[]
 {
     mut var found: Finding[] = []
     for (text in errors.split("\n"))
@@ -243,16 +300,27 @@ function foundIn(errors: string, program: Line[]): Finding[]
             }
             continue
         }
-        var parts := text.split(": ")
-        var place := parts[0].split(":")
-        if (parts.length < 3 || place.length != 3 || place[0] != "main.chi")
+        var start := text.indexOf(".chi:")
+        if (start == null || text.startsWith(" "))
         {
             continue
         }
-        var number := int.parse(place[1]) ?? 0
+        var parts := text.slice(start + 5).split(": ")
+        var place := parts[0].split(":")
+        if (parts.length < 3 || place.length != 2)
+        {
+            continue
+        }
+        var file := text.slice(0, to: start).replace("\\", "/")
+        var name := ("/{file}".split("/src/").last ?? "")
+            .split("/")
+            .filter(part => !part.isEmpty)
+            .join(".")
+        var lines := program.files[name] ?? []
+        var number := int.parse(place[0]) ?? 0
         var kind := parts[1].split(" ")
         found.push({
-            line: number > 0 && number <= program.length ? program[number - 1].number : 0,
+            line: number > 0 && number <= lines.length ? lines[number - 1].number : 0,
             severity: kind[0],
             code: kind.get(1) ?? "",
             message: parts.slice(2).join(": "),

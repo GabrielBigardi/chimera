@@ -13,6 +13,10 @@ export function tests(settings: Settings): Test[]
     {
         all.push({ name: "programs/{path.stem(file)}", run: work => runsAsExpected(work, file) })
     }
+    for (name in fs.listDirectory(path.join(settings.root, "tests/packages")).sorted())
+    {
+        all.push({ name: "programs/the package {name}", run: work => packageRuns(work, name) })
+    }
     for (name in fs.listDirectory(path.join(settings.root, "tests/compile-fail")).sorted())
     {
         all.push({ name: "mistakes/{name}", run: work => failsAsExpected(work, name) })
@@ -116,10 +120,10 @@ function makesObjects(work: Work, target: Target)
         "c_interop", "classes", "concurrency", "function_errors", "functions_values", "json_round_trip", "language_features",
         "standard_library", "tour", "value_collections",
     ]
-    for (name in names)
+    for (name in names.map(name => "run/{name}") + ["interop/layouts"])
     {
-        var object := work.at("{name}.o")
-        var source := work.inRoot("tests/run/{name}.chi")
+        var object := work.at("{path.fileName(name)}.o")
+        var source := work.inRoot("tests/{name}.chi")
         work.chi(["build", source, "--emit-object", "--target", target.name, "-o", object] + work.mode).succeeded()
         expectObject(object, target)
     }
@@ -250,6 +254,17 @@ function runsAsExpected(work: Work, source: string)
     work.chi(["build", source, "-o", program] + work.mode).succeeded().printed("")
     // Programs may make files, so each runs in a folder of its own.
     compare(work.run(program), source)
+}
+
+/// A package in `tests/packages`, with what it prints in `expected.stdout`.
+function packageRuns(work: Work, name: string)
+{
+    var folder := work.inRoot("tests/packages/{name}")
+    for (file in filesIn(folder, ""))
+    {
+        work.write((path.relative(file, folder) ?? "").replace("\\", "/"), textOf(file))
+    }
+    work.chi(["run"] + work.mode).succeeded().printed(textOf(path.join(folder, "expected.stdout")))
 }
 
 /// Compares what a program did with the files next to its source.

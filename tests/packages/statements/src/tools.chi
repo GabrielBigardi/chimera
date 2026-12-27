@@ -1,0 +1,4 @@
+export extension int
+{
+    squared(): int => this * this
+}

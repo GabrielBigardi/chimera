@@ -14,11 +14,17 @@ export function tests(): Test[]
         { name: "language/a program needs main", run: needsMain },
         { name: "language/an import can be there for its extensions", run: importedExtensions },
         { name: "language/malformed sources are only mistakes", run: malformed },
+        { name: "language/a source can end anywhere", run: endsAnywhere },
+        { name: "language/256 of anything inside each other are fine", run: notTooDeep },
     ]
     for ((what, source) in [
         ("sums", "print({"1 + ".repeat(1500)}1)"),
         ("parentheses in a type", "var x: {"(".repeat(1000)}int{")".repeat(1000)} = 1"),
         ("lists in a type", "var x: int{"[]".repeat(5000)} = []"),
+        ("blocks", "\{".repeat(300) + "\}".repeat(300)),
+        ("texts", "print(\"" + "\{\"".repeat(300) + "a" + "\"\}".repeat(300) + "\")"),
+        ("parentheses", "print({"(".repeat(300)}1{")".repeat(300)})"),
+        ("maps in a type", "var x: {"Map<int, ".repeat(300)}int{">".repeat(300)}? = null"),
         ("branches", "if (true) \{ \} else ".repeat(4999) + "if (true) \{ \}"),
     ])
     {
@@ -152,6 +158,32 @@ function malformed(work: Work)
         var checked := work.chi(["check"], inside: "group{group}").endedWith(1)
         expect(checked.errors.contains("error CHI"), checked.errors)
         expectNoPart(checked.errors, "trap:", "what it said")
+    }
+}
+
+/// Up to 256 of each is fine.
+function notTooDeep(work: Work)
+{
+    work.write(
+        "main.chi",
+        "function use(a: int)\n\{\n{"if (a == 1) \{ \} else ".repeat(256)}if (a == 1) \{ \}\n\}\nvar a: int{"[]".repeat(256)} = []\nfunction main() \{ use(a.length) \}\n",
+    )
+    work.chi(["check", "main.chi"]).succeeded()
+}
+
+/// A file can end anywhere, without a line break too.
+function endsAnywhere(work: Work)
+{
+    var text := "function main()\n\{\n    print('a', \"b \{1\} \\n\", 0x1F, 1.5e3) // done\n    /* more */\n    print(\"\"\"\n        c\n        \"\"\")\n\}"
+    for (length in 0..=text.length)
+    {
+        work.write("main.chi", text.slice(0, to: length))
+        var checked := work.chi(["check", "main.chi"])
+        expect(
+            checked.exitCode == 0 || checked.errors.contains("error CHI"),
+            "the first {length} characters: {checked.errors}",
+        )
+        expectNoPart(checked.errors, "trap:", "the first {length} characters")
     }
 }
 

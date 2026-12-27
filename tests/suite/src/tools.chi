@@ -1,8 +1,11 @@
 /// `chi fmt`, `chi doc`, `chi doctor` and what chi says about commands it doesn't know.
+import std.encoding
 import std.env
 import std.fs
 import { Settings, Test, Work, expect, expectNoPart, expectPart, expectText, filesIn, textOf } from harness
+import std.hash
 import std.path
+import std.regex
 
 export function tests(settings: Settings): Test[]
 {
@@ -12,7 +15,11 @@ export function tests(settings: Settings): Test[]
         { name: "tools/fmt keeps the space after words", run: work => staysAsItIs(work, spaced) },
         { name: "tools/fmt breaks long lines", run: breaksLines },
         { name: "tools/fmt --check says what would change", run: checksOnly },
+        { name: "tools/fmt formats a package", run: formatsPackage },
         { name: "tools/doc lists what's exported", run: documents },
+        { name: "tools/doc for declarations of every kind", run: documentsAll },
+        { name: "tools/doc refuses a file it can't read", run: documentsBroken },
+        { name: "tools/versions that must match", run: sameVersions },
         { name: "tools/commands and options it doesn't know", run: refusesCommands },
     ]
     for (source, i in kept)
@@ -302,6 +309,56 @@ function checksOnly(work: Work)
     work.chi(["fmt", "main.chi", "--check"]).succeeded()
 }
 
+function formatsPackage(work: Work)
+{
+    work.package("app", ["main": "function main() \{ \}\n", "untidy": "function  untidy( )\{\n\tprint( 1 )\n\}\n", "deep.also": "function also()=>1\n"])
+    work.chi(["fmt", "--check"]).endedWith(1)
+    work.chi(["fmt", "src/deep/also.chi"]).succeeded()
+    expectText(fs.read(work.at("src/deep/also.chi")), "function also() => 1\n", "also.chi")
+    expectPart(fs.read(work.at("src/untidy.chi")), "untidy( )", "untidy.chi")
+    work.chi(["fmt"]).succeeded()
+    expectText(fs.read(work.at("src/untidy.chi")), "function untidy()\n\{\n    print(1)\n\}\n", "untidy.chi")
+    work.chi(["fmt", "--check"]).succeeded()
+    work.write("src/untidy.chi", "function (\n")
+    work.chi(["fmt"]).endedWith(1).reported(["expected a name"])
+}
+
+/// The package in `tests/documented` has its pages in `pages`.
+function documentsAll(work: Work)
+{
+    var folder := work.inRoot("tests/documented")
+    for (file in filesIn(folder, ""))
+    {
+        work.write((path.relative(file, folder) ?? "").replace("\\", "/"), textOf(file))
+    }
+    work.chi(["doc", "-o", "made"]).succeeded()
+    var pages := fs.listDirectory(path.join(folder, "pages")).sorted()
+    expectText("{fs.listDirectory(work.at("made")).sorted()}", "{pages}", "the pages")
+    for (page in pages)
+    {
+        expectText(textOf(work.at("made/{page}")), textOf(path.join(folder, "pages/{page}")), page)
+    }
+}
+
+/// A file that can't be read isn't one that exports nothing.
+function documentsBroken(work: Work)
+{
+    work.package("app", ["main": "export function one(): int => 1\nexport function (\n"])
+    work.chi(["doc"]).endedWith(1).reported(["main.chi:2:17: error CHI0099: expected a name"])
+    expect(!fs.exists(work.at("build/doc/main.md")), "it wrote a page anyway")
+}
+
+/// chi's source has its version and the hash of the runtime's interface, which kits are checked with.
+function sameVersions(work: Work)
+{
+    var toolchain := textOf(work.inRoot("selfhost/chi/src/toolchain.chi"))
+    var header := encoding.hex(hash.sha256(textOf(work.inRoot("runtime/include/chi_runtime.h")).bytes())).slice(0, to: 16)
+    expectPart(toolchain, "runtimeFingerprint := \"{header}\"", "toolchain.chi")
+    var version := regex.compile("""version := "([^"]+)\"""").find(toolchain)?.group(1) ?? "none"
+    expectPart(textOf(work.inRoot("selfhost/chi/chimera.toml")), "version = \"{version}\"", "selfhost/chi/chimera.toml")
+    expectPart(work.chi(["--version"]).succeeded().output, "chi {version} ", "what chi --version said")
+}
+
 function documents(work: Work)
 {
     work.package("shapes", ["geometry": """
@@ -349,26 +406,62 @@ function documents(work: Work)
 
 function refusesCommands(work: Work)
 {
-    work.write("main.chi", "function main() \{ \}\n")
+    work.package("app", ["main": "function main() \{ \}\n"])
     for ((command, message) in [
-        ("bogus", "unknown command bogus"),
-        ("build --what", "--what"),
-        ("build --target beos main.chi", "beos"),
-        ("run main.chi --target linux-x64", "--emit-object and --target are build options"),
-        ("test --timeout x main.chi", "--timeout"),
+        ("bogus", "unknown command bogus; use chi --help"),
+        ("build --what", "unknown option or extra source --what"),
+        ("build src/main.chi src/main.chi", "unknown option or extra source src/main.chi"),
+        ("build -o", "incomplete option -o"),
+        ("build --target", "incomplete option --target"),
+        ("build --target beos", "unsupported target `beos`; use win-x64, win-arm64, linux-x64, linux-arm64, osx-x64, osx-arm64, wasi-wasm"),
+        ("check -o x", "-o is a build or run option"),
+        ("check --release --emit-object", "--emit-object and --target are build options"),
+        ("run --target linux-x64", "--emit-object and --target are build options"),
+        ("test --timeout x", "--timeout must be a number of seconds between 0 and 86400"),
+        ("test --timeout 0", "--timeout must be a number of seconds between 0 and 86400"),
+        ("test --timeout", "incomplete option --timeout"),
+        ("test -o x", "-o is a build or run option"),
+        ("build --filter x", "unknown option or extra source --filter"),
+        ("new", "usage: chi new <name>"),
+        ("new a b", "usage: chi new <name>"),
+        ("new 1bad", "package names must start with a letter or underscore and contain letters, digits, underscores or hyphens"),
+        ("new src", "…/src already exists"),
+        ("fmt a b", "usage: chi fmt [file.chi|package] [--check]"),
+        ("fmt --what", "usage: chi fmt [file.chi|package] [--check]"),
+        ("add", "usage: chi add <alias> --path <local-package>, or chi add <alias> --git <url> [--tag|--branch|--rev <name>]"),
+        ("add x", "usage: chi add <alias> --path <local-package>, or chi add <alias> --git <url> [--tag|--branch|--rev <name>]"),
+        ("add x --path", "usage: chi add <alias> --path <local-package>, or chi add <alias> --git <url> [--tag|--branch|--rev <name>]"),
+        ("add std --path .", "dependency aliases must be identifiers other than std"),
+        ("add 1x --path .", "dependency aliases must be identifiers other than std"),
+        ("add x --path nowhere", "local dependency directory was not found: …/nowhere"),
+        ("add x --path .", "a package can't add itself as a dependency"),
+        ("add x --git", "usage: chi add <alias> --path <local-package>, or chi add <alias> --git <url> [--tag|--branch|--rev <name>]"),
+        ("add x --git u --depth 1", "usage: chi add <alias> --path <local-package>, or chi add <alias> --git <url> [--tag|--branch|--rev <name>]"),
+        ("update now", "usage: chi update"),
+        ("build nowhere", "pass a .chi file, a package directory, or chimera.toml"),
+        ("doc a b", "usage: chi doc [package] [-o directory], or chi doc --std [-o directory]"),
+        ("doc -o", "usage: chi doc [package] [-o directory], or chi doc --std [-o directory]"),
+        ("doc --std app", "chi doc --std documents the standard library, not a package"),
         ("lsp now", "usage: chi lsp"),
-        ("new 1bad", "package names must start with a letter"),
-        ("check nothing.chi", "pass a .chi file, a package directory, or chimera.toml"),
+        ("build -o src/main.chi src/main.chi", "the output path must differ from source files and the manifest"),
+        ("build -o chimera.toml", "the output path must differ from source files and the manifest"),
+        ("check --offline", "unknown option or extra source --offline"),
     ])
     {
-        work.chi(command.split(" ")).endedWith(1).reported([message])
+        var said := work.chi(command.split(" ")).endedWith(1).errors.replace("\\", "/")
+        // A path starts with `…` where it depends on the test's folder.
+        for (part in message.split("…"))
+        {
+            expectPart(said, part, "what chi {command} said")
+        }
     }
-    expect(
-        work.chi(["--help"]).succeeded().output.startsWith("usage: chi "),
-        "chi --help doesn't show how it's used",
-    )
-    expect(
-        work.chi(["--version"]).succeeded().output.startsWith("chi "),
-        "chi --version doesn't show the version",
-    )
+    work.write("src/main.chi", "function helper() \{ \}\n")
+    work.chi(["run"]).endedWith(1).reported(["CHI0008"])
+    var help := work.chi(["--help"]).succeeded().output
+    expect(help.startsWith("usage: chi "), "chi --help doesn't show how it's used")
+    for (command in ["new", "add", "update", "build", "run", "test", "check", "fmt", "doc", "lsp", "doctor"])
+    {
+        expect(help.contains("chi {command}") || help.contains("{command}|") || help.contains("|{command}"), "chi --help doesn't have {command}")
+    }
+    expect(work.chi(["--version"]).succeeded().output.startsWith("chi "), "chi --version doesn't show the version")
 }

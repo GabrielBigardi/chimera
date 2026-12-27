@@ -15,6 +15,10 @@ export function tests(): Test[] => [
     { name: "packages/errors that can escape main are noted", run: notesErrors },
     { name: "packages/a rebuild compiles only what changed", run: rebuilds },
     { name: "packages/a large release build compiles only what changed", run: releaseRebuilds },
+    { name: "packages/a build with nothing new", run: nothingNew },
+    { name: "packages/arguments, input and the exit code", run: argumentsAndInput },
+    { name: "packages/a filter that no test has", run: noSuchTest },
+    { name: "packages/tests of dependencies don't run", run: ownTests },
     { name: "packages/new, add and a library", run: newAndAdd },
     { name: "packages/git dependencies are locked until they're updated", run: gitDependencies },
     { name: "packages/wrong manifests", run: wrongManifests },
@@ -300,6 +304,95 @@ function rebuilds(work: Work)
     expectNumber(before.count(name => !after.contains(name)), 1, "how many objects changed")
 }
 
+/// Nothing is checked again, but the warnings are still there. A program that's gone or isn't the one that was built is made
+/// again, and a mistake isn't kept.
+function nothingNew(work: Work)
+{
+    var main := """
+        import other
+
+        function main()
+        {
+            var forgotten := 1
+            print(other.value())
+        }
+        """
+    function prepare(value: string, more: string = "")
+    {
+        work.package(
+            "app",
+            ["main": main, "other": "export function value(): int => {value}\n"],
+            more: more,
+        )
+    }
+    var program := work.at("build/{work.executable("app")}")
+    prepare("1")
+    work.chi(["build"] + work.mode).succeeded().reported(["`forgotten` isn't used"])
+    var built := fs.readBytes(program)
+    work.chi(["build"] + work.mode).succeeded().reported(["`forgotten` isn't used"])
+    expect(fs.readBytes(program) == built, "a build with nothing new changed the program")
+    work.chi(["run"] + work.mode).succeeded().printed("1\n")
+    prepare("true")
+    work.chi(["build"] + work.mode)
+        .endedWith(1)
+        .reported(["`bool` can't convert automatically to `int`"])
+    prepare("1")
+    work.chi(["run"] + work.mode).succeeded().printed("1\n")
+    expect(fs.readBytes(program) == built, "a mistake that's undone changed the program")
+    prepare("2")
+    work.chi(["run"] + work.mode).succeeded().printed("2\n")
+    fs.delete(program)
+    work.chi(["build"] + work.mode).succeeded()
+    expect(fs.exists(program), "a program that was deleted isn't built again")
+    fs.write(program, "not a program")
+    work.chi(["run"] + work.mode).succeeded().printed("2\n")
+    // The manifest can change how it's linked.
+    prepare("2", more: "[native.windows]\nlibraries = [\"user32\"]\n")
+    work.chi(["run"] + work.mode).succeeded().printed("2\n")
+}
+
+function argumentsAndInput(work: Work)
+{
+    work.package("app", ["main": """
+        import std.io
+
+        function main(arguments: string[]): int
+        {
+            print((io.readLine() ?? "nothing").toUpper())
+            print(arguments)
+            printError("done")
+            return arguments.length
+        }
+        """])
+    var ended := work.chi(
+        ["run"] + work.mode + ["--", "with spaces", "--release", "\"é😀\"", ""],
+        input: "typed é\n",
+    )
+        .endedWith(4)
+        .printed("TYPED É\n[\"with spaces\", \"--release\", \"\\\"é😀\\\"\", \"\"]\n")
+    expect(ended.errors.endsWith("done\n"), ended.errors)
+}
+
+function ownTests(work: Work)
+{
+    work.package(
+        "library",
+        ["main": "export function one(): int => 1\n\ntest \"in the library\" \{ panic(\"it ran\") \}\n"],
+        inside: "library",
+    )
+    work.package("app", ["main": "import library\n\ntest \"in the package\" \{ assertEqual(library.one(), 1) \}\n"],
+        inside: "app", dependencies: """library = { path = "../library" }""")
+    work.chi(["test"] + work.mode, inside: "app")
+        .succeeded()
+        .printed("PASS  in the package\n\n1 passed, 0 failed\n")
+}
+
+function noSuchTest(work: Work)
+{
+    work.package("app", ["main": "test \"one\" \{ \}\n"])
+    work.chi(["test", "--filter", "two"] + work.mode).succeeded().printed("\n0 passed, 0 failed\n")
+}
+
 /// A release build of a large program is split into units, which compile on their own.
 function releaseRebuilds(work: Work)
 {
@@ -382,6 +475,12 @@ function newAndAdd(work: Work)
         fs.readBytes(work.at("library output.lib"))[0..<8] == "!<arch>\n".bytes(),
         "the library isn't an archive",
     )
+    work.chi(["build", "--emit-object", "-o", "out/one.o"] + work.mode, inside: "local library")
+        .succeeded()
+    expect(fs.exists(work.at("local library/out/one.o")), "the library has no object")
+    var manifest := fs.read(work.at("app/chimera.toml"))
+    work.chi(["add", "util", "--path", "../local library"], inside: "app").endedWith(1)
+    expectText(fs.read(work.at("app/chimera.toml")), manifest, "the manifest after adding it again")
 }
 
 function gitDependencies(work: Work)

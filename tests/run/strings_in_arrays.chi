@@ -1,0 +1,34 @@
+/// Fixed-size arrays of texts, and of structs with texts, which are counted references.
+struct Named
+{
+    name: string
+}
+
+interface Shown
+{
+    name: string
+}
+
+extension Named impl Shown
+{ }
+
+function names(): string[2] => ["a" + "b", "c"]
+
+function nested(): Named[2] => [Named(name: "x"), Named(name: "y" + "z")]
+
+function main()
+{
+    print(names()[1])
+    print(nested()[0].name)
+    mut var grid: string[2][2] = [["a", "b"], ["c", "d"]]
+    grid[1][0] += "e"
+    grid[0] = names()
+    print(grid)
+    var some: i32? = 5
+    var wide: int? = some
+    var lists: i32[]? = [1, 2]
+    var floats := lists?.length
+    print("{wide} {floats}")
+    var fixed: int[3] = [1, 2, 3]
+    print(fixed as f32[3])
+}

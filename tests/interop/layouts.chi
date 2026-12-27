@@ -1,0 +1,111 @@
+/// C functions that take and return structs of every size and mix, which each platform passes in its own way. They don't exist,
+/// so this only becomes an object.
+@layout("C")
+struct Five
+{
+    a: f32
+    b: f32
+    c: f32
+    d: f32
+    e: f32
+}
+
+@layout("C")
+struct Pair
+{
+    a: float
+    b: float
+}
+
+@layout("C")
+struct Mixed
+{
+    a: f32
+    b: i32
+    c: float
+}
+
+@layout("C")
+struct Bytes
+{
+    a: u8
+    b: u8
+    c: u8
+}
+
+@layout("C")
+struct Big
+{
+    a: i64
+    b: i64
+    c: i64
+}
+
+@layout("C")
+struct Inner
+{
+    pair: Pair
+    more: f32[2]
+}
+
+@layout("C")
+struct One
+{
+    value: i16
+}
+
+@extern("C")
+function five(value: Five): Five
+
+@extern("C")
+function pair(value: Pair, x: float): Pair
+
+@extern("C")
+function mixed(value: Mixed, flag: bool): Mixed
+
+@extern("C")
+function bytes(value: Bytes, small: i8, other: u16): Bytes
+
+@extern("C")
+function big(value: Big, a: Big, b: Pair): Big
+
+@extern("C")
+function inner(value: Inner): Inner
+
+@extern("C")
+function one(value: One): One
+
+@extern("C")
+function many(a: Mixed, b: Mixed, c: Mixed, d: Mixed, e: Mixed, f: Mixed, g: Mixed): u8
+
+@extern("C")
+function nothing(callback: (Pair, i32) => Five, other: (Bytes, Big) => bool)
+
+@export("give_back")
+function giveBack(value: Mixed, flag: bool, text: u8*?): Big => Big(a: value.b, b: 1, c: 2)
+
+@export("small")
+function small(value: One): One => value
+
+@export("silent")
+function silent(value: Pair)
+{
+    print(value)
+}
+
+function main()
+{
+    unsafe
+    {
+        print(five(Five(a: 1, b: 2, c: 3, d: 4, e: 5)))
+        print(pair(Pair(a: 1, b: 2), 3))
+        var m := Mixed(a: 1, b: 2, c: 3)
+        print(mixed(m, true))
+        print(bytes(Bytes(a: 1, b: 2, c: 3), -1, 2))
+        print(big(Big(a: 1, b: 2, c: 3), Big(a: 1, b: 2, c: 3), Pair(a: 1, b: 2)))
+        print(inner(Inner(pair: Pair(a: 1, b: 2), more: [1, 2])))
+        print(one(One(value: 1)))
+        print(many(m, m, m, m, m, m, m))
+        nothing((p, n) => Five(a: 1, b: 2, c: 3, d: 4, e: 5), (b, c) => true)
+    }
+}

@@ -1,0 +1,76 @@
+/// Tasks that share top-level variables and an object.
+mut var counter := 0
+mut var texts: string[] = ["a"]
+
+shared class Safe2
+{
+    mut count: int = 0
+    raise(by: int = counter): int
+    {
+        count += by
+        return count
+    }
+}
+
+function work(value: int, text: string = texts[0]): string
+{
+    counter += value
+    texts.push(text + "{value}")
+    while (counter < 3)
+    {
+        counter += 1
+    }
+    for (text2 in texts)
+    {
+        print(text2)
+    }
+    switch (counter)
+    {
+        3 when texts.length > 1 => print("three")
+        _ => print("more")
+    }
+    var (a, b) := (counter, texts.length)
+    lock (counter)
+    {
+        counter = a + b
+    }
+    if (texts.isEmpty)
+    {
+        return ""
+    }
+    return texts[0]
+}
+
+function failing(): int
+{
+    throw Missing2()
+}
+
+struct Missing2 impl Error
+{
+    message: string => "missing"
+}
+
+function main()
+{
+    var safe := Safe2()
+    var first := spawn work(1)
+    var second := spawn work(2, text: "x")
+    var third := spawn safe.raise()
+    var fourth := spawn safe.raise(by: 2)
+    var action := (n: int) => print(n)
+    var fifth := spawn action(3)
+    print(await first + await second)
+    print(await third + await fourth)
+    await fifth
+    try
+    {
+        print(await spawn failing())
+    }
+    catch (error: Error)
+    {
+        print(error.message)
+    }
+    (counter, texts[0]) = (counter + 1, "z")
+    print(counter)
+}

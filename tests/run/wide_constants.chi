@@ -1,0 +1,16 @@
+/// Constants that are too large for an integer, as floats and in patterns.
+var most: float = 0xFFFF_FFFF_FFFF_FFFF_FFFF
+var least: f32 = -340282356779733661637539395458142568447
+
+function kind(value: float): string => switch (value)
+{
+    18446744073709551617 => "one"
+    100000000000000000000000..=200000000000000000000000 => "many"
+    _ => "none"
+}
+
+function main()
+{
+    var single: f32 = 0x8_0000_0800_0000_0001
+    print("{most} {least} {single} {kind(36893488147419107329)}")
+}

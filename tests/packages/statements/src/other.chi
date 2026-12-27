@@ -1,0 +1,27 @@
+export struct Vault
+{
+    private code: int = 1
+    open: int = secret - 1
+    private crack(): int => code
+    private static mut var key: int = 3
+    private static make(): Vault => Vault()
+}
+
+export class Safe
+{
+    private mut inner: int = 0
+    mut outer: int = 0
+}
+
+function inside(): int => Vault().crack() + Vault.key
+
+export function outside(): int => inside()
+var secret := 3
+export var open := 4
+export mut var shared1 := 4
+
+export extension int
+{
+    tripled(): int => this * 3
+    private halved(): int => this / 2
+}

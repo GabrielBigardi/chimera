@@ -1,0 +1,76 @@
+/// Changes deep in objects, lists and maps, and texts built up in place.
+class Item
+{
+    mut name: string
+    weak mut owner: Item? = null
+    mut parts: string[] = []
+    mut kind: Kind = .Plain
+}
+
+enum Kind
+{
+    Plain
+    Named(name: string)
+}
+
+struct Row
+{
+    names: string[]
+    best: string? = null
+}
+
+struct Holder
+{
+    item: Item? = null
+}
+
+mut var rows: Row[] = []
+mut var index: Map<string, string[]> = [:]
+var suffix := "!"
+
+function next(): int
+{
+    return 0
+}
+
+function change(mut text: string, by: string)
+{
+    text += by
+}
+
+function main()
+{
+    rows.push(Row(names: ["a"]))
+    rows[0].names[0] += suffix
+    rows[next()].names[next()] += "b" + suffix
+    rows[0].best ??= "first"
+    mut var held := [Holder()]
+    held[0].item ??= Item(name: "x")
+    var first := held[0].item
+    if (first != null)
+    {
+        first.parts.push("p")
+        first.name = "y"
+    }
+    var again: string[]? = first?.parts
+    print(again?.length ?? 0)
+    index["a"] = ["b"]
+    index["a"] += ["c"]
+    var item := Item(name: "z")
+    item.owner = held[0].item
+    item.owner ??= item
+    print(item.owner?.name ?? "none")
+    change(mut rows[0].names[next()], "c")
+    item.parts.push("p")
+    change(mut item.parts[item.parts.length - item.parts.length], "d")
+    item.kind = .Named(name: item.name + "k")
+    print(item)
+    mut var text := "a"
+    text = text + "b" + text
+    text += text
+    text = "c" + text
+    print(text)
+    mut var (a, b) := (text, rows.length)
+    (a, b) = (a + "x", b + 1)
+    print("{a}{b}{'c'}{1.5}{true}{item.kind}{3 as u8}")
+}

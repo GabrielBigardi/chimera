@@ -1,0 +1,88 @@
+/// Loops whose indexes chi checks once before they run, and ones where it can't.
+function twice(value: int): int => value * 2
+
+struct Cell
+{
+    count: int
+    name: string
+}
+
+class Board
+{
+    mut cells: int[] = [1, 2]
+    mut total: int = 0
+}
+
+function sums(values: int[], others: float[], limit: int): float
+{
+    mut var result := values
+    mut var scaled := others
+    mut var fixed: int[4] = [0, 0, 0, 0]
+    mut var sum := 0.0
+    for (i in 0..<limit)
+    {
+        result[i] = values[i] > 2 ? values[i] - 1 : -values[limit - 1 - i]
+        fixed[i % 4] = result[i]
+        if (scaled[i] > 1)
+        {
+            continue
+        }
+        scaled[i] += 1
+        sum += scaled[i] * (values.length as float)
+    }
+    for (i in 0..=limit - 1)
+    {
+        result[i + 0] = result[(i + limit) - limit]
+    }
+    for (i, n in 0..<limit)
+    {
+        result[i] = twice(result[i]) + n
+        if (result.isEmpty)
+        {
+            return sum
+        }
+    }
+    mut var j := 0
+    while (j < limit)
+    {
+        result[j] = result[j] + fixed[j % 4]
+        j += 1
+    }
+    do
+    {
+        j -= 1
+    }
+    while (j > 0 && result[j] > 0)
+    for (i in 0..<limit)
+    {
+        for (k in 0..<2)
+        {
+            result[i] += k
+        }
+    }
+    return sum
+}
+
+function cells(mut items: Cell[], board: Board)
+{
+    for (i in 0..<items.length)
+    {
+        items[i].count += 1
+    }
+    for (i in 0..<board.cells.length)
+    {
+        board.cells[i] = i
+    }
+    for (i in 0..<items.length)
+    {
+        board.total += items[i].count
+    }
+}
+
+function main()
+{
+    print(sums([1, 2, 3, 4], [1.0, 2, 3, 4], 4))
+    mut var items := [Cell(count: 1, name: "a")]
+    cells(mut items, Board())
+    print(items)
+}

@@ -21,10 +21,17 @@ function main()
 - `help` is only checked where it's written, below its error.
 - A message that ends in `…` can go on in any way, for one that the section has in full already.
 
+The pages in [`messages`](messages) have a heading for each message that `chi` gives, and the programs that get it.
+Those that were written to compare `chi` with its first version, in C#, have the answers of that one.
+
 Most programs on a page share something. A `chimera shared` block is code that goes around the programs of its section,
 which take the place of its `...` line. One before the first section goes around those of the whole page, and around what
-a section shares. A program with a `main` of its own doesn't get what its section shares.
+a section shares. A program with a `main` of its own doesn't get what its section shares,
+and one without any gets an empty one. What all pages of a folder share is in its `shared.md`.
 
 - A `chimera each` block has a program in each paragraph.
+- A `chimera in main` block does too, and each is what `main` does.
 - A `chimera whole` block is a program that shares nothing.
+- A `chimera file other.chi` block is another file of the programs after it in its section, or of the whole page when it's
+  before the first section. Its mistakes are marked in it.
 - A mistake in the shared code is marked in the program that has it, with `// shared error`. Warnings there don't matter.

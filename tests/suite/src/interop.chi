@@ -1,7 +1,7 @@
 /// C: libraries that `chimera.toml` names are linked into the program, and values cross calls with the platform's own
 /// convention for them.
 import std.fs
-import { Settings, Test, Work, expectText, filesIn, textOf } from harness
+import { Settings, Test, Work, expect, expectText, filesIn, textOf } from harness
 import std.path
 
 export function tests(settings: Settings): Test[]
@@ -10,11 +10,13 @@ export function tests(settings: Settings): Test[]
         { name: "interop/structs cross calls in both directions", run: structs },
         { name: "interop/a dependency's libraries are linked", run: dependencyLibraries },
         { name: "interop/a shared library next to the program is found", run: work => sharedLibrary(work, isWithKit: false) },
+        { name: "interop/a library that changes is linked again", run: changedLibrary },
         { name: "interop/a C function with another name", run: otherName },
         { name: "interop/only structs with C's layout cross calls", run: onlyCLayout },
         { name: "interop/only C functions take callbacks", run: onlyCallbacks },
         { name: "interop/only the application chooses the subsystem", run: subsystem },
         { name: "interop/a library path that doesn't exist", run: missingPath },
+        { name: "interop/functions and variables with C names", run: exportedNames },
     ]
     if (!settings.isMac)
     {
@@ -99,6 +101,31 @@ function sharedLibrary(work: Work, isWithKit: bool)
     // It's only next to the program, which runs in another folder.
     fs.rename(work.at("c/{file}"), work.at("out/{file}"))
     work.run(program, inside: "c").succeeded().printed("42\n")
+}
+
+/// Even to one of the same size.
+function changedLibrary(work: Work)
+{
+    var native := "[native]\nlibraries = [\"answer\"]\nlibrary-paths = [\"c\"]\n"
+    var main := """
+        @extern("C", "answer")
+        function answer(): i32
+
+        function main() { unsafe { print(answer()) } }
+        """
+    work.package("app", ["main": main], more: native)
+    for (number in [1, 2])
+    {
+        work.write("c/answer.c", "int answer(void) \{ return {number}; \}\n")
+        work.cLibrary("c", "answer", ["answer.c"])
+        work.chi(["run"] + work.mode).succeeded().printed("{number}\n")
+    }
+    var program := work.at("build/{work.executable("app")}")
+    var built := fs.readBytes(program)
+    work.chi(["build"] + work.mode).succeeded()
+    expect(fs.readBytes(program) == built, "a build with nothing new changed the program")
+    work.package("app", ["main": main], more: native.replace("\"c\"", "\"gone\""))
+    work.chi(["build"] + work.mode).endedWith(1)
 }
 
 function otherName(work: Work)
@@ -201,6 +228,48 @@ function subsystem(work: Work)
     work.package("application", ["main": "import library\n\nfunction main() \{ print(library.answer()) \}\n"],
         inside: "application", dependencies: """library = { path = "../library" }""")
     work.chi(["check"], inside: "application").endedWith(1).reported(["only the application package can choose native.windows.subsystem"])
+}
+
+/// What a module exports to C is also there for the program itself.
+function exportedNames(work: Work)
+{
+    work.package("app", [
+        "main": """
+            import other
+
+            @export("start")
+            function start(): i32 => other.next(1)
+
+            function unused(): int => other.unused()
+
+            @export("ready")
+            mut var ready: i32 = 0
+
+            function main()
+            {
+                ready = other.limit
+                print(start())
+                print(ready)
+                print(other.sizes().length)
+            }
+            """,
+        "other": """
+            @export("limit")
+            export var limit: i32 = 9
+            export mut var calls := 0
+
+            export function next(value: i32): i32
+            {
+                calls += 1
+                return value + limit
+            }
+
+            export function unused(): int => 1
+
+            export function sizes(): int[] => [1, 2].map(value => value + calls)
+            """,
+    ])
+    work.chi(["run"] + work.mode).succeeded().printed("10\n9\n2\n")
 }
 
 function missingPath(work: Work)

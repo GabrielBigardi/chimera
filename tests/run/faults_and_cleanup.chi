@@ -1,0 +1,99 @@
+/// What runs, and in which order, as errors leave functions through `defer`, `try` and loops.
+enum Fault impl Error
+{
+    Low(by: int)
+    Missing
+}
+
+struct Other impl Error
+{
+    message: string
+}
+
+function check(value: int): int or Fault or Other
+{
+    if (value < 0)
+    {
+        throw Fault.Low(by: value)
+    }
+    if (value == 7)
+    {
+        throw Other(message: "seven")
+    }
+    return value
+}
+
+function clean(value: int): string
+{
+    mut var log := "start"
+    defer print(log)
+    for (i in 0..<3)
+    {
+        try
+        {
+            log += "{check(value - i)}"
+            if (i == 1)
+            {
+                continue
+            }
+            if (value == 9)
+            {
+                break
+            }
+            if (value == 8)
+            {
+                return log
+            }
+        }
+        catch (fault: Fault)
+        {
+            log += fault.message
+        }
+        catch (error: Error)
+        {
+            log += error.message
+        }
+        finally
+        {
+            log += "."
+        }
+    }
+    return log
+}
+
+function outcome(value: int): string => switch (capture(() => check(value)))
+{
+    .Success(given) => "{given}"
+    .Failure(error) => error.message
+}
+
+function pick(value: int, name: string?): string
+{
+    switch (value)
+    {
+        0 or 1 => return "low"
+        5 => { }
+        _ => return "other"
+    }
+    switch (name)
+    {
+        null => return "none"
+        "x" => return "ex"
+        text when text.length > 3 => return text
+        _ => { }
+    }
+    return switch (value * 2)
+    {
+        0..<3 => "a"
+        10..=20 => "b"
+        _ => "c"
+    }
+}
+
+function main()
+{
+    print(clean(1) + clean(7) + clean(8) + clean(9))
+    print(outcome(-1) + outcome(1))
+    print(pick(5, "x") + pick(5, null) + pick(0, "abcd"))
+    print(outcome(7))
+}

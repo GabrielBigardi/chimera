@@ -16,6 +16,8 @@ export function tests(): Test[] => [
     { name: "server/definitions in the standard library", run: libraryDefinitions },
     { name: "server/completion while the code is incomplete", run: completion },
     { name: "server/formatting and outline", run: formattingAndOutline },
+    { name: "server/packages in several folders and files that aren't saved", run: followsPackages },
+    { name: "server/questions it doesn't know", run: refusesQuestions },
     { name: "server/it carries on after a question that ends it", run: carriesOnAfterQuestion },
     { name: "server/it carries on after a file that ends it, asked at once", run: work => carriesOnAfterFile(work, 0) },
     { name: "server/it carries on after a file that ends it, asked later", run: work => carriesOnAfterFile(work, 500) },
@@ -349,6 +351,69 @@ function formattingAndOutline(work: Work)
         expectText("{listAt(outline, "0.children").map(item => textAt(item, "name"))}", """["x", "y", "total"]""", "the type's members")
         client.change(files.shapes, "export struct Point\n\{\n")
         expectNumber(listAt(client.ask("textDocument/formatting", about(files.shapes)), "").length, 0, "the edits of a broken file")
+        client.stop()
+    })
+}
+
+/// What's wrong, and where, follows what the editor holds and the manifests on disk.
+function followsPackages(work: Work)
+{
+    var text := "import tools\nimport extra\nfunction main() \{ print(tools.double(extra.value)) \}\n"
+    work.package("tools", ["main": "/// Twice é.\nexport function double(value: int): int => value * 2\n"], inside: "tools")
+    work.package("app", ["main": text], inside: "app", dependencies: """tools = { path = "../tools" }""")
+    var manifest := fs.read(work.at("app/chimera.toml"))
+    var uri := uriOf(work.at("app/src/main.chi"))
+    var unsaved := uriOf(work.at("app/src/extra.chi"))
+    var library := uriOf(work.at("tools/src/main.chi"))
+    withServer(work, client =>
+    {
+        client.open(uri, text)
+        expectText(said(client.problems(uri)), "1:0 module `extra` was not found", "the problems without the file")
+        client.open(unsaved, "export var value := 4\n")
+        expectText(said(client.problems(uri)), "", "the problems with the file that isn't saved")
+        expectPart(client.hover(uri, text, "double("), "double(value: int): int", "hover")
+        expectPart(client.hover(uri, text, "double("), "Twice é.", "hover")
+        expectText(textAt(client.ask("textDocument/definition", place(uri, text, "double(")), "uri").toLower(), library.toLower(), "the definition's file")
+        expect(client.completions(uri, text, "tools.double", 6).contains("double"), "it doesn't offer what the dependency exports")
+        expectText(places(client.ask("textDocument/references", place(uri, text, "value)"))), "extra.chi 0:11, main.chi 2:43", "the uses in both files")
+
+        // A mistake in a dependency is a problem in its file, and gone when that's closed without saving it.
+        client.open(library, "export function double(value: int): string => \"\"\nfunction (\n")
+        client.problems(uri)
+        expectText(said(client.problems(library)), "1:9 expected a name", "the problems in the dependency")
+        client.tell("textDocument/didClose", about(library))
+        expectText(said(client.problems(uri)), "", "the problems once it's closed")
+
+        for ((broken, message) in [
+            ("[package]\nname = \"app\"\n", "[package] needs an identifier name and a semantic version"),
+            (manifest.replace("../tools", "../gone"), "local dependency directory was not found"),
+            (manifest.replace("""{ path = "../tools" }""", """{ git = "https://example.com/far.git", tag = "v1" }"""), "git"),
+        ])
+        {
+            work.write("app/chimera.toml", broken)
+            client.change(uri, text)
+            expectPart(said(client.problems(uri)), message, "the problems with a broken manifest")
+        }
+        work.write("app/chimera.toml", manifest)
+        client.change(uri, text)
+        expectText(said(client.problems(uri)), "", "the problems with the manifest as it was")
+        client.stop()
+    })
+}
+
+/// Each problem's place and the first line of its message.
+function said(problems: JsonValue[]): string => problems
+    .map(problem => "{start(problem)} {textAt(problem, "message").split("\n")[0]}")
+    .join(", ")
+
+function refusesQuestions(work: Work)
+{
+    var files := package(work)
+    withServer(work, client =>
+    {
+        client.open(files.main, main)
+        expectText(client.failure("bogus", "\{\}") ?? "an answer", "unsupported request bogus", "what it said")
+        expectPart(client.failure("textDocument/rename", place(files.main, main, "main()", more: "\"newName\":\"while\"")) ?? "an answer", "can't be a name", "what it said")
         client.stop()
     })
 }

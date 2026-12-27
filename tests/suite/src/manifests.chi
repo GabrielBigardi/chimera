@@ -1,0 +1,151 @@
+/// `chimera.toml`: what it can hold, and what chi says when that's wrong.
+import { Test, Work, expect, expectPart } from harness
+
+export function tests(): Test[]
+{
+    mut var all: Test[] = []
+    for (manifest, i in right)
+    {
+        all.push({ name: "manifests/right {i + 1}", run: work => accepts(work, manifest) })
+    }
+    for ((manifest, message), i in wrong)
+    {
+        all.push({ name: "manifests/{i + 1}: {message}", run: work => refuses(work, manifest, message) })
+    }
+    for ((text, message) in broken)
+    {
+        all.push({ name: "manifests/{message}", run: work => refuses(work, package + text, message) })
+    }
+    return all
+}
+
+var package := "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"
+
+var right := [
+    package,
+    package + "[dependencies]\ntools = \{ path = \"../tools\" \}\n",
+    package + "[dependencies]\nz = \{ path = \"../tools\" \}\na.path = \"../chooser/../tools\"\n[dependencies.models]\npath = \"../tools\"\n",
+    package + "[native]\nlibraries = [\"m\", \"raylib\", \"m\"]\nlibrary-paths = [\"a\", \"b/../c\"]\n[native.windows]\nlibraries = [\"gdi32\"]\nsubsystem = \"windows\"\nc-runtime = \"dynamic\"\n[native.macos]\nframeworks = [\"Cocoa\", \"Open GL\"]\n[native.linux]\nlibraries = [\"GL\",\n  \"X11\", # more\n]\n[dependencies]\ntools = \{ path = \"../tools\" \}\n",
+    "# A comment\n\"package\" = \{ name = 'app', version = \"1.2.3-beta.1+build.5\", \"edition\" = \"20\\u00326\" \} # more\n",
+    "package.name = \"a-b_c\"\npackage.version = \"0.0.0\"\npackage.edition = \"2026\"\nother = [1, 2.5, true, 1979-05-27, 0x1F]\ntext = \"\"\"\nmany\nlines\"\"\"\n[[things]]\na = 1\n[[things]]\na = 2\n[things.inner]\nb = 1\n",
+]
+
+/// Manifests that chi understands and refuses. A path starts with `…` where it depends on the test's folder.
+var wrong := [
+    ("", "chimera.toml: [package] needs an identifier name and a semantic version, for example 0.1.0"),
+    ("[package]\nname = \"app\"\n", "chimera.toml: [package] needs an identifier name and a semantic version, for example 0.1.0"),
+    ("[package]\nname = \"app\"\nversion = \"1.0\"\nedition = \"2026\"\n", "chimera.toml: [package] needs an identifier name and a semantic version, for example 0.1.0"),
+    ("[package]\nname = \"app\"\nversion = \"1.0.0-\"\nedition = \"2026\"\n", "chimera.toml: [package] needs an identifier name and a semantic version, for example 0.1.0"),
+    ("[package]\nname = \"1app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n", "chimera.toml: [package] needs an identifier name and a semantic version, for example 0.1.0"),
+    ("[package]\nname = 5\nversion = \"0.1.0\"\nedition = \"2026\"\n", "chimera.toml: [package] needs an identifier name and a semantic version, for example 0.1.0"),
+    ("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2025\"\n", "chimera.toml: this compiler supports edition = \"2026\""),
+    ("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = 2026\n", "chimera.toml: this compiler supports edition = \"2026\""),
+    ("package = 1\n", "chimera.toml: [package] needs an identifier name and a semantic version, for example 0.1.0"),
+    (package + "[dependencies]\nstd = \{ path = \"../tools\" \}\n", "invalid dependency alias: std"),
+    (package + "[dependencies]\na-b = \{ path = \"../tools\" \}\n", "invalid dependency alias: a-b"),
+    (package + "[dependencies]\ntools = \"../tools\"\n", "dependency tools must use \{ path = \"../package\" \} or \{ git = \"url\", tag = \"v1.0.0\" \}"),
+    (package + "[dependencies]\ntools = \{ path = \"\" \}\n", "dependency tools must use \{ path = \"../package\" \} or \{ git = \"url\", tag = \"v1.0.0\" \}"),
+    (package + "[dependencies]\ntools = \{ path = \"../tools\", tag = \"x\" \}\n", "dependency tools must use \{ path = \"../package\" \} or \{ git = \"url\", tag = \"v1.0.0\" \}"),
+    (package + "[dependencies]\ntools = \{ path = 1 \}\n", "dependency tools must use \{ path = \"../package\" \} or \{ git = \"url\", tag = \"v1.0.0\" \}"),
+    (package + "[dependencies]\ntools = \{ path = \"../gone\" \}\n", "local dependency directory was not found: …/gone"),
+    (package + "[dependencies]\ntools = \{ path = \"../empty\" \}\n", "package empty has no src directory: …/empty/src"),
+    (package + "[dependencies]\ntools = \{ path = \"../odd\" \}\n", "module paths must contain identifiers: …/odd/src/not-a-name.chi"),
+    (package + "[dependencies]\ntools = \{ path = \"../chooser\" \}\n", "…/chooser: only the application package can choose native.windows.subsystem"),
+    ("dependencies = 1\n[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n", "chimera.toml: dependencies must be a table"),
+    (package + "[dependencies]\nx = \{ git = \"\" \}\n", "chimera.toml: dependency x needs a git URL"),
+    (package + "[dependencies]\nx = \{ git = 1 \}\n", "chimera.toml: dependency x needs a git URL"),
+    (package + "[dependencies]\nx = \{ git = \"--upload\" \}\n", "chimera.toml: dependency x needs a git URL"),
+    (package + "[dependencies]\nx = \{ git = \"u\", tag = \"a\", rev = \"b\" \}\n", "chimera.toml: dependency x can name only one of tag, branch and rev"),
+    (package + "[dependencies]\nx = \{ git = \"u\", depth = 1 \}\n", "chimera.toml: dependency x has an unknown key; use git with tag, branch or rev"),
+    (package + "[dependencies]\nx = \{ git = \"u\", branch = \"a b\" \}\n", "chimera.toml: dependency x needs a branch name"),
+    (package + "[dependencies]\nx = \{ git = \"u\", tag = \"-x\" \}\n", "chimera.toml: dependency x needs a tag name"),
+    ("native = 1\n[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n", "chimera.toml: native must be a table"),
+    (package + "[native]\nlibrary = [\"x\"]\n", "chimera.toml: unknown key native.library; use libraries and library-paths, or a windows, linux or macos table"),
+    (package + "[native]\nframeworks = [\"x\"]\n", "chimera.toml: unknown key native.frameworks; use libraries and library-paths, or a windows, linux or macos table"),
+    (package + "[native.linux]\nsubsystem = \"console\"\n", "chimera.toml: unknown key native.linux.subsystem; use libraries and library-paths"),
+    (package + "[native.macos]\nx = 1\n", "chimera.toml: unknown key native.macos.x; use libraries and library-paths, or frameworks"),
+    (package + "[native.windows]\nx = 1\n", "chimera.toml: unknown key native.windows.x; use libraries and library-paths, subsystem or c-runtime"),
+    (package + "[native]\nlibraries = \"x\"\n", "chimera.toml: native.libraries must be a list of strings"),
+    (package + "[native]\nlibraries = [1]\n", "chimera.toml: native.libraries must be a list of strings"),
+    (package + "[native]\nlibraries = [\"-lx\"]\n", "chimera.toml: `-lx` isn't a library name; write the name the linker's -l option takes, such as \"raylib\""),
+    (package + "[native]\nlibrary-paths = [\"\"]\n", "chimera.toml: native.library-paths can't contain an empty path"),
+    (package + "[native.macos]\nframeworks = [\"-x\"]\n", "chimera.toml: `-x` isn't a framework name"),
+    (package + "[native.windows]\nsubsystem = \"gui\"\n", "chimera.toml: native.windows.subsystem must be \"console\" or \"windows\""),
+    (package + "[native.windows]\nc-runtime = 1\n", "chimera.toml: native.windows.c-runtime must be \"static\" or \"dynamic\""),
+    (package + "[native]\nwindows = 1\n", "chimera.toml: native.windows must be a table"),
+]
+
+/// Text after a right manifest that isn't TOML.
+var broken := [
+    ("a = 1\na.b = 2\n", "chimera.toml(6,6) : error : `a` is a value, not a table"),
+    ("a.b = 1\na.b = 2\n", "chimera.toml(6,6) : error : the key `b` is already defined"),
+    ("[a]\nb = 1\n[a.b]\nc = 1\n", "chimera.toml(7,6) : error : the key `b` is already defined"),
+    ("[a]\n[a]\n", "chimera.toml(6,4) : error : the key `a` is already defined"),
+    ("= 1\n", "chimera.toml(5,1) : error : expected a key"),
+    ("x = \"open\n", "chimera.toml(5,10) : error : the text has no closing quote"),
+    ("x = 'open\n", "chimera.toml(5,10) : error : the text has no closing quote"),
+    ("x = \"\"\"open\n", "chimera.toml(6,1) : error : the text has no closing quotes"),
+    ("x = \"\\q\"\n", "chimera.toml(5,8) : error : `\\q` isn't an escape"),
+    ("x = \"\\u12\"\n", "chimera.toml(5,10) : error : expected 4 hexadecimal digits"),
+    ("x = \"\\uD800\"\n", "chimera.toml(5,12) : error : the escape isn't a character"),
+    ("x = \"\\U00110000\"\n", "chimera.toml(5,16) : error : the escape isn't a character"),
+    ("a = \n", "chimera.toml(5,5) : error : expected a value"),
+    ("a = 1 b = 2\n", "chimera.toml(5,7) : error : expected the end of the line"),
+    ("[more\n", "chimera.toml(5,6) : error : expected `]`"),
+    ("a = [1, 2\n", "chimera.toml(6,1) : error : expected `]`"),
+    ("a = \{ b = 1\n", "chimera.toml(5,12) : error : expected `\}`"),
+    ("a = \{ b = 1, b = 2 \}\n", "chimera.toml(5,17) : error : the key `b` is already defined"),
+    ("a = 0x\n", "chimera.toml(5,5) : error : `0x` isn't a value"),
+    ("a = tru\n", "chimera.toml(5,5) : error : `tru` isn't a value"),
+    ("[[a]]\n[a]\n", "chimera.toml(6,4) : error : the key `a` is already defined"),
+    ("name = \"again\"\n", "chimera.toml(5,7) : error : the key `name` is already defined"),
+]
+
+/// The package, with others around it that it can depend on.
+function prepare(work: Work, manifest: string)
+{
+    var files: Map<string, string> = [
+        "app/src/main.chi": "import models\n\nfunction main() \{ \}\n\ntest \"own\" \{ \}\n",
+        "app/src/models.chi": "",
+        "app/src/b.chi": "",
+        "app/src/b/c.chi": "",
+        "tools/src/main.chi": "import back.models\nimport deep.inner\n",
+        "tools/src/deep/inner.chi": "",
+        "tools/src/notes.txt": "not a module",
+        "chooser/src/main.chi": "",
+        "odd/src/not-a-name.chi": "",
+        "none/src/notes.txt": "",
+    ]
+    for ((file, text) in files)
+    {
+        work.write(file, text)
+    }
+    for (name in ["tools", "chooser", "empty", "odd", "none"])
+    {
+        var more := switch (name)
+        {
+            "tools" => "[dependencies]\nback = \{ path = \"../app\" \}\n[native]\nlibraries = [\"z\", \"m\"]\nlibrary-paths = [\"libs/../lib\"]\n"
+            "chooser" => "[native.windows]\nsubsystem = \"windows\"\n"
+            _ => ""
+        }
+        work.write("{name}/chimera.toml", package.replace("app", name) + more)
+    }
+    work.write("app/chimera.toml", manifest)
+}
+
+function accepts(work: Work, manifest: string)
+{
+    prepare(work, manifest)
+    work.chi(["check"], inside: "app").succeeded()
+}
+
+function refuses(work: Work, manifest: string, message: string)
+{
+    prepare(work, manifest)
+    var said := work.chi(["check"], inside: "app").endedWith(1).errors.replace("\\", "/")
+    for (part in message.replace("\\", "/").split("…"))
+    {
+        expectPart(said, part, "what it said")
+    }
+    expect(!said.contains("trap:"), said)
+}
