@@ -1,4 +1,4 @@
-// Loops over lists that release builds run straight from the elements (NativeEmitter.Loops.cs):
+// Loops over lists that release builds run straight from the elements (selfhost/src/llvm/loops.chi):
 // copy-on-write still separates shared lists, and lists the loop shares or replaces aren't cached.
 function scale(mut values: int[], factor: int)
 {

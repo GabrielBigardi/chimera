@@ -25,7 +25,7 @@ whose tools are missing are skipped). Then, from the repository root:
 
 `-Filter nbody` runs only the benchmarks whose names contain `nbody`, `-Runs 5` changes how many
 times each program runs, `-Timeout 60` stops a run that takes longer than 60 seconds, and
-`-Chi path/to/chi.dll` uses a chi you built yourself. Build output goes to `benchmarks/build`.
+`-Chi path/to/chi` uses a chi you built yourself. Build output goes to `benchmarks/build`.
 
 ## Results
 

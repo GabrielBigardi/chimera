@@ -1,11 +1,6 @@
-**/bin/
-**/obj/
 build/
 artifacts/
 .tools/
 .vs/
-TestResults/
-*.user
-**/packages.*.lock.json
 examples/**/vendor/
 selfhost/chi/llvm/

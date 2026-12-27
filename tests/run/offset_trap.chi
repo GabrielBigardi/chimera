@@ -1,5 +1,5 @@
 // An index before a list's start traps, also in a loop that release builds check before it runs
-// (NativeEmitter.Loops.cs): the check fails, so the loop runs with its checks and traps on its
+// (selfhost/src/llvm/loops.chi): the check fails, so the loop runs with its checks and traps on its
 // first pass.
 function main()
 {

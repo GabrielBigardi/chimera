@@ -32,7 +32,7 @@ typedef struct chi_list
 
 typedef int64_t (*chi_hash_fn)(void *);
 typedef int32_t (*chi_equal_fn)(void *, void *);
-/* The compiler emits constant maps with this exact layout (NativeEmitter.Constant). */
+/* The compiler emits constant maps with this exact layout (selfhost/src/llvm/constants.chi). */
 typedef struct chi_map
 {
     chi_header header;

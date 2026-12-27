@@ -12,11 +12,9 @@ The compiler implements the language described in the specification, from variab
 and functions through structs, enums, interfaces, generics, classes, errors and
 concurrency, plus modules, local packages, the `std` library and the `chi` tools.
 It's written in Chimera itself, in [`selfhost/`](selfhost), and uses the LLVM 20 C API. The
-runtime is C11. Each `chi` is built by the last one released before it. The first compiler, in C#
-on .NET 10 ([`compiler/`](compiler)), isn't built or tested any more and will be removed. LLVM's major
-version is checked before code generation; Windows
-uses LLVM 20.1.8 and verifies downloaded archives against the official release's
-SHA-256 digest. Linux and macOS install the LLVM 20 packages, allowing patch updates
+runtime is C11. Each `chi` is built by the last one released before it. LLVM's major version is
+checked before code generation; Windows uses LLVM 20.1.8 and verifies downloaded archives
+against the official release's SHA-256 digest. Linux and macOS install the LLVM 20 packages, allowing patch updates
 within that major version.
 
 Supported features include:
@@ -138,9 +136,8 @@ With the prerequisites below in place, install `chi` from this repository:
 ./scripts/install.ps1
 ```
 
-This `chi` is the compiler written in Chimera ([`selfhost/`](selfhost)). The script downloads a
-released `chi` from GitHub to build it with, and then it builds itself, twice; those two must be the
-same. The script also builds the runtime, puts both into `~/.chimera/bin` with the standard library and LLVM 20's
+The compiler's source is in [`selfhost/`](selfhost). The script downloads a released `chi` from GitHub
+to build it with, and then it builds itself, twice; those two must be the same. The script also builds the runtime, puts both into `~/.chimera/bin` with the standard library and LLVM 20's
 library, records where clang is in `~/.chimera/bin/toolchain.json`, checks that the
 installed `chi` builds a program with no `CHIMERA_*` variables set, and adds
 `~/.chimera/bin` to your user `PATH` on Windows (on Linux and macOS it prints the line

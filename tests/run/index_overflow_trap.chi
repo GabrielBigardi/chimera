@@ -1,6 +1,6 @@
 // Working out an index can overflow before its value is reached: `i + large - large` overflows at
 // `i + large`, and that traps, also in a loop that release builds check before it runs
-// (NativeEmitter.Loops.cs), whose check sees the overflow and runs the loop with its checks.
+// (selfhost/src/llvm/loops.chi), whose check sees the overflow and runs the loop with its checks.
 function main()
 {
     var values := [1, 2, 3]

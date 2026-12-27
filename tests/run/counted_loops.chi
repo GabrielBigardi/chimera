@@ -1,6 +1,6 @@
 // Release builds check once, before a loop over a range, that every index it gives is inside the
 // lists it indexes with its counter, or with its counter plus a value the loop doesn't change, and
-// then run a copy without those checks (NativeEmitter.Loops.cs). When the check fails the loop
+// then run a copy without those checks (selfhost/src/llvm/loops.chi). When the check fails the loop
 // runs with them, so loops that stop early or guard their indexes behave as they always did;
 // index_trap.chi and offset_trap.chi trap in one.
 function sumFirst(values: int[], count: int): int

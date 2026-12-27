@@ -17,7 +17,7 @@ Only benchmarks whose names contain this.
 How many times to run each program. The default is 3.
 
 .PARAMETER Chi
-The chi to use: a command on PATH, a path to chi, or a path to chi.dll to run with dotnet.
+The chi to use: a command on PATH, or a path to one.
 
 .PARAMETER Timeout
 Seconds a single run may take before it's stopped and reported as `timeout`. The default is 120.
@@ -67,7 +67,7 @@ function Invoke-Timed([string] $program)
 }
 
 $languages = [ordered]@{}
-$languages['Chimera'] = $Chi.EndsWith('.dll') -or (Test-Tool $Chi) -or (Test-Path -LiteralPath $Chi)
+$languages['Chimera'] = (Test-Tool $Chi) -or (Test-Path -LiteralPath $Chi)
 $languages['C'] = Test-Tool $clang
 $languages['Go'] = Test-Tool 'go'
 $languages['C#'] = Test-Tool 'dotnet'
@@ -91,8 +91,7 @@ foreach ($benchmark in $benchmarks)
                 {
                     $output = Join-Path $build "chimera$exe"
                     $source = Join-Path $benchmark.FullName 'main.chi'
-                    if ($Chi.EndsWith('.dll')) { Invoke-Build 'dotnet' @($Chi, 'build', $source, '--release', '-o', $output) }
-                    else { Invoke-Build $Chi @('build', $source, '--release', '-o', $output) }
+                    Invoke-Build $Chi @('build', $source, '--release', '-o', $output)
                     $programs[$language] = @($output)
                 }
                 'C'
