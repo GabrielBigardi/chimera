@@ -1,0 +1,262 @@
+/// The rules of the language, in `tests/rules`: programs in Markdown, whose comments say what's wrong with them. The README
+/// there says how they're written.
+import { Block, blocksOf } from docs
+import { Settings, Test, Work, fail, filesIn, textOf } from harness
+import std.path
+
+/// A line of a program, and which line of the page it is, or 0 when it's shared code.
+struct Line
+{
+    text: string
+    number: int
+}
+
+/// Something that chi says, or that a page says it should.
+struct Finding
+{
+    /// The line of the page, or 0 for shared code.
+    line: int
+    severity: string
+    code: string
+    message: string
+    help: string? = null
+
+    text: string => "{severity} {code}: {message}"
+
+    /// Whether this is what the page asks for in `wanted`.
+    isLike(wanted: Finding): bool
+    {
+        var given := wanted.help
+        return line == wanted.line && severity == wanted.severity && code == wanted.code &&
+            fits(message, wanted.message) &&
+            (given == null || help != null && fits(help, given))
+    }
+}
+
+function fits(text: string, wanted: string): bool =>
+    wanted.endsWith("…") ? text.startsWith(wanted.slice(0, to: wanted.length - 1)) : text == wanted
+
+export function tests(settings: Settings): Test[]
+{
+    var root := path.join(settings.root, "tests/rules")
+    mut var all: Test[] = []
+    for (page in filesIn(root, ".md"))
+    {
+        var name := (path.relative(page, root) ?? "").replace("\\", "/")
+        if (name == "README.md")
+        {
+            continue
+        }
+        for (program in programsOf(blocksOf(textOf(page))))
+        {
+            var line := program.find(item => item.number > 0)?.number ?? 0
+            all.push(
+                { name: "rules/{path.stem(name)}:{line}",
+                    run: work => check(work, program, name) },
+            )
+        }
+    }
+    return all
+}
+
+/// The programs of a page, whole.
+function programsOf(blocks: Block[]): Line[][]
+{
+    mut var programs: Line[][] = []
+    mut var ofPage: string[] = ["..."]
+    mut var ofSection: string[] = ["..."]
+    mut var section := 0
+    for (block in blocks)
+    {
+        if (block.language != "chimera")
+        {
+            continue
+        }
+        if (block.section != section)
+        {
+            section = block.section
+            ofSection = ["..."]
+        }
+        mut var lines: Line[] = []
+        for (text, i in block.code.trimEnd().split("\n"))
+        {
+            lines.push(Line(text: text, number: block.line + 1 + i))
+        }
+        switch (block.flags)
+        {
+            "shared" when section == 0 => ofPage = lines.map(line => line.text)
+            "shared" => ofSection = lines.map(line => line.text)
+            "whole" => programs.push(lines)
+            "each" =>
+            {
+                for (paragraph in paragraphsOf(lines))
+                {
+                    programs.push(around(ofPage, around(ofSection, paragraph)))
+                }
+            }
+            "" =>
+            {
+                var hasMain := lines.any(line => line.text.startsWith("function main("))
+                programs.push(around(ofPage, hasMain ? lines : around(ofSection, lines)))
+            }
+            _ => fail("line {block.line} has a block that's neither shared, each nor whole: {block.flags}")
+        }
+    }
+    return programs
+}
+
+function paragraphsOf(lines: Line[]): Line[][]
+{
+    mut var paragraphs: Line[][] = []
+    mut var current: Line[] = []
+    for (line in lines)
+    {
+        if (!line.text.isEmpty)
+        {
+            current.push(line)
+        }
+        else if (!current.isEmpty)
+        {
+            paragraphs.push(current)
+            current = []
+        }
+    }
+    return current.isEmpty ? paragraphs : paragraphs + [current]
+}
+
+/// `lines` in the place of the line of shared code that's `...`.
+function around(outer: string[], lines: Line[]): Line[]
+{
+    mut var all: Line[] = []
+    for (text in outer)
+    {
+        if (text.trim() != "...")
+        {
+            all.push(Line(text: text, number: 0))
+            continue
+        }
+        var indent := " ".repeat(text.length - text.trimStart().length)
+        for (line in lines)
+        {
+            all.push(line with { text: line.text.isEmpty ? "" : indent + line.text })
+        }
+    }
+    return all
+}
+
+function check(work: Work, program: Line[], page: string)
+{
+    work.write("main.chi", program.map(line => line.text).join("\n") + "\n")
+    var checked := work.chi(["check", "main.chi"])
+    var wanted := wantedIn(program)
+    var found := foundIn(checked.errors, program)
+    // Code that several programs share can have variables that not all of them use.
+    var relevant := found.filter(item => item.severity == "error" || item.severity == "warning" && item.line > 0)
+    var missing := wanted.filter(item => !relevant.any(other => other.isLike(item)))
+    var extra := relevant.filter(item => !wanted.any(other => item.isLike(other)))
+    var isWrong := wanted.any(item => item.severity == "error")
+    if (missing.isEmpty && extra.isEmpty && checked.exitCode == (isWrong ? 1 : 0))
+    {
+        return
+    }
+    mut var report := "chi check ended with exit code {checked.exitCode}"
+    for (item in missing)
+    {
+        report += "\ntests/rules/{page}:{item.line} should give {described(item)}"
+    }
+    for (item in extra)
+    {
+        report += "\ntests/rules/{page}:{item.line} shouldn't give {described(item)}"
+    }
+    if (found.isEmpty && !checked.errors.isEmpty)
+    {
+        report += "\nit said {checked.errors}"
+    }
+    fail("{report}\nin {program.map(line => line.text).join("\n")}")
+}
+
+function described(item: Finding): string =>
+    item.help == null ? item.text : "{item.text}\n  help: {item.help}"
+
+/// What the comments of a program say is wrong with it. A comment on a line of its own is about the last one above it that
+/// has code.
+function wantedIn(program: Line[]): Finding[]
+{
+    mut var wanted: Finding[] = []
+    mut var line := 0
+    for (item in program)
+    {
+        var start := item.text.indexOf("// ")
+        if (start == null || start > 0 && !item.text.slice(0, to: start).trim().isEmpty)
+        {
+            line = item.number
+        }
+        if (item.number == 0 || start == null)
+        {
+            continue
+        }
+        // The comment is the last thing on its line that starts as one of these.
+        for (kind in ["error", "warning", "shared error", "help"])
+        {
+            var at := item.text.indexOf("// {kind} CHI") ??
+                (kind == "help" ? item.text.indexOf("// help: ") : null)
+            if (at == null)
+            {
+                continue
+            }
+            var comment := item.text.slice(at + 3)
+            if (kind == "help")
+            {
+                var last := wanted.pop()
+                if (last == null)
+                {
+                    fail("line {item.number} has help for no mistake")
+                }
+                wanted.push(last with { help: comment.slice(6) })
+                break
+            }
+            var rest := comment.slice(kind.length + 1)
+            wanted.push({
+                line: kind == "shared error" ? 0 : line,
+                severity: kind == "warning" ? "warning" : "error",
+                code: rest.split(":")[0],
+                message: rest.slice((rest.indexOf(": ") ?? 0) + 2),
+            })
+            break
+        }
+    }
+    return wanted
+}
+
+/// What chi said: `main.chi:3:5: error CHI0002: ...`, with a line for the help further down.
+function foundIn(errors: string, program: Line[]): Finding[]
+{
+    mut var found: Finding[] = []
+    for (text in errors.split("\n"))
+    {
+        if (text.startsWith("  help: "))
+        {
+            var last := found.pop()
+            if (last != null)
+            {
+                found.push(last with { help: text.slice(8) })
+            }
+            continue
+        }
+        var parts := text.split(": ")
+        var place := parts[0].split(":")
+        if (parts.length < 3 || place.length != 3 || place[0] != "main.chi")
+        {
+            continue
+        }
+        var number := int.parse(place[1]) ?? 0
+        var kind := parts[1].split(" ")
+        found.push({
+            line: number > 0 && number <= program.length ? program[number - 1].number : 0,
+            severity: kind[0],
+            code: kind.get(1) ?? "",
+            message: parts.slice(2).join(": "),
+        })
+    }
+    return found
+}

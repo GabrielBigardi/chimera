@@ -6,12 +6,14 @@ import { Settings, Test, Work, expect, fail, expectText, filesIn, textOf } from 
 import std.path
 import std.regex
 
-struct Block
+export struct Block
 {
     language: string
     flags: string
     code: string
     line: int
+    /// The number of the section it's in, or 0 before the first `##`.
+    section: int
 }
 
 export function tests(settings: Settings): Test[]
@@ -48,14 +50,19 @@ export function tests(settings: Settings): Test[]
     return all
 }
 
-function blocksOf(text: string): Block[]
+export function blocksOf(text: string): Block[]
 {
     var lines := text.split("\n")
     mut var blocks: Block[] = []
+    mut var section := 0
     mut var i := 0
     while (i < lines.length)
     {
         var fence := lines[i]
+        if (fence.startsWith("## "))
+        {
+            section += 1
+        }
         var line := i + 1
         i += 1
         if (!fence.startsWith("```") || fence.length == 3)
@@ -75,6 +82,7 @@ function blocksOf(text: string): Block[]
             flags: words.slice(1).join(" ").trim(),
             code: code,
             line: line,
+            section: section,
         })
     }
     return blocks

@@ -275,8 +275,10 @@ comes from the libLLVM package on nuget.org, which needs nothing else from the s
 There are two sets of tests while the C# compiler is still here. The newer one is written in
 Chimera, in [`tests/suite`](tests/suite), and tries `chi` from the outside: it builds and runs
 programs, checks what's said about their mistakes, links with target kits and C libraries, makes
-HTTP requests and talks to the editor server. The build script runs it too, and it can run by itself
-once the runtime is built, with a `chi` made from the sources first or with another one:
+HTTP requests and talks to the editor server. The rules of the language are programs in
+[`tests/rules`](tests/rules), Markdown pages by topic whose comments say what's wrong where. The build
+script runs these tests too, and they can run by themselves once the runtime is built, with a `chi` made
+from the sources first or with another one:
 
 ```powershell
 ./scripts/test.ps1
@@ -299,7 +301,7 @@ and `scripts/build-target-kit.sh` build them into `build/targets`. `CHIMERA_AR` 
 `llvm-ar` for library archive builds.
 `CHIMERA_DUMP_IR=1` writes the generated LLVM IR, for debugging the compiler: beside the
 output for `--emit-object`, and one file for each module in the output's `.chi-cache` folder
-for other builds.
+for other builds. `CHIMERA_DUMP_IR=optimized` writes what LLVM has made of it, beside each object.
 
 Format and document a package with:
 

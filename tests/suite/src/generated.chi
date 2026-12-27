@@ -1,0 +1,436 @@
+/// The code that chi generates, where that's what matters: what it leaves out, what LLVM makes of it, and how release builds
+/// are split. `CHIMERA_DUMP_IR=optimized`
+/// writes it beside the output.
+import std.fs
+import { Test, Work, expect, expectNoPart, expectNumber, expectPart, fail, filesIn } from harness
+import std.path
+import { compare } from programs
+import { targets } from targets
+
+export function tests(): Test[]
+{
+    mut var all: Test[] = [
+        { name: "generated/checks move out of loops over grids", run: gridLoops },
+        { name: "generated/calls and switches are only what they need to be", run: callsAndSwitches },
+        { name: "generated/a small change compiles few units again", run: fewUnits },
+        { name: "generated/square roots of singles are singles", run: squareRoots },
+        { name: "generated/pairs of singles aren't packed only to be picked apart", run: pairsOfSingles },
+        { name: "generated/debug builds describe variables", run: debugInformation },
+    ]
+    for ((target, expected, unexpected) in [
+        ("linux-x64", "@llvm.x86.sse.cvttss2si64(", "fcmp"),
+        ("linux-arm64", "fcmp", "@llvm.x86."),
+        ("wasi-wasm", "fcmp", "@llvm.x86."),
+    ])
+    {
+        all.push(
+            { name: "generated/checks of numbers for {target}",
+                run: work => numberChecks(work, target, expected, unexpected) },
+        )
+    }
+    for (name in [
+        "tour",
+        "standard_library",
+        "c_interop",
+        "concurrency",
+        "value_collections",
+        "errors_through_calls",
+    ])
+    {
+        all.push({ name: "generated/{name} in small units", run: work => smallUnits(work, name) })
+    }
+    for (statement in locking)
+    {
+        all.push(
+            { name: "generated/the lock in {statement.split("\n")[0]}",
+                run: work => locksOnly(work, statement) },
+        )
+    }
+    return all
+}
+
+/// The code for a program, of a release build unless `options` say otherwise.
+function codeOf(work: Work, source: string, options: string[] = ["--release"]): string
+{
+    work.write("main.chi", source)
+    work.chi(
+        ["build", "main.chi", "--emit-object", "-o", "main.o"] + options,
+        environment: ["CHIMERA_DUMP_IR": "optimized"],
+    )
+        .succeeded()
+    return fs.read(work.at("main.ll"))
+}
+
+/// The code of a function, from its name on.
+function bodyOf(code: string, name: string): string
+{
+    for (line in code.split("\n"))
+    {
+        if (line.startsWith("define ") && line.contains("@chi.main.{name}("))
+        {
+            var start := code.indexOf(line) ?? 0
+            var end := code.slice(start).indexOf("\n\}\n")
+            return end == null ? code.slice(start) : code.slice(start, to: start + end)
+        }
+    }
+    fail("there's no function {name} in the code")
+}
+
+/// Release builds check a grid loop's indexes, and the sums that work them out, once before it runs, so the loop runs
+/// without checks and LLVM vectorizes it as it does the same loop in C.
+function gridLoops(work: Work)
+{
+    var code := codeOf(work, """
+        function blur(source: f32[], mut target: f32[], width: int, height: int)
+        {
+            for (row in 1..<height - 1)
+            {
+                var above := (row - 1) * width
+                var here := row * width
+                var below := (row + 1) * width
+                for (column in 1..<width - 1)
+                {
+                    target[here + column] = (source[above + column] + source[below + column] + source[here + column - 1] + source[here + column + 1]) * 0.25
+                }
+            }
+        }
+
+        function main()
+        {
+            mut var grid: f32[] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            blur([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], mut grid, 3, 3)
+            print(grid)
+        }
+        """)
+    expectPart(bodyOf(code, "blur"), "fadd <4 x float>", "the code of blur")
+}
+
+/// A call of a function that can't throw is just the call: no check for an error after it, and no reference to count for
+/// the function, which is a constant. A switch over integers is one LLVM switch, whichever way its arms list them.
+function callsAndSwitches(work: Work)
+{
+    // Functions that call themselves twice aren't inlined, so their calls stay.
+    var code := codeOf(work, """
+        enum Broken impl Error
+        {
+            Because
+
+            message: string => "broken"
+        }
+
+        function safe(n: int): int => n < 2 ? n : safe(n - 1) &+ safe(n - 2)
+        function risky(n: int): int
+        {
+            if (n == 1000) { throw Broken.Because }
+            return n < 2 ? n : risky(n - 1) &+ risky(n - 2)
+        }
+        function pick(n: int): int
+        {
+            switch (n)
+            {
+                1 => print("one")
+                2 or 3 or 9 => return pick(n - 1) &+ pick(n - 2)
+                4 => print("four")
+                5 or 6 => print("five")
+                7 => print("seven")
+                _ => print("other")
+            }
+            return n
+        }
+
+        mut var slots: int[] = [0, 0]
+        function store(n: int): int
+        {
+            slots[n & 1] = n < 2 ? n : store(n - 1) &+ store(n - 2)
+            return n
+        }
+
+        function main()
+        {
+            print(safe(5) + risky(6) + pick(3) + store(4))
+        }
+        """)
+    expectPart(bodyOf(code, "safe"), "call", "the code of safe")
+    for (part in ["load ptr, ptr %error", "chi_release"])
+    {
+        expectNoPart(bodyOf(code, "safe"), part, "the code of safe")
+    }
+    expectPart(bodyOf(code, "risky"), "load ptr, ptr %error", "the code of risky")
+    expectNumber(bodyOf(code, "pick").split("switch i64 %").length - 1, 1, "the switches in pick")
+    // Nothing runs between finding an element and storing into it, so its list isn't held.
+    expectNoPart(bodyOf(code, "store"), "chi_release", "the code of store")
+}
+
+/// A square root of an f32, worked out as a float and converted back, fits an f32 without a check, so LLVM computes it as an
+/// f32. A root of a float that may be out of an f32's range keeps its check.
+function squareRoots(work: Work)
+{
+    var code := codeOf(work, """
+        import std.math
+
+        function length(x: f32, y: f32): f32 => math.sqrt((x * x + y * y) as float) as f32
+
+        function root(x: float): f32 => math.sqrt(x) as f32
+
+        function main()
+        {
+            print("{length(3.0, 4.0)} {root(16.0)}")
+        }
+        """)
+    expectPart(bodyOf(code, "length"), "@llvm.sqrt.f32(", "the code of length")
+    for (part in ["double", "chi_trap"])
+    {
+        expectNoPart(bodyOf(code, "length"), part, "the code of length")
+    }
+    for (part in ["@llvm.sqrt.f64(", "chi_trap"])
+    {
+        expectPart(bodyOf(code, "root"), part, "the code of root")
+    }
+}
+
+/// On x86-64, LLVM packs the x and y here into one vector, then takes their comparisons with 0.0 out of it a bit at a time
+/// and branches on them. chi undoes that packing, but not the packing of floats two at a time in `scale`, which fills whole
+/// registers.
+function pairsOfSingles(work: Work)
+{
+    var code := codeOf(work, """
+        function move(mut x: f32[], mut y: f32[], mut vx: f32[], mut vy: f32[], cell: i32[], push: f32[], dt: f32)
+        {
+            for (i in 0..<cell.length)
+            {
+                var force := push[cell[i] as int]
+                var speedX := ((vx[i] + force * dt) * 0.5).max(-60.0).min(60.0)
+                var speedY := ((vy[i] + force * dt) * 0.5).max(-60.0).min(60.0)
+                mut var newX := x[i] + speedX * dt
+                mut var newY := y[i] + speedY * dt
+                mut var keptX := speedX
+                mut var keptY := speedY
+                if (newX < 0.0)
+                {
+                    newX = 0.0
+                    keptX = 0.0
+                }
+                if (newY < 0.0)
+                {
+                    newY = 0.0
+                    keptY = 0.0
+                }
+                x[i] = newX
+                y[i] = newY
+                vx[i] = keptX
+                vy[i] = keptY
+            }
+        }
+
+        function scale(mut values: float[], by: float)
+        {
+            for (i in 0..<values.length) { values[i] = values[i] * by }
+        }
+
+        function main()
+        {
+            mut var x: f32[] = [1.0, 2.0]
+            mut var y: f32[] = [3.0, 4.0]
+            mut var vx: f32[] = [-8.0, 1.0]
+            mut var vy: f32[] = [2.0, -20.0]
+            move(mut x, mut y, mut vx, mut vy, [1, 0], [0.0, 2.0], 1.0)
+            mut var values := [1.0, 2.0, 3.0]
+            scale(mut values, 2.0)
+            print("{x} {y} {vx} {vy} {values}")
+        }
+        """, options: ["--release", "--target", "linux-x64"])
+    expectPart(code, "@chi.main.move(", "the code")
+    expectNoPart(code, "<2 x i1>", "the code")
+    expectPart(code, "fmul <2 x double>", "the code")
+}
+
+/// x86-64's own conversion says when a float doesn't fit an integer type, which takes one comparison to check. Other
+/// processors' don't, so there the float is checked first.
+function numberChecks(work: Work, target: string, expected: string, unexpected: string)
+{
+    var code := bodyOf(codeOf(work, """
+        function whole(value: f32): i32 => value as i32
+
+        function main()
+        {
+            print(whole(2.5))
+        }
+        """, options: ["--release", "--target", target]), "whole")
+    expectPart(code, expected, "the code of whole")
+    expectNoPart(code, unexpected, "the code of whole")
+}
+
+/// So that debuggers can show them; LLVM checks the descriptions as it compiles.
+function debugInformation(work: Work)
+{
+    for (target in targets)
+    {
+        var code := codeOf(work, """
+            function main()
+            {
+                var word := "here"
+                print(word)
+            }
+            """, options: ["--target", target.name])
+        for (part in ["!DILocation(line:", "!DILocalVariable(name: \"word\"", "llvm.dbg.declare"])
+        {
+            expectPart(code, part, "the code for {target.name}")
+        }
+    }
+}
+
+/// Release builds split large programs into units, which share functions, copy each other's small ones to inline them, and
+/// leave out what nothing uses. Small units do that to small programs.
+function smallUnits(work: Work, name: string)
+{
+    var program := work.at(work.executable("program"))
+    var source := work.inRoot("tests/run/{name}.chi")
+    work.chi(
+        ["build", source, "--release", "-o", program],
+        environment: ["CHIMERA_TEST_UNIT_SIZE": "2000"],
+    )
+        .succeeded()
+    expect(objectsOf(program).length > 1, "it's only one unit")
+    compare(work.run(program), source)
+}
+
+function objectsOf(program: string): string[] =>
+    filesIn(
+        path.joinAll([
+            path.parent(program) ?? "",
+            ".chi-cache",
+            "{path.fileName(program)}.release",
+        ]),
+        "",
+    )
+    .filter(file => file.endsWith(".o") || file.endsWith(".obj"))
+    .map(file => path.fileName(file))
+
+/// A change to a function compiles its unit again and those with a copy of it to inline, and nothing else.
+function fewUnits(work: Work)
+{
+    // With units this small each function has its own: the entry, `main`, and what the others say.
+    function emit(first: string, second: string): string[]
+    {
+        work.package("app", [
+            "main": """
+                import first
+                import second
+
+                function main()
+                {
+                    print(first.describe(3))
+                    print(second.describe(4))
+                    second.repeat(3)
+                }
+                """,
+            "first": first,
+            "second": second,
+        ])
+        var program := work.at(work.executable("app"))
+        work.chi(
+            ["build", "--release", "-o", program],
+            environment: ["CHIMERA_TEST_UNIT_SIZE": "1"],
+        )
+            .succeeded()
+        return objectsOf(program)
+    }
+    function describe(text: string): string =>
+        "export function describe(value: int): string => \"{text}\"\n"
+    // Too large to copy.
+    function repeat(text: string): string =>
+        "export function repeat(times: int)\n\{\n" + "    if (times > 2) \{ print(\"{text}\" + \"\{times\}\") \}\n".repeat(60) + "\}\n"
+    function added(before: string[], after: string[]): int =>
+        after.filter(object => !before.contains(object)).length
+    var before := emit(describe("one"), describe("two") + repeat("again"))
+    // Only the function itself is compiled again when nothing has a copy of it.
+    var large := emit(describe("one"), describe("two") + repeat("and again"))
+    expectNumber(added(before, large), 1, "the units that a change to a large function compiles")
+    expectNumber(large.length, before.length, "the units")
+    // `main` has a copy of a small one, and the entry has one of `main` with it.
+    var small := emit(describe("one"), describe("three") + repeat("and again"))
+    expectNumber(added(large, small), 3, "the units that a change to a small function compiles")
+    expectNumber(small.length, before.length, "the units")
+    // What nothing uses is in no unit.
+    var unused := emit(
+        describe("one") + "export function unused(): int => 1\n",
+        describe("three") + repeat("and again"),
+    )
+    expectNumber(added(small, unused), 0, "the units that a function nobody calls adds")
+}
+
+/// Every statement that uses a protected variable takes the global lock while it uses the variable, and only in programs
+/// with tasks (17.6). `tests/run/protected_statements.chi` shows what that changes when tasks run.
+var locking := [
+    "while (count < 3) \{ step() \}",
+    "do \{ step() \} while (count < 3)",
+    "for (name in names) \{ step() \}",
+    "for (index in 0..<count) \{ step() \}",
+    // Release builds make two copies of this loop, which share one reading of the range.
+    "var values := numbers()\nmut var sum := 0\nfor (index in 0..<count) \{ sum = sum &+ values[index] \}\nprint(sum)",
+    "var (first, second) := (count, names)\nprint(\"\{first\} \{second\}\")",
+    "switch (true)\n\{\n_ when count == 3 => step()\n_ => step()\n\}",
+    "switch (count)\n\{\n3 => step()\n_ => step()\n\}",
+    "if (count == 3) \{ step() \}",
+]
+
+function locksOnly(work: Work, statement: string)
+{
+    for (options in [["--release"], []])
+    {
+        var body := runBody(work, statement, "await spawn run()", options)
+        // LLVM may repeat a loop's condition, each time with its lock.
+        var steps := body.split("@chi_global_lock(").slice(1)
+        expect(!steps.isEmpty, "it never takes the lock:\n{body}")
+        // What the statement contains, which LLVM may copy into `run`, runs once the lock is given back.
+        expect(
+            body.contains("@chi_print") || body.contains("@chi.main.step"),
+            "it doesn't do what the statement contains:\n{body}",
+        )
+        for (step in steps)
+        {
+            var held := step.split("@chi_global_unlock(")
+            expect(held.length > 1, "it doesn't give the lock back:\n{body}")
+            for (part in ["@chi_print", "@chi.main.step"])
+            {
+                expectNoPart(held[0], part, "what it does with the lock")
+            }
+        }
+        expectNoPart(
+            runBody(work, statement, "run()", options),
+            "chi_global",
+            "the code of a program without tasks",
+        )
+    }
+}
+
+/// The code of a function that runs `statement`, in a program whose `main` runs `start`.
+function runBody(work: Work, statement: string, start: string, options: string[]): string
+{
+    var source := """
+        mut var count := 0
+        mut var names := ["a"]
+
+        function step() { print("step") }
+
+        function numbers(): int[] => [1, 2, 3]
+
+        function run()
+        {
+            STATEMENT
+        }
+
+        function main()
+        {
+            START
+        }
+        """
+    return bodyOf(
+        codeOf(
+            work,
+            source.replace("STATEMENT", statement).replace("START", start),
+            options: options,
+        ),
+        "run",
+    )
+}

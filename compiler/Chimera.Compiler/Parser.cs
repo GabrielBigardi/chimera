@@ -230,8 +230,7 @@ public sealed class Parser
         }
         else
         {
-            var line = source.GetLine(name.Span).Text.Trim();
-            var initializer = At("=") ? source.Text[(Current.Span.Start + 1)..].Split('\n')[0].Trim() : "value";
+            var initializer = At("=") ? RestOfStatement(Current.Span.Start + 1) : "value";
             throw Error(Current.Span, "a \u0060var\u0060 needs either a type or \u0060:=\u0060",
                 $"write \u0060var {name.Text} := {initializer}\u0060 to let the compiler infer the type, or \u0060var {name.Text}: int = {initializer}\u0060", "CHI0001");
         }
@@ -1290,12 +1289,27 @@ public sealed class Parser
         SkipLines();
     }
 
+    // What's written from `start`, in the current token, to where the statement ends, or its line; not a comment after it.
+    private string RestOfStatement(int start)
+    {
+        var end = start;
+        var depth = 0;
+        for (var index = position; index < tokens.Count; index++)
+        {
+            var kind = tokens[index].Kind;
+            if (kind is TokenKind.Newline or TokenKind.Semicolon or TokenKind.End || kind == TokenKind.RightBrace && depth == 0) { break; }
+            depth += kind == TokenKind.LeftBrace ? 1 : kind == TokenKind.RightBrace ? -1 : 0;
+            end = Math.Max(end, tokens[index].Span.Start + tokens[index].Span.Length);
+        }
+        return source.Text[start..end].Trim();
+    }
+
     private void RejectForeignKeyword()
     {
         var token = Current;
         if (token.Text is "let" or "const")
         {
-            var remaining = source.GetLine(token.Span).Text[(source.GetLine(token.Span).Column - 1 + token.Text.Length)..].Trim();
+            var remaining = RestOfStatement(token.Span.Start + token.Text.Length);
             var name = remaining.Split(' ', '=')[0];
             var value = remaining.Contains('=') ? remaining[(remaining.IndexOf('=') + 1)..].Trim() : "value";
             throw Error(token.Span, $"Chimera doesn't use \u0060{token.Text}\u0060",

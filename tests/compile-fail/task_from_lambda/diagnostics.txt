@@ -1,0 +1,4 @@
+main.chi:13:38: error CHI0018: a lambda can't return a task that it spawned, because it waits for the task first, so the calls would run one after another
+   13 |     var started := names.map(name => Held(name: name, task: spawn size(name)))
+      |                                      ^^^^
+  help: spawn the calls in a loop, as in `for (item in items) { tasks.push(spawn work(item)) }`, or `await` the task in the lambda

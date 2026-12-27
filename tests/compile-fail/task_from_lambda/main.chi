@@ -1,0 +1,15 @@
+/// The error is at the value that the lambda returns, and the help shows the loop to write.
+struct Held
+{
+    name: string
+    task: Task<int>
+}
+
+function size(name: string): int => name.length
+
+function main()
+{
+    var names := ["a", "bc"]
+    var started := names.map(name => Held(name: name, task: spawn size(name)))
+    print(started.length)
+}

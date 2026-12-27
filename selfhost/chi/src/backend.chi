@@ -1,7 +1,9 @@
 /// Turns LLVM code into machine code, with LLVM's C library.
 import { Target } from compiler.target
 import std.c
-import std.path
+import std.env
+import std.fs
+import std.path as system
 
 /// Thrown when LLVM refuses the code or can't make machine code of it, which is a mistake in the compiler, or when the
 /// library lacks the target.
@@ -266,6 +268,17 @@ export function compile(
         if (isRelease)
         {
             optimize(module, machine, target)
+        }
+        if (env.get("CHIMERA_DUMP_IR") == "optimized")
+        {
+            try
+            {
+                fs.write(system.withExtension(path, "ll"), takeMessage(printModule(module)))
+            }
+            catch (error: fs.IoError)
+            {
+                throw BackendError(message: error.message)
+            }
         }
         if (emitToFile(machine, module, path.cString, objectFile, &message) != 0)
         {

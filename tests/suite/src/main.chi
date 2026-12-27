@@ -7,6 +7,8 @@ import examples
 import std.args
 import std.env
 import std.fs
+import generated
+import language
 import { Settings, Test, Work } from harness
 import interop
 import kits
@@ -14,6 +16,7 @@ import packages
 import std.path
 import std.process
 import programs
+import rules
 import server
 import specification
 import std.random
@@ -55,7 +58,7 @@ shared class Results
 
 function allTests(settings: Settings): Test[] =>
     programs.tests(settings) + specification.tests() + packages.tests() + tools.tests(settings) + interop.tests(settings) +
-    kits.tests(settings) + server.tests() + web.tests() + docs.tests(settings) + examples.tests(settings)
+    kits.tests(settings) + rules.tests(settings) + language.tests() + generated.tests() + server.tests() + web.tests() + docs.tests(settings) + examples.tests(settings)
 
 function main(arguments: string[]): int
 {

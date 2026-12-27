@@ -223,7 +223,7 @@ function compileCommand(options: Options): int
     var package := loadPackage(options.source, system: systemOf(target))
     // A build with nothing new since the last one ends here.
     var canKeep := (command == "build" || command == "run") && !options.emitsObject &&
-        env.get("CHIMERA_DUMP_IR") != "1"
+        env.get("CHIMERA_DUMP_IR") == null
     var modules := canKeep ? withStandard(package.modules) : package.modules
     var key := canKeep ? buildKey(
         modules,

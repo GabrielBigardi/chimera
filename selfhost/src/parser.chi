@@ -291,6 +291,29 @@ class Parser
         _ => false
     }
 
+    /// What's written from `start`, in the current token, to where the statement ends, or its line; not a comment after it.
+    restOfStatement(start: int): string
+    {
+        mut var end := start
+        mut var depth := 0
+        mut var offset := 0
+        while (true)
+        {
+            var token := tokens[(position + offset).min(tokens.length - 1)]
+            switch (token.kind)
+            {
+                .Newline or .Semicolon or .End => break
+                .RightBrace when depth == 0 => break
+                .LeftBrace => depth += 1
+                .RightBrace => depth -= 1
+                _ => { }
+            }
+            end = end.max(token.span.end)
+            offset += 1
+        }
+        return source.slice(start, end).trim()
+    }
+
     /// Explains a keyword of another language where a statement, declaration or expression starts.
     rejectForeignKeyword()
     {
@@ -298,7 +321,7 @@ class Parser
         {
             "let" or "const" =>
             {
-                var remaining := source.slice(span.end, source.lineEnd(span.start)).trim()
+                var remaining := restOfStatement(span.end)
                 var name := remaining.split(" ")[0].split("=")[0]
                 var equals := remaining.indexOf("=")
                 var value := equals == null ? "value" : remaining.slice(equals + 1).trim()
@@ -549,11 +572,7 @@ class Parser
         }
         else
         {
-            var initializer := at("=") ? source.slice(
-                span.start + 1,
-                source.lineEnd(span.start + 1),
-            )
-                .trim() : "value"
+            var initializer := at("=") ? restOfStatement(span.start + 1) : "value"
             throw syntaxError(span, "a `var` needs either a type or `:=`",
                 "write `var {name.text} := {initializer}` to let the compiler infer the type, or `var {name.text}: int = {initializer}`", "CHI0001")
         }

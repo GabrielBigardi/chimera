@@ -1,0 +1,34 @@
+/// Literals as they're written (3.6), and constants that become floats: each is the nearest one, rounded only once, as when
+/// it's worked out while running.
+/* A comment /* in another */ one. */
+var above: float = 18446744073709551615
+var most := 9223372036854775807 as float
+var single: f32 = 1152921573326323713
+var converted := 1152921573326323713 as f32
+var negative: float = -9007199254740995
+var long: float = 36893488147419107329
+var hexadecimal: f32 = 0x8_0000_0800_0000_0001
+
+function asFloat(value: int): float => value as float
+
+function asSingle(value: int): f32 => value as f32
+
+function main()
+{
+    print(9223372036854775807)
+    print(-9223372036854775808)
+    print("{0xFFFF} {0b1000_0000} {0o755} {1_000_000}")
+    print(
+        "one"
+    )
+    print("😀\u{1F600}\{b\}"
+    )
+    print("a\0b".length)
+    print(above == 18446744073709551616.0)
+    print("{most == 9223372036854775808.0} {most == asFloat(9223372036854775807)}")
+    print("{single as float == 1152921642045800448.0} {single == asSingle(1152921573326323713)}")
+    print(converted == single)
+    print("{negative == -9007199254740996.0} {negative == asFloat(-9007199254740995)}")
+    print(long == 36893488147419111424.0)
+    print(hexadecimal as float == 147573970181862457344.0)
+}

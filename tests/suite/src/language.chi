@@ -1,0 +1,196 @@
+/// What the pages in `tests/rules` can't show: sources that are long, broken or in several files, and types that depend on
+/// the target.
+import { Test, Work, expect, expectNoPart, fail, filesIn, textOf } from harness
+import std.path
+import std.random
+import std.regex
+import { targets } from targets
+
+export function tests(): Test[]
+{
+    mut var all: Test[] = [
+        { name: "language/every code in the specification has an example", run: everyCode },
+        { name: "language/both kinds of line breaks", run: lineBreaks },
+        { name: "language/a program needs main", run: needsMain },
+        { name: "language/an import can be there for its extensions", run: importedExtensions },
+        { name: "language/malformed sources are only mistakes", run: malformed },
+    ]
+    for ((what, source) in [
+        ("sums", "print({"1 + ".repeat(1500)}1)"),
+        ("parentheses in a type", "var x: {"(".repeat(1000)}int{")".repeat(1000)} = 1"),
+        ("lists in a type", "var x: int{"[]".repeat(5000)} = []"),
+        ("branches", "if (true) \{ \} else ".repeat(4999) + "if (true) \{ \}"),
+    ])
+    {
+        all.push(
+            { name: "language/deeply nested {what} are a mistake",
+                run: work => tooDeep(work, source) },
+        )
+    }
+    for (target in targets)
+    {
+        all.push(
+            { name: "language/C's types for {target.name}",
+                run: work => typesOfC(work, target.name) },
+        )
+    }
+    return all
+}
+
+/// The table in the specification, and the examples in the pages. CHI0400 is a note, which `packages/errors that can escape
+/// main are noted` is about.
+function everyCode(work: Work)
+{
+    mut var examples: Set<string> = ["CHI0400"]
+    var example := regex.compile("""// (?:shared )?(?:error|warning) (CHI\d{4}):""")
+    for (page in filesIn(work.inRoot("tests/rules"), ".md"))
+    {
+        if (path.fileName(page) == "README.md")
+        {
+            continue
+        }
+        for (found in example.findAll(textOf(page)))
+        {
+            examples.add(found.group(1) ?? "")
+        }
+    }
+    mut var missing: string[] = []
+    mut var count := 0
+    for (line in textOf(work.inRoot("chimera-spec.md")).split("\n"))
+    {
+        if (!line.startsWith("| CHI"))
+        {
+            continue
+        }
+        count += 1
+        var code := line.slice(2, to: 9)
+        if (!examples.contains(code))
+        {
+            missing.push(code)
+        }
+    }
+    expect(count > 40, "the specification only lists {count} codes")
+    if (!missing.isEmpty)
+    {
+        fail("no page in tests/rules has an example of {missing.join(", ")}")
+    }
+}
+
+function lineBreaks(work: Work)
+{
+    for (newline in ["\n", "\r\n"])
+    {
+        work.write(
+            "main.chi",
+            [
+                "function main()",
+                "\{",
+                "    print(\"hello\")",
+                "    print(\"\"\"",
+                "        a",
+                "        b",
+                "        \"\"\")",
+                "\}",
+            ]
+            .join(newline),
+        )
+        work.chi(["run", "main.chi"]).succeeded().printed("hello\na\nb\n")
+    }
+}
+
+function needsMain(work: Work)
+{
+    work.write("main.chi", "")
+    work.chi(["run", "main.chi"])
+        .endedWith(1)
+        .reported(["main.chi:1:1: error CHI0008: an executable needs one `main` function"])
+    // A library doesn't.
+    work.chi(["check", "main.chi"]).succeeded()
+}
+
+function importedExtensions(work: Work)
+{
+    var numbers := """
+        export extension int
+        {
+            doubled(): int => this * 2
+        }
+        """
+    for ((statement, isUnused) in [("print(3.doubled())", false), ("print(3)", true)])
+    {
+        work.package(
+            "app",
+            ["main": "import numbers\n\nfunction main() \{ {statement} \}\n", "numbers": numbers],
+        )
+        var checked := work.chi(["check"]).succeeded()
+        expect(
+            checked.errors.contains("CHI0301") == isUnused,
+            "with {statement} it said: {checked.errors}",
+        )
+    }
+}
+
+/// Mistakes, whatever is in a file, but not a trap or an endless loop.
+function malformed(work: Work)
+{
+    mut var generator := random.Generator(2026)
+    var alphabet := "function mainprint()\{\}:\"\\/*_0123456789\n\r\t😀".chars()
+    // Together, since each run of chi takes a while.
+    for (group in 0..<20)
+    {
+        mut var modules: Map<string, string> = ["main": "function main() \{ \}\n"]
+        for (sample in 0..<50)
+        {
+            mut var text := ""
+            for (_ in 0..<generator.below(160))
+            {
+                text += "{alphabet[generator.below(alphabet.length)]}"
+            }
+            modules["sample{sample}"] = text
+        }
+        work.package("app", modules, inside: "group{group}")
+        var checked := work.chi(["check"], inside: "group{group}").endedWith(1)
+        expect(checked.errors.contains("error CHI"), checked.errors)
+        expectNoPart(checked.errors, "trap:", "what it said")
+    }
+}
+
+function tooDeep(work: Work, source: string)
+{
+    work.write("main.chi", "function main()\n\{\n{source}\n\}\n")
+    var checked := work.chi(["check", "main.chi"]).endedWith(1)
+    expect(checked.errors.contains("error CHI"), checked.errors)
+}
+
+/// std.c's types are the target's: `long` is 32 bits on Windows, `wchar_t` is 16 bits there, unsigned 32 bits on ARM64 Linux
+/// and signed 32 bits elsewhere (19.6). A type converts both ways without `as` only to itself.
+function typesOfC(work: Work, target: string)
+{
+    var isWindows := target.startsWith("win-")
+    var long := isWindows || target == "wasi-wasm" ? "i32" : "i64"
+    var wide := isWindows ? "u16" : target == "linux-arm64" ? "u32" : "i32"
+    function builds(functions: string): bool
+    {
+        work.write("main.chi", "import std.c\n\nfunction main() \{ \}\n{functions}\n")
+        return work.chi(["build", "main.chi", "--emit-object", "--target", target, "-o", "main.o"])
+            .exitCode == 0
+    }
+    expect(
+        builds("function sizes(a: c.int, b: c.size, c: c.double, d: c.char): (i32, usize, f64, u8) => (a, b, c, d)"),
+        "c.int, c.size, c.double or c.char is another type",
+    )
+    for ((
+        name,
+        own,
+        others,
+    ) in [("long", long, ["i32", "i64"]), ("wchar", wide, ["u16", "i32", "u32"])])
+    {
+        for (other in others)
+        {
+            var isOwn := builds(
+                "function there(value: c.{name}): {other} => value\nfunction back(value: {other}): c.{name} => value",
+            )
+            expect(isOwn == (other == own), "c.{name} {isOwn ? "is" : "isn't"} {other}")
+        }
+    }
+}

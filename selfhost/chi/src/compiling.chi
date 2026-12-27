@@ -153,7 +153,7 @@ export function emitObject(program: Program, output: string, isRelease: bool)
     fs.createDirectory(path.parent(output) ?? ".")
     if (env.get("CHIMERA_DUMP_IR") == "1")
     {
-        fs.write(path.withExtension(output, ".ll"), code)
+        fs.write(path.withExtension(output, "ll"), code)
     }
     compile(code, program.binder.target, output, isRelease)
 }
@@ -178,7 +178,8 @@ export function emitObjects(
 ): string[]
 {
     var emitter := emitter(program, isRelease, tests)
-    var modules := emitter.emitModules()
+    // The tests split small programs with this.
+    var modules := emitter.emitModules(unitSize: int.parse(env.get("CHIMERA_TEST_UNIT_SIZE") ?? ""))
     var ending := program.binder.target.isWindows ? ".obj" : ".o"
     fs.createDirectory(cache)
     mut var objects: string[] = []

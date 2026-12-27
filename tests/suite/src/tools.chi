@@ -1,4 +1,5 @@
 /// `chi fmt`, `chi doc`, `chi doctor` and what chi says about commands it doesn't know.
+import std.env
 import std.fs
 import { Settings, Test, Work, expect, expectNoPart, expectPart, expectText, filesIn, textOf } from harness
 import std.path
@@ -44,6 +45,12 @@ function doctorIsWell(work: Work)
         expectPart(said, "\nok      {part.padEnd(8)} ", "what it said")
     }
     expectPart(said, "version 20.", "what it said")
+    // CI says which system each of its machines should be.
+    var expected := env.get("CHIMERA_EXPECTED_RID") ?? ""
+    if (!expected.isEmpty)
+    {
+        expectText(work.settings.host, expected, "the system that chi says it runs on")
+    }
 }
 
 function formatted(work: Work, source: string): string
