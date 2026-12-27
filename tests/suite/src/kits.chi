@@ -1,0 +1,156 @@
+/// `chi build --target`, which links with a target kit (scripts/build-target-kit.*). Kits that were built on other systems
+/// are linked with too, but only programs for this one, and WebAssembly ones, run here.
+import std.env
+import std.fs
+import { Settings, Test, Work, expect, expectPart, textOf } from harness
+import std.path
+import { compare } from programs
+import { expectExecutable, targets } from targets
+
+export function tests(settings: Settings): Test[]
+{
+    mut var all: Test[] = [
+        { name: "kits/a kit that isn't there is explained", run: explainsMissing },
+        { name: "kits/for macOS chi only makes objects", run: macObjects },
+    ]
+    // macOS has no kit yet.
+    if (settings.isMac)
+    {
+        return all
+    }
+    all.push({ name: "kits/one with another runtime is refused", run: refusesOther })
+    // Programs with threads, processes, sockets, TLS, number formatting and the C library.
+    for (name in [
+        "hello", "tour", "concurrency", "child_processes", "sockets", "value_collections", "index_trap", "c_library", "https_server",
+        "sqlite_database",
+    ])
+    {
+        all.push({ name: "kits/{name} runs here", run: work => runsHere(work, name) })
+    }
+    for (target in targets)
+    {
+        if (!hasKit(settings, target.name) && target.name != settings.host)
+        {
+            continue
+        }
+        all.push({ name: "kits/links for {target.name}", run: work =>
+        {
+            var program := work.at(target.executable("hello"))
+            build(work, "hello", target.name, program)
+            expectExecutable(program, target)
+        }
+        })
+    }
+    var isRequired := env.get("CHIMERA_REQUIRE_WASI") == "1"
+    if (hasKit(settings, "wasi-wasm") && hasNode() || isRequired)
+    {
+        // Files, JSON and SQLite work, tasks take turns on one thread, and traps end the program as elsewhere. WebAssembly
+        // checks that a call through an interface, closure or stored function has exactly its signature, which other
+        // processors don't. Its pointers are 32 bits.
+        for (name in [
+            "hello", "tour", "concurrency", "standard_library", "value_collections", "index_trap", "json_round_trip", "sqlite_database",
+            "language_features", "functions_values", "function_value_errors", "errors_through_calls", "changing_places", "held_places",
+            "held_place_trap", "nullable_pointers", "never_returns", "large_numbers",
+        ])
+        {
+            all.push({ name: "kits/{name} runs in Node", run: work => runsInNode(work, name) })
+        }
+    }
+    return all
+}
+
+function hasKit(settings: Settings, target: string): bool =>
+    fs.exists(path.joinAll([settings.kits, target, "kit.txt"]))
+
+function hasNode(): bool =>
+    (env.get("PATH") ?? "").split(env.os == "windows" ? ";" : ":")
+    .any(folder => fs.exists(path.join(folder, env.os == "windows" ? "node.exe" : "node")))
+
+function build(work: Work, name: string, target: string, output: string)
+{
+    var kits: Map<string, string?> = ["CHIMERA_TARGETS": work.settings.kits]
+    work.chi(
+        [
+            "build",
+            work.inRoot("tests/run/{name}.chi"),
+            "--target",
+            target,
+            "-o",
+            output,
+        ] + work.mode,
+        environment: kits,
+    )
+        .succeeded()
+}
+
+function runsHere(work: Work, name: string)
+{
+    var program := work.at(work.executable(name))
+    build(work, name, work.settings.host, program)
+    compare(work.run(program), work.inRoot("tests/run/{name}.chi"))
+}
+
+function runsInNode(work: Work, name: string)
+{
+    build(work, name, "wasi-wasm", work.at("{name}.wasm"))
+    work.write("run.mjs", """
+        import { readFile } from 'node:fs/promises';
+        import { WASI } from 'node:wasi';
+        const [file, ...args] = process.argv.slice(2);
+        const wasi = new WASI({ version: 'preview1', args: [file, ...args], env: process.env, preopens: { '.': process.cwd() }, returnOnExit: true });
+        const instance = await WebAssembly.instantiate(await WebAssembly.compile(await readFile(file)), wasi.getImportObject());
+        process.exitCode = wasi.start(instance);
+        """)
+    compare(
+        work.run("node", ["--no-warnings", "run.mjs", "{name}.wasm"]),
+        work.inRoot("tests/run/{name}.chi"),
+    )
+}
+
+function explainsMissing(work: Work)
+{
+    var kits: Map<string, string?> = ["CHIMERA_TARGETS": work.folder]
+    work.chi(
+        ["build", work.inRoot("tests/run/hello.chi"), "--target", "linux-arm64", "-o", "hello"],
+        environment: kits,
+    )
+        .endedWith(1)
+        .reported(["chi has no kit for linux-arm64", "scripts/build-target-kit.sh"])
+}
+
+/// A kit holds the runtime that chi generates code for, so one from other sources is refused.
+function refusesOther(work: Work)
+{
+    var host := work.settings.host
+    fs.createDirectory(work.at("kits/{host}"))
+    var description := textOf(path.joinAll([work.settings.kits, host, "kit.txt"]))
+    expectPart(description, "\nruntime ", "kit.txt")
+    work.write(
+        "kits/{host}/kit.txt",
+        description.split("\n")
+        .map(line => line.startsWith("runtime ") ? "runtime 0123456789abcdef" : line)
+        .join("\n"),
+    )
+    var kits: Map<string, string?> = ["CHIMERA_TARGETS": work.at("kits")]
+    var refused := work.chi(
+        ["build", work.inRoot("tests/run/hello.chi"), "--target", host, "-o", "hello"],
+        environment: kits,
+    )
+        .endedWith(1)
+    // What it says depends on whether another chi or this one made the kit.
+    expect(
+        refused.errors.contains("holds an older or newer runtime than this chi's") ||
+        refused.errors.contains("and this is chi "),
+        refused.errors,
+    )
+}
+
+function macObjects(work: Work)
+{
+    var source := work.inRoot("tests/run/hello.chi")
+    work.chi(["build", source, "--target", "osx-arm64", "-o", "hello"])
+        .endedWith(1)
+        .reported(["chi can't link for osx-arm64 yet; build an object with --emit-object"])
+    work.chi(["build", source, "--target", "osx-arm64", "--emit-object", "-o", "hello.o"])
+        .succeeded()
+}

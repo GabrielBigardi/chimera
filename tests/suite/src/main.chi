@@ -1,0 +1,277 @@
+/// Chimera's tests. They try a `chi` from the outside, as people use it, so any chi can be tested, whatever it's made
+/// with:
+///
+///     chi run tests/suite -- [--chi path/to/chi] [--release] [--filter text]
+import docs
+import examples
+import std.args
+import std.env
+import std.fs
+import { Settings, Test, Work } from harness
+import interop
+import kits
+import packages
+import std.path
+import std.process
+import programs
+import server
+import specification
+import std.random
+import std.time
+import tools
+import web
+
+/// What the tests that have run came to.
+shared class Results
+{
+    private mut next: int = 0
+    private mut passed: int = 0
+    private mut failures: string[] = []
+    private mut times: (name: string, seconds: float)[] = []
+
+    /// The number of a test that hasn't run yet.
+    take(): int
+    {
+        next += 1
+        return next - 1
+    }
+
+    add(name: string, seconds: float, failure: string?)
+    {
+        times.push((name: name, seconds: seconds))
+        if (failure == null) { passed += 1 }
+        else
+        {
+            failures.push("{name}\n{failure}")
+        }
+    }
+
+    count(): int => passed
+    failed(): string[] => failures
+    slowest(count: int): (name: string, seconds: float)[] =>
+        times.sortBy(item => item.seconds, descending: true)
+        .slice(0, to: count.min(times.length))
+}
+
+function allTests(settings: Settings): Test[] =>
+    programs.tests(settings) + specification.tests() + packages.tests() + tools.tests(settings) + interop.tests(settings) +
+    kits.tests(settings) + server.tests() + web.tests() + docs.tests(settings) + examples.tests(settings)
+
+function main(arguments: string[]): int
+{
+    var given := args.Parser(name: "tests", description: "Tests a chi from the outside.")
+        .option(
+            "chi",
+            help: "The chi to test; by default, CHIMERA_TEST_CHI or the one on PATH",
+            valueName: "path",
+        )
+        .flag("release", short: "r", help: "Test release builds")
+        .option(
+            "filter",
+            short: "f",
+            help: "Only run tests whose names contain this",
+            fallback: "",
+            valueName: "text",
+        )
+        .option("jobs", short: "j", help: "How many tests run at once", valueName: "count")
+        .flag("list", short: "l", help: "Only show the tests' names")
+        .flag("verbose", short: "v", help: "Show each test as it ends, and the slowest at the end")
+        .parseOrExit(arguments)
+    try
+    {
+        var settings := settingsFor(given.option("chi"), given.flag("release"))
+        var tests := allTests(settings)
+            .filter(test => test.name.contains(given.option("filter") ?? ""))
+        if (given.flag("list"))
+        {
+            for (test in tests)
+            {
+                print(test.name)
+            }
+            return 0
+        }
+        var jobs := given.integer("jobs") ?? processorCount().min(16)
+        return runAll(tests, settings, jobs.max(1), given.flag("verbose"))
+    }
+    catch (error: Error)
+    {
+        printError("tests: {error.message}")
+        return 2
+    }
+}
+
+function settingsFor(given: string?, isRelease: bool): Settings
+{
+    var chi := path.absolute(findProgram(given ?? env.get("CHIMERA_TEST_CHI") ?? "chi"))
+    // chi 0.7.0 (win-x64, LLVM 20.1.8)
+    var version := process.run(chi, ["--version"]).output.trim()
+    var host := (version.split("(").last ?? "").split(",")[0]
+    var home := path.parent(chi) ?? "."
+    print("testing {version}, {isRelease ? "release" : "debug"} builds, in {home}")
+    return {
+        chi: chi,
+        root: findRoot(),
+        host: host,
+        kits: path.absolute(env.get("CHIMERA_TARGETS") ?? path.join(home, "targets")),
+        clang: findClang(chi),
+        isRelease: isRelease,
+    }
+}
+
+/// Where a program is, when it's given by a name that the shell would look for.
+function findProgram(name: string): string
+{
+    var file := env.os == "windows" && !name.endsWith(".exe") ? "{name}.exe" : name
+    if (file.contains("/") || file.contains("\\"))
+    {
+        return file
+    }
+    for (folder in (env.get("PATH") ?? "").split(env.os == "windows" ? ";" : ":"))
+    {
+        if (fs.exists(path.join(folder, file)))
+        {
+            return path.join(folder, file)
+        }
+    }
+    return file
+}
+
+/// The clang that chi uses, as `chi doctor` says: `ok      clang    /usr/bin/clang-20 (PATH)`.
+function findClang(chi: string): string
+{
+    for (line in process.run(chi, ["doctor"]).output.split("\n"))
+    {
+        if (line.startsWith("ok      clang"))
+        {
+            return line.slice(17).split(" (")[0].trim()
+        }
+    }
+    return "clang"
+}
+
+/// The repository, which this is run in or below.
+function findRoot(): string
+{
+    mut var folder: string? = env.currentDirectory
+    while (folder != null)
+    {
+        if (fs.exists(path.join(folder, "chimera-spec.md")))
+        {
+            return folder
+        }
+        folder = path.parent(folder)
+    }
+    return "."
+}
+
+function processorCount(): int
+{
+    var known := int.parse(env.get("NUMBER_OF_PROCESSORS") ?? "")
+    if (known != null)
+    {
+        return known
+    }
+    try
+    {
+        return int.parse(process.run("getconf", ["_NPROCESSORS_ONLN"]).output.trim()) ?? 4
+    }
+    catch (_: process.ProcessError)
+    {
+        return 4
+    }
+}
+
+/// Runs the tests, several at a time, and those that need the computer for themselves after them.
+function runAll(tests: Test[], settings: Settings, jobs: int, isVerbose: bool): int
+{
+    var results := Results()
+    var clock := time.stopwatch()
+    var together := tests.filter(test => !test.isAlone)
+    mut var workers: Task<void>[] = []
+    for (_ in 0..<jobs.min(together.length))
+    {
+        workers.push(spawn work(together, settings, results, isVerbose))
+    }
+    for (task in workers)
+    {
+        await task
+    }
+    for (test in tests.filter(test => test.isAlone))
+    {
+        runTest(test, settings, results, isVerbose)
+    }
+    for (failure in results.failed())
+    {
+        print("\nFAIL  {failure.replace("\n", "\n      ")}")
+    }
+    if (isVerbose)
+    {
+        print("\nThe slowest:")
+        for ((name, seconds) in results.slowest(10))
+        {
+            print("{seconds.format(1).padStart(6)} s  {name}")
+        }
+    }
+    var failed := results.failed().length
+    print("\n{results.count()} passed, {failed} failed, in {clock.seconds.format(0)} seconds")
+    return failed == 0 && results.count() > 0 ? 0 : 1
+}
+
+function work(tests: Test[], settings: Settings, results: Results, isVerbose: bool)
+{
+    while (true)
+    {
+        var number := results.take()
+        if (number >= tests.length)
+        {
+            return
+        }
+        runTest(tests[number], settings, results, isVerbose)
+    }
+}
+
+function runTest(test: Test, settings: Settings, results: Results, isVerbose: bool)
+{
+    var folder := path.join(temporaryFolder(), "chimera-test-{random.below(1_000_000_000_000)}")
+    var clock := time.stopwatch()
+    mut var failure: string? = null
+    try
+    {
+        fs.createDirectory(folder)
+        test.run(Work(settings: settings, folder: folder))
+    }
+    catch (error: Error)
+    {
+        failure = error.message
+    }
+    var seconds := clock.seconds
+    remove(folder)
+    results.add(test.name, seconds, failure)
+    if (isVerbose)
+    {
+        print("{failure == null ? "PASS" : "FAIL"}  {test.name} ({seconds.format(1)} s)")
+    }
+}
+
+function temporaryFolder(): string => env.get("TEMP") ?? env.get("TMPDIR") ?? "/tmp"
+
+/// A program that just ended can stay locked for a moment on Windows, so this is tried again for a while.
+function remove(folder: string)
+{
+    for (attempt in 1..=20)
+    {
+        try
+        {
+            if (fs.isDirectory(folder))
+            {
+                fs.deleteDirectory(folder, recursive: true)
+            }
+            return
+        }
+        catch (_: fs.IoError)
+        {
+            time.sleep(50 * attempt.min(5))
+        }
+    }
+    printError("tests: couldn't remove {folder}")
+}

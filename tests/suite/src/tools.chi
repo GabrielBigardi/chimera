@@ -1,0 +1,367 @@
+/// `chi fmt`, `chi doc`, `chi doctor` and what chi says about commands it doesn't know.
+import std.fs
+import { Settings, Test, Work, expect, expectNoPart, expectPart, expectText, filesIn, textOf } from harness
+import std.path
+
+export function tests(settings: Settings): Test[]
+{
+    mut var all: Test[] = [
+        { name: "tools/doctor finds everything", run: doctorIsWell },
+        { name: "tools/fmt writes one style", run: writesOneStyle },
+        { name: "tools/fmt keeps the space after words", run: work => staysAsItIs(work, spaced) },
+        { name: "tools/fmt breaks long lines", run: breaksLines },
+        { name: "tools/fmt --check says what would change", run: checksOnly },
+        { name: "tools/doc lists what's exported", run: documents },
+        { name: "tools/commands and options it doesn't know", run: refusesCommands },
+    ]
+    for (source, i in kept)
+    {
+        all.push(
+            { name: "tools/fmt keeps the meaning of source {i + 1}",
+                run: work => staysAsItIs(work, source) },
+        )
+    }
+    for (file in filesIn(path.join(settings.root, "tests/run"), ".chi"))
+    {
+        // This one shows ways to write things that the formatter changes.
+        if (path.stem(file) == "tuples_optionals")
+        {
+            continue
+        }
+        all.push(
+            { name: "tools/fmt leaves {path.stem(file)} alone",
+                run: work => staysAsItIs(work, textOf(file)) },
+        )
+    }
+    return all
+}
+
+function doctorIsWell(work: Work)
+{
+    var said := work.chi(["doctor"]).succeeded().output
+    for (part in ["clang", "llvm-ar", "LLVM", "runtime", "std"])
+    {
+        expectPart(said, "\nok      {part.padEnd(8)} ", "what it said")
+    }
+    expectPart(said, "version 20.", "what it said")
+}
+
+function formatted(work: Work, source: string): string
+{
+    work.write("main.chi", source)
+    work.chi(["fmt", "main.chi"]).succeeded()
+    return fs.read(work.at("main.chi"))
+}
+
+function staysAsItIs(work: Work, source: string)
+{
+    expectText(formatted(work, source), source, "the formatted source")
+}
+
+/// The formatted source, which must come out the same when it's formatted again.
+function becomes(work: Work, source: string, expected: string)
+{
+    expectText(formatted(work, source), expected, "the formatted source")
+    staysAsItIs(work, expected)
+}
+
+function writesOneStyle(work: Work)
+{
+    becomes(work, """
+        import std.time
+        import std.fs
+        struct Point { x: int; y: int
+          scaled(by: int): Point => Point(x: x*by, y: y*by) }
+        enum Color { Red
+          Green,
+         Blue, }
+        function main() {
+          var p:=Point(x:1,y:2)   ;
+          if (p.x>0) { print("positive") } else { print("not") }
+          var label := switch(p.x) {
+            0 => "zero",
+            _ => "other",
+          }
+          var items:int[]=[1,2,3]
+          for (item,i in items) {
+              print("{i}: {item}")   // keep this comment
+          }
+          var c: Color = .Red
+          print(c == .Green ? label : "no")
+          time.sleep(milliseconds: 1)
+          print(fs.exists("nothing"))
+        }
+
+        """, """
+        import std.fs
+        import std.time
+
+        struct Point
+        {
+            x: int
+            y: int
+            scaled(by: int): Point => Point(x: x * by, y: y * by)
+        }
+
+        enum Color
+        {
+            Red
+            Green
+            Blue
+        }
+
+        function main()
+        {
+            var p := Point(x: 1, y: 2)
+            if (p.x > 0)
+            {
+                print("positive")
+            }
+            else
+            {
+                print("not")
+            }
+            var label := switch (p.x)
+            {
+                0 => "zero"
+                _ => "other"
+            }
+            var items: int[] = [1, 2, 3]
+            for (item, i in items)
+            {
+                print("{i}: {item}") // keep this comment
+            }
+            var c: Color = .Red
+            print(c == .Green ? label : "no")
+            time.sleep(milliseconds: 1)
+            print(fs.exists("nothing"))
+        }
+
+        """)
+}
+
+var spaced := """
+    function check(on: bool): bool
+    {
+        switch (1)
+        {
+            x when !on => throw !on
+            x when [1].contains(x) => return ~x == -1
+            _ => return !on && !!on
+        }
+    }
+
+    """
+
+/// Each of these once came out as something that doesn't compile.
+var kept := [
+    "function same(p: u8*): u8* => p\n",
+    "function same(p: u8*?): u8*?\n\{\n    return p\n\}\n",
+    "function read(p: u8*): u8* or IoError => p\n",
+    """
+    function main()
+    {
+        var n := switch (1)
+        {
+            1 => 5
+            _ => 6
+        } + 1
+    }
+
+    """,
+    """
+    function main()
+    {
+        var p := switch (1)
+        {
+            _ => origin
+        } with { y: 5 }
+    }
+
+    """,
+    "function main()\n\{\n    print((a as Set<int>) == b, a as Map<string, int> ?? c, p as u8* == q)\n\}\n",
+    // A block after a split signature lines up with the declaration.
+    """
+    function request(
+        method: string,
+        url: string,
+    ): int
+    {
+        return 1
+    }
+
+    """,
+    // A list split by hand, not one item per line, keeps its commas and line breaks.
+    """
+    function make(value: int): Point
+    {
+        return Point(x: value, y: value,
+            z: value)
+    }
+
+    """,
+]
+
+function breaksLines(work: Work)
+{
+    // A brace's line ends before `else` but not before `+`.
+    becomes(work, "function main() \{ if (a) \{ b() \} else \{ c() \}; var n := switch (1) \{ _ => 6 \} + 1 \}", """
+        function main()
+        {
+            if (a)
+            {
+                b()
+            }
+            else
+            {
+                c()
+            }
+            var n := switch (1)
+            {
+                _ => 6
+            } + 1
+        }
+
+        """)
+    // The outermost list of a long line is split into one item per line.
+    becomes(work, """
+        function combine(first: string, second: string, third: string, fourth: string, extra: Map<string, int>): string => first
+
+        function main()
+        {
+            var values := [combine("one, two", "three", "four", "five", [:]), combine("six", "seven", "eight", "nine", [:])]
+            print("a single long string with commas, that has no list around it, stays on one line however long it gets")
+            print(values) // a comment, (with, commas), that makes this line longer than one hundred characters
+        }
+
+        """, """
+        function combine(
+            first: string,
+            second: string,
+            third: string,
+            fourth: string,
+            extra: Map<string, int>,
+        ): string => first
+
+        function main()
+        {
+            var values := [
+                combine("one, two", "three", "four", "five", [:]),
+                combine("six", "seven", "eight", "nine", [:]),
+            ]
+            print("a single long string with commas, that has no list around it, stays on one line however long it gets")
+            print(values) // a comment, (with, commas), that makes this line longer than one hundred characters
+        }
+
+        """)
+    // A long expression breaks after the `=>` of its declaration, after `&&`, `||` and `??`, and before each call of a chain.
+    becomes(work, """
+        function check(hour: int, minute: int, second: int, millisecond: int): bool => hour >= 0 && hour < 24 && minute < 60
+
+        function main()
+        {
+            if (alpha == 1 && beta == 2 && gamma == 3 && delta == 4 && epsilon == 5 && zeta == 6 && eta == 7)
+            {
+            }
+            var total := [first, second, third].map(value => value * 1000).filter(value => value > 0 && value < 10_000).length
+        }
+
+        """, """
+        function check(hour: int, minute: int, second: int, millisecond: int): bool =>
+            hour >= 0 && hour < 24 && minute < 60
+
+        function main()
+        {
+            if (alpha == 1 && beta == 2 && gamma == 3 && delta == 4 && epsilon == 5 && zeta == 6 &&
+                eta == 7)
+            { }
+            var total := [first, second, third]
+                .map(value => value * 1000)
+                .filter(value => value > 0 && value < 10_000)
+                .length
+        }
+
+        """)
+}
+
+function checksOnly(work: Work)
+{
+    var source := "function main() \{\nprint(1)\n\}\n"
+    work.write("main.chi", source)
+    work.chi(["fmt", "main.chi", "--check"]).endedWith(1)
+    expectText(fs.read(work.at("main.chi")), source, "main.chi after --check")
+    work.chi(["fmt", "main.chi"]).succeeded()
+    expectText(fs.read(work.at("main.chi")), "function main()\n\{\n    print(1)\n\}\n", "main.chi")
+    work.chi(["fmt", "main.chi", "--check"]).succeeded()
+}
+
+function documents(work: Work)
+{
+    work.package("shapes", ["geometry": """
+        /// Shapes and their areas.
+
+        /// A rectangle.
+        export struct Rectangle
+        {
+            /// The width.
+            width: float
+            height: float
+            private secret: int = 0
+
+            /// Width times height.
+            area: float => width * height
+        }
+
+        function hidden(): int => 1
+
+        /// Builds a square.
+        export function square(side: float): Rectangle => Rectangle(width: side, height: side)
+        """], inside: "shapes")
+    work.chi(["doc", "shapes", "-o", "pages"]).succeeded()
+    var page := fs.read(work.at("pages/geometry.md"))
+    for (part in [
+        "# Module `geometry`\n\nShapes and their areas.",
+        "## `export struct Rectangle`\n\nA rectangle.",
+        "- `width: float`: The width.",
+        "- `area: float`: Width times height.",
+        "## `export function square(side: float): Rectangle`\n\nBuilds a square.",
+    ])
+    {
+        expectPart(page, part, "the page")
+    }
+    for (part in ["secret", "hidden"])
+    {
+        expectNoPart(page, part, "the page")
+    }
+    expectPart(
+        fs.read(work.at("pages/index.md")),
+        "[`geometry`](geometry.md) — Shapes and their areas.",
+        "the index",
+    )
+}
+
+function refusesCommands(work: Work)
+{
+    work.write("main.chi", "function main() \{ \}\n")
+    for ((command, message) in [
+        ("bogus", "unknown command bogus"),
+        ("build --what", "--what"),
+        ("build --target beos main.chi", "beos"),
+        ("run main.chi --target linux-x64", "--emit-object and --target are build options"),
+        ("test --timeout x main.chi", "--timeout"),
+        ("lsp now", "usage: chi lsp"),
+        ("new 1bad", "package names must start with a letter"),
+        ("check nothing.chi", "pass a .chi file, a package directory, or chimera.toml"),
+    ])
+    {
+        work.chi(command.split(" ")).endedWith(1).reported([message])
+    }
+    expect(
+        work.chi(["--help"]).succeeded().output.startsWith("usage: chi "),
+        "chi --help doesn't show how it's used",
+    )
+    expect(
+        work.chi(["--version"]).succeeded().output.startsWith("chi "),
+        "chi --version doesn't show the version",
+    )
+}

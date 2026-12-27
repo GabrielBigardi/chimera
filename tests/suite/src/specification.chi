@@ -1,0 +1,107 @@
+/// The specification's programs and what it says about them, which are also in `tests`, where they're compiled and run.
+import std.fs
+import { Test, Work, expect, expectText, fail, filesIn, textOf } from harness
+import std.regex
+
+export function tests(): Test[]
+{
+    mut var all: Test[] = [
+        { name: "specification/the tour", run: tourIsRight },
+        { name: "specification/every error code is in the compiler", run: codesAreKnown },
+    ]
+    for ((heading, name) in [
+        ("### B.1 Hello, world", "hello"),
+        ("### B.4 Enums, patterns and `switch`", "enums_patterns"),
+        ("### B.6 Concurrency", "concurrency"),
+        ("### B.7 Classes", "classes"),
+        ("### B.8 Low-level code and C interop", "c_interop"),
+    ])
+    {
+        all.push({ name: "specification/{name}", run: work =>
+            isTheSame(work, heading, "run/{name}.chi", "run/{name}.stdout") })
+    }
+    for ((heading, name) in [
+        ("**B.9.5 Code outside `main`**", "top_level"),
+        ("**B.9.6 A `switch` that misses a case**", "switch_missing_case"),
+        ("**B.9.7 Using an optional without checking it**", "unchecked_optional"),
+        ("**B.9.8 Catching an error that can't happen**", "impossible_catch"),
+        ("**B.9.9 An update split across statements**", "split_update"),
+    ])
+    {
+        all.push({ name: "specification/{name}", run: work =>
+            isTheSame(
+                work,
+                heading,
+                "compile-fail/{name}/main.chi",
+                "compile-fail/{name}/diagnostics.txt",
+            ) })
+    }
+    return all
+}
+
+/// The specification from a heading on.
+function from (work: Work, heading: string): string
+{
+    var text := textOf(work.inRoot("chimera-spec.md"))
+    var start := text.indexOf(heading)
+    if (start == null)
+    {
+        fail("the specification has no {heading}")
+    }
+    return text.slice(start)
+}
+
+/// The code of the blocks in a language, in order.
+function blocks(text: string, language: string): string[] =>
+    text.split("```{language}\n").slice(1).map(rest => rest.split("```")[0])
+
+function isTheSame(work: Work, heading: string, source: string, expected: string)
+{
+    var section := from (work, heading)
+    expectText(
+        textOf(work.inRoot("tests/{source}")),
+        blocks(section, "chimera")[0],
+        "tests/{source}, which is in the specification,",
+    )
+    expectText(
+        textOf(work.inRoot("tests/{expected}")),
+        blocks(section, "text")[0],
+        "tests/{expected}, which is in the specification,",
+    )
+}
+
+/// The tour (section 2) prints its output, writes two JSON files and passes its own tests.
+function tourIsRight(work: Work)
+{
+    var section := from (work, "## 2. A Tour of Chimera")
+    var source := blocks(section, "chimera")[0]
+    var texts := blocks(section, "text")
+    expectText(
+        textOf(work.inRoot("tests/run/tour.chi")),
+        source,
+        "tests/run/tour.chi, which is in the specification,",
+    )
+    work.write("tour.chi", source)
+    var program := work.at(work.executable("tour"))
+    work.chi(["build", "tour.chi", "-o", program] + work.mode).succeeded()
+    work.run(program).succeeded().printed(texts[0])
+    for (name in ["todos.json", "todos.backup.json"])
+    {
+        expectText(fs.read(work.at(name)), texts[1].trimEnd(), name)
+    }
+    work.chi(["test", "tour.chi"] + work.mode).succeeded().printed(texts[2])
+}
+
+function codesAreKnown(work: Work)
+{
+    var code := regex.compile("""\|\s*(CHI\d{4})\s*\|""")
+    var compiler := filesIn(work.inRoot("selfhost"), ".chi").map(file => textOf(file)).join("\n")
+    var codes := code.findAll(textOf(work.inRoot("chimera-spec.md")))
+        .map(found => found.group(1) ?? "")
+    expect(codes.length > 30, "the specification has only {codes.length} codes")
+    var missing := codes.filter(name => !compiler.contains("\"{name}\""))
+    if (!missing.isEmpty)
+    {
+        fail("the compiler doesn't have {missing.join(", ")}")
+    }
+}

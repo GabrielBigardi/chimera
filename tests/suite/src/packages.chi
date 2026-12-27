@@ -1,0 +1,466 @@
+/// Packages: dependencies, imports, `chi test`, `chi new`, `chi add`, git, and builds that only compile what changed.
+import std.fs
+import std.time
+import { Test, Work, expect, expectNoPart, expectNumber, expectPart, expectText } from harness
+
+export function tests(): Test[] => [
+    { name: "packages/dependencies, modules that import each other and types with one name", run: dependencies },
+    { name: "packages/modules with one name in two packages", run: sameNames },
+    { name: "packages/imports only see what's exported", run: visibility },
+    { name: "packages/private members", run: privateMembers },
+    { name: "packages/chi test", run: runsTests },
+    { name: "packages/a test that takes too long doesn't stop the others", run: slowTest },
+    { name: "packages/what a slow test started ends with it", run: slowFamily },
+    { name: "packages/a build leaves tests out", run: buildWithoutTests },
+    { name: "packages/errors that can escape main are noted", run: notesErrors },
+    { name: "packages/a rebuild compiles only what changed", run: rebuilds },
+    { name: "packages/a large release build compiles only what changed", run: releaseRebuilds },
+    { name: "packages/new, add and a library", run: newAndAdd },
+    { name: "packages/git dependencies are locked until they're updated", run: gitDependencies },
+    { name: "packages/wrong manifests", run: wrongManifests },
+]
+
+function dependencies(work: Work)
+{
+    work.package("app", [
+        "cycle.a": """
+            import cycle.b
+            export function answer(): int => b.value()
+            export function seed(): int => 40
+            """,
+        "cycle.b": """
+            import cycle.a
+            export function value(): int => a.seed() + 2
+            """,
+        "main": """
+            import one.models as first
+            import two.models as second
+            import { answer } from cycle.a
+
+            function main(args: string[])
+            {
+                print(first.make())
+                print(second.make())
+                print(answer())
+                print(args)
+            }
+            """,
+    ], inside: "app", dependencies: """
+        one = { path = "../first" }
+        two = { path = "../second" }
+        """)
+    work.package("first", ["models": """
+        export struct Thing
+        {
+            name: string
+        }
+
+        export function make(): Thing => Thing("first")
+        """], inside: "first")
+    work.package("second", ["models": """
+        export struct Thing
+        {
+            number: int
+            names: string[]
+        }
+
+        export function make(): Thing => Thing(2, ["second", "value"])
+        """], inside: "second")
+    work.chi(["run", "--", "with spaces", "😀"], inside: "app").succeeded().printed("""
+        Thing(name: "first")
+        Thing(number: 2, names: ["second", "value"])
+        42
+        ["with spaces", "😀"]
+
+        """)
+}
+
+/// Modules with the same name in two packages have lambdas and local functions of their own.
+function sameNames(work: Work)
+{
+    var body := """
+        FUNCTION run(): int
+        {
+            var added := [1, 2].map(n => n + OWN)
+            function first(): int => added[0]
+            return first()
+        }
+        """
+    work.package(
+        "library",
+        ["main": body.replace("FUNCTION", "export function").replace("OWN", "10")],
+        inside: "library",
+    )
+    var main := "\n\nfunction main() \{ print(\"\{run()\} \{library.run()\}\") \}\n"
+    work.package("app", [
+        "main": "import library\n\n" + body.replace("FUNCTION", "function")
+        .replace("OWN", "20") + main,
+    ], inside: "app", dependencies: """library = { path = "../library" }""")
+    work.chi(["run"] + work.mode, inside: "app").succeeded().printed("21 11\n")
+}
+
+function visibility(work: Work)
+{
+    work.package("app", [
+        "private": "function hidden(): int => 1\n",
+        "main": """
+            import private as secret
+            function main()
+            {
+                print(secret.hidden())
+            }
+            """,
+    ])
+    work.chi(["check"]).endedWith(1).reported(["main.chi:4:", "private to module"])
+}
+
+function privateMembers(work: Work)
+{
+    var vault := """
+        export struct Box
+        {
+            private secret: int
+        }
+
+        export function make(): Box => Box(secret: 7)
+
+        export function peek(box: Box): int => box.secret
+        """
+    work.package(
+        "app",
+        [
+            "vault": vault,
+            "main": "import vault\n\nfunction main() \{ print(vault.peek(vault.make())) \}\n",
+        ],
+    )
+    work.chi(["run"] + work.mode).succeeded().printed("7\n")
+    work.package(
+        "app",
+        [
+            "vault": vault,
+            "main": "import vault\n\nfunction main() \{ print(vault.make().secret) \}\n",
+        ],
+    )
+    work.chi(["check"]).endedWith(1).reported(["`secret` is private to `Box`"])
+}
+
+/// Test blocks can use what's private in their module, start with fresh variables, and one that traps doesn't stop the
+/// others.
+function runsTests(work: Work)
+{
+    work.package("tests", ["main": """
+        mut var count: int = 0
+
+        function answer(): int => 42
+
+        test "first"
+        {
+            count = 9
+            assertEqual(answer(), 42)
+        }
+
+        test "trap" { panic("deliberate") }
+
+        test "fresh" { assertEqual(count, 0) }
+        """])
+    var all := work.chi(["test"] + work.mode).endedWith(1).printedErrors("")
+    expectPart(all.output, "PASS  first\nFAIL  trap\n", "what it printed")
+    expectPart(all.output, "deliberate", "what it printed")
+    expect(all.output.endsWith("PASS  fresh\n\n2 passed, 1 failed\n"), all.output)
+    work.chi(["test", "--filter", "fresh"] + work.mode)
+        .succeeded()
+        .printedErrors("")
+        .printed("PASS  fresh\n\n1 passed, 0 failed\n")
+    var left := fs.listDirectory(work.at("build")).filter(name => name.startsWith(".chi-tests-"))
+    expect(left.isEmpty, "it left {left} behind")
+}
+
+function slowTest(work: Work)
+{
+    work.package("timeouts", ["main": """
+        test "loop" { while (true) { } }
+
+        test "after" { assert(true) }
+        """])
+    var tested := work.chi(["test", "--timeout", "3"] + work.mode).endedWith(1)
+    expectPart(tested.output, "FAIL  loop\n      test timed out", "what it printed")
+    expect(tested.output.endsWith("PASS  after\n\n1 passed, 1 failed\n"), tested.output)
+}
+
+/// A program that a test started would keep the test's output open, and `chi test` waiting for it.
+function slowFamily(work: Work)
+{
+    work.package("families", ["main": """
+        import std.env
+        import std.process
+        import std.time
+
+        test "starts another"
+        {
+            var other := process.start(env.programPath, ["1"])
+            print("started {other.running()}")
+            time.sleep(100_000)
+        }
+
+        test "takes long" { time.sleep(100_000) }
+        """])
+    var clock := time.stopwatch()
+    var tested := work.chi(["test", "--timeout", "2"] + work.mode).endedWith(1)
+    expectPart(
+        tested.output,
+        "FAIL  starts another\n      test timed out after 2 seconds\n      started true\n",
+        "what it printed",
+    )
+    expect(clock.seconds < 60.0, "it waited {clock.seconds} seconds for what the test had started")
+}
+
+/// Building leaves test blocks out. `check` and `test` check them, as the editor does.
+function buildWithoutTests(work: Work)
+{
+    work.write("main.chi", """
+        function main() { print("program") }
+
+        test "unfinished" { unknownFunction() }
+        """)
+    work.chi(["run", "main.chi"] + work.mode).succeeded().printed("program\n")
+    work.chi(["test", "main.chi"]).endedWith(1).reported(["unknownFunction"])
+    work.chi(["check", "main.chi"]).endedWith(1).reported(["unknownFunction"])
+}
+
+function notesErrors(work: Work)
+{
+    work.write("main.chi", """
+        enum Problem impl Error
+        {
+            Bad
+        }
+
+        function main() { throw Problem.Bad }
+
+        test "arithmetic" { assertEqual(1 + 1, 2) }
+        """)
+    work.chi(["check", "main.chi"])
+        .succeeded()
+        .reported(["note CHI0400: these error types can escape main: Problem"])
+}
+
+/// The objects that a build keeps, by name.
+function objectsOf(work: Work, folder: string): string[] =>
+    fs.listDirectory(work.at(folder))
+    .filter(name => name.endsWith(".o") || name.endsWith(".obj"))
+    .sorted()
+
+/// A debug build compiles each module to an object of its own, and links only when one changed, also when the change adds
+/// texts and lambdas. A release build optimizes a program this small as one object.
+function rebuilds(work: Work)
+{
+    var main := """
+        import shapes
+
+        function main()
+        {
+            print(shapes.describe())
+            print(shapes.sizes().map(value => value + 1))
+            print("main")
+        }
+        """
+    var sizes := "export function sizes(): int[] => [1, 2, 3].map(value => value * 2)\n"
+    work.package(
+        "app",
+        ["shapes": "export function describe(): string => \"a circle\"\n" + sizes, "main": main],
+    )
+    var program := work.executable("app")
+    var cache := "build/.chi-cache/{program}{work.settings.isRelease ? ".release" : ".debug"}"
+    work.chi(["run"] + work.mode).succeeded().printed("a circle\n[3, 5, 7]\nmain\n")
+    var before := objectsOf(work, cache)
+    expect(
+        work.settings.isRelease ? before.length == 1 : before.length > 2,
+        "it made {before.length} objects",
+    )
+
+    // With nothing new, nothing changes. (On Windows a program says when it was linked.)
+    var built := fs.readBytes(work.at("build/{program}"))
+    work.chi(["build"] + work.mode).succeeded()
+    expect(
+        fs.readBytes(work.at("build/{program}")) == built,
+        "a build with nothing new changed the program",
+    )
+    expect(objectsOf(work, cache) == before, "a build with nothing new changed the objects")
+
+    work.package(
+        "app",
+        [
+            "shapes": "export function describe(): string => [\"a\", \"square\"].map(word => word + \"!\").join(\" \")\n" + sizes,
+            "main": main,
+        ],
+    )
+    work.chi(["run"] + work.mode).succeeded().printed("a! square!\n[3, 5, 7]\nmain\n")
+    var after := objectsOf(work, cache)
+    expectNumber(after.length, before.length, "the number of objects")
+    expectNumber(before.count(name => !after.contains(name)), 1, "how many objects changed")
+}
+
+/// A release build of a large program is split into units, which compile on their own.
+function releaseRebuilds(work: Work)
+{
+    var module := """
+        export struct Value
+        {
+            name: string
+            sizes: int[]
+        }
+
+        FUNCTIONS
+        export function all(value: Value): int => SUM
+        """
+    // Enough code that it doesn't fit in one unit.
+    function large(extra: int): string
+    {
+        var one := """
+            function stepNUMBER(value: Value): Value
+            {
+                mut var sizes := value.sizes.map(size => size * NUMBER + EXTRA)
+                for (size, i in value.sizes) { if (size > i) { sizes.push(size - i) } }
+                var text := "{value.name} {sizes.length} {sizes.sum()}"
+                return Value(name: text.length > 30 ? text.slice(0, to: 30) : text, sizes: sizes.filter(size => size % 7 != 3))
+            }
+
+            """
+        var numbers := 0..<120
+        var functions := numbers.map(i => one.replace(
+            "NUMBER",
+            "{i}",
+        ).replace("EXTRA", i == 5 ? "{extra}" : "1"))
+            .join("\n")
+        return module.replace("FUNCTIONS", functions)
+            .replace("SUM", numbers.map(i => "step{i}(value).sizes.length").join(" + "))
+    }
+    var main := """
+        import first
+        import second
+
+        function main()
+        {
+            print("{first.all(first.Value(name: "a", sizes: [1, 2]))} {second.all(second.Value(name: "b", sizes: [3]))}")
+        }
+        """
+    work.package("large", ["first": large(1), "second": large(1), "main": main])
+    var printed := work.chi(["run", "--release"], seconds: 300).succeeded().output
+    var cache := "build/.chi-cache/{work.executable("large")}.release"
+    var before := objectsOf(work, cache)
+    expect(before.length > 2, "it made {before.length} objects")
+    work.package("large", ["first": large(1), "second": large(2), "main": main])
+    expect(
+        work.chi(["run", "--release"], seconds: 300).succeeded().output != "" && !printed.isEmpty,
+        "it printed nothing",
+    )
+    var after := objectsOf(work, cache)
+    var changed := after.count(name => !before.contains(name))
+    expect(changed > 0 && changed < after.length, "{changed} of {after.length} objects changed")
+}
+
+function newAndAdd(work: Work)
+{
+    work.chi(["new", "app"]).succeeded()
+    work.chi(["run"] + work.mode, inside: "app").succeeded().printed("Hello, Chimera!\n")
+    work.package(
+        "local_library",
+        ["math": "export function twice(value: int): int => value * 2\n"],
+        inside: "local library",
+    )
+    fs.append(work.at("app/chimera.toml"), "# keep this comment\n")
+    work.chi(["add", "util", "--path", "../local library"], inside: "app").succeeded()
+    expectPart(fs.read(work.at("app/chimera.toml")), "# keep this comment", "the manifest")
+    work.write(
+        "app/src/main.chi",
+        "import util.math\n\nfunction main() \{ print(math.twice(21)) \}\n",
+    )
+    work.chi(["run"] + work.mode, inside: "app").succeeded().printed("42\n")
+    work.chi(["build", "-o", work.at("library output.lib")] + work.mode, inside: "local library")
+        .succeeded()
+    expect(
+        fs.readBytes(work.at("library output.lib"))[0..<8] == "!<arch>\n".bytes(),
+        "the library isn't an archive",
+    )
+}
+
+function gitDependencies(work: Work)
+{
+    var packages: Map<string, string?> = ["CHIMERA_PACKAGES": work.at("cache")]
+    function git(arguments: string[])
+    {
+        work.run(
+            "git",
+            [
+                "-c",
+                "user.name=Chimera",
+                "-c",
+                "user.email=tests@example.com",
+                "-c",
+                "core.autocrlf=false",
+            ] + arguments,
+            inside: "greetings",
+        )
+            .succeeded()
+    }
+    function release(version: string)
+    {
+        work.write(
+            "greetings/src/main.chi",
+            "export function hello(name: string): string => \"Hello, \{name\}! ({version})\"\n",
+        )
+        git(["add", "-A"])
+        git(["commit", "-q", "-m", version])
+    }
+    function app(arguments: string[]): string =>
+        work.chi(arguments, inside: "app", environment: packages).succeeded().output
+
+    work.package("greetings", [:], inside: "greetings")
+    git(["init", "-q", "-b", "main"])
+    release("v1")
+    git(["tag", "v1.0.0"])
+    release("v2")
+    var url := work.at("greetings").replace("\\", "/")
+    work.package("app", ["main": """
+        import tagged
+        import latest
+
+        function main()
+        {
+            print(tagged.hello("a"))
+            print(latest.hello("b"))
+        }
+        """], inside: "app", dependencies: "tagged = \{ git = \"{url}\", tag = \"v1.0.0\" \}\nlatest = \{ git = \"{url}\" \}\n")
+    expectText(app(["run"]), "Hello, a! (v1)\nHello, b! (v2)\n", "the first build")
+    var locked := fs.read(work.at("app/chimera.lock"))
+    expectNumber(locked.split("[[git]]").length - 1, 2, "the locked dependencies")
+    expectPart(locked, "reference = \"tag:v1.0.0\"", "chimera.lock")
+
+    // A new commit doesn't change the build until `chi update`.
+    release("v3")
+    expectText(app(["run"]), "Hello, a! (v1)\nHello, b! (v2)\n", "a build after a new commit")
+    expectText(fs.read(work.at("app/chimera.lock")), locked, "chimera.lock")
+    app(["update"])
+    expectText(app(["run"]), "Hello, a! (v1)\nHello, b! (v3)\n", "a build after chi update")
+
+    // A reference that doesn't exist isn't added.
+    var manifest := fs.read(work.at("app/chimera.toml"))
+    work.chi(["add", "other", "--git", url, "--tag", "v9"], inside: "app", environment: packages)
+        .endedWith(1)
+        .reported(["no such tag"])
+    expectText(fs.read(work.at("app/chimera.toml")), manifest, "the manifest")
+}
+
+function wrongManifests(work: Work)
+{
+    for ((dependency, message) in [
+        ("""bad = { url = "https://example.com/repo" }""", """{ git = "url"""),
+        ("""bad = { git = "https://example.com/repo", tag = "v1", branch = "main" }""", "only one of tag, branch and rev"),
+    ])
+    {
+        work.package("app", ["main": "function main() \{ \}\n"], dependencies: dependency)
+        work.chi(["check"]).endedWith(1).reported([message])
+    }
+    work.write("chimera.toml", "[package\n")
+    work.chi(["check"]).endedWith(1).reported(["invalid package manifest"])
+}

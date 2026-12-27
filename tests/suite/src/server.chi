@@ -1,0 +1,407 @@
+/// `chi lsp`, which editors ask about code while it's being written.
+import { Client, about, at, editorUriOf, listAt, numberAt, place, textAt, uriOf, withServer } from client
+import std.fs
+import { Test, Work, expect, expectNumber, expectPart, expectText } from harness
+import { JsonValue } from std.json
+import std.time
+
+export function tests(): Test[] => [
+    { name: "server/problems follow the unsaved text", run: problemsFollow },
+    { name: "server/hover and definition", run: hoverAndDefinition },
+    { name: "server/every use of a name", run: everyUse },
+    { name: "server/references", run: references },
+    { name: "server/rename", run: rename },
+    { name: "server/signature help", run: signatureHelp },
+    { name: "server/addresses as VS Code writes them", run: editorAddresses },
+    { name: "server/definitions in the standard library", run: libraryDefinitions },
+    { name: "server/completion while the code is incomplete", run: completion },
+    { name: "server/formatting and outline", run: formattingAndOutline },
+    { name: "server/it carries on after a question that ends it", run: carriesOnAfterQuestion },
+    { name: "server/it carries on after a file that ends it, asked at once", run: work => carriesOnAfterFile(work, 0) },
+    { name: "server/it carries on after a file that ends it, asked later", run: work => carriesOnAfterFile(work, 500) },
+]
+
+var shapes := """
+    /// Points on a plane.
+
+    /// A point.
+    export struct Point
+    {
+        x: int
+        /// Up is positive.
+        y: int
+
+        /// The sum of both coordinates.
+        total(): int => x + y
+    }
+
+    /// The origin of the plane.
+    export function origin(): Point => Point(x: 0, y: 0)
+
+    """
+
+var main := """
+    import shapes
+    import std.fs
+
+    function main()
+    {
+        var start := shapes.origin()
+        var sum := start.total()
+        print(sum + start.y)
+    }
+
+    """
+
+struct Files
+{
+    main: string
+    shapes: string
+}
+
+/// The addresses of a package with these two files.
+function package(work: Work): Files
+{
+    work.package("app", ["shapes": shapes, "main": main])
+    return Files(main: uriOf(work.at("src/main.chi")), shapes: uriOf(work.at("src/shapes.chi")))
+}
+
+function problemsFollow(work: Work)
+{
+    var files := package(work)
+    withServer(work, client =>
+    {
+        client.open(files.main, main)
+        var unused := client.problems(files.main)
+        expectNumber(unused.length, 1, "the problems")
+        expectText(textAt(unused[0], "code"), "CHI0301", "its code")
+        expectNumber(numberAt(unused[0], "severity"), 2, "its severity")
+        expectNumber(numberAt(unused[0], "range.start.line"), 1, "its line")
+
+        // Every error is there, and a name whose declaration failed isn't reported again.
+        client.change(files.main, main.replace("start.total()", "start.total() + true").replace("print(sum + start.y)", "print(start.z)"))
+        var errors := client.problems(files.main)
+        expectText("{errors.map(error => numberAt(error, "range.start.line"))}", "[6, 7]", "the errors' lines")
+        expect(errors.all(error => numberAt(error, "severity") == 1), "they aren't all errors")
+        expectPart(textAt(errors[0], "message"), "help:", "the first error")
+
+        client.change(files.main, main.replace("import std.fs\n", ""))
+        expectNumber(client.problems(files.main).length, 0, "the problems without the import")
+        client.stop()
+    })
+}
+
+function hoverAndDefinition(work: Work)
+{
+    var files := package(work)
+    withServer(work, client =>
+    {
+        client.open(files.main, main)
+        expectPart(client.hover(files.main, main, "sum + start"), "var sum: int", "a variable")
+        var method := client.hover(files.main, main, "origin()", shift: 2)
+        expectPart(method, "export function origin(): Point", "a function")
+        expectPart(method, "The origin of the plane.", "a function")
+        var field := client.hover(files.main, main, "start.y)", shift: 6)
+        expectPart(field, "Point.y: int", "a field")
+        expectPart(field, "Up is positive.", "a field")
+        var module := client.hover(files.main, main, "shapes.origin")
+        expectPart(module, "module shapes", "a module")
+        expectPart(module, "Points on a plane.", "a module")
+
+        var declared := client.ask("textDocument/definition", place(files.main, main, "total()", shift: 1))
+        expectText(textAt(declared, "uri").toLower(), files.shapes.toLower(), "the method's file")
+        expectText(start(declared), "10:4", "the method's place")
+        expectText(start(client.ask("textDocument/definition", place(files.main, main, "start.total", shift: 2))), "5:8", "the variable's place")
+        // A file that isn't open is part of the package too.
+        expectText(start(client.ask("textDocument/definition", place(files.shapes, shapes, "Point => ", shift: 1))), "3:14", "the type's place")
+        client.stop()
+    })
+}
+
+/// Where a range starts: its line and column, from 0.
+function start(value: JsonValue?): string => "{numberAt(value, "range.start.line")}:{numberAt(value, "range.start.character")}"
+
+/// Names that are easy to get wrong: in lambdas, generic and local functions, shorthand fields, labels, `lock`, and members
+/// called like what they're members of.
+var names := """
+    import std.fs
+
+    struct Node
+    {
+        node: int
+        depth: int = 0
+    }
+
+    mut var total := 0
+
+    function twice<T>(value: T, make: (T) => T): T => make(make(value))
+
+    function record(node: int): Node => ({ node })
+
+    function main()
+    {
+        var factor := 3
+        var node := Node(node: 2, depth: 1)
+        function add(first: int, second: int = 1): int => first + second * factor
+        for ((left, right) in [(1, 2)])
+        {
+            print(twice(left, item => item * factor) + add(right, second: 4))
+        }
+        lock (total)
+        {
+            total += node.node
+        }
+        for (item, position in ["a"]) { print("{item} {position} {record(1).node}") }
+        try { print(fs.read("x")) } catch (problem: fs.IoError) { print(problem) }
+    }
+
+    """
+
+function everyUse(work: Work)
+{
+    var uri := uriOf(work.write("main.chi", names))
+    withServer(work, client =>
+    {
+        client.open(uri, names)
+        expectNumber(client.problems(uri).length, 0, "the problems")
+        for ((marker, shift, expected) in [
+            ("make(make", 0, "make: (T) => T"), ("node.node", 0, "var node: Node"), ("node.node", 5, "Node.node: int"),
+            ("left, right", 0, "var left: int"), ("position in", 0, "var position: int"), ("total)", 0, "mut var total: int"),
+            ("IoError", 0, "enum IoError"),
+        ])
+        {
+            expectPart(client.hover(uri, names, marker, shift: shift), expected, "hover at {marker}")
+        }
+        expectText(start(client.ask("textDocument/definition", place(uri, names, "Node(node"))), "2:7", "the type's place")
+
+        // A rename finds every use, or what's left wouldn't compile.
+        for ((marker, uses) in [
+            ("factor :=", 3), ("left, right", 2), ("second: int", 3), ("total :=", 3), ("item, position", 2), ("position in", 2),
+            ("problem:", 2), ("value: T", 2), ("node: int\n    depth", 5), ("node: int): Node", 2),
+        ])
+        {
+            var edits := editsOf(client.ask("textDocument/rename", place(uri, names, marker, more: "\"newName\":\"renamed\"")))
+            expectNumber(edits.length, uses, "the uses of {marker}")
+            // `{ node }` is a field and a parameter, and only one of them changes.
+            if (marker.startsWith("node: int"))
+            {
+                expect(edits.contains(uses == 2 ? "node: renamed" : "renamed: node"), "the edits for {marker}: {edits}")
+            }
+        }
+        var visible := client.completions(uri, names, "print(twice", 6)
+        expect(visible.contains("right") && !visible.contains("(tuple)"), "the names there: {visible}")
+        client.stop()
+    })
+}
+
+/// The new texts that a rename puts in every file.
+function editsOf(answer: JsonValue?): string[]
+{
+    mut var edits: string[] = []
+    if (at(answer, "changes") is .Object(files))
+    {
+        for (uri in files.keys)
+        {
+            for (edit in listAt(files[uri], ""))
+            {
+                edits.push(textAt(edit, "newText"))
+            }
+        }
+    }
+    return edits
+}
+
+/// The places in a list, each as its file, line and column.
+function places(value: JsonValue?): string => listAt(value, "")
+    .map(item => "{textAt(item, "uri").split("/").last ?? ""} {start(item)}")
+    .sorted()
+    .join(", ")
+
+function references(work: Work)
+{
+    var files := package(work)
+    withServer(work, client =>
+    {
+        client.open(files.main, main)
+        client.problems(files.main)
+        // A field: its declaration, a use in a method, the label that sets it, and a use in another module.
+        expectText(
+            places(client.ask("textDocument/references", place(files.main, main, "start.y)", shift: 6))),
+            "main.chi 7:22, shapes.chi 10:24, shapes.chi 14:47, shapes.chi 7:4",
+            "the field's uses",
+        )
+        expectText(places(client.ask("textDocument/references", place(files.main, main, "origin()"))), "main.chi 5:24, shapes.chi 14:16", "the function's uses")
+        expectNumber(listAt(client.ask("textDocument/references", place(files.main, main, "start :=")), "").length, 3, "the variable's uses")
+        client.stop()
+    })
+}
+
+function rename(work: Work)
+{
+    var files := package(work)
+    withServer(work, client =>
+    {
+        client.open(files.main, main)
+        client.problems(files.main)
+        expectText(textAt(client.ask("textDocument/prepareRename", place(files.main, main, "start :=")), "placeholder"), "start", "the name to change")
+        for (marker in ["print(", "shapes."])
+        {
+            var prepared := client.ask("textDocument/prepareRename", place(files.main, main, marker))
+            expect(prepared == null || prepared is .Null, "{marker} can't be renamed")
+        }
+        // A field's declaration, the label that sets it, and its uses.
+        var edits := editsOf(client.ask("textDocument/rename", place(files.shapes, shapes, "x: int", more: "\"newName\":\"column\"")))
+        expectText("{edits}", """["column", "column", "column"]""", "the edits")
+        for ((name, message) in [("start", "would break the package"), ("while", "can't be a name")])
+        {
+            var refused := client.failure("textDocument/rename", place(files.main, main, "sum :=", more: "\"newName\":\"{name}\""))
+            expectPart(refused ?? "it was renamed", message, "renaming to {name}")
+        }
+        client.stop()
+    })
+}
+
+function signatureHelp(work: Work)
+{
+    var files := package(work)
+    var text := main.replace("    print(sum + start.y)\n", "    print(sum + start.y)\n    print(shapes.Point(x: 1, y: 2))\n")
+    withServer(work, client =>
+    {
+        client.open(files.main, text)
+        client.problems(files.main)
+        var first := client.ask("textDocument/signatureHelp", place(files.main, text, "x: 1"))
+        expectText(textAt(first, "signatures.0.label"), "Point(x: int, y: int)", "the signature")
+        expectNumber(numberAt(first, "activeParameter"), 0, "the parameter")
+        expectNumber(numberAt(client.ask("textDocument/signatureHelp", place(files.main, text, " y: 2", shift: 1)), "activeParameter"), 1, "the next parameter")
+        client.stop()
+    })
+}
+
+function editorAddresses(work: Work)
+{
+    package(work)
+    var uri := editorUriOf(work.at("src/main.chi"))
+    withServer(work, client =>
+    {
+        client.open(uri, main)
+        // Only the import that isn't used, not a failure to find the package.
+        expectText("{client.problems(uri).map(problem => textAt(problem, "code"))}", """["CHI0301"]""", "the problems")
+        var definition := client.ask("textDocument/definition", place(uri, main, "origin"))
+        expect(textAt(definition, "uri").endsWith("/shapes.chi"), textAt(definition, "uri"))
+        client.stop()
+    })
+}
+
+function libraryDefinitions(work: Work)
+{
+    var text := "import std.fs\n\nfunction main() \{ print(fs.exists(\"x\")) \}\n"
+    var uri := uriOf(work.write("main.chi", text))
+    withServer(work, client =>
+    {
+        client.open(uri, text)
+        var definition := client.ask("textDocument/definition", place(uri, text, "exists"))
+        var library := textAt(definition, "uri")
+        expect(library.endsWith("/std/fs.chi"), library)
+        // Looking at it doesn't report mistakes in it, though only the standard library can use what's there.
+        client.open(library, fs.read(work.inRoot("std/fs.chi")))
+        client.ask("textDocument/documentSymbol", about(uri))
+        expect(client.notes.all(note => !textAt(note, "params.uri").endsWith("fs.chi")), "it reports problems in the standard library")
+        client.stop()
+    })
+}
+
+function completion(work: Work)
+{
+    var files := package(work)
+    withServer(work, client =>
+    {
+        client.open(files.main, main)
+        for ((written, marker, shift, expected) in [
+            ("print(start.)", "start.)", 6, ["x", "y", "total"]),
+            ("print(fs.ex", "fs.ex", 5, ["exists", "listDirectory"]),
+            ("var label := \"a\"\n    print(label.)", "label.)", 6, ["padStart", "trim"]),
+            ("print(su)", "su)", 2, ["sum", "start", "shapes", "while", "print"]),
+        ])
+        {
+            var text := main.replace("print(sum + start.y)", written)
+            client.change(files.main, text)
+            var offered := client.completions(files.main, text, marker, shift)
+            for (name in expected)
+            {
+                expect(offered.contains(name), "after {written} it doesn't offer {name}: {offered}")
+            }
+        }
+        client.stop()
+    })
+}
+
+function formattingAndOutline(work: Work)
+{
+    var files := package(work)
+    withServer(work, client =>
+    {
+        client.open(files.shapes, shapes.replace("    x: int", "  x:int"))
+        var edits := listAt(client.ask("textDocument/formatting", about(files.shapes)), "")
+        expectNumber(edits.length, 1, "the edits")
+        expectText(textAt(edits[0], "newText"), shapes, "the formatted text")
+        var outline := client.ask("textDocument/documentSymbol", about(files.shapes))
+        expectText("{listAt(outline, "").map(item => textAt(item, "name"))}", """["Point", "origin"]""", "the outline")
+        expectText("{listAt(outline, "0.children").map(item => textAt(item, "name"))}", """["x", "y", "total"]""", "the type's members")
+        client.change(files.shapes, "export struct Point\n\{\n")
+        expectNumber(listAt(client.ask("textDocument/formatting", about(files.shapes)), "").length, 0, "the edits of a broken file")
+        client.stop()
+    })
+}
+
+// A mistake in the compiler, such as an index out of range, ends the process that has it. `chi lsp` answers for that one,
+// starts another and gives it the open files again, without the last one that changed if it can't be read.
+
+var first := "function twice(n: int): int => n * 2\nfunction main() \{ print(twice(4)) \}\n"
+var second := "function thrice(n: int): int => n * 3\nfunction main() \{ print(thrice(4)) \}\n"
+
+function knows(client: Client, uri: string, text: string, name: string)
+{
+    expectPart(client.hover(uri, text, "{name}(4)"), "function {name}(n: int): int", "what it knows of {name}")
+}
+
+function carriesOnAfterQuestion(work: Work)
+{
+    var uri := uriOf(work.write("first.chi", first))
+    withServer(work, client =>
+    {
+        client.open(uri, first)
+        knows(client, uri, first, "twice")
+        expectPart(client.failure("textDocument/references", place(uri, first, "twice")) ?? "an answer", "a mistake in chi", "what it said")
+        knows(client, uri, first, "twice")
+        client.stop()
+    }, environment: ["CHIMERA_TEST_SERVER_FAULT": "textDocument/references"])
+}
+
+/// The next question can come before `chi lsp` has seen that the server ended, or after.
+function carriesOnAfterFile(work: Work, wait: int)
+{
+    var one := uriOf(work.write("first.chi", first))
+    var other := uriOf(work.write("second.chi", second))
+    withServer(work, client =>
+    {
+        client.open(one, first)
+        client.open(other, second)
+        knows(client, other, second, "thrice")
+        client.change(other, second + "// faulty\n")
+        time.sleep(wait)
+        // The server that ends may get the question, and the next one, which can't read the file either, does. The one after
+        // that goes without the file.
+        mut var failures := 0
+        while (client.failure("textDocument/hover", place(one, first, "twice(4)")) != null)
+        {
+            failures += 1
+        }
+        expect(failures == 1 || failures == 2, "{failures} questions failed")
+        knows(client, one, first, "twice")
+        var better := second.replace("thrice", "triple")
+        client.change(other, better)
+        knows(client, other, better, "triple")
+        knows(client, one, first, "twice")
+        client.stop()
+    }, environment: ["CHIMERA_TEST_SERVER_FAULT": "faulty"])
+}

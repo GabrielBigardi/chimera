@@ -1,0 +1,275 @@
+/// Programs in `tests/run`, built, run and compared with what they should print, and mistakes in `tests/compile-fail`.
+import std.fs
+import { Ended, Settings, Test, Work, expect, expectText, filesIn, textOf } from harness
+import std.path
+import std.process
+import { Target, expectObject, targets } from targets
+import std.time
+
+export function tests(settings: Settings): Test[]
+{
+    mut var all: Test[] = []
+    for (file in filesIn(path.join(settings.root, "tests/run"), ".chi"))
+    {
+        all.push({ name: "programs/{path.stem(file)}", run: work => runsAsExpected(work, file) })
+    }
+    for (name in fs.listDirectory(path.join(settings.root, "tests/compile-fail")).sorted())
+    {
+        all.push({ name: "mistakes/{name}", run: work => failsAsExpected(work, name) })
+    }
+    for ((from, value, to) in outside)
+    {
+        all.push({ name: "numbers/{value} of {from} as {to} traps", run: work => trapsWhenConverted(work, from, value, to) })
+    }
+    for (target in targets)
+    {
+        all.push({ name: "objects/for {target.name}", run: work => makesObjects(work, target) })
+    }
+    all.append([
+        { name: "programs/lines reach a pipe while the program runs", run: printsAtOnce },
+        { name: "programs/debug builds report the cycles that leak", run: reportsLeaks },
+        { name: "programs/a list with a number that doesn't fit traps", run: listTraps },
+        { name: "numbers/arithmetic past the limits traps", run: arithmeticTraps },
+        { name: "programs/a NUL in a text is printed", run: printsNul },
+        { name: "programs/a byte-order mark is refused", run: refusesMark },
+        { name: "programs/the source isn't overwritten", run: keepsSource },
+    ])
+    return all
+}
+
+/// The first numbers outside each type's limits. `tests/run/float_to_integer.chi` and `integer_narrowing.chi` convert the
+/// ones just inside.
+var outside := [
+    ("f64", "2147483648.0", "i32"), ("f64", "-2147483649.0", "i32"), ("f32", "2147483648.0", "i32"), ("f32", "-2147483904.0", "i32"),
+    ("f64", "9223372036854775808.0", "i64"), ("f64", "-9223372036854777856.0", "i64"), ("f32", "-9223373136366403584.0", "i64"),
+    ("f64", "18446744073709551616.0", "u64"), ("f64", "256.0", "u8"), ("f64", "-1.0", "u8"), ("f64", "0.0 / 0.0", "int"),
+    ("f32", "-1.0 / 0.0", "i32"), ("f32", "0.0 / 0.0", "i64"), ("f64", "-1.0 / 0.0", "i64"), ("f64", "4294967296.0", "u32"),
+    ("f32", "-129.0", "i8"), ("i64", "2147483648", "i32"), ("i64", "-2147483649", "i32"), ("i16", "-129", "i8"), ("i32", "256", "u8"),
+    ("i32", "-1", "u8"), ("i32", "-1", "u64"), ("u64", "9223372036854775808", "i64"), ("u32", "65536", "u16"), ("u8", "128", "i8"),
+]
+
+function trapsWhenConverted(work: Work, from: string, value: string, to: string)
+{
+    var source := """
+        function convert(value: FROM): TO => value as TO
+
+        function main()
+        {
+            var value: FROM = VALUE
+            print(convert(value))
+        }
+        """
+    work.write("main.chi", source.replace("FROM", from).replace("TO", to).replace("VALUE", value))
+    work.chi(["run", "main.chi"] + work.mode).endedWith(70).printed("").printedErrors("trap: numeric conversion out of range\n")
+}
+
+/// One step past each limit of integer arithmetic. `tests/run/arithmetic_limits.chi` goes up to them.
+var pastLimits := [
+    ("i8", "127", "+", "1"), ("i8", "-128", "-", "1"), ("i8", "64", "*", "2"), ("i8", "-128", "*", "-1"), ("i8", "-128", "+", "-1"),
+    ("i16", "32767", "+", "1"), ("i16", "-32768", "-", "1"), ("i16", "256", "*", "128"),
+    ("i32", "2147483647", "+", "1"), ("i32", "-2147483648", "-", "1"), ("i32", "46341", "*", "46341"),
+    ("i64", "9223372036854775807", "+", "1"), ("i64", "-9223372036854775808", "-", "1"), ("i64", "3037000500", "*", "3037000500"),
+    ("u8", "255", "+", "1"), ("u8", "0", "-", "1"), ("u8", "16", "*", "16"),
+    ("u16", "65535", "+", "1"), ("u16", "1", "-", "2"), ("u16", "256", "*", "256"),
+    ("u32", "4294967295", "+", "1"), ("u32", "0", "-", "1"), ("u32", "65536", "*", "65536"),
+    ("u64", "18446744073709551615", "+", "1"), ("u64", "0", "-", "1"), ("u64", "4294967296", "*", "4294967296"),
+    ("i8", "-128", "/", "-1"), ("i32", "-2147483648", "%", "-1"), ("i64", "-9223372036854775808", "/", "-1"),
+    ("i32", "1", "/", "0"), ("i64", "0", "%", "0"), ("u8", "1", "/", "0"), ("u64", "1", "%", "0"),
+    ("i32", "1", "<<", "32"), ("i64", "1", ">>", "64"), ("u8", "1", "<<", "8"), ("i64", "1", "<<", "-1"), ("i32", "1", ">>", "-1"),
+]
+
+/// All of them are in one program, which does the one whose number it's given: with the operator, and with its assignment.
+function arithmeticTraps(work: Work)
+{
+    mut var functions := ""
+    mut var arms := ""
+    for ((type, left, operator, right), i in pastLimits)
+    {
+        functions += "function plain{i}(left: {type}, right: {type}): {type} => left {operator} right\n" +
+            "function assigned{i}(left: {type}, right: {type}): {type}\n\{\n    mut var value := left\n    value {operator}= right\n    return value\n\}\n\n"
+        arms += "        \"{i}\" => print(plain{i}({left}, {right}))\n        \"{i}=\" => print(assigned{i}({left}, {right}))\n"
+    }
+    work.write("main.chi", "{functions}function main(arguments: string[])\n\{\n    switch (arguments[0])\n    \{\n{arms}        _ => \{ \}\n    \}\n\}\n")
+    var program := work.at(work.executable("main"))
+    work.chi(["build", "main.chi", "-o", program] + work.mode).succeeded()
+    work.run(program, ["none"]).succeeded().printed("")
+    for ((type, left, operator, right), i in pastLimits)
+    {
+        var message := switch (operator)
+        {
+            "/" or "%" => right == "0" ? "division by zero" : "integer division overflow"
+            "<<" or ">>" => "shift amount out of range"
+            _ => "integer overflow"
+        }
+        for (form in ["", "="])
+        {
+            var ended := work.run(program, ["{i}{form}"])
+            expectText("{ended.exitCode} {ended.output}{ended.errors}", "70 trap: {message}\n", "{left} {operator}{form} {right} of {type}")
+        }
+    }
+}
+
+/// Programs that use most of the language compile for each target, which LLVM checks, into its kind of file.
+function makesObjects(work: Work, target: Target)
+{
+    var names := [
+        "c_interop", "classes", "concurrency", "function_errors", "functions_values", "json_round_trip", "language_features",
+        "standard_library", "tour", "value_collections",
+    ]
+    for (name in names)
+    {
+        var object := work.at("{name}.o")
+        var source := work.inRoot("tests/run/{name}.chi")
+        work.chi(["build", source, "--emit-object", "--target", target.name, "-o", object] + work.mode).succeeded()
+        expectObject(object, target)
+    }
+}
+
+/// This program goes on without ever waiting, so only writing out each line gets it to the pipe (21.1).
+function printsAtOnce(work: Work)
+{
+    work.write("main.chi", """
+        import std.time
+
+        function main()
+        {
+            print("ready")
+            var watch := time.stopwatch()
+            while (watch.seconds < 30.0) { }
+        }
+        """)
+    var program := work.at(work.executable("program"))
+    work.chi(["build", "main.chi", "-o", program] + work.mode).succeeded()
+    var clock := time.stopwatch()
+    var child := process.start(program)
+    var line := child.readLine()
+    child.kill()
+    child.wait()
+    expectText(line ?? "nothing", "ready", "what it printed first")
+    expect(clock.seconds < 20.0, "the line took {clock.seconds} seconds")
+}
+
+/// A parent and child that hold each other, an object that holds itself, and a label that only the cycle keeps alive (18.5).
+/// The destructors print, to show that the report runs none.
+var leaking := """
+    class Label
+    {
+        text: string
+
+        destructor()
+        {
+            print("label freed")
+        }
+    }
+
+    class Node
+    {
+        mut children: Node[] = []
+        mut parent: Node? = null
+        mut label: Label? = null
+
+        destructor()
+        {
+            print("node freed")
+        }
+    }
+
+    class Loop
+    {
+        mut me: Loop? = null
+    }
+
+    function main()
+    {
+        var parent := Node()
+        var child := Node()
+        child.parent = parent
+        parent.children.push(child)
+        parent.label = Label(text: "kept")
+        var loop := Loop()
+        loop.me = loop
+        print("done")
+    }
+    """
+
+function reportsLeaks(work: Work)
+{
+    work.write("main.chi", leaking)
+    var leaks := work.chi(["run", "main.chi"]).printed("done\n").reported([
+        " objects were never freed, because of reference cycles:\n",
+        "  Node created at main.chi:30:19 in main\n    .children holds Node created at main.chi:31:18 in main\n    .parent holds the first Node\n",
+        "  Loop created at main.chi:35:17 in main\n    .me holds itself\n",
+        "  kept alive by them: Label created at main.chi:34:20 in main\n",
+        "help: objects that hold each other are never freed; make one reference in each cycle `weak`",
+    ])
+    expect(leaks.errors.startsWith("leak report: "), leaks.errors)
+    // With weak references back, everything is freed. Release builds never report.
+    work.write("main.chi", leaking.replace("    mut parent:", "    weak mut parent:").replace("    mut me:", "    weak mut me:"))
+    var freed := work.chi(["run", "main.chi"]).succeeded().printedErrors("")
+    expectText("{freed.output.trimEnd().split("\n").sorted()}", """["done", "label freed", "node freed", "node freed"]""", "what it printed")
+    work.write("main.chi", leaking)
+    var released := work.chi(["run", "main.chi", "--release"])
+    expect(!released.errors.contains("leak report"), released.errors)
+}
+
+function listTraps(work: Work)
+{
+    work.write("main.chi", """
+        function main()
+        {
+            var values := [1, 200, 300]
+            print(values as u8[])
+        }
+        """)
+    work.chi(["run", "main.chi"] + work.mode).endedWith(70).printed("").printedErrors("trap: numeric conversion out of range\n")
+}
+
+function printsNul(work: Work)
+{
+    work.write("main.chi", """function main() { print("a\0b") }""")
+    work.chi(["run", "main.chi"] + work.mode).succeeded().printed("a\0b\n")
+}
+
+function refusesMark(work: Work)
+{
+    work.write("main.chi", "\u{FEFF}function main() \{ \}\n")
+    work.chi(["check", "main.chi"]).endedWith(1).reported(["byte-order mark"])
+}
+
+function keepsSource(work: Work)
+{
+    var source := "function main() \{ \}\n"
+    work.write("main.chi", source)
+    work.chi(["build", "main.chi", "--emit-object", "-o", "main.chi"]).endedWith(1)
+    expectText(fs.read(work.at("main.chi")), source, "main.chi")
+}
+
+function runsAsExpected(work: Work, source: string)
+{
+    var program := work.at(work.executable("program"))
+    work.chi(["build", source, "-o", program] + work.mode).succeeded().printed("")
+    // Programs may make files, so each runs in a folder of its own.
+    compare(work.run(program), source)
+}
+
+/// Compares what a program did with the files next to its source.
+export function compare(outcome: Ended, source: string)
+{
+    var prefix := source.slice(0, to: source.length - ".chi".length)
+    var code := textOf("{prefix}.exitcode").trim()
+    outcome.endedWith(code.isEmpty ? 0 : int.parse(code) ?? -1)
+        .printed(textOf("{prefix}.stdout"))
+        .printedErrors(textOf("{prefix}.stderr"))
+}
+
+function failsAsExpected(work: Work, name: string)
+{
+    var folder := work.inRoot("tests/compile-fail/{name}")
+    var code := textOf(path.join(folder, "exitcode")).trim()
+    // The messages have the path as it was given, so it's a short one.
+    work.write("main.chi", textOf(path.join(folder, "main.chi")))
+    work.chi(["check", "main.chi"])
+        .endedWith(code.isEmpty ? 1 : int.parse(code) ?? -1)
+        .printed("")
+        .printedErrors(textOf(path.join(folder, "diagnostics.txt")))
+}

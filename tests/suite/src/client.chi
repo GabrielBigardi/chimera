@@ -1,0 +1,249 @@
+/// An editor, as far as `chi lsp` can tell: it speaks the Language Server Protocol, which is JSON after a header that says
+/// how long it is.
+import { Failure, Work, expectNumber, fail } from harness
+import std.json
+import { JsonValue } from std.json
+import std.path
+import std.process
+
+/// A line and a column, both from 0, the column in UTF-16 units.
+struct Position
+{
+    line: int
+    character: int
+}
+
+struct Document
+{
+    uri: string
+}
+
+/// What most questions are about.
+struct Question
+{
+    textDocument: Document
+    position: Position
+}
+
+export class Client
+{
+    private server: process.Child
+    private mut nextId: int = 0
+    /// What the server has said without being asked.
+    mut notes: JsonValue[] = []
+
+    private send(message: string)
+    {
+        server.writeText("Content-Length: {message.byteLength}\r\n\r\n{message}")
+    }
+
+    private receive(): JsonValue
+    {
+        mut var length := 0
+        while (true)
+        {
+            var line := server.readLine()
+            if (line == null) { fail("the server closed its output") }
+            if (line.trim().isEmpty) { break }
+            length = int.parse(line.split(":").last?.trim() ?? "") ?? 0
+        }
+        mut var body: u8[] = []
+        while (body.length < length)
+        {
+            var part := server.read(limit: length - body.length)
+            if (part.isEmpty) { fail("the server closed its output") }
+            body.append(part)
+        }
+        return json.parse(string.fromUtf8Lossy(body))
+    }
+
+    /// Asks, with JSON for the parameters, and returns the whole answer.
+    private exchange(method: string, parameters: string): JsonValue
+    {
+        nextId += 1
+        send("\{\"jsonrpc\":\"2.0\",\"id\":{nextId},\"method\":\"{method}\",\"params\":{parameters}\}")
+        while (true)
+        {
+            var message := receive()
+            if (at(message, "id") is .Number(id) && id == nextId as float)
+            {
+                return message
+            }
+            notes.push(message)
+        }
+    }
+
+    /// What the server answers, null included.
+    ask(method: string, parameters: string = "\{\}"): JsonValue?
+    {
+        var answer := exchange(method, parameters)
+        if (at(answer, "error") != null) { fail("{method}: {textAt(answer, "error.message")}") }
+        return at(answer, "result")
+    }
+
+    /// The message of the error that a question gets, or null when it has an answer.
+    failure(method: string, parameters: string): string?
+    {
+        var answer := exchange(method, parameters)
+        return at(answer, "error") == null ? null : textAt(answer, "error.message")
+    }
+
+    tell(method: string, parameters: string)
+    {
+        send("\{\"jsonrpc\":\"2.0\",\"method\":\"{method}\",\"params\":{parameters}\}")
+    }
+
+    open(uri: string, text: string)
+    {
+        tell(
+            "textDocument/didOpen",
+            "\{\"textDocument\":\{\"uri\":{quoted(uri)},\"languageId\":\"chimera\",\"version\":1,\"text\":{quoted(text)}\}\}",
+        )
+    }
+
+    change(uri: string, text: string)
+    {
+        tell(
+            "textDocument/didChange",
+            "\{\"textDocument\":\{\"uri\":{quoted(uri)},\"version\":2\},\"contentChanges\":[\{\"text\":{quoted(text)}\}]\}",
+        )
+    }
+
+    /// The problems that the server found last in a file, once it has read everything it was told.
+    problems(uri: string): JsonValue[]
+    {
+        ask("textDocument/documentSymbol", about(uri))
+        mut var found: JsonValue[]? = null
+        for (note in notes)
+        {
+            if (textAt(note, "method") == "textDocument/publishDiagnostics" &&
+                textAt(note, "params.uri").toLower() == uri.toLower())
+            {
+                found = listAt(note, "params.diagnostics")
+            }
+        }
+        if (found == null) { fail("the server said nothing about {uri}") }
+        return found
+    }
+
+    hover(uri: string, text: string, marker: string, shift: int = 0): string =>
+        textAt(ask("textDocument/hover", place(uri, text, marker, shift: shift)), "contents.value")
+
+    /// The names that complete what's typed at a place.
+    completions(uri: string, text: string, marker: string, shift: int): string[] =>
+        listAt(ask("textDocument/completion", place(uri, text, marker, shift: shift)), "items")
+        .map(item => textAt(item, "label"))
+
+    /// Ends the server as an editor does.
+    stop()
+    {
+        ask("shutdown")
+        tell("exit", "\{\}")
+        expectNumber(server.wait(), 0, "the server's exit code")
+    }
+
+    kill() { server.kill() }
+}
+
+/// Starts the server and gives it to `use`, and ends it whatever happens.
+export function withServer(
+    work: Work,
+    use: (Client) => void or Error,
+    environment: Map<string, string?> = [:],
+)
+{
+    mut var variables: Map<string, string?> = ["CHIMERA_TEST_CHECK_LEAKS": "1"]
+    for ((name, value) in environment)
+    {
+        variables[name] = value
+    }
+    var client := Client(server: process.start(
+        work.settings.chi,
+        ["lsp"],
+        directory: work.folder,
+        errorOutput: .Discard,
+        environment: variables,
+    ))
+    defer client.kill()
+    client.ask("initialize", "\{\"capabilities\":\{\}\}")
+    use(client)
+}
+
+function quoted(text: string): string => json.format(.Text(text))
+
+/// The parameters for a question about a whole file.
+export function about(uri: string): string => "\{\"textDocument\":\{\"uri\":{quoted(uri)}\}\}"
+
+/// The parameters for a question about the place where `marker` is in a text, or `shift` characters after it. `more` is
+/// JSON for other parameters.
+export function place(
+    uri: string,
+    text: string,
+    marker: string,
+    shift: int = 0,
+    more: string = "",
+): string
+{
+    var found := text.indexOf(marker)
+    if (found == null)
+    {
+        fail("the text has no {marker}")
+    }
+    var before := text.slice(0, to: found + shift).split("\n")
+    var position := Position(line: before.length - 1, character: before.last?.length ?? 0)
+    var question := Question(textDocument: Document(uri: uri), position: position).toJson()
+    return more.isEmpty ? question : "{question.slice(0, to: question.length - 1)},{more}\}"
+}
+
+/// What's at the end of a path of members and numbers in lists, such as `items.0.label`, or null.
+export function at(value: JsonValue?, steps: string): JsonValue?
+{
+    mut var current := value
+    for (step in steps.split("."))
+    {
+        current = switch (current)
+        {
+            .Object(fields) => fields[step]
+            .Array(items) => items.get(int.parse(step) ?? -1)
+            _ => null
+        }
+        if (current is .Null) { return null }
+    }
+    return current
+}
+
+export function textAt(value: JsonValue?, steps: string): string =>
+    at(value, steps) is .Text(text) ? text : ""
+
+export function numberAt(value: JsonValue?, steps: string): int =>
+    at(value, steps) is .Number(number) ? number as int : -1
+
+export function listAt(value: JsonValue?, steps: string): JsonValue[]
+{
+    var found := steps.isEmpty ? value : at(value, steps)
+    return found is .Array(items) ? items : []
+}
+
+/// A file's address as chi writes it: `file:///C:/folder/main.chi`.
+export function uriOf(file: string): string => address(file, plain: "-._~/:!$&'()*+,;=@")
+
+/// The same as VS Code writes it: with the drive in lower case and its colon escaped, `file:///c%3A/folder/main.chi`.
+export function editorUriOf(file: string): string
+{
+    var full := path.absolute(file)
+    var hasDrive := full.slice(1).startsWith(":")
+    return address(hasDrive ? full.slice(0, to: 1).toLower() + full.slice(1) : full, plain: "-._~/")
+}
+
+function address(file: string, plain: string): string
+{
+    mut var escaped := ""
+    for (byte in path.absolute(file).replace("\\", "/").bytes())
+    {
+        var character := char.fromCode(byte as int) ?? ' '
+        var isPlain := byte < 128 &&
+            (character.isAsciiAlphanumeric || plain.contains("{character}"))
+        escaped += isPlain ? "{character}" : "%{(byte as int).format(radix: 16).toUpper().padStart(2, "0")}"
+    }
+    return escaped.startsWith("/") ? "file://{escaped}" : "file:///{escaped}"
+}

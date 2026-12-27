@@ -1,0 +1,213 @@
+/// C: libraries that `chimera.toml` names are linked into the program, and values cross calls with the platform's own
+/// convention for them.
+import std.fs
+import { Settings, Test, Work, expectText, filesIn, textOf } from harness
+import std.path
+
+export function tests(settings: Settings): Test[]
+{
+    mut var all: Test[] = [
+        { name: "interop/structs cross calls in both directions", run: structs },
+        { name: "interop/a dependency's libraries are linked", run: dependencyLibraries },
+        { name: "interop/a shared library next to the program is found", run: work => sharedLibrary(work, isWithKit: false) },
+        { name: "interop/a C function with another name", run: otherName },
+        { name: "interop/only structs with C's layout cross calls", run: onlyCLayout },
+        { name: "interop/only C functions take callbacks", run: onlyCallbacks },
+        { name: "interop/only the application chooses the subsystem", run: subsystem },
+        { name: "interop/a library path that doesn't exist", run: missingPath },
+    ]
+    if (!settings.isMac)
+    {
+        all.push({ name: "interop/a shared library next to a program linked with a kit", run: work => sharedLibrary(work, isWithKit: true) })
+    }
+    for ((body, message) in [
+        ("var offset: i32 = 2\n    unsafe \{ print(apply(value => value + offset, 1)) \}", "a C callback can't capture values, and this one uses `offset`"),
+        ("var chosen := twice\n    unsafe \{ print(apply(chosen, 1)) \}", "a C callback must be a function, written by name or as a lambda"),
+        ("unsafe \{ print(apply(risky, 1)) \}", "a C callback can't throw, but this one can throw `Problem`"),
+    ])
+    {
+        all.push({ name: "interop/{message}", run: work => refusesCallback(work, body, message) })
+    }
+    for ((declaration, message) in [
+        ("@export(\"names\")\nvar names: string = \"\"", "`string` isn't a C type, so C can't use the variable"),
+        ("@export(\"two words\")\nvar count: i32 = 0", "`@export` needs a C symbol name"),
+        ("@export(\"first\")\n@export(\"second\")\nvar count: i32 = 0", "a variable has one C name"),
+        ("@inline\nvar count: i32 = 0", "`@inline` can't be applied here"),
+        ("struct Counter\n\{\n    value: i32\n\n    @export(\"total\")\n    static var total: i32 = 0\n\}", "`@export` can't be applied to a static variable"),
+    ])
+    {
+        all.push({ name: "interop/{message}", run: work => refusesExport(work, declaration, message) })
+    }
+    for ((table, message) in [
+        ("[native]\nlibrary = [\"m\"]\n", "unknown key native.library; use libraries and library-paths, or a windows, linux or macos table"),
+        ("[native]\nlibraries = [\"-lm\"]\n", "`-lm` isn't a library name"),
+        ("[native]\nlibraries = \"m\"\n", "native.libraries must be a list of strings"),
+        ("[native.linux]\nframeworks = [\"Cocoa\"]\n", "unknown key native.linux.frameworks"),
+        ("[native.windows]\nsubsystem = \"gui\"\n", "native.windows.subsystem must be \"console\" or \"windows\""),
+        ("[native.windows]\nc-runtime = \"both\"\n", "native.windows.c-runtime must be \"static\" or \"dynamic\""),
+        ("[native]\nc-runtime = \"dynamic\"\n", "unknown key native.c-runtime"),
+    ])
+    {
+        all.push({ name: "interop/{message}", run: work =>
+        {
+            work.package("app", ["main": "function main() \{ \}\n"], more: table)
+            work.chi(["check"]).endedWith(1).reported([message])
+        }
+        })
+    }
+    return all
+}
+
+function structs(work: Work)
+{
+    var root := work.inRoot("tests/interop/structs")
+    for (file in filesIn(root, ""))
+    {
+        work.write((path.relative(file, root) ?? "").replace("\\", "/"), textOf(file))
+    }
+    work.cLibrary("native", "shapes", ["shapes.c"])
+    work.chi(["run"] + work.mode).succeeded().printed(textOf(path.join(root, "expected.stdout")))
+}
+
+function dependencyLibraries(work: Work)
+{
+    work.write("binding/c/twice.c", "int twice(int value) \{ return value * 2; \}\n")
+    work.cLibrary("binding/c", "twice", ["twice.c"])
+    work.package("binding", ["main": "@extern(\"C\", \"twice\")\nexport function doubled(value: i32): i32\n"],
+        inside: "binding", more: "[native]\nlibraries = [\"twice\"]\nlibrary-paths = [\"c\"]\n")
+    work.package("application", ["main": "import binding\n\nfunction main() \{ unsafe \{ print(binding.doubled(21)) \} \}\n"],
+        inside: "application", dependencies: """binding = { path = "../binding" }""")
+    work.chi(["run"] + work.mode, inside: "application").succeeded().printed("42\n")
+}
+
+function sharedLibrary(work: Work, isWithKit: bool)
+{
+    var settings := work.settings
+    work.write("c/answer.c", "{settings.isWindows ? "__declspec(dllexport) " : ""}int answer(void) \{ return 42; \}\n")
+    var file := settings.isWindows ? "answer.dll" : settings.isMac ? "libanswer.dylib" : "libanswer.so"
+    var options := settings.isWindows ? ["-fuse-ld=lld"] : settings.isMac ? ["-Wl,-install_name,@rpath/libanswer.dylib"] : ["-fPIC", "-Wl,-soname,libanswer.so"]
+    work.run(settings.clang, ["-shared"] + options + [work.at("c/answer.c"), "-o", work.at("c/{file}")]).succeeded()
+    work.package("app", ["main": """
+        @extern("C", "answer")
+        function answer(): i32
+
+        function main() { unsafe { print(answer()) } }
+        """], more: "[native]\nlibraries = [\"answer\"]\nlibrary-paths = [\"c\"]\n")
+    var program := work.at("out/{work.executable("app")}")
+    var target: string[] = isWithKit ? ["--target", settings.host] : []
+    work.chi(["build"] + work.mode + target + ["-o", program], environment: ["CHIMERA_TARGETS": settings.kits]).succeeded()
+    // It's only next to the program, which runs in another folder.
+    fs.rename(work.at("c/{file}"), work.at("out/{file}"))
+    work.run(program, inside: "c").succeeded().printed("42\n")
+}
+
+function otherName(work: Work)
+{
+    work.write("main.chi", """
+        @extern("C", "abs")
+        function absolute(value: i32): i32
+
+        @extern("C")
+        function Labs(value: i64): i64
+
+        function main() { unsafe { print(absolute(-5)) } }
+        """)
+    work.chi(["run", "main.chi"] + work.mode).succeeded().printed("5\n").reported([
+        "warning CHI0300: name `Labs` breaks Chimera's naming convention",
+        "help: use camelCase, and name the C function with `@extern(\"C\", \"Labs\")`",
+    ])
+}
+
+function onlyCLayout(work: Work)
+{
+    work.write("main.chi", """
+        struct Point
+        {
+            x: f32
+            y: f32
+        }
+
+        @extern("C")
+        function draw(point: Point)
+
+        function main() { }
+        """)
+    work.chi(["check", "main.chi"]).endedWith(1).reported([
+        "`Point` isn't a C type", "help: mark `Point` with `@layout(\"C\")` and give it only fields of C types",
+    ])
+    work.write("main.chi", """
+        @layout("C")
+        struct Named
+        {
+            name: string
+        }
+
+        @extern("C")
+        function show(value: Named)
+
+        function main() { }
+        """)
+    work.chi(["check", "main.chi"]).endedWith(1).reported(["help: give `Named` only fields of C types (19.6)"])
+}
+
+function refusesCallback(work: Work, body: string, message: string)
+{
+    var source := """
+        enum Problem impl Error
+        {
+            Bad
+        }
+
+        @extern("C")
+        function apply(f: (i32) => i32, value: i32): i32
+
+        function twice(value: i32): i32 => value * 2
+
+        function risky(value: i32): i32
+        {
+            if (value < 0) { throw Problem.Bad }
+            return value
+        }
+
+        function main()
+        {
+            BODY
+        }
+        """
+    work.write("main.chi", source.replace("BODY", body))
+    work.chi(["check", "main.chi"]).endedWith(1).reported([message])
+}
+
+function refusesExport(work: Work, declaration: string, message: string)
+{
+    work.write("main.chi", "{declaration}\n\nfunction main() \{ \}\n")
+    work.chi(["check", "main.chi"]).endedWith(1).reported([": {message}\n"])
+}
+
+function onlyCallbacks(work: Work)
+{
+    work.write("main.chi", """
+        @export("run")
+        function run(f: (i32) => i32): i32 => 0
+
+        function main() { }
+        """)
+    work.chi(["check", "main.chi"]).endedWith(1).reported(["only `@extern` functions take callbacks"])
+}
+
+function subsystem(work: Work)
+{
+    work.package("library", ["main": "export function answer(): int => 42\n"], inside: "library", more: "[native.windows]\nsubsystem = \"windows\"\n")
+    work.package("application", ["main": "import library\n\nfunction main() \{ print(library.answer()) \}\n"],
+        inside: "application", dependencies: """library = { path = "../library" }""")
+    work.chi(["check"], inside: "application").endedWith(1).reported(["only the application package can choose native.windows.subsystem"])
+}
+
+function missingPath(work: Work)
+{
+    work.package("app", ["main": "function main() \{ \}\n"], more: "[native]\nlibrary-paths = [\"vendor/lib\"]\n")
+    work.chi(["check"]).succeeded()
+    var refused := work.chi(["build"] + work.mode).endedWith(1)
+    // macOS reports the temporary folder through a link, so only the end is compared.
+    expectText("{refused.errors.startsWith("chi: the library path ")} {refused.errors.contains(" from chimera.toml doesn't exist")}", "true true", refused.errors)
+}

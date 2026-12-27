@@ -1,0 +1,156 @@
+/// The guide in `docs`, tested like code. Each ```chimera block must compile on its own and be formatted as `chi fmt` writes
+/// it. When an ```output block follows it, past any ```powershell or ```sh commands, it must print exactly that. A
+/// ```chimera fails block must not compile, and a ```chimera skip block, part of an example in several files, is left alone.
+import std.fs
+import { Settings, Test, Work, expect, fail, expectText, filesIn, textOf } from harness
+import std.path
+import std.regex
+
+struct Block
+{
+    language: string
+    flags: string
+    code: string
+    line: int
+}
+
+export function tests(settings: Settings): Test[]
+{
+    var root := path.join(settings.root, "docs")
+    mut var all: Test[] = [
+        { name: "docs/the standard library's reference is current", run: referenceIsCurrent },
+        { name: "docs/links point at files that exist", run: linksAreRight },
+    ]
+    for (page in filesIn(root, ".md"))
+    {
+        var name := (path.relative(page, root) ?? "").replace("\\", "/")
+        // The reference's pages come from the comments in std, whose examples are fragments.
+        if (name.startsWith("api/") && name != "api/builtins.md")
+        {
+            continue
+        }
+        var blocks := blocksOf(textOf(page))
+        for (block, i in blocks)
+        {
+            if (block.language != "chimera" || block.flags == "skip")
+            {
+                continue
+            }
+            var next := blocks.slice(i + 1)
+                .find(item => item.language != "powershell" && item.language != "sh")
+            var expected := next != null && next.language == "output" ? next.code : null
+            all.push(
+                { name: "docs/{name}:{block.line}",
+                    run: work => behavesAsShown(work, block, expected) },
+            )
+        }
+    }
+    return all
+}
+
+function blocksOf(text: string): Block[]
+{
+    var lines := text.split("\n")
+    mut var blocks: Block[] = []
+    mut var i := 0
+    while (i < lines.length)
+    {
+        var fence := lines[i]
+        var line := i + 1
+        i += 1
+        if (!fence.startsWith("```") || fence.length == 3)
+        {
+            continue
+        }
+        mut var code := ""
+        while (i < lines.length && !lines[i].startsWith("```"))
+        {
+            code += "{lines[i]}\n"
+            i += 1
+        }
+        i += 1
+        var words := fence.slice(3).split(" ")
+        blocks.push({
+            language: words[0],
+            flags: words.slice(1).join(" ").trim(),
+            code: code,
+            line: line,
+        })
+    }
+    return blocks
+}
+
+function behavesAsShown(work: Work, block: Block, expected: string?)
+{
+    work.write("main.chi", block.code)
+    var checked := work.chi(["check", "main.chi"])
+    if (block.flags == "fails")
+    {
+        expect(checked.exitCode == 1, "it should fail to compile, but it compiled")
+        return
+    }
+    checked.succeeded()
+    expect(
+        work.chi(["fmt", "main.chi", "--check"]).exitCode == 0,
+        "it isn't formatted as chi fmt writes it",
+    )
+    if (expected != null)
+    {
+        work.chi(["run", "main.chi", "-o", work.at(work.executable("program"))] + work.mode)
+            .succeeded()
+            .printed(expected)
+    }
+}
+
+/// `chi doc --std -o docs/api` writes the reference; builtins.md is written by hand.
+function referenceIsCurrent(work: Work)
+{
+    work.chi(["doc", "--std", "-o", work.at("api")]).succeeded()
+    var pages := fs.listDirectory(work.at("api"))
+    for (page in pages)
+    {
+        var current := textOf(work.inRoot("docs/api/{page}"))
+        expect(!current.isEmpty, "docs/api/{page} is missing; run chi doc --std -o docs/api")
+        expectText(
+            current,
+            textOf(work.at("api/{page}")),
+            "docs/api/{page}, which chi doc --std -o docs/api writes,",
+        )
+    }
+    for (page in fs.listDirectory(work.inRoot("docs/api")))
+    {
+        expect(
+            pages.contains(page) || page == "builtins.md",
+            "docs/api/{page} is for a module that's gone",
+        )
+    }
+}
+
+function linksAreRight(work: Work)
+{
+    var link := regex.compile("""]\(([^)\s]+)\)""")
+    mut var broken: string[] = []
+    for (page in filesIn(
+        work.inRoot("docs"),
+        ".md",
+    ) + [work.inRoot("README.md"), work.inRoot("selfhost/README.md")])
+    {
+        for (found in link.findAll(textOf(page)))
+        {
+            var target := found.group(1) ?? ""
+            if (target.startsWith("http") || target.startsWith("#"))
+            {
+                continue
+            }
+            var file := path.normalize(path.join(path.parent(page) ?? "", target.split("#")[0]))
+            if (!fs.exists(file) && !fs.isDirectory(file))
+            {
+                broken.push("{path.fileName(page)}: {target}")
+            }
+        }
+    }
+    if (!broken.isEmpty)
+    {
+        fail("broken links:\n{broken.join("\n")}")
+    }
+}

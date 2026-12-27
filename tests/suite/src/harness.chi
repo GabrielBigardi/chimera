@@ -1,0 +1,336 @@
+/// What the tests are written with: a `Test` has a name and a function, which gets a `Work` with a folder of its own and
+/// ways to run chi and other programs. A test fails by throwing anything, which the `expect` functions do when something
+/// isn't as it should be.
+import std.fs
+import std.path
+import std.process
+import std.time
+
+/// Thrown by a test that found something wrong.
+export struct Failure impl Error
+{
+    message: string
+}
+
+export struct Test
+{
+    /// What it's about, after its group: `packages/rebuilds only what changed`.
+    name: string
+    run: (Work) => void or Error
+    /// Whether nothing else may run at the same time, because it measures time.
+    isAlone: bool = false
+}
+
+/// What the tests run with, which is the same for all of them.
+export struct Settings
+{
+    /// The chi that's tested.
+    chi: string
+    /// The folder of the repository.
+    root: string
+    /// This computer's target, such as `win-x64`.
+    host: string
+    /// The folder with the target kits.
+    kits: string
+    clang: string
+    isRelease: bool
+
+    isWindows: bool => host.startsWith("win-")
+    isMac: bool => host.startsWith("osx-")
+    /// The options that build programs the way they're tested now.
+    mode: string[] => isRelease ? ["--release"] : []
+}
+
+/// What a program did.
+export struct Ended
+{
+    /// The command, for messages.
+    command: string
+    exitCode: int
+    output: string
+    errors: string
+
+    /// Fails unless the program ended well.
+    succeeded(): Ended or Failure
+    {
+        return endedWith(0)
+    }
+
+    endedWith(code: int): Ended or Failure
+    {
+        if (exitCode != code)
+        {
+            throw Failure(message: "{command}\nended with exit code {exitCode}, not {code}\n{errors}{output}")
+        }
+        return this
+    }
+
+    printed(text: string): Ended or Failure
+    {
+        expectText(output, text, "the output of {command}")
+        return this
+    }
+
+    printedErrors(text: string): Ended or Failure
+    {
+        expectText(errors, text, "the errors of {command}")
+        return this
+    }
+
+    /// Fails unless the error output has each of these somewhere.
+    reported(parts: string[]): Ended or Failure
+    {
+        for (part in parts) { expectPart(errors, part, "the errors of {command}") }
+        return this
+    }
+}
+
+/// What a test has to work with.
+export class Work
+{
+    settings: Settings
+    /// A folder of the test's own, which is deleted after it.
+    folder: string
+    /// The options that build programs the way they're tested now.
+    mode: string[] => settings.mode
+
+    /// The path of something in the test's folder.
+    at(name: string): string => path.join(folder, name)
+
+    /// The path of something in the repository.
+    inRoot(name: string): string => path.join(settings.root, name)
+
+    /// A program's file name on this computer.
+    executable(name: string): string => settings.isWindows ? "{name}.exe" : name
+
+    /// Writes a file in the test's folder, with the folders it's in.
+    write(name: string, text: string): string
+    {
+        var file := at(name)
+        fs.createDirectory(path.parent(file) ?? ".")
+        fs.write(file, text)
+        return file
+    }
+
+    /// Writes a package's manifest, with more of it after the usual part, and its modules.
+    package(
+        name: string,
+        modules: Map<string, string>,
+        inside: string = "",
+        dependencies: string = "",
+        more: string = "",
+    )
+    {
+        var folder := inside.isEmpty ? "" : "{inside}/"
+        write(
+            "{folder}chimera.toml",
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n{dependencies}\n{more}",
+        )
+        for ((module, text) in modules) { write(
+            "{folder}src/{module.replace(".", "/")}.chi",
+            text,
+        ) }
+    }
+
+    /// Runs the chi that's tested, in the test's folder or one in it.
+    chi(
+        arguments: string[],
+        inside: string = "",
+        environment: Map<string, string?> = [:],
+        input: string = "",
+        seconds: int = 120,
+    ): Ended => run(settings.chi, arguments, inside, environment, input, seconds)
+
+    /// Runs a program in the test's folder or one in it, and ends it when it takes too long.
+    run(
+        program: string,
+        arguments: string[] = [],
+        inside: string = "",
+        environment: Map<string, string?> = [:],
+        input: string = "",
+        seconds: int = 60,
+    ): Ended
+    {
+        // Programs built for tests say so when they end without freeing everything they made.
+        mut var variables: Map<string, string?> = ["CHIMERA_TEST_CHECK_LEAKS": "1"]
+        for ((name, value) in environment)
+        {
+            variables[name] = value
+        }
+        var command := "{path.stem(program)} {arguments.join(" ")}"
+        var child := process.start(
+            program,
+            arguments,
+            directory: inside.isEmpty ? folder : at(inside),
+            errorOutput: .Capture,
+            environment: variables,
+        )
+        var output := spawn readAll(child, isErrors: false)
+        var errors := spawn readAll(child, isErrors: true)
+        if (!input.isEmpty)
+        {
+            child.writeText(input)
+        }
+        child.closeInput()
+        var clock := time.stopwatch()
+        while (child.running())
+        {
+            if (clock.seconds > seconds as float)
+            {
+                endAll(child, settings.isWindows)
+                child.wait()
+                throw Failure(message: "{command}\ndidn't end within {seconds} seconds\n{await errors}{await output}")
+            }
+            time.sleep(2)
+        }
+        return { command: command, exitCode: child.wait(), output: await output, errors: await errors }
+    }
+
+    /// Compiles C sources in a folder into a static library there, which `-l<name>` finds.
+    cLibrary(folder: string, name: string, sources: string[])
+    {
+        mut var objects: string[] = []
+        for (source in sources)
+        {
+            var object := at("{folder}/{path.stem(source)}{settings.isWindows ? ".obj" : ".o"}")
+            var position: string[] = settings.isWindows ? [] : ["-fPIC"]
+            run(settings.clang, ["-c", "-O1"] + position + [at("{folder}/{source}"), "-o", object])
+                .succeeded()
+            objects.push(object)
+        }
+        var library := at("{folder}/{settings.isWindows ? "{name}.lib" : "lib{name}.a"}")
+        run(archiver(), ["rcs", library] + objects).succeeded()
+    }
+
+    /// llvm-ar, which is next to clang under a name like clang's, or the system's `ar`.
+    private archiver(): string
+    {
+        var beside := path.parent(settings.clang) ?? ""
+        var version := path.stem(settings.clang)
+            .startsWith("clang-") ? path.fileName(settings.clang)
+            .slice(5) : ""
+        for (name in ["llvm-ar{version}", "llvm-ar"])
+        {
+            var file := path.join(beside, executable(name))
+            if (fs.exists(file))
+            {
+                return file
+            }
+        }
+        return settings.isWindows ? "llvm-ar" : "ar"
+    }
+}
+
+/// Ends a program and those that it has started, which could go on forever and keep its output open.
+export function endAll(child: process.Child, isWindows: bool)
+{
+    try
+    {
+        if (isWindows)
+        {
+            process.run("taskkill", ["/T", "/F", "/PID", "{child.id}"])
+        }
+        else
+        {
+            process.run("pkill", ["-9", "-P", "{child.id}"])
+        }
+    }
+    catch (_: process.ProcessError)
+    { }
+    child.kill()
+}
+
+function readAll(child: process.Child, isErrors: bool): string
+{
+    mut var bytes: u8[] = []
+    while (true)
+    {
+        var more := isErrors ? child.readError() : child.read()
+        if (more.isEmpty)
+        {
+            return string.fromUtf8Lossy(bytes)
+        }
+        bytes.append(more)
+    }
+}
+
+export function fail(message: string): never => throw Failure(message: message)
+
+export function expect(condition: bool, message: string)
+{
+    if (!condition)
+    {
+        fail(message)
+    }
+}
+
+/// Fails unless two texts are the same, and shows the first line that isn't.
+export function expectText(actual: string, expected: string, what: string)
+{
+    if (actual == expected)
+    {
+        return
+    }
+    var (mine, wanted) := (actual.split("\n"), expected.split("\n"))
+    mut var i := 0
+    while (i < mine.length && i < wanted.length && mine[i] == wanted[i])
+    {
+        i += 1
+    }
+    var got := i < mine.length ? "{json(mine[i])}" : "nothing more"
+    var due := i < wanted.length ? "{json(wanted[i])}" : "nothing more"
+    fail("line {i + 1} of {what} is {got} and should be {due}")
+}
+
+export function expectNumber(actual: int, expected: int, what: string)
+{
+    if (actual != expected)
+    {
+        fail("{what}: {actual}, and it should be {expected}")
+    }
+}
+
+export function expectPart(text: string, part: string, what: string)
+{
+    if (!text.contains(part))
+    {
+        fail("{what} should have\n{part}\nand it's\n{text}")
+    }
+}
+
+export function expectNoPart(text: string, part: string, what: string)
+{
+    if (text.contains(part))
+    {
+        fail("{what} shouldn't have\n{part}\nand it's\n{text}")
+    }
+}
+
+/// A text as one line, with what can't be seen in it.
+function json(text: string): string => "{[text]}".slice(1).slice(0, to: "{[text]}".length - 2)
+
+/// A file with line breaks as they are on Linux, or an empty text when it doesn't exist.
+export function textOf(file: string): string =>
+    fs.exists(file) ? fs.read(file).replace("\r\n", "\n") : ""
+
+/// The files in a folder and the folders in it with a name that ends so, in order.
+export function filesIn(folder: string, ending: string): string[]
+{
+    mut var found: string[] = []
+    for (name in fs.listDirectory(folder).sorted())
+    {
+        var file := path.join(folder, name)
+        if (fs.isDirectory(file))
+        {
+            if (name != "build")
+            {
+                found.append(filesIn(file, ending))
+            }
+        }
+        else if (name.endsWith(ending))
+        {
+            found.push(file)
+        }
+    }
+    return found
+}

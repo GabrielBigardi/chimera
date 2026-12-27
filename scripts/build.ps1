@@ -50,6 +50,8 @@ try {
     Invoke-Checked dotnet @('build', 'Chimera.slnx', '-c', $Configuration, '--no-restore')
     Invoke-Checked dotnet @('test', 'tests/Chimera.Tests/Chimera.Tests.csproj', '-c', $Configuration,
         '--no-build', '--no-restore', '--logger', 'trx;LogFileName=tests.trx', '--results-directory', $resultsPath)
+    # The tests in Chimera try the compiler in Chimera: the one to publish, further down, or one for them alone.
+    if (!$Publish) { & (Join-Path $PSScriptRoot 'test.ps1') -Configuration $Configuration }
 
     if ($Publish) {
         if (!$RuntimeIdentifier) { throw '-Publish requires -RuntimeIdentifier' }
@@ -89,6 +91,7 @@ try {
         } finally {
             foreach ($name in $development.Keys) { [Environment]::SetEnvironmentVariable($name, $development[$name]) }
         }
+        & (Join-Path $PSScriptRoot 'test.ps1') -Chi $publishedCompiler -Configuration $Configuration
         # Tar preserves chi's executable permission in Actions artifacts.
         Invoke-Checked tar @('-czf', (Join-Path $repoPath "artifacts/chi-$RuntimeIdentifier.tar.gz"), '-C', $publishPath, '.')
     }

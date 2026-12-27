@@ -1,0 +1,71 @@
+/// The packages in `examples`: each compiles without warnings, prints exactly what it should without leaking, passes its own
+/// tests and is formatted as `chi fmt` writes it, so that the examples never fall out of date.
+import std.fs
+import { Settings, Test, Work, expect, expectNoPart, expectText, filesIn, textOf } from harness
+import std.path
+
+export function tests(settings: Settings): Test[]
+{
+    var root := path.join(settings.root, "examples")
+    mut var all: Test[] = []
+    mut var leftOut: string[] = []
+    for (file in filesIn(root, "main.chi"))
+    {
+        var folder := path.parent(path.parent(file) ?? "") ?? ""
+        var name := (path.relative(folder, root) ?? "").replace("\\", "/")
+        all.push({ name: "examples/{name} compiles", run: work =>
+        {
+            var checked := work.chi(["check", folder]).succeeded()
+            expectNoPart(checked.errors, "warning", "what chi says about {name}")
+        }
+        })
+        all.push({ name: "examples/{name} is formatted", run: work =>
+        {
+            work.chi(["fmt", folder, "--check"]).succeeded()
+        }
+        })
+        if (needsLibraries(folder))
+        {
+            leftOut.push(name)
+        }
+        else
+        {
+            all.push(
+                { name: "examples/{name} runs",
+                    run: work => runsAsExpected(work, folder, name) },
+            )
+            all.push({ name: "examples/{name} passes its tests", run: work =>
+            {
+                var tested := work.chi(["test", folder] + work.mode, seconds: 300).succeeded()
+                expect(tested.output.endsWith(" passed, 0 failed\n"), tested.output)
+            }
+            })
+        }
+    }
+    all.push({ name: "examples/only those with C libraries of their own are left out", run: _ =>
+    {
+        expect(
+            leftOut.all(name => name == "battle" || name == "orb_catcher"),
+            "left out: {leftOut}",
+        )
+    }
+    })
+    return all
+}
+
+/// Whether an example links C libraries from its own vendor folder, which Git ignores. Its README says how to get them.
+function needsLibraries(folder: string): bool =>
+    textOf(path.join(folder, "chimera.toml")).contains("vendor/")
+
+function runsAsExpected(work: Work, folder: string, name: string)
+{
+    var program := work.at(work.executable("example"))
+    work.chi(["build", folder, "-o", program] + work.mode, seconds: 300).succeeded()
+    var expected := textOf(work.inRoot("tests/examples/{path.fileName(name)}.stdout"))
+    work.run(program).succeeded().printed(expected).printedErrors("")
+    // Examples clean up the files that they make.
+    for (left in fs.listDirectory(work.folder))
+    {
+        expect(left.startsWith("example") || left == ".chi-cache", "{name} left {left} behind")
+    }
+}

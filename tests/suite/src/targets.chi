@@ -1,0 +1,89 @@
+/// The targets that chi generates code for, and what the first bytes of their files say.
+import std.fs
+import { Work, expect } from harness
+
+export enum Format
+{
+    Coff
+    Elf
+    MachO
+    Wasm
+}
+
+export struct Target
+{
+    name: string
+    format: Format
+    /// The number that its files give for the processor.
+    machine: int = 0
+
+    /// A program's file name there.
+    executable(name: string): string => switch (format)
+    {
+        .Coff => "{name}.exe"
+        .Wasm => "{name}.wasm"
+        _ => name
+    }
+}
+
+export var targets := [
+    Target(name: "win-x64", format: .Coff, machine: 0x8664),
+    Target(name: "win-arm64", format: .Coff, machine: 0xAA64),
+    Target(name: "linux-x64", format: .Elf, machine: 62),
+    Target(name: "linux-arm64", format: .Elf, machine: 183),
+    Target(name: "osx-x64", format: .MachO, machine: 0x01000007),
+    Target(name: "osx-arm64", format: .MachO, machine: 0x0100000C),
+    Target(name: "wasi-wasm", format: .Wasm),
+]
+
+/// The number that starts at a byte, the lowest byte first.
+function numberAt(bytes: u8[], start: int, size: int): int
+{
+    mut var value := 0
+    for (i in 0..<size)
+    {
+        value += bytes[start + i] as int << (8 * i)
+    }
+    return value
+}
+
+export function expectObject(file: string, target: Target)
+{
+    var bytes := fs.readBytes(file)
+    expect(bytes.length > 64, "{file} has only {bytes.length} bytes")
+    var isRight := switch (target.format)
+    {
+        .Coff => numberAt(bytes, 0, size: 2) == target.machine
+        .Elf => isElf(bytes, target.machine)
+        .MachO => numberAt(bytes, 0, size: 4) == 0xFEEDFACF &&
+            numberAt(bytes, 4, size: 4) == target.machine
+        .Wasm => isWasm(bytes)
+    }
+    expect(isRight, "{file} isn't an object for {target.name}: it starts with {bytes[0..<20]}")
+}
+
+export function expectExecutable(file: string, target: Target)
+{
+    var bytes := fs.readBytes(file)
+    var isRight := switch (target.format)
+    {
+        .Coff => isWindowsProgram(bytes, target.machine)
+        // Its code can be loaded anywhere.
+        .Elf => isElf(bytes, target.machine) && numberAt(bytes, 16, size: 2) == 3
+        .MachO => false
+        .Wasm => isWasm(bytes)
+    }
+    expect(isRight, "{file} isn't a program for {target.name}: it starts with {bytes[0..<20]}")
+}
+
+function isElf(bytes: u8[], machine: int): bool =>
+    bytes[0..<6] == [0x7F, 0x45, 0x4C, 0x46, 2, 1] && numberAt(bytes, 18, size: 2) == machine
+
+function isWasm(bytes: u8[]): bool => bytes[0..<8] == [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+
+function isWindowsProgram(bytes: u8[], machine: int): bool
+{
+    var header := numberAt(bytes, 0x3C, size: 4)
+    return bytes[0..<2] == [0x4D, 0x5A] && bytes[header..<header + 4] == [0x50, 0x45, 0, 0] &&
+        numberAt(bytes, header + 4, size: 2) == machine
+}

@@ -1,0 +1,163 @@
+/// `std.http` against a small server here, so that the test needs no network.
+import { Test, Work } from harness
+import std.net
+import std.time
+
+export function tests(): Test[] => [
+    { name: "web/requests reach the server and failures are errors", run: requests, isAlone: true },
+]
+
+/// Answers each connection in a task of its own, until the listener is closed.
+function serve(listener: net.Listener)
+{
+    mut var answering: Task<void>[] = []
+    while (true)
+    {
+        try
+        {
+            answering.push(spawn answer(listener.accept()))
+        }
+        catch (_: net.NetError)
+        {
+            break
+        }
+    }
+    for (task in answering)
+    {
+        await task
+    }
+}
+
+function answer(connection: net.Connection)
+{
+    try
+    {
+        var request := (connection.readLine() ?? "").split(" ")
+        if (request.length < 2)
+        {
+            return
+        }
+        mut var headers: Map<string, string> = [:]
+        while (true)
+        {
+            var line := connection.readLine() ?? ""
+            if (line.isEmpty)
+            {
+                break
+            }
+            var name := line.split(":")[0]
+            headers[name.toLower()] = line.slice(name.length + 1).trim()
+        }
+        var length := int.parse(headers["content-length"] ?? "0") ?? 0
+        mut var body: u8[] = []
+        while (body.length < length)
+        {
+            body.append(connection.read(limit: length - body.length))
+        }
+        var (method, path) := (request[0], request[1])
+        var (status, extra, text) := switch (path)
+        {
+            "/hello" => ("200 OK", "X-Test: yes\r\n", "hello from the test server")
+            "/echo" => ("200 OK", "", "{method} {headers["content-type"] ?? "none"} {headers["x-note"] ?? "none"} {string.fromUtf8Lossy(body)}")
+            "/redirect" => ("302 Found", "Location: /hello\r\n", "")
+            "/size" => ("200 OK", "", "{body.length} bytes, first {body.first ?? 0}, last {body.last ?? 0}")
+            "/slow" or "/binary" or "/cut" => ("200 OK", "", "too late")
+            _ => ("404 Not Found", "", "not here")
+        }
+        if (path == "/nothing")
+        {
+            return
+        }
+        // Longer than the client waits, but not by so much that a limit kept loosely would do.
+        if (path == "/slow")
+        {
+            time.sleep(3000)
+        }
+        var bytes := path == "/binary" ? (0..<256).map(value => value as u8) : text.bytes()
+        connection.writeText("HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\n{extra}Content-Length: {bytes.length + (path == "/cut" ? 1 : 0)}\r\nConnection: close\r\n\r\n")
+        if (method != "HEAD")
+        {
+            connection.write(bytes)
+        }
+        connection.close()
+    }
+    // The client may have given up already.
+    catch (_: net.NetError)
+    { }
+}
+
+function requests(work: Work)
+{
+    var listener := net.listen("127.0.0.1", 0)
+    var serving := spawn serve(listener)
+    defer listener.close()
+    var source := """
+        import std.http
+
+        var base: string = "http://127.0.0.1:PORT"
+
+        function show(response: http.Response)
+        {
+            print("{response.status} {response.ok} [{response.body}] {response.headers["x-test"] ?? "-"} {response.headers["content-type"] ?? "-"}")
+        }
+
+        function main()
+        {
+            try
+            {
+                show(http.get(base + "/hello"))
+                show(http.post(base + "/echo", "[1, 2]"))
+                show(http.request("PUT", base + "/echo", body: "café", headers: ["Content-Type": "text/plain", "X-Note": "hi"]))
+                show(http.get(base + "/missing"))
+                show(http.get(base + "/redirect"))
+                var binary := http.get(base + "/binary")
+                print("{binary.bytes.length} {binary.bytes[0]} {binary.bytes[255]} {binary.body.length}")
+                show(http.request("HEAD", base + "/hello"))
+                var upload: u8[] = [0, 200, 255]
+                print(http.request("POST", base + "/size", content: upload).body)
+            }
+            catch (error: http.HttpError)
+            {
+                print("unexpected: {error}")
+            }
+            // Windows tries a port that nobody listens on for two seconds.
+            for ((url, limit) in [(base + "/slow", 0.5), ("http://127.0.0.1:1/", 20), ("not a url", 1), (base + "/cut", 20), (base + "/nothing", 20)])
+            {
+                try
+                {
+                    http.request("GET", url, timeout: limit)
+                    print("answered")
+                }
+                catch (error: http.HttpError)
+                {
+                    switch (error)
+                    {
+                        .TimedOut(_) => print("timed out")
+                        .CouldNotConnect(_, _) => print("could not connect")
+                        .InvalidUrl(_) => print("invalid url")
+                        .Failed(_, _) => print("failed")
+                    }
+                }
+            }
+        }
+        """
+    work.write("main.chi", source.replace("PORT", "{listener.port}"))
+    work.chi(["run", "main.chi"] + work.mode).succeeded().printed("""
+        200 true [hello from the test server] yes text/plain; charset=utf-8
+        200 true [POST application/json none [1, 2]] - text/plain; charset=utf-8
+        200 true [PUT text/plain hi café] - text/plain; charset=utf-8
+        404 false [not here] - text/plain; charset=utf-8
+        200 true [hello from the test server] yes text/plain; charset=utf-8
+        256 0 255 256
+        200 true [] yes text/plain; charset=utf-8
+        3 bytes, first 0, last 255
+        timed out
+        could not connect
+        invalid url
+        failed
+        failed
+
+        """)
+    listener.close()
+    await serving
+}

@@ -272,6 +272,18 @@ that `chi` to run Hello, world!, a local package, and its Chimera tests, and wri
 `artifacts/chi-<RID>.tar.gz`. Except on Windows x64, which has LLVM's own release, LLVM's library
 comes from the libLLVM package on nuget.org, which needs nothing else from the system.
 
+There are two sets of tests while the C# compiler is still here. The newer one is written in
+Chimera, in [`tests/suite`](tests/suite), and tries `chi` from the outside: it builds and runs
+programs, checks what's said about their mistakes, links with target kits and C libraries, makes
+HTTP requests and talks to the editor server. The build script runs it too, and it can run by itself
+once the runtime is built, with a `chi` made from the sources first or with another one:
+
+```powershell
+./scripts/test.ps1
+./scripts/test.ps1 -Configuration Debug -Filter server/
+./scripts/test.ps1 -Chi build/new-chi/chi.exe
+```
+
 To try a change to the compiler, install it from this repository, or build it into a folder of its
 own and run it from there:
 
