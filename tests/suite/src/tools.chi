@@ -11,6 +11,7 @@ export function tests(settings: Settings): Test[]
 {
     mut var all: Test[] = [
         { name: "tools/doctor finds everything", run: doctorIsWell },
+        { name: "tools/doctor in Visual Studio's prompt", run: doctorInPrompt },
         { name: "tools/fmt writes one style", run: writesOneStyle },
         { name: "tools/fmt keeps the space after words", run: work => staysAsItIs(work, spaced) },
         { name: "tools/fmt breaks long lines", run: breaksLines },
@@ -58,6 +59,23 @@ function doctorIsWell(work: Work)
     {
         expectText(work.settings.host, expected, "the system that chi says it runs on")
     }
+}
+
+/// That prompt sets LIB, which the linker reads, and clang then leaves the libraries to it.
+function doctorInPrompt(work: Work)
+{
+    if (!work.settings.isWindows)
+    {
+        return
+    }
+    work.write("libraries/libcmt.lib", "")
+    var folder := work.at("libraries")
+    var environment: Map<string, string?> = ["LIB": "{work.folder};{folder};"]
+    var without := work.chi(["doctor"], environment: environment).endedWith(1).output
+    expectPart(without, "missing msvc     {folder} (not found in LIB)", "what it said without the SDK")
+    work.write("libraries/kernel32.lib", "")
+    var both := work.chi(["doctor"], environment: environment).succeeded().output
+    expectPart(both, "ok      msvc     {folder} (found in LIB)", "what it said")
 }
 
 function formatted(work: Work, source: string): string

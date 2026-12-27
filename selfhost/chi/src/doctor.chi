@@ -24,8 +24,10 @@ export function doctor(): int
     mut var isHealthy := show("clang", clang.path, clang.source, clang.isFound)
     if (isWindows() && clang.isFound)
     {
-        // Linking needs MSVC's C runtime and the Windows SDK's import libraries, which clang finds in Visual Studio.
-        var folders := linkerFolders(clang.path)
+        // Linking needs MSVC's C runtime and the Windows SDK's import libraries. Visual Studio's developer prompt says in
+        // LIB where they are, and elsewhere clang finds them.
+        var named := (env.get("LIB") ?? "").split(";").filter(folder => !folder.isEmpty)
+        var folders := named.isEmpty ? linkerFolders(clang.path) : named
         var runtime := folders.find(folder => fs.exists(path.join(folder, "libcmt.lib")))
         var isComplete := runtime != null &&
             folders.any(folder => fs.exists(path.join(folder, "kernel32.lib")))
@@ -33,7 +35,7 @@ export function doctor(): int
         var found := show(
             "msvc",
             runtime ?? "Microsoft's C runtime and the Windows SDK",
-            isComplete ? "found by clang" : "not found by clang",
+            "{isComplete ? "found" : "not found"} {named.isEmpty ? "by clang" : "in LIB"}",
             isComplete,
             isComplete ? "" : advice,
         )

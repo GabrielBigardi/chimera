@@ -3,7 +3,7 @@ name: Release
 # Pushing a tag such as v0.4.0 builds the target kits (for chi build --target), then builds, tests
 # and packages chi on every platform with every kit, installs each package and builds a program
 # with it for its own platform and for others, then drafts a GitHub release with the packages, the
-# VS Code extension, the installers and SHA256SUMS. The tag must match Toolchain.Version, and its
+# VS Code extension, the installers and SHA256SUMS. The tag must match the version in toolchain.chi, and its
 # notes are in .github/releases/<tag>.md. Nobody sees the draft until someone publishes it.
 #
 # Run by hand without a tag, it does all of that for the branch except draft the release, which
@@ -26,8 +26,6 @@ concurrency:
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
-  DOTNET_NOLOGO: '1'
-  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
 
 jobs:
   kits:
@@ -80,7 +78,7 @@ jobs:
     name: ${{ matrix.platform.rid }}
     needs: kits
     runs-on: ${{ matrix.platform.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 40
     strategy:
       fail-fast: true
       matrix:
@@ -110,18 +108,10 @@ jobs:
       - name: Check that the tag matches chi's version and has release notes
         if: inputs.tag || github.ref_type == 'tag'
         run: |
-          $version = (Select-String -LiteralPath compiler/Chimera.Compiler/Toolchain.cs -Pattern 'Version = "([^"]+)"').Matches[0].Groups[1].Value
-          if ($env:TAG -ne "v$version") { throw "the tag $env:TAG doesn't match chi's version $version in Toolchain.cs" }
-          foreach ($file in 'selfhost/chi/src/toolchain.chi', 'selfhost/chi/chimera.toml') {
-            if (!(Select-String -LiteralPath $file -Pattern "^(export var )?version :?= `"$([regex]::Escape($version))`"$" -Quiet)) { throw "$file doesn't have chi's version $version" }
-          }
+          $version = (Select-String -LiteralPath selfhost/chi/src/toolchain.chi -Pattern '^export var version := "([^"]+)"$').Matches[0].Groups[1].Value
+          if ($env:TAG -ne "v$version") { throw "the tag $env:TAG doesn't match chi's version $version in toolchain.chi" }
+          if (!(Select-String -LiteralPath selfhost/chi/chimera.toml -Pattern "^version = `"$([regex]::Escape($version))`"$" -Quiet)) { throw "selfhost/chi/chimera.toml doesn't have chi's version $version" }
           if (!(Test-Path -LiteralPath ".github/releases/$env:TAG.md")) { throw "there are no release notes in .github/releases/$env:TAG.md" }
-
-      - name: Install .NET 10
-        uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: '10.0.x'
-          architecture: ${{ matrix.platform.arch }}
 
       - name: Install LLVM 20 on Windows
         if: runner.os == 'Windows'

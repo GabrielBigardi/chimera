@@ -85,8 +85,8 @@ foreach ($dll in $dlls)
     Invoke-Checked (Join-Path $bin 'llvm-lib.exe') @('/nologo', "/def:$definition", "/machine:$machine", "/out:$(Join-Path $Output "lib\$dll.lib")") | Out-Null
 }
 Remove-Item (Join-Path $Output 'lib\*.exp') -ErrorAction SilentlyContinue
-$version = (Select-String -Path (Join-Path $repo 'compiler\Chimera.Compiler\Toolchain.cs') -Pattern 'Version = "(.*)"').Matches[0].Groups[1].Value
-# chi links a kit only if its runtime has the interface chi generates code for (Toolchain.RuntimeFingerprint).
+$version = (Select-String -Path (Join-Path $repo 'selfhost\chi\src\toolchain.chi') -Pattern '^export var version := "(.*)"').Matches[0].Groups[1].Value
+# chi links a kit only if its runtime has the interface chi generates code for (runtimeFingerprint in toolchain.chi).
 $header = [IO.File]::ReadAllText((Join-Path $repo 'runtime\include\chi_runtime.h')).Replace("`r`n", "`n")
 $hash = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($header))
 $fingerprint = (-join ($hash | ForEach-Object { $_.ToString('x2') })).Substring(0, 16)

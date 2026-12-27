@@ -13,7 +13,8 @@ and functions through structs, enums, interfaces, generics, classes, errors and
 concurrency, plus modules, local packages, the `std` library and the `chi` tools.
 It's written in Chimera itself, in [`selfhost/`](selfhost), and uses the LLVM 20 C API. The
 runtime is C11. Each `chi` is built by the last one released before it. The first compiler, in C#
-on .NET 10 ([`compiler/`](compiler)), remains for the tests, which compare the two. LLVM's major version is checked before code generation; Windows
+on .NET 10 ([`compiler/`](compiler)), isn't built or tested any more and will be removed. LLVM's major
+version is checked before code generation; Windows
 uses LLVM 20.1.8 and verifies downloaded archives against the official release's
 SHA-256 digest. Linux and macOS install the LLVM 20 packages, allowing patch updates
 within that major version.
@@ -229,8 +230,7 @@ which `scripts/fetch-wasi.sh` downloads.
 ## Build and test
 
 Install CMake 3.24 or newer, Ninja, LLVM 20 (including its shared C API
-library and Clang, plus LLD on Windows), and your platform's C SDK. The tests also need a .NET 10
-SDK, since they compare `chi` with the first compiler, in C#; `scripts/install.ps1` doesn't. On Windows, install Visual Studio 2022
+library and Clang, plus LLD on Windows), and your platform's C SDK. On Windows, install Visual Studio 2022
 Build Tools with the C++ tools and Windows SDK matching the target architecture.
 On macOS, install Xcode Command Line Tools. PowerShell 7 (`pwsh`) runs the build script
 on all three operating systems.
@@ -263,22 +263,19 @@ Set these variables to your installed files before invoking `scripts/build.ps1`:
 | `CHIMERA_CLANG` | Full path to the LLVM 20 `clang` executable |
 | `CHIMERA_RUNTIME_LIBRARY` | Optional override for the built C runtime archive |
 
-The build script compiles and tests the C runtime, restores locked NuGet packages,
-builds the C# compiler with warnings treated as errors, and runs every xUnit test.
-There are no optional skips for a missing LLVM installation. `-Publish` also builds
-`chi`, the compiler in Chimera, with [`scripts/build-chi.ps1`](scripts/build-chi.ps1): a folder
-with everything it needs besides Clang and the platform C SDK, and nothing of .NET. It uses
-that `chi` to run Hello, world!, a local package, and its Chimera tests, and writes
-`artifacts/chi-<RID>.tar.gz`. Except on Windows x64, which has LLVM's own release, LLVM's library
+The build script compiles and tests the C runtime, builds `chi` with
+[`scripts/build-chi.ps1`](scripts/build-chi.ps1), and runs every test with it. The last released `chi`
+builds the new one, which then builds itself twice, and those two must be the same. `-Publish` makes a
+folder with `chi` and everything it needs besides Clang and the platform C SDK, uses it to run Hello,
+world!, a local package and its tests as well, and writes `artifacts/chi-<RID>.tar.gz`. Except on Windows x64, which has LLVM's own release, LLVM's library
 comes from the libLLVM package on nuget.org, which needs nothing else from the system.
 
-There are two sets of tests while the C# compiler is still here. The newer one is written in
-Chimera, in [`tests/suite`](tests/suite), and tries `chi` from the outside: it builds and runs
-programs, checks what's said about their mistakes, links with target kits and C libraries, makes
-HTTP requests and talks to the editor server. The rules of the language are programs in
-[`tests/rules`](tests/rules), Markdown pages by topic, and by message, whose comments say what's wrong where. The build
-script runs these tests too, and they can run by themselves once the runtime is built, with a `chi` made
-from the sources first or with another one:
+The tests are written in Chimera, in [`tests/suite`](tests/suite), and try `chi` from the outside:
+they build and run programs, check what's said about their mistakes, link with target kits and C
+libraries, make HTTP requests and talk to the editor server. The rules of the language are programs in
+[`tests/rules`](tests/rules), Markdown pages by topic, and by message, whose comments say what's wrong
+where. The tests can run by themselves once the runtime is built, with a `chi` made from the sources
+first or with another one:
 
 ```powershell
 ./scripts/test.ps1
@@ -518,7 +515,7 @@ These are [GitHub's standard native runners](https://docs.github.com/en/actions/
 On Windows and Linux the tests also run programs as WebAssembly, in Node, with a kit the workflow
 builds first; `CHIMERA_REQUIRE_WASI=1` makes them fail instead of skipping those without it.
 [The release workflow](.github/workflows/release.yml) runs when a tag such as `v0.4.0`
-is pushed (it must match `Toolchain.Version`): on the same runners, except for Ubuntu
+is pushed (it must match the version in [`toolchain.chi`](selfhost/chi/src/toolchain.chi)): on the same runners, except for Ubuntu
 22.04 on Linux, it builds and tests a Release `chi`, packages it with
 [`scripts/package-release.ps1`](scripts/package-release.ps1),
 installs the package with [the release installer](scripts/release) and builds a program
@@ -528,7 +525,7 @@ check and publish. Run by hand without a tag, it does everything but draft the r
 Tests check the compiler process's architecture against the matrix RID, emit and
 inspect COFF/ELF/Mach-O objects for every target, then link and execute programs
 on the native host. Release jobs test and upload the published compiler; every job
-uploads test reports, including failures.
+uploads the log of the runtime's tests.
 
 `tests/run` holds exact stdout/stderr/exit-code fixtures, including the tour (section 2,
 also checked for its JSON files and test output) and Appendices B.1 to B.8, and runs

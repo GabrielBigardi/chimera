@@ -26,9 +26,9 @@ rid=${1:?usage: scripts/build-target-kit.sh linux-x64|linux-arm64|wasi-wasm [out
 repo=$(cd "$(dirname "$0")/.." && pwd)
 out=${2:-$repo/build/targets/$rid}
 cc=${CHIMERA_CLANG:-$(command -v clang-20 || command -v clang)}
-# chi links a kit only if its runtime has the interface chi generates code for (Toolchain.RuntimeFingerprint).
+# chi links a kit only if its runtime has the interface chi generates code for (runtimeFingerprint in toolchain.chi).
 fingerprint=$(tr -d '\r' < "$repo/runtime/include/chi_runtime.h" | sha256sum | cut -c1-16)
-version=$(sed -n 's/.*Version = "\(.*\)";/\1/p' "$repo/compiler/Chimera.Compiler/Toolchain.cs")
+version=$(sed -n 's/^export var version := "\(.*\)"$/\1/p' "$repo/selfhost/chi/src/toolchain.chi")
 
 if [[ $rid == wasi-wasm ]]; then
     : "${WASI_LIBC_SOURCE:?set WASI_LIBC_SOURCE to the source of wasi-libc}" "${WASI_BUILTINS:?set WASI_BUILTINS to the wasm32-wasip1 libclang_rt.builtins.a}"

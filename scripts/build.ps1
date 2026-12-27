@@ -10,7 +10,6 @@ param(
 $ErrorActionPreference = 'Stop'
 $repoPath = Split-Path -Parent $PSScriptRoot
 $buildPath = Join-Path $repoPath "build/$Configuration"
-$resultsPath = Join-Path $repoPath "artifacts/test-results/$Configuration"
 $clangPath = if ($env:CHIMERA_CLANG) { $env:CHIMERA_CLANG } else { (Get-Command clang -ErrorAction Stop).Source }
 $runtimeName = if ([Environment]::OSVersion.Platform -eq 'Win32NT') { 'chimera_runtime.lib' } else { 'libchimera_runtime.a' }
 
@@ -38,7 +37,6 @@ try {
     }
     $env:CHIMERA_TARGETS = Join-Path $repoPath 'build/targets'
     if ($RuntimeIdentifier) { $env:CHIMERA_EXPECTED_RID = $RuntimeIdentifier }
-    $env:CHIMERA_TEST_CONFIGURATION = $Configuration
 
     # LLVM's release for Windows on ARM64 can't generate WebAssembly. The library that chi's packages have
     # there can, so the tests use that one too.
@@ -46,11 +44,7 @@ try {
         $env:CHIMERA_LLVM_LIBRARY = & (Join-Path $PSScriptRoot 'fetch-llvm.ps1') -RuntimeIdentifier 'win-arm64'
         Write-Host "Using LLVM from $env:CHIMERA_LLVM_LIBRARY"
     }
-    Invoke-Checked dotnet @('restore', 'Chimera.slnx', '--locked-mode')
-    Invoke-Checked dotnet @('build', 'Chimera.slnx', '-c', $Configuration, '--no-restore')
-    Invoke-Checked dotnet @('test', 'tests/Chimera.Tests/Chimera.Tests.csproj', '-c', $Configuration,
-        '--no-build', '--no-restore', '--logger', 'trx;LogFileName=tests.trx', '--results-directory', $resultsPath)
-    # The tests in Chimera try the compiler in Chimera: the one to publish, further down, or one for them alone.
+    # The tests try the chi to publish, further down, or one that's built for them alone.
     if (!$Publish) { & (Join-Path $PSScriptRoot 'test.ps1') -Configuration $Configuration }
 
     if ($Publish) {
