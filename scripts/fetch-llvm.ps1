@@ -17,14 +17,13 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
 $version = '20.1.2'
-# As https://api.nuget.org/v3/registration5-semver1/libllvm.runtime.<rid>/<version>.json lists them.
+# As https://api.nuget.org/v3/registration5-semver1/libllvm.runtime.<rid>/<version>.json lists them, in base64 there.
 $hash = @{
-    'win-arm64' = 'pZZkQooNdHbBN+HjA07c5hiJQfht4UP97Bi5oAZGCsqhrnXD7x77kah1XuT6KHjhL1tURN4ZVFuQKRSPoL4JkA=='
-    'linux-x64' = '7XLFT6J5RpCvu5skjTK0Vk9odSFWQB3CLhSdx03OQJh4sirHcB4HSJUj8HbB2nd5vzbWXooXzIfQKc4YRzYEjA=='
-    'linux-arm64' = '+U/HIH4sS9FyQeMiF14asY12WIdKj0dgzlGbyd/bPs1gLA6lpbqigqFvkji9NhI0vV8ibBoU/UY/QmIyACkG1w=='
-    'osx-arm64' = 'L0vHaEnYbbaPYeV14gUFWWEOtiONNK4aJFesQNxsEbpqdOE3xZIUuYf7vGvB/7fWtBosJpkXv6wHJnr1Ibum0w=='
+    'win-arm64' = 'a59664428a0d7476c137e1e3034edce6188941f86de143fdec18b9a006460acaa1ae75c3ef1efb91a8755ee4fa2878e12f5b5444de19545b9029148fa0be0990'
+    'linux-x64' = 'ed72c54fa2794690afbb9b248d32b4564f68752156401dc22e149dc74dce409878b22ac7701e07489523f076c1da7779bf36d65e8a17cc87d029ce184736048c'
+    'linux-arm64' = 'f94fc7207e2c4bd17241e322175e1ab18d7658874a8f4760ce519bc9dfdb3ecd602c0ea5a5baa282a16f9238bd361234bd5f226c1a14fd463f426232002906d7'
+    'osx-arm64' = '2f4bc76849d86db68f61e575e2050559610eb6238d34ae1a2457ac40dc6c11ba6a74e137c59214b987fbbc6bc1ffb7d6b41a2c269917bfac07267af521bba6d3'
 }[$RuntimeIdentifier]
 $name = if ($RuntimeIdentifier.StartsWith('win-')) { 'libLLVM.dll' } elseif ($RuntimeIdentifier.StartsWith('osx-')) { 'libLLVM.dylib' } else { 'libLLVM.so' }
 $folder = Join-Path (Split-Path -Parent $PSScriptRoot) ".tools/libllvm-$version-$RuntimeIdentifier"
@@ -36,18 +35,7 @@ if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Recurs
 New-Item -ItemType Directory -Force -Path $partial | Out-Null
 $package = "libllvm.runtime.$RuntimeIdentifier"
 $archive = Join-Path $partial 'package.zip'
-$url = "https://api.nuget.org/v3-flatcontainer/$package/$version/$package.$version.nupkg"
-Write-Host "Downloading $url"
-# Windows PowerShell 5.1 may not offer TLS 1.2 by default.
-[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-for ($attempt = 1; ; $attempt++) {
-    try { Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing; break }
-    catch { if ($attempt -eq 3) { throw } else { Start-Sleep -Seconds (5 * $attempt) } }
-}
-$sha = [Security.Cryptography.SHA512]::Create()
-$stream = [IO.File]::OpenRead($archive)
-try { $actual = [Convert]::ToBase64String($sha.ComputeHash($stream)) } finally { $stream.Dispose(); $sha.Dispose() }
-if ($actual -ne $hash) { throw "$package $version doesn't match its SHA-512; the download may be damaged" }
+& (Join-Path $PSScriptRoot 'download.ps1') -Url "https://api.nuget.org/v3-flatcontainer/$package/$version/$package.$version.nupkg" -File $archive -Hash $hash -Algorithm SHA512
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [IO.Compression.ZipFile]::OpenRead($archive)

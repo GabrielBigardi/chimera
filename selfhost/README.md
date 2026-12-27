@@ -1,8 +1,8 @@
 # The compiler in Chimera
 
 Chimera's compiler, rewritten in Chimera: the `chi` that `scripts/install.ps1` installs and that every
-release since 0.7.0 has. It builds programs, itself included, into the same machine code as the C# one
-in [`compiler`](../compiler), which is still what builds it first and what the tests compare it with.
+release since 0.7.0 has. It builds programs, itself included, into the same machine code as the first
+one, in C# in [`compiler`](../compiler), which the tests compare it with.
 
 It's two packages. This folder has the compiler up to LLVM's code, which needs nothing but Chimera.
 [`chi`](chi) has the `chi` command, which links LLVM's C library to make machine code.
@@ -72,8 +72,17 @@ is made of.
 
 ## The `chi` command
 
-[`scripts/build-chi.ps1`](../scripts/build-chi.ps1) builds it, with the C# compiler and then with itself,
-and [`scripts/install.ps1`](../scripts/install.ps1) installs it. To build it by hand while working on it,
+[`scripts/build-chi.ps1`](../scripts/build-chi.ps1) builds it, and
+[`scripts/install.ps1`](../scripts/install.ps1) installs it. It takes a `chi` to build one: a release that
+[`scripts/fetch-chi.ps1`](../scripts/fetch-chi.ps1) downloads builds the first, which is the new compiler
+made by the old one. The first builds the second, and the second builds the third. Both of those are made
+by the new compiler, so they must be the same.
+
+So the source here can only use what that release has, of the language and of the standard library. A
+change to the language comes in two steps: a release that has it, and then source that uses it, once
+`fetch-chi.ps1` names that release.
+
+To build it by hand while working on it,
 first make what linking LLVM's C library needs in `chi/llvm`, with `link-llvm.ps1` on Windows or
 `link-llvm.sh` elsewhere:
 

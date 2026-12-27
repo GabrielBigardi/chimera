@@ -6,9 +6,9 @@ Builds chi from this repository and installs it, so `chi` works from any termina
 Builds the C runtime with CMake and chi with scripts/build-chi.ps1, puts them into <Prefix>/bin
 (replacing what was there) with the standard library and LLVM's library, records where clang is
 in <Prefix>/bin/toolchain.json, checks the installed chi with no CHIMERA_* variables set, and adds
-<Prefix>/bin to your PATH. Run it again after pulling changes to update chi. It needs the .NET 10
-SDK for the C# compiler that builds chi first, CMake, Ninja and LLVM 20 (on Windows,
-scripts/setup-llvm-windows.ps1 downloads LLVM into .tools). chi itself doesn't need .NET.
+<Prefix>/bin to your PATH. Run it again after pulling changes to update chi. It needs CMake, Ninja
+and LLVM 20 (on Windows, scripts/setup-llvm-windows.ps1 downloads LLVM into .tools), and downloads
+the released chi that builds this one.
 
 It also builds the target kits this machine can build, for chi build --target (the Windows kits on
 Windows, this machine's Linux kit on Linux), and installs them in <Prefix>/bin/targets with any

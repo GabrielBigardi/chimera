@@ -12,8 +12,8 @@ The compiler implements the language described in the specification, from variab
 and functions through structs, enums, interfaces, generics, classes, errors and
 concurrency, plus modules, local packages, the `std` library and the `chi` tools.
 It's written in Chimera itself, in [`selfhost/`](selfhost), and uses the LLVM 20 C API. The
-runtime is C11. The first compiler, in C# on .NET 10 ([`compiler/`](compiler)), still builds it
-the first time and checks it in the tests. LLVM's major version is checked before code generation; Windows
+runtime is C11. Each `chi` is built by the last one released before it. The first compiler, in C#
+on .NET 10 ([`compiler/`](compiler)), remains for the tests, which compare the two. LLVM's major version is checked before code generation; Windows
 uses LLVM 20.1.8 and verifies downloaded archives against the official release's
 SHA-256 digest. Linux and macOS install the LLVM 20 packages, allowing patch updates
 within that major version.
@@ -137,9 +137,9 @@ With the prerequisites below in place, install `chi` from this repository:
 ./scripts/install.ps1
 ```
 
-This `chi` is the compiler written in Chimera ([`selfhost/`](selfhost)), as in every release
-since 0.7.0. The C# compiler builds it first, and then it builds itself; the two must be the same. The script
-also builds the runtime, puts both into `~/.chimera/bin` with the standard library and LLVM 20's
+This `chi` is the compiler written in Chimera ([`selfhost/`](selfhost)). The script downloads a
+released `chi` from GitHub to build it with, and then it builds itself, twice; those two must be the
+same. The script also builds the runtime, puts both into `~/.chimera/bin` with the standard library and LLVM 20's
 library, records where clang is in `~/.chimera/bin/toolchain.json`, checks that the
 installed `chi` builds a program with no `CHIMERA_*` variables set, and adds
 `~/.chimera/bin` to your user `PATH` on Windows (on Linux and macOS it prints the line
@@ -228,8 +228,9 @@ which `scripts/fetch-wasi.sh` downloads.
 
 ## Build and test
 
-Install a .NET 10 SDK, CMake 3.24 or newer, Ninja, LLVM 20 (including its shared C API
-library and Clang, plus LLD on Windows), and your platform's C SDK. On Windows, install Visual Studio 2022
+Install CMake 3.24 or newer, Ninja, LLVM 20 (including its shared C API
+library and Clang, plus LLD on Windows), and your platform's C SDK. The tests also need a .NET 10
+SDK, since they compare `chi` with the first compiler, in C#; `scripts/install.ps1` doesn't. On Windows, install Visual Studio 2022
 Build Tools with the C++ tools and Windows SDK matching the target architecture.
 On macOS, install Xcode Command Line Tools. PowerShell 7 (`pwsh`) runs the build script
 on all three operating systems.
@@ -263,7 +264,7 @@ Set these variables to your installed files before invoking `scripts/build.ps1`:
 | `CHIMERA_RUNTIME_LIBRARY` | Optional override for the built C runtime archive |
 
 The build script compiles and tests the C runtime, restores locked NuGet packages,
-builds the compiler with warnings treated as errors, and runs every xUnit test.
+builds the C# compiler with warnings treated as errors, and runs every xUnit test.
 There are no optional skips for a missing LLVM installation. `-Publish` also builds
 `chi`, the compiler in Chimera, with [`scripts/build-chi.ps1`](scripts/build-chi.ps1): a folder
 with everything it needs besides Clang and the platform C SDK, and nothing of .NET. It uses
@@ -271,13 +272,13 @@ that `chi` to run Hello, world!, a local package, and its Chimera tests, and wri
 `artifacts/chi-<RID>.tar.gz`. Except on Windows x64, which has LLVM's own release, LLVM's library
 comes from the libLLVM package on nuget.org, which needs nothing else from the system.
 
-For example, after building on Windows:
+To try a change to the compiler, install it from this repository, or build it into a folder of its
+own and run it from there:
 
 ```powershell
-$env:CHIMERA_RUNTIME_LIBRARY = "$PWD/build/Debug/lib/chimera_runtime.lib"
-dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll check tests/run/hello.chi
-dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll run tests/run/hello.chi
-dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll build tests/run/hello.chi --target linux-arm64 -o build/hello
+./scripts/build-chi.ps1 -Output build/new-chi -Runtime build/Release/lib/chimera_runtime.lib -Llvm $env:CHIMERA_LLVM_LIBRARY
+./build/new-chi/chi run tests/run/hello.chi
+./build/new-chi/chi build tests/run/hello.chi --target linux-arm64 -o build/hello
 ```
 
 `--target` links with the kits in `CHIMERA_TARGETS`, when it's set, or in `targets` next to
@@ -291,9 +292,9 @@ for other builds.
 Format and document a package with:
 
 ```powershell
-dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll fmt examples/local-packages/application
-dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll fmt examples/local-packages/application --check
-dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll doc examples/local-packages/greeter
+chi fmt examples/local-packages/application
+chi fmt examples/local-packages/application --check
+chi doc examples/local-packages/greeter
 ```
 
 `chi fmt` only reformats source that compiles, and it refuses to write a file whose
@@ -324,9 +325,9 @@ Each directory under [`examples/`](examples) is a package with doc comments and 
 Run an example and its tests, from the repository root:
 
 ```powershell
-dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll run examples/calculator
-dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll run examples/calculator -- "2 ^ 10" "1 / 0"
-dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll test examples/calculator
+chi run examples/calculator
+chi run examples/calculator -- "2 ^ 10" "1 / 0"
+chi test examples/calculator
 ```
 
 ## Performance
@@ -380,7 +381,7 @@ as `defer`) and a client for the server, and no dependencies. `editors/vscode/pa
 `artifacts/chimera-<version>.vsix`; install that with
 `code --install-extension artifacts/chimera-<version>.vsix`. The extension runs the `chi`
 that `scripts/install.ps1` installed, or `chi` on `PATH`; the `chimera.server.command`
-setting can name another command, such as `["dotnet", "C:/path/to/chi.dll", "lsp"]`.
+setting can name another command, such as `["C:/path/to/chi", "lsp"]`.
 Other editors can run `chi lsp` for files with the `.chi` extension.
 
 ### Debugging
@@ -472,9 +473,9 @@ Commit `chimera.lock` with your application. Fetched packages are cached by comm
 Try the [local package example](examples/local-packages/application/src/main.chi):
 
 ```powershell
-dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll run examples/local-packages/application -- "Ada"
-dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll test examples/local-packages/application
-dotnet compiler/Chimera.Cli/bin/Debug/net10.0/chi.dll test examples/local-packages/application --filter "copies"
+chi run examples/local-packages/application -- "Ada"
+chi test examples/local-packages/application
+chi test examples/local-packages/application --filter "copies"
 ```
 
 `chi run -- args...` forwards arguments to `main(args: string[])`, including Unicode
@@ -491,7 +492,7 @@ timeout, configurable with `--timeout seconds`; captured output is shown for fai
 [The GitHub Actions workflow](.github/workflows/ci.yml) runs on pushes, pull requests
 and manual dispatch. Each platform runs both Debug and Release builds:
 
-| Platform | Architecture | Native runner | .NET RID |
+| Platform | Architecture | Native runner | Target |
 | --- | --- | --- | --- |
 | Windows | x64 | `windows-2022` | `win-x64` |
 | Windows | ARM64 | `windows-11-arm` | `win-arm64` |
