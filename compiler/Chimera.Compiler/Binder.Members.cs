@@ -426,7 +426,7 @@ public sealed partial class Binder
     {
         var definition = contract.Definition ?? contract;
         var map = Substitution(definition.TypeParameters, contract.Arguments);
-        map[definition] = type;
+        map[definition] = contract;
         var missing = new List<string>();
         foreach (var requirement in definition.Methods.Values)
         {

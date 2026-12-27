@@ -1,0 +1,66 @@
+/// Interfaces whose members use the interface itself (13.2): what's given and returned is any value that implements it, also
+/// in a generic interface.
+interface Shape
+{
+    area: int
+    larger(other: Shape): Shape
+    twice(): Shape[] => [this, this]
+}
+
+struct Square impl Shape
+{
+    side: int
+    name: string = "square"
+    area: int => side * side
+    larger(other: Shape): Shape => other.area > area ? other : this
+}
+
+class Tile impl Shape
+{
+    width: int
+    area: int => width
+    larger(other: Shape): Shape => other.area > area ? other : this
+}
+
+interface Linked<T>
+{
+    value: T
+    next(): Linked<T>?
+}
+
+struct Link impl Linked<int>
+{
+    value: int
+    rest: int[] = []
+    next(): Linked<int>? => rest.isEmpty ? null : Link(value: rest[0], rest: rest.slice(1))
+}
+
+function values<T>(from: Linked<T>): T[]
+{
+    mut var found: T[] = []
+    mut var link: Linked<T>? = from
+    while (link != null)
+    {
+        found.push(link.value)
+        link = link.next()
+    }
+    return found
+}
+
+function largest(shapes: Shape[]): Shape?
+{
+    mut var best: Shape? = null
+    for (shape in shapes) { best = best == null ? shape : shape.larger(best) }
+    return best
+}
+
+function main()
+{
+    var square: Shape = Square(side: 3)
+    var tile: Shape = Tile(width: 12)
+    print("{square.larger(tile).area} {tile.larger(square).area} {square.larger(square).area}")
+    print(Square(side: 5).larger(tile).area)
+    print(square.twice().map(shape => shape.larger(tile).area))
+    print(largest([Square(side: 2), Tile(width: 20), Square(side: 4)])?.area ?? 0)
+    print(values<int>(Link(value: 1, rest: [2, 3])))
+}

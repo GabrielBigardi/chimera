@@ -824,7 +824,7 @@ public sealed partial class Binder
             if (contract?.Definition is { } definition) { foreach (var (parameter, argument) in definition.TypeParameters.Zip(contract.Arguments)) { map[parameter] = argument; } }
             if (type.Kind is TypeKind.Interface or TypeKind.TypeParameter) { dispatch = true; }
             else if (contract is not null) { receiver = new BoundConversion(receiver, contract, false, receiver.Span); }
-            map[owner] = type;
+            map[owner] = contract ?? owner;
         }
         else if (type.Definition is { } definition)
         {

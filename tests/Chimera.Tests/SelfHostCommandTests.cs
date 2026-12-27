@@ -229,7 +229,7 @@ public sealed class SelfHostCommandTests(SelfHostCommandTests.Command chi)
         twins.Copy(Path.Combine(AppContext.BaseDirectory, "examples", "quill"), "quill");
         twins.Write("app/chimera.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n");
         twins.Write("app/src/main.chi", "/// Shapes. They have areas,\n/// é too.\n\nexport enum Shape: int impl Hashable\n{\n    /// Round.\n    Circle = 1\n    Square\n    private hidden(): int => 1\n    static var count: int = 2\n}\n\n" +
-            "/// Joined\n/// lines.\n@intrinsic(\"none\")\nexport function long(\n    first: (int) => int = value => value,\n    second: string = \"a) => { b\",\n): string => second\n\nexport var limits := [1, 2]\nfunction unseen() { }\n");
+            "/// Joined\n/// lines.\n@intrinsic(\"none\")\nexport function long(\n    first: (int) => int = value => value,\n    second: string = \"a) => \\{ b\",\n): string => second\n\nexport var limits := [1, 2]\nfunction unseen() { }\n");
         twins.Write("app/src/empty.chi", "function unseen() { }\n");
         twins.Write("app/src/deep/more.chi", "export interface Named<T>\n{\n    name: string\n    /// Says `it`.\n    say(value: T): T\n}\n\nexport extension string { loud(): string => toUpper() }\n\nexport class Box<T> { mut value: T\n    private inside: int = 0 }\n");
         foreach (var (inside, arguments, folder) in new[] { ("quill", new[] { "doc" }, "quill/build/doc"), ("", ["doc", "app", "-o", "pages"], "pages"), ("", ["doc", "--std"], "build/std-doc") })

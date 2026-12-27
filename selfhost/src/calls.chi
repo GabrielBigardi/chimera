@@ -704,7 +704,7 @@ export extension Binder
         }
         var contract := kindOf(type) == .Interface ? type : contractOf(type, owner)
         mut var map: Map<TypeId, TypeId> = contract == null ? [:] : argumentsOf(contract)
-        map[owner] = type
+        map[owner] = contract ?? owner
         var dispatch := kindOf(type) == .Interface || kindOf(type) == .TypeParameter
         var receiver := dispatch || contract == null ? value : made(.Conversion(value, false), contract, value.span)
         return bindDirectCall(id, receiver, arguments, span, expected, map, dispatch)

@@ -72,7 +72,9 @@ class Node
     directory: string
     name: string
     id: int
-    mut dependencies: Map<string, Node> = [:]
+    /// The numbers of the packages it uses, by the names it gives them. Packages can use each other, so if they held each
+    /// other, they would never be freed.
+    mut dependencies: Map<string, int> = [:]
     mut modules: ParsedModule[] = []
     mut libraries: string[] = []
     mut libraryPaths: string[] = []
@@ -82,8 +84,11 @@ class Node
     mut hasDynamicRuntime: bool = false
 
     /// The key of one of its modules among all the program's.
-    key(module: string): string => id == 0 ? module : "package{id}.{module}"
+    key(module: string): string => keyIn(id, module)
 }
+
+function keyIn(package: int, module: string): string =>
+    package == 0 ? module : "package{package}.{module}"
 
 /// Loads the package or file at `location`, or the package around the current directory. `system` chooses the
 /// `[native.<system>]` tables that apply: "windows", "linux" or "macos", this computer's by default. Files that are `open`,
@@ -189,7 +194,10 @@ class Loader
         if (node.modules.any(module => module.name == imported)) { return node.key(imported) }
         var parts := imported.split(".")
         var dependency := node.dependencies[parts[0]]
-        if (dependency != null) { return dependency.key(parts.length == 1 ? "main" : parts.slice(1).join(".")) }
+        if (dependency != null) { return keyIn(
+            dependency,
+            parts.length == 1 ? "main" : parts.slice(1).join("."),
+        ) }
         return node.key(imported)
     }
 
@@ -283,7 +291,7 @@ class Loader
             if (written != null && written.entries.containsKey("git"))
             {
                 var git := gitSource(alias, written, manifest)
-                node.dependencies[alias] = readPackage(resolveGit(alias, git, commits, fetching))
+                node.dependencies[alias] = readPackage(resolveGit(alias, git, commits, fetching)).id
                 continue
             }
             var place := written?.text("path")
@@ -292,6 +300,7 @@ class Loader
                 throw PackageError(message: "dependency {alias} must use \{ path = \"../package\" \} or \{ git = \"url\", tag = \"v1.0.0\" \}")
             }
             node.dependencies[alias] = readPackage(path.normalize(path.join(node.directory, place)))
+                .id
         }
     }
 

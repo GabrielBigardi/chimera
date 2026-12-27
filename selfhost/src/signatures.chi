@@ -401,7 +401,7 @@ export extension Binder
     {
         var definition := info(contract).definition ?? contract
         mut var replaced := substitution(info(definition).typeParameters, info(contract).arguments)
-        replaced[definition] = type
+        replaced[definition] = contract
         mut var missing: string[] = []
         for (required in info(definition).methods.values)
         {

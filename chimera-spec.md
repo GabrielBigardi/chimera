@@ -1575,7 +1575,7 @@ struct Todo impl Describable, Comparable<Todo>
 
 - Structs, enums and classes list the interfaces they implement after `impl`, separated by commas.
 - A type must implement every interface member that has no default (CHI0037).
-- **[Proposed]** An implementing method has the parameter and return types that the interface declares, and `mut` on the same parameters (CHI0037).
+- **[Proposed]** An implementing method has the parameter and return types that the interface declares, and `mut` on the same parameters (CHI0037). An interface's own name in its members means the interface, not the type that implements it: `copy(): Copyable` returns any `Copyable`. For a method that takes or returns the type itself, give the interface a type parameter for it, as `Comparable<T>` has.
 - Implementing methods aren't marked in any special way: there's no `override`.
 
 ### 13.3 Default implementations [Proposed]

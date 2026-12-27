@@ -239,8 +239,8 @@ internal static class SelfHostPrograms
             press: (int) => int = n => n + limit
             node: Node? = null
 
-            copy(): Stamp => this
-            merged(other: Stamp): int => other.ink
+            copy(): Copyable => this
+            merged(other: Copyable): int => ink
             mut clear() { node = null }
             mut wiped(): bool
             {
@@ -260,7 +260,7 @@ internal static class SelfHostPrograms
             mut next(): int? => turns > 3 ? null : turns
         }
 
-        function dup<T impl Copyable>(item: T): T => item.copy()
+        function dup<T impl Copyable>(item: T): Copyable => item.copy()
         function later<T>(make: () => T, then: (T) => int): int => then(make())
         function second<A, B>(pair: (A, B)): B => pair is (_, last) ? last : panic("")
         function keysOf<K impl Hashable, V>(map: Map<K, V>): K[] => map.keys
@@ -363,7 +363,7 @@ internal static class SelfHostPrograms
     // More without errors, for what null checks prove, inference and constants.
     public static readonly string[] MoreRight =
     [
-        "print(3.squared())\nprint(env.programPath.length)", "var limit := \"local\"\nvar s := Stamp()\nprint(s.ink + s.press(2) + s.boxes.value)\nprint(limit.length)", "print(Stamp().copy().ink + dup(Stamp()).ink)\nvar c: Copyable = Stamp()\nprint(c.merged(Stamp()) + Stamp().merged(Stamp()))",
+        "print(3.squared())\nprint(env.programPath.length)", "var limit := \"local\"\nvar s := Stamp()\nprint(s.ink + s.press(2) + s.boxes.value)\nprint(limit.length)", "print(Stamp().copy().merged(Stamp()) + dup(Stamp()).merged(Stamp()))\nvar c: Copyable = Stamp()\nprint(c.merged(Stamp()) + Stamp().merged(Stamp()))",
         "print(later(() => 1, n => n))\nprint(later(make: () => \"a\", then: t => t.length))\nprint(later(then: (n: int) => n + 1, make: () => 1))\nprint(apply(3, work))\nprint([1].map(work))", "print(second((1, \"a\")))\nprint(keysOf(byKey))\nprint(keysOf([1: \"a\"])[0])", "mut var c := Cell(value: 1)\nc.value = 2\nvar d := Cell<float>(value: 1)\nvar e: Cell<string> = Cell(value: \"a\", links: [])\nprint(c.value + e.links.length)\nprint(d.value)",
         "var b: Box<int> = .of(value: 1)\nvar p: Point = .origin()\nprint(b.value + p.x)", "mut var arr: int[3] = [1, 2, 3]\narr[0] = 2\narr[1] += arr[0]\nprint(arr as float[3])\nunsafe\n{\nprint(arr.pointer[0])\nprint((3 as usize) as u8* == null)\n}", "for (i in Dial(turns: 1)) { print(i) }\nfor (i in Dial()) { print(i) }\nfor (i in Countdown(left: 1)) { print(i) }",
         "lock (total) { total += 1 }\nprint(await spawn work(1))\nunsafe { print(1) }", "var tree: Tree<int> = .Leaf(value: 1)\nspawn takeTree(tree)\nprint(Shape.Empty.toJson())\nprint(Shape.fromJson(\"\"))\nprint(tree == .Leaf(value: 1))", "var f: float = switch (limit)\n{\n1 => 1\n_ => 2.5\n}\nvar o: int? = switch (limit)\n{\n1 => null\n_ => 3\n}\nvar d: Describable = switch (limit)\n{\n1 => panic(\"\")\n_ => origin\n}\nprint(f)\nprint(o ?? d.size)",

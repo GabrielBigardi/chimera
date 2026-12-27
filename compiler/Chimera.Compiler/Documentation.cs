@@ -83,12 +83,12 @@ public static class Documentation
         var lines = source.Text.Split('\n');
         var line = source.GetLine(span).Line - 1;
         var text = lines[line].Trim();
-        var depth = text.Count(c => c == '(') - text.Count(c => c == ')');
+        var depth = OpenParentheses(text);
         while (depth > 0 && line + 1 < lines.Length)
         {
             var next = lines[++line].Trim();
             text += (text.EndsWith('(') || next.StartsWith(')') ? "" : " ") + next;
-            depth += next.Count(c => c == '(') - next.Count(c => c == ')');
+            depth += OpenParentheses(next);
         }
         text = Regex.Replace(text, @",\s*\)", ")");
         var body = BodyStart(text);
@@ -104,6 +104,23 @@ public static class Documentation
         if (comment.Length > 0) { page.Append('\n').Append(comment).Append('\n'); }
     }
 
+    // How many parentheses a line leaves open, not counting those in its texts and characters.
+    private static int OpenParentheses(string text)
+    {
+        var (open, quote) = (0, '\0');
+        for (var index = 0; index < text.Length; index++)
+        {
+            var character = text[index];
+            if (quote != '\0')
+            {
+                if (character == '\\') { index++; }
+                else if (character == quote) { quote = '\0'; }
+            }
+            else if (character is '"' or '\'') { quote = character; }
+            else { open += character == '(' ? 1 : character == ')' ? -1 : 0; }
+        }
+        return open;
+    }
     // Where a declaration's body starts on its line: a `=>` or a `{` outside parentheses, brackets
     // and strings, so a function type's own `=>` and an object-literal default stay in.
     private static int BodyStart(string text)

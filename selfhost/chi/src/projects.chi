@@ -247,6 +247,20 @@ export function writeDocumentation(arguments: string[])
         throw CommandError(message: "chi doc --std documents the standard library, not a package")
     }
     var package := isStandard ? null : loadPackage(place)
+    // A file that can't be read would only look as if it exported nothing.
+    mut var isReadable := true
+    for (module in package?.modules ?? [])
+    {
+        for (error in module.syntax.errors)
+        {
+            report(module.source, error)
+            isReadable = false
+        }
+    }
+    if (!isReadable)
+    {
+        throw InvalidProgram()
+    }
     var pages := package == null ? documentLibrary(libraryModules()) : documentPackage(
         package.name,
         package.modules,
