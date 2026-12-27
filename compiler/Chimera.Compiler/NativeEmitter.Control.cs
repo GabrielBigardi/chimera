@@ -93,6 +93,8 @@ internal sealed partial class NativeEmitter
                 if (finalizer >= 0) { EmitFinalizers(finalizer); }
                 if (F.Dead) { break; }
                 CleanupScopes(loop.ScopeDepth);
+                // The statements around the jump hold values too: the error of a `catch`, or what a `switch` chooses by.
+                CleanupTemps(loop.TempDepth, keepsPointers: true);
                 F.Branch(jump.IsBreak ? loop.Break : loop.Continue);
                 break;
             }
@@ -254,7 +256,7 @@ internal sealed partial class NativeEmitter
         Protected([loop.Condition], () => condition = EmitExpression(loop.Condition));
         if (!F.Dead) { F.Branch(condition.Ir, body, end); }
         F.Mark(body);
-        current.Loops.Add(new(loop.Label, end, check, current.Scopes.Count));
+        current.Loops.Add(new(loop.Label, end, check, current.Scopes.Count, current.Temps.Count));
         EmitBlock(loop.Body);
         current.Loops.RemoveAt(current.Loops.Count - 1);
         if (!F.Dead) { F.Branch(check); }
@@ -315,7 +317,7 @@ internal sealed partial class NativeEmitter
         var condition = F.Value($"or i1 {before}, {F.Value($"and i1 {inclusive}, {equal}")}");
         F.Branch(condition, body, end);
         F.Mark(body);
-        current.Loops.Add(new(loop.Label, end, step, current.Scopes.Count));
+        current.Loops.Add(new(loop.Label, end, step, current.Scopes.Count, current.Temps.Count));
         EmitBlock(loop.Body, () =>
         {
             Value element;
@@ -397,11 +399,13 @@ internal sealed partial class NativeEmitter
         RawCall("void", "chi_error_frame", "ptr " + error, "ptr " + String(symbol.Module.Syntax.Source.Path),
             "i64 " + line, "i64 " + column, "ptr " + String(symbol.Test?.Name ?? symbol.DisplayName), "i32 " + (thrown ? "1" : "0"));
     }
-    private void CleanupTemps(int depth)
+    private void CleanupTemps(int depth, bool keepsPointers = false)
     {
         for (var index = current.Temps.Count - 1; index >= depth; index--)
         {
             var temp = current.Temps[index];
+            // What a pointer points into stays until the function returns.
+            if (keepsPointers && current.Kept.Contains(temp.Ir)) { continue; }
             ReleaseRaw(F.Value($"load {T(temp.Type)}, ptr {temp.Ir}"), temp.Type);
             F.Emit($"store {T(temp.Type)} zeroinitializer, ptr {temp.Ir}");
         }
@@ -420,7 +424,7 @@ internal sealed partial class NativeEmitter
         else
         {
             CleanupAll();
-            EmitReturn(current.Symbol!.ReturnType == Types.Void ? null : "zeroinitializer");
+            EmitReturn(NoValue(current.Symbol!.ReturnType) ? null : "zeroinitializer");
         }
     }
     private void EmitFinalizers(int depth)

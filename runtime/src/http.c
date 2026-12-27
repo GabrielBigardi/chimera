@@ -84,7 +84,7 @@ static void report_windows(DWORD error)
 {
     int status = error == ERROR_WINHTTP_TIMEOUT ? status_timeout :
         error == ERROR_WINHTTP_INVALID_URL || error == ERROR_WINHTTP_UNRECOGNIZED_SCHEME ? status_invalid_url :
-        error == ERROR_WINHTTP_NAME_NOT_RESOLVED || error == ERROR_WINHTTP_CANNOT_CONNECT || error == ERROR_WINHTTP_CONNECTION_ERROR ? status_connect : status_other;
+        error == ERROR_WINHTTP_NAME_NOT_RESOLVED || error == ERROR_WINHTTP_CANNOT_CONNECT ? status_connect : status_other;
     /* Messages come in the system's language, so they're read as UTF-16 and stored as UTF-8. */
     wchar_t wide[256] = L"";
     char message[512] = "";
@@ -95,6 +95,50 @@ static void report_windows(DWORD error)
     size_t length = strlen(message);
     while (length > 0 && (message[length - 1] == '\n' || message[length - 1] == '\r' || message[length - 1] == ' ' || message[length - 1] == '.')) { message[--length] = 0; }
     chi_set_status(status, message);
+}
+
+/* WinHTTP's own time limits are for each step, and it only looks at them now and then. So its calls
+   return at once here and say later, from a thread of theirs, how they went, while this thread
+   waits no longer than the whole request may take, as libcurl does. */
+typedef struct
+{
+    HANDLE stepped, closed;
+    ULONGLONG deadline;
+    DWORD error, length;
+} http_progress;
+
+static void CALLBACK on_progress(HINTERNET request, DWORD_PTR context, DWORD status, void *information, DWORD length)
+{
+    http_progress *progress = (http_progress *)context;
+    (void)request;
+    if (!progress) { return; }
+    switch (status)
+    {
+        case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+        case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+            break;
+        case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+            progress->length = length;
+            break;
+        case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+            progress->error = ((WINHTTP_ASYNC_RESULT *)information)->dwError;
+            break;
+        case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+            (void)SetEvent(progress->closed);
+            return;
+        default:
+            return;
+    }
+    (void)SetEvent(progress->stepped);
+}
+
+/* How the step that `started` tells about went: 0 or a WinHTTP error. */
+static DWORD finish_step(http_progress *progress, BOOL started)
+{
+    if (!started) { return GetLastError(); }
+    ULONGLONG now = GetTickCount64();
+    DWORD left = now < progress->deadline ? (DWORD)(progress->deadline - now) : 0;
+    return WaitForSingleObject(progress->stepped, left) == WAIT_OBJECT_0 ? progress->error : ERROR_WINHTTP_TIMEOUT;
 }
 
 int64_t chi_http_request(chi_string *method, chi_string *url, chi_list *body, chi_string *headers, int64_t timeout_ms)
@@ -121,13 +165,19 @@ int64_t chi_http_request(chi_string *method, chi_string *url, chi_list *body, ch
     host[parts.dwHostNameLength] = 0;
     const wchar_t *path = parts.dwUrlPathLength + parts.dwExtraInfoLength > 0 ? parts.lpszUrlPath : L"/";
     chi_blocking_begin();
-    HINTERNET session = WinHttpOpen(L"Chimera", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    int timeout = timeout_ms > 0 && timeout_ms < 0x7fffffff ? (int)timeout_ms : 30000;
+    http_progress progress = { 0 };
+    char chunk[16384];
+    progress.deadline = GetTickCount64() + (ULONGLONG)timeout;
+    progress.stepped = CreateEventW(NULL, FALSE, FALSE, NULL);
+    progress.closed = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!progress.stepped || !progress.closed) { chi_trap("out of memory", 13); }
+    HINTERNET session = WinHttpOpen(L"Chimera", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
     HINTERNET connection = NULL, request = NULL;
     DWORD failure = 0;
     if (!session) { failure = GetLastError(); }
     else
     {
-        int timeout = timeout_ms > 0 && timeout_ms < 0x7fffffff ? (int)timeout_ms : 30000;
         (void)WinHttpSetTimeouts(session, timeout, timeout, timeout, timeout);
         connection = WinHttpConnect(session, host, parts.nPort, 0);
         if (!connection) { failure = GetLastError(); }
@@ -140,14 +190,23 @@ int64_t chi_http_request(chi_string *method, chi_string *url, chi_list *body, ch
     }
     if (request)
     {
+        DWORD_PTR context = (DWORD_PTR)&progress;
+        if (!WinHttpSetOption(request, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof context) ||
+            WinHttpSetStatusCallback(request, on_progress, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES, 0) == WINHTTP_INVALID_STATUS_CALLBACK)
+        {
+            failure = GetLastError();
+            (void)SetEvent(progress.closed);
+        }
+    }
+    if (request && !failure)
+    {
         DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_ALL;
         (void)WinHttpSetOption(request, WINHTTP_OPTION_DECOMPRESSION, &decompression, sizeof decompression);
         DWORD length = (DWORD)chi_list_length(body);
-        if (!WinHttpSendRequest(request, wide_headers ? wide_headers : WINHTTP_NO_ADDITIONAL_HEADERS, wide_headers ? (DWORD)-1L : 0,
-                length ? chi_list_data(body) : WINHTTP_NO_REQUEST_DATA, length, length, 0) ||
-            !WinHttpReceiveResponse(request, NULL))
-        { failure = GetLastError(); }
-        else
+        failure = finish_step(&progress, WinHttpSendRequest(request, wide_headers ? wide_headers : WINHTTP_NO_ADDITIONAL_HEADERS, wide_headers ? (DWORD)-1L : 0,
+            length ? chi_list_data(body) : WINHTTP_NO_REQUEST_DATA, length, length, (DWORD_PTR)&progress));
+        if (!failure) { failure = finish_step(&progress, WinHttpReceiveResponse(request, NULL)); }
+        if (!failure)
         {
             DWORD code = 0, size = sizeof code;
             if (WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &size, WINHTTP_NO_HEADER_INDEX))
@@ -169,14 +228,27 @@ int64_t chi_http_request(chi_string *method, chi_string *url, chi_list *body, ch
                 }
                 free(raw);
             }
-            char chunk[16384];
-            DWORD read = 0;
-            while (WinHttpReadData(request, chunk, sizeof chunk, &read) && read > 0) { http_append(&received[0], chunk, read); }
+            while (!(failure = finish_step(&progress, WinHttpReadData(request, chunk, sizeof chunk, NULL))) && progress.length > 0)
+            { http_append(&received[0], chunk, progress.length); }
+            /* WinHTTP takes a body that ends too soon as a whole one. It leaves out the length of those it decompresses. */
+            ULONGLONG expected = 0;
+            size = sizeof expected;
+            if (!failure && code != 204 && code != 304 && wcscmp(wide_method, L"HEAD") != 0 &&
+                WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_HEADER_NAME_BY_INDEX, &expected, &size, WINHTTP_NO_HEADER_INDEX) &&
+                received[0].length < expected)
+            { failure = ERROR_WINHTTP_CONNECTION_ERROR; }
         }
     }
-    if (request) { WinHttpCloseHandle(request); }
+    if (request)
+    {
+        /* A step may still be under way, with `chunk` or the body. It's over once the handle is. */
+        (void)WinHttpCloseHandle(request);
+        (void)WaitForSingleObject(progress.closed, INFINITE);
+    }
     if (connection) { WinHttpCloseHandle(connection); }
     if (session) { WinHttpCloseHandle(session); }
+    (void)CloseHandle(progress.stepped);
+    (void)CloseHandle(progress.closed);
     chi_blocking_end();
     if (failure) { report_windows(failure); status = -1; }
     free(host); free(wide_method); free(wide_url); free(wide_headers);

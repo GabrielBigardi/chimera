@@ -21,19 +21,20 @@ What a program wrote, and the code it ended with.
 - `errorOutput: string`
 - `succeeded: bool`: Whether the program ended with exit code 0.
 
-## `export function run(program: string, arguments: string[] = [], input: string = "", directory: string? = null): Output or ProcessError`
+## `export function run(program: string, arguments: string[] = [], input: string = "", directory: string? = null, environment: Map<string, string?> = [:]): Output or ProcessError`
 
 Runs `program` with `arguments`, waits for it to end and returns what it wrote to its output
 and error streams. The program is found the way a shell finds commands; it reads `input` as
-its standard input, and runs in `directory` when one is given. Other tasks keep running in
-the meantime.
+its standard input, and runs in `directory` when one is given. It has this program's environment
+variables with the changes in `environment`, where `null` leaves one out. Other tasks keep
+running in the meantime.
 
-## `export function runAttached(program: string, arguments: string[] = [], directory: string? = null): int or ProcessError`
+## `export function runAttached(program: string, arguments: string[] = [], directory: string? = null, environment: Map<string, string?> = [:]): int or ProcessError`
 
 Runs `program` with `arguments` as a shell does: with this program's own input, output and error
 streams, so it can talk to the user. Waits for it to end and returns its exit code. It's found
-the way a shell finds commands, and runs in `directory` when one is given. Other tasks keep
-running in the meantime.
+the way a shell finds commands, and runs in `directory` when one is given, with the changes to
+its environment variables that `run` takes. Other tasks keep running in the meantime.
 
 ## `export function exit(code: int): never`
 
@@ -67,8 +68,9 @@ Reading and writing wait for the program without stopping other tasks.
 - `running(): bool`: Whether it's still running.
 - `kill()`: Ends it at once.
 
-## `export function start(program: string, arguments: string[] = [], directory: string? = null, errorOutput: ErrorOutput = .Inherit): Child or ProcessError`
+## `export function start(program: string, arguments: string[] = [], directory: string? = null, errorOutput: ErrorOutput = .Inherit, environment: Map<string, string?> = [:]): Child or ProcessError`
 
 Starts `program` with `arguments` and returns at once, with pipes to its input and output, so
 this program can talk to it while it runs. It's found the way a shell finds commands, and
-runs in `directory` when one is given; `errorOutput` says where its errors go.
+runs in `directory` when one is given, with the changes to its environment variables that `run`
+takes; `errorOutput` says where its errors go.

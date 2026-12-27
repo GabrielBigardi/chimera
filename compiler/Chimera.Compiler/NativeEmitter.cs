@@ -95,7 +95,7 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         public bool PlaceMayBeNull { get; set; }
         public Dictionary<BoundExpression, Func<Place>> PlaceOverrides { get; } = new(ReferenceEqualityComparer.Instance);
     }
-    private sealed record LoopContext(string? Name, string Break, string Continue, int ScopeDepth);
+    private sealed record LoopContext(string? Name, string Break, string Continue, int ScopeDepth, int TempDepth);
     private sealed record ErrorHandler(string Label, int ScopeDepth, int FinallyDepth, int TempDepth);
     private sealed record FinallyContext(BoundBlock Body, int HandlerDepth, int ScopeDepth);
     private FunctionContext current = null!;
@@ -554,7 +554,7 @@ internal sealed partial class NativeEmitter(CompilationUnit unit, TargetPlatform
         }
         EmitBlock(symbol.Body!);
         if (!F.Dead && symbol.ReturnType.Kind == TypeKind.Never) { F.Emit("unreachable"); }
-        if (!F.Dead) { CleanupAll(); EmitReturn(symbol.ReturnType == Types.Void ? null : "zeroinitializer"); }
+        if (!F.Dead) { CleanupAll(); EmitReturn(NoValue(symbol.ReturnType) ? null : "zeroinitializer"); }
         functions.Add(F.ToString());
     }
     // `void` and `never` calls give no LLVM value.

@@ -102,7 +102,7 @@ export extension Emitter
         }
         cleanUp()
         var symbol := current.symbol
-        leaveFunction(symbol != null && kindOf(functionOf(symbol).returnType) == .Void ? null : "zeroinitializer")
+        leaveFunction(symbol != null && hasNoValue(functionOf(symbol).returnType) ? null : "zeroinitializer")
     }
 
     // Code that runs however a block is left

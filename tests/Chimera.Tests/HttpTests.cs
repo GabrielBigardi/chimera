@@ -67,7 +67,7 @@ public sealed class HttpTests
                 "/size" => ("200 OK", "", $"{raw.Length} bytes, first {(raw.Length > 0 ? raw[0] : -1)}, last {(raw.Length > 0 ? raw[^1] : -1)}"),
                 _ => ("404 Not Found", "", "not here")
             };
-            if (path == "/slow") { await Task.Delay(5000); }
+            if (path == "/slow") { await Task.Delay(3000); }
             var bytes = path == "/binary" ? Enumerable.Range(0, 256).Select(value => (byte)value).ToArray() : Encoding.UTF8.GetBytes(text);
             var response = $"HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\n{extra}Content-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
             try
@@ -130,11 +130,12 @@ public sealed class HttpTests
                 {
                     print("unexpected: {error}")
                 }
-                for (url in [base + "/slow", "http://127.0.0.1:1/", "not a url"])
+                // Windows tries a port that nobody listens on for two seconds.
+                for ((url, limit) in [(base + "/slow", 0.5), ("http://127.0.0.1:1/", 20), ("not a url", 1)])
                 {
                     try
                     {
-                        http.request("GET", url, timeout: 0.5)
+                        http.request("GET", url, timeout: limit)
                     }
                     catch (error: http.HttpError)
                     {

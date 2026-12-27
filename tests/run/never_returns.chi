@@ -19,6 +19,52 @@ function parsePort(text: string): int
 
 function pick(flag: bool): string => flag ? "yes" : fail("no choice")
 
+struct Refused impl Error
+{
+    message: string
+}
+
+// One that throws doesn't return either.
+function refuse(reason: string): never => throw Refused(message: reason)
+
+function refuseLarge(size: int): never
+{
+    defer print("refused {size}")
+    if (size > 10)
+    {
+        refuse("too large")
+    }
+    throw Refused(message: "too small")
+}
+
+function checked(size: int): int => size == 10 ? size : refuseLarge(size)
+
+function attempt(size: int): string
+{
+    try
+    {
+        return "{checked(size)}"
+    }
+    catch (error: Refused)
+    {
+        return error.message
+    }
+}
+
+function later(): string
+{
+    var task := spawn refuse("by a task")
+    try
+    {
+        await task
+    }
+    catch (error: Refused)
+    {
+        return error.message
+    }
+    return "not refused"
+}
+
 function forever(): never
 {
     mut var count := 0
@@ -37,5 +83,6 @@ function main()
 {
     print(parsePort("8080"))
     print(pick(true))
+    print("{attempt(10)}, {attempt(11)}, {attempt(9)}, {later()}")
     forever()
 }

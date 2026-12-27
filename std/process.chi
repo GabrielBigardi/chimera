@@ -28,7 +28,13 @@ export struct Output
 }
 
 @intrinsic("chi_process_run")
-function runProgram(program: string, arguments: string[], input: string, directory: string): int
+function runProgram(
+    program: string,
+    arguments: string[],
+    input: string,
+    directory: string,
+    environment: string[],
+): int
 
 @intrinsic("chi_process_output")
 function takeOutput(): string
@@ -42,18 +48,44 @@ function status(): int
 @intrinsic("chi_std_message")
 function reason(): string
 
+/// Changes to the environment variables as the runtime takes them: `NAME=value`, or `NAME` to leave one out.
+function changes(program: string, environment: Map<string, string?>): string[] or ProcessError
+{
+    mut var entries: string[] = []
+    for ((name, value) in environment)
+    {
+        if (name.isEmpty || name.contains("="))
+        {
+            throw .Failed(
+                program,
+                "the name of an environment variable can't be empty or contain `=`",
+            )
+        }
+        entries.push(value == null ? name : "{name}={value}")
+    }
+    return entries
+}
+
 /// Runs `program` with `arguments`, waits for it to end and returns what it wrote to its output
 /// and error streams. The program is found the way a shell finds commands; it reads `input` as
-/// its standard input, and runs in `directory` when one is given. Other tasks keep running in
-/// the meantime.
+/// its standard input, and runs in `directory` when one is given. It has this program's environment
+/// variables with the changes in `environment`, where `null` leaves one out. Other tasks keep
+/// running in the meantime.
 export function run(
     program: string,
     arguments: string[] = [],
     input: string = "",
     directory: string? = null,
+    environment: Map<string, string?> = [:],
 ): Output or ProcessError
 {
-    var exitCode := runProgram(program, arguments, input, directory ?? "")
+    var exitCode := runProgram(
+        program,
+        arguments,
+        input,
+        directory ?? "",
+        changes(program, environment),
+    )
     var code := status()
     var output := takeOutput()
     var errorOutput := takeErrorOutput()
@@ -70,15 +102,22 @@ export function run(
 
 /// Runs `program` with `arguments` as a shell does: with this program's own input, output and error
 /// streams, so it can talk to the user. Waits for it to end and returns its exit code. It's found
-/// the way a shell finds commands, and runs in `directory` when one is given. Other tasks keep
-/// running in the meantime.
+/// the way a shell finds commands, and runs in `directory` when one is given, with the changes to
+/// its environment variables that `run` takes. Other tasks keep running in the meantime.
 export function runAttached(
     program: string,
     arguments: string[] = [],
     directory: string? = null,
+    environment: Map<string, string?> = [:],
 ): int or ProcessError
 {
-    var handle := startChild(program, arguments, directory ?? "", 4)
+    var handle := startChild(
+        program,
+        arguments,
+        directory ?? "",
+        changes(program, environment),
+        4,
+    )
     if (handle == 0)
     {
         throw status() == 1 ? ProcessError.NotFound(program) : ProcessError.Failed(
@@ -108,7 +147,13 @@ export enum ErrorOutput
 }
 
 @intrinsic("chi_child_start")
-function startChild(program: string, arguments: string[], directory: string, errors: int): int
+function startChild(
+    program: string,
+    arguments: string[],
+    directory: string,
+    environment: string[],
+    errors: int,
+): int
 
 @intrinsic("chi_child_id")
 function childId(handle: int): int
@@ -230,12 +275,14 @@ export struct Child
 
 /// Starts `program` with `arguments` and returns at once, with pipes to its input and output, so
 /// this program can talk to it while it runs. It's found the way a shell finds commands, and
-/// runs in `directory` when one is given; `errorOutput` says where its errors go.
+/// runs in `directory` when one is given, with the changes to its environment variables that `run`
+/// takes; `errorOutput` says where its errors go.
 export function start(
     program: string,
     arguments: string[] = [],
     directory: string? = null,
     errorOutput: ErrorOutput = .Inherit,
+    environment: Map<string, string?> = [:],
 ): Child or ProcessError
 {
     var errors := switch (errorOutput)
@@ -245,7 +292,13 @@ export function start(
         .Capture => 2
         .Discard => 3
     }
-    var handle := startChild(program, arguments, directory ?? "", errors)
+    var handle := startChild(
+        program,
+        arguments,
+        directory ?? "",
+        changes(program, environment),
+        errors,
+    )
     if (handle == 0)
     {
         throw status() == 1 ? ProcessError.NotFound(program) : ProcessError.Failed(

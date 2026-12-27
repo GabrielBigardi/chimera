@@ -42,12 +42,24 @@ export extension Emitter
         var condition := evaluateLocked(loop.condition)
         out.branch(condition.code, body, end)
         out.mark(body)
-        current.loops.push(LoopLabels(name: loop.label, end: end, next: check, scopes: current.scopes.length))
+        enterLoop(loop.label, end, check)
         runBlock(loop.body)
         current.loops.pop()
         out.jump(check)
         out.mark(end)
         forgetLists(cached)
+    }
+
+    /// Notes where `break` and `continue` go from here on, and what's around the loop, which they leave alone.
+    enterLoop(name: string?, end: string, next: string)
+    {
+        current.loops.push(LoopLabels(
+            name: name,
+            end: end,
+            next: next,
+            scopes: current.scopes.length,
+            temporaries: current.temporaries.length,
+        ))
     }
 
     runFor(loop: BoundFor, statement: BoundStatement)
@@ -107,7 +119,7 @@ export extension Emitter
         var last := out.value("and i1 {inclusive}, {equal}")
         out.branch(out.value("or i1 {before}, {last}"), body, end)
         out.mark(body)
-        current.loops.push(LoopLabels(name: loop.label, end: end, next: step, scopes: current.scopes.length))
+        enterLoop(loop.label, end, step)
         runBlock(loop.body, () => beginPass(loop, type, snapshot, at, index))
         current.loops.pop()
         out.jump(step)

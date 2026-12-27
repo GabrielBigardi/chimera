@@ -1,0 +1,189 @@
+/// `break` and `continue` release what the statements they leave hold: caught errors, and what `switch` chooses by. The
+/// test runner checks that nothing is left when the program ends.
+enum Problem impl Error
+{
+    Odd(number: int)
+    TooBig(text: string)
+}
+
+struct Entry
+{
+    name: string
+    values: string[]
+}
+
+function check(i: int): string or Problem
+{
+    if (i > 5)
+    {
+        throw Problem.TooBig("{i} is too big")
+    }
+    if (i % 2 == 1)
+    {
+        throw Problem.Odd(i)
+    }
+    return "even {i}"
+}
+
+function fromCatch(): string
+{
+    mut var seen := ""
+    for (i in 0..<10)
+    {
+        try
+        {
+            seen += check(i) + ", "
+        }
+        catch (problem: Problem)
+        {
+            if (problem is .Odd(_))
+            {
+                continue
+            }
+            seen += problem.message
+            break
+        }
+        seen += "then, "
+    }
+    return seen
+}
+
+function entry(i: int): Entry => Entry(name: "entry {i}", values: ["a{i}", "b{i}"])
+
+function fromSwitch(): string
+{
+    mut var seen := ""
+    mut var i := 0
+    while (true)
+    {
+        i += 1
+        switch ("command {i}")
+        {
+            "command 1" => continue
+            "command 2" =>
+            {
+                seen += "two "
+            }
+            "command 5" => break
+            text =>
+            {
+                switch (entry(i))
+                {
+                    found when i == 3 =>
+                    {
+                        seen += "{found.name} {found.values} "
+                        continue
+                    }
+                    _ =>
+                    {
+                        seen += "{text} "
+                    }
+                }
+            }
+        }
+        seen += "after {i} "
+    }
+    return seen
+}
+
+/// Out of two loops at once, through a `try` with a `finally`, a `catch` and two switches.
+function fromInside(): string
+{
+    mut var seen := ""
+    outer: for (word in ["one", "two", "three"].map(item => "{item}!"))
+    {
+        for (i in 0..<4)
+        {
+            try
+            {
+                switch ("{word}{i}")
+                {
+                    "one!1" => continue outer
+                    "two!2" =>
+                    {
+                        check(9)
+                    }
+                    text =>
+                    {
+                        seen += "{text} "
+                    }
+                }
+            }
+            catch (problem: Problem)
+            {
+                switch (problem.message)
+                {
+                    "" => continue
+                    message =>
+                    {
+                        seen += "[{message}] "
+                        break outer
+                    }
+                }
+            }
+            finally
+            {
+                seen += "{word.length} "
+            }
+        }
+    }
+    return seen
+}
+
+/// A `finally` that jumps gives up the error that was on its way.
+function fromFinally(): int
+{
+    mut var passes := 0
+    for (i in 1..=3)
+    {
+        passes += 1
+        try
+        {
+            check(i * 2 + 1)
+        }
+        catch (_: Problem)
+        {
+            continue
+        }
+        finally
+        {
+            passes += 10
+        }
+        passes += 100
+    }
+    return passes
+}
+
+/// What a pointer points into stays until the function returns.
+function pointed(): u8
+{
+    mut var first: u8*? = null
+    for (i in 0..<3)
+    {
+        switch ("text {i}")
+        {
+            text when i == 1 =>
+            {
+                unsafe
+                {
+                    first = "{text}, kept".cString
+                }
+                break
+            }
+            _ => continue
+        }
+    }
+    unsafe
+    {
+        return first == null ? 0 : *first
+    }
+}
+
+function main()
+{
+    print(fromCatch())
+    print(fromSwitch())
+    print(fromInside())
+    print(fromFinally())
+    print(pointed())
+}

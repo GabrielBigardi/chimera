@@ -158,6 +158,7 @@ export struct LoopLabels
     end: string
     next: string
     scopes: int
+    temporaries: int
 }
 
 /// Where an error goes that's thrown inside a `try`, and what's around the `try`.

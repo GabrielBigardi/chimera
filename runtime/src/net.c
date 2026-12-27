@@ -130,6 +130,24 @@ typedef struct
 static void *tls_server_accept(void *server);
 static void tls_server_drop(void *server);
 
+/* A program that's started while the socket is open mustn't get it too, and keep the connection open. On Windows
+   chi_child_start sees to that. */
+static void keep_here(net_fd fd)
+{
+#ifdef _WIN32
+    (void)fd;
+#else
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+}
+
+static net_fd open_socket(const struct addrinfo *address)
+{
+    net_fd fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+    if (fd != NET_INVALID) { keep_here(fd); }
+    return fd;
+}
+
 static void net_start(void)
 {
 #ifdef _WIN32
@@ -364,7 +382,7 @@ int64_t chi_net_connect(chi_string *host, int64_t port, int64_t timeout_ms)
     chi_blocking_begin();
     for (struct addrinfo *address = addresses; address && connected == NET_INVALID; address = address->ai_next)
     {
-        net_fd fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        net_fd fd = open_socket(address);
         if (fd == NET_INVALID) { error = net_error(); continue; }
         set_blocking(fd, 0);
         if (connect(fd, address->ai_addr, (int)address->ai_addrlen) != 0)
@@ -404,7 +422,7 @@ int64_t chi_net_listen(chi_string *host, int64_t port)
     int error = 0;
     for (struct addrinfo *address = addresses; address && listening == NET_INVALID; address = address->ai_next)
     {
-        net_fd fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        net_fd fd = open_socket(address);
         if (fd == NET_INVALID) { error = net_error(); continue; }
 #ifndef _WIN32
         /* Lets a restarted server take its port back while old connections wind down. Windows
@@ -461,7 +479,7 @@ int64_t chi_net_accept(int64_t handle)
         if (waited != wait_ready) { error = waited == wait_error ? net_error() : 0; break; }
         size = sizeof peer;
         fd = accept(listener->fd, (struct sockaddr *)&peer, &size);
-        if (fd != NET_INVALID) { break; }
+        if (fd != NET_INVALID) { keep_here(fd); break; }
         error = net_error();
         /* Another task took the connection, or it went away before it was accepted. */
         if (would_block(error) || error == NET_ABORTED) { continue; }
@@ -1774,7 +1792,7 @@ int64_t chi_net_udp(chi_string *host, int64_t port)
     int error = 0, family = 0;
     for (struct addrinfo *address = addresses; address && bound == NET_INVALID; address = address->ai_next)
     {
-        net_fd fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        net_fd fd = open_socket(address);
         if (fd == NET_INVALID) { error = net_error(); continue; }
         int off = 0;
         if (address->ai_family == AF_INET6) { setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&off, sizeof off); }

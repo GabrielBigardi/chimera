@@ -1,0 +1,37 @@
+/// A program that's started gets its own streams, but not the files and connections that are open here: it would keep
+/// them open for as long as it runs.
+import std.env
+import std.fs
+import std.io
+import std.net
+import std.process
+
+function main(arguments: string[])
+{
+    if (arguments == ["--wait"])
+    {
+        print("ready")
+        io.readLine()
+        return
+    }
+    var path := "{env.programPath}.held"
+    var listener := net.listen("127.0.0.1", 0)
+    var client := net.connect("127.0.0.1", listener.port)
+    var server := listener.accept()
+    mut var file: fs.File? = fs.open(path, .Write)
+    file?.write("held")
+    var child := process.start(env.programPath, ["--wait"])
+    print(child.readLine() ?? "nothing")
+    server.close()
+    client.setTimeout(5)
+    print("the connection has ended: {client.read().isEmpty}")
+    var port := listener.port
+    listener.close()
+    print("the port is free again: {net.listen("127.0.0.1", port).port == port}")
+    file = null
+    fs.delete(path)
+    print("the file is gone: {!fs.exists(path)}")
+    print("the program still runs: {child.running()}")
+    child.closeInput()
+    print(child.wait())
+}

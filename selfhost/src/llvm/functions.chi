@@ -237,7 +237,7 @@ export extension Emitter
         if (!out.isDead)
         {
             cleanUp()
-            leaveFunction(kindOf(symbol.returnType) == .Void ? null : "zeroinitializer")
+            leaveFunction(hasNoValue(symbol.returnType) ? null : "zeroinitializer")
         }
         finish()
     }

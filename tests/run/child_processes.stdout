@@ -11,6 +11,23 @@ discarded: to output 0
 attached:
 written by the attached program
 exit code: 4
+CHIMERA_ONE: first = ünö
+CHIMERA_TWO: two
+chimera_empty: 
+the rest: true
+nested CHIMERA_ONE: not set
+nested CHIMERA_TWO: 2, changed
+nested chimera_empty: 
+nested the rest: true
+ended: 0
+here: not set
+CHIMERA_ONE: attached
+CHIMERA_TWO: not set
+chimera_empty: not set
+the rest: true
+attached: 0
+true
+true
 sleeping: true
 killed: true false
 not captured: the program's error output isn't captured

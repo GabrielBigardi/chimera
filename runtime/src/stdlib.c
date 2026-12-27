@@ -99,8 +99,16 @@ static FILE *open_file(const char *path, const char *mode)
     FILE *file = _wfopen(wide, wide_mode);
     free(wide);
     return file;
-#else
+#elif defined(__wasi__)
     return fopen(path, mode);
+#else
+    /* A program that's started meanwhile mustn't get the file too. */
+    int flags = mode[0] == 'r' ? O_RDONLY : O_WRONLY | O_CREAT | (mode[0] == 'a' ? O_APPEND : O_TRUNC);
+    int descriptor = open(path, flags | O_CLOEXEC, 0666);
+    if (descriptor < 0) { return NULL; }
+    FILE *file = fdopen(descriptor, mode);
+    if (!file) { int error = errno; (void)close(descriptor); errno = error; }
+    return file;
 #endif
 }
 
@@ -792,14 +800,14 @@ int64_t chi_fs_copy(chi_string *path, chi_string *destination)
     free(wide_from);
     free(wide_to);
 #else
-    int source = open(from, O_RDONLY);
+    int source = open(from, O_RDONLY | O_CLOEXEC);
     struct stat information;
     if (source < 0) { set_status_from_errno(errno); }
     else if (fstat(source, &information) != 0) { set_status_from_errno(errno); }
     else if (S_ISDIR(information.st_mode)) { set_status_from_errno(EISDIR); }
     else
     {
-        int target = open(to, O_WRONLY | O_CREAT | O_TRUNC, information.st_mode & 0777);
+        int target = open(to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, information.st_mode & 0777);
         if (target < 0) { set_status_from_errno(errno); }
         else
         {
@@ -855,17 +863,17 @@ int64_t chi_fs_size(chi_string *path)
 #ifdef __wasi__
 /* WASI 0.1 has no processes: std.process.run and start fail, saying so. */
 static void no_processes(void) { chi_set_status(4, "child processes aren't available in WebAssembly"); }
-int64_t chi_process_run(chi_string *program, chi_list *arguments, chi_string *input, chi_string *directory)
+int64_t chi_process_run(chi_string *program, chi_list *arguments, chi_string *input, chi_string *directory, chi_list *environment)
 {
-    (void)program; (void)arguments; (void)input; (void)directory;
+    (void)program; (void)arguments; (void)input; (void)directory; (void)environment;
     no_processes();
     return -1;
 }
 chi_string *chi_process_output(void) { return chi_string_new("", 0); }
 chi_string *chi_process_error_output(void) { return chi_string_new("", 0); }
-int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *directory, int64_t errors)
+int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *directory, chi_list *environment, int64_t errors)
 {
-    (void)program; (void)arguments; (void)directory; (void)errors;
+    (void)program; (void)arguments; (void)directory; (void)environment; (void)errors;
     no_processes();
     return 0;
 }
@@ -907,6 +915,38 @@ static void buffer_append(byte_buffer *buffer, const char *bytes, size_t length)
 }
 
 #ifdef _WIN32
+/* Starts a program that gets these streams, each of which may be NULL, and nothing else that's open here: neither files
+   and connections, which it would keep open, nor the pipes of another program that's being started. */
+static BOOL start_program(wchar_t *line, DWORD flags, wchar_t *variables, wchar_t *folder, HANDLE input, HANDLE output, HANDLE errors, PROCESS_INFORMATION *process)
+{
+    HANDLE given[3];
+    DWORD count = 0;
+    if (input) { given[count++] = input; }
+    if (output && output != input) { given[count++] = output; }
+    if (errors && errors != output && errors != input) { given[count++] = errors; }
+    STARTUPINFOEXW startup = { 0 };
+    startup.StartupInfo.cb = sizeof startup;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = input;
+    startup.StartupInfo.hStdOutput = output;
+    startup.StartupInfo.hStdError = errors;
+    SIZE_T size = 0;
+    (void)InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    startup.lpAttributeList = malloc(size);
+    if (!startup.lpAttributeList) { chi_trap("out of memory", 13); }
+    BOOL started = InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &size);
+    if (started)
+    {
+        started = (count == 0 || UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, given, count * sizeof(HANDLE), NULL, NULL)) &&
+            CreateProcessW(NULL, line, NULL, NULL, count > 0, flags | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, variables, folder, &startup.StartupInfo, process);
+        DWORD error = GetLastError();
+        DeleteProcThreadAttributeList(startup.lpAttributeList);
+        SetLastError(error);
+    }
+    free(startup.lpAttributeList);
+    return started;
+}
+
 /* Quotes one argument so that CommandLineToArgvW and the C runtime read it back unchanged. */
 static void append_argument(wchar_t **line, size_t *length, size_t *capacity, const wchar_t *argument)
 {
@@ -937,6 +977,63 @@ static void append_argument(wchar_t **line, size_t *length, size_t *capacity, co
     }
     out[(*length)++] = L'"';
 }
+/* The length of an entry's name. Windows has hidden entries such as `=C:=C:\folder`, whose names start with `=`. */
+static int name_length(const wchar_t *entry)
+{
+    const wchar_t *end = entry[0] ? wcschr(entry + 1, L'=') : NULL;
+    return end ? (int)(end - entry) : (int)wcslen(entry);
+}
+static int compare_variables(const void *left, const void *right)
+{
+    const wchar_t *a = *(const wchar_t *const *)left, *b = *(const wchar_t *const *)right;
+    return CompareStringOrdinal(a, name_length(a), b, name_length(b), TRUE) - CSTR_EQUAL;
+}
+/* The environment for a program: this one's with `changes`, each `NAME=value`, or `NAME` for one to leave out.
+   NULL when there are none, or, with `*valid` 0, when one isn't text that Windows takes. */
+static wchar_t *environment_with(chi_list *changes, int *valid)
+{
+    int64_t count = chi_list_length(changes);
+    if (count == 0) { return NULL; }
+    wchar_t **added = calloc((size_t)count, sizeof *added);
+    if (!added) { chi_trap("out of memory", 13); }
+    for (int64_t i = 0; i < count; i++)
+    {
+        char *text = copy_path(*(chi_string **)chi_list_at(changes, i));
+        added[i] = text ? wide_text(text) : NULL;
+        free(text);
+        if (!added[i]) { *valid = 0; }
+    }
+    wchar_t *block = NULL;
+    if (*valid)
+    {
+        wchar_t *present = GetEnvironmentStringsW();
+        size_t entries = 0, kept = 0, size = 1;
+        for (wchar_t *entry = present; entry && *entry; entry += wcslen(entry) + 1) { entries++; }
+        const wchar_t **all = calloc(entries + (size_t)count, sizeof *all);
+        if (!all) { chi_trap("out of memory", 13); }
+        for (wchar_t *entry = present; entry && *entry; entry += wcslen(entry) + 1)
+        {
+            int changed = 0;
+            for (int64_t i = 0; i < count && !changed; i++) { changed = compare_variables(&entry, &added[i]) == 0; }
+            if (!changed) { all[kept++] = entry; }
+        }
+        for (int64_t i = 0; i < count; i++) { if (added[i][name_length(added[i])] == L'=') { all[kept++] = added[i]; } }
+        /* Windows expects them in order. */
+        qsort(all, kept, sizeof *all, compare_variables);
+        for (size_t i = 0; i < kept; i++) { size += wcslen(all[i]) + 1; }
+        block = calloc(size + 1, sizeof *block);
+        if (!block) { chi_trap("out of memory", 13); }
+        wchar_t *out = block;
+        for (size_t i = 0; i < kept; i++) { size_t length = wcslen(all[i]) + 1; memcpy(out, all[i], length * sizeof *out); out += length; }
+        free(all);
+        if (present) { FreeEnvironmentStringsW(present); }
+    }
+    for (int64_t i = 0; i < count; i++) { free(added[i]); }
+    free(added);
+    return block;
+}
+static void free_environment(wchar_t *block, int64_t count) { (void)count; free(block); }
+
 typedef struct { HANDLE pipe; const char *bytes; size_t length; } pipe_writer;
 /* Feeds the program's input from its own thread, so a program that writes before it reads can't deadlock. */
 static DWORD WINAPI write_pipe(LPVOID context)
@@ -960,9 +1057,42 @@ static DWORD WINAPI read_pipe(LPVOID context)
     while (ReadFile(reader->pipe, chunk, sizeof chunk, &count, NULL) && count > 0) { buffer_append(&reader->buffer, chunk, count); }
     return 0;
 }
+#else
+/* The environment for a program: this one's with `changes`, each `NAME=value`, or `NAME` for one to leave out.
+   NULL when there are none, or, with `*valid` 0, when one contains NUL. The changes come first, as copies. */
+static char **environment_with(chi_list *changes, int *valid)
+{
+    int64_t count = chi_list_length(changes);
+    if (count == 0) { return NULL; }
+    size_t entries = 0, kept = (size_t)count + 1;
+    while (environ[entries]) { entries++; }
+    /* The copies to free, a NULL, and then what the program gets. */
+    char **all = calloc(kept + (size_t)count + entries + 1, sizeof *all);
+    if (!all) { chi_trap("out of memory", 13); }
+    for (int64_t i = 0; i < count; i++)
+    {
+        all[i] = copy_path(*(chi_string **)chi_list_at(changes, i));
+        if (!all[i]) { *valid = 0; }
+        else if (strchr(all[i], '=')) { all[kept++] = all[i]; }
+    }
+    for (size_t entry = 0; entry < entries && *valid; entry++)
+    {
+        size_t length = strcspn(environ[entry], "=");
+        int changed = 0;
+        for (int64_t i = 0; i < count && !changed; i++) { changed = strcspn(all[i], "=") == length && memcmp(all[i], environ[entry], length) == 0; }
+        if (!changed) { all[kept++] = environ[entry]; }
+    }
+    return all;
+}
+static void free_environment(char **all, int64_t count)
+{
+    if (!all) { return; }
+    for (int64_t i = 0; i < count; i++) { free(all[i]); }
+    free(all);
+}
 #endif
 
-int64_t chi_process_run(chi_string *program, chi_list *arguments, chi_string *input, chi_string *directory)
+int64_t chi_process_run(chi_string *program, chi_list *arguments, chi_string *input, chi_string *directory, chi_list *environment)
 {
     last_status = status_ok;
     for (int i = 0; i < 2; i++) { free(captured[i]); captured[i] = NULL; captured_length[i] = 0; }
@@ -976,6 +1106,11 @@ int64_t chi_process_run(chi_string *program, chi_list *arguments, chi_string *in
         argv[i + 1] = copy_path(*(chi_string **)chi_list_at(arguments, i));
         if (!argv[i + 1]) { valid = 0; }
     }
+#ifdef _WIN32
+    wchar_t *variables = environment_with(environment, &valid);
+#else
+    char **variables = environment_with(environment, &valid);
+#endif
     int64_t exit_code = -1;
     byte_buffer output = { 0 }, errors = { 0 };
     char *folder = directory->byte_length > 0 ? copy_path(directory) : NULL;
@@ -983,7 +1118,7 @@ int64_t chi_process_run(chi_string *program, chi_list *arguments, chi_string *in
     if (!valid)
     {
         last_status = status_other;
-        (void)snprintf(last_message, sizeof last_message, "the program name and its arguments can't be empty or contain NUL characters");
+        (void)snprintf(last_message, sizeof last_message, "the program name can't be empty, and no part of the command or its environment can contain NUL characters");
     }
     else if (directory->byte_length > 0 && (!folder || !is_directory(folder)))
     {
@@ -1013,16 +1148,7 @@ int64_t chi_process_run(chi_string *program, chi_list *arguments, chi_string *in
         BOOL started = converted && (feed || nothing != INVALID_HANDLE_VALUE) && CreatePipe(&output_read, &output_write, &inherit, 0) && CreatePipe(&error_read, &error_write, &inherit, 0) &&
             SetHandleInformation(output_read, HANDLE_FLAG_INHERIT, 0) && SetHandleInformation(error_read, HANDLE_FLAG_INHERIT, 0) &&
             (!feed || (CreatePipe(&input_read, &input_write, &inherit, 0) && SetHandleInformation(input_write, HANDLE_FLAG_INHERIT, 0)));
-        if (started)
-        {
-            STARTUPINFOW startup = { 0 };
-            startup.cb = sizeof startup;
-            startup.dwFlags = STARTF_USESTDHANDLES;
-            startup.hStdInput = feed ? input_read : nothing;
-            startup.hStdOutput = output_write;
-            startup.hStdError = error_write;
-            started = CreateProcessW(NULL, line, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, wide_folder, &startup, &process);
-        }
+        if (started) { started = start_program(line, CREATE_NO_WINDOW, variables, wide_folder, feed ? input_read : nothing, output_write, error_write, &process); }
         DWORD failure = started ? 0 : GetLastError();
         if (output_write) { CloseHandle(output_write); }
         if (error_write) { CloseHandle(error_write); }
@@ -1088,7 +1214,7 @@ int64_t chi_process_run(chi_string *program, chi_list *arguments, chi_string *in
             if (folder) { (void)posix_spawn_file_actions_addchdir_np(&actions, folder); }
             (void)posix_spawn_file_actions_adddup2(&actions, output_pipe[1], 1);
             (void)posix_spawn_file_actions_adddup2(&actions, error_pipe[1], 2);
-            error = posix_spawnp(&child, argv[0], &actions, NULL, argv, environ);
+            error = posix_spawnp(&child, argv[0], &actions, NULL, argv, variables ? variables + chi_list_length(environment) + 1 : environ);
             (void)posix_spawn_file_actions_destroy(&actions);
         }
         if (output_pipe[1] >= 0) { (void)close(output_pipe[1]); }
@@ -1139,6 +1265,7 @@ int64_t chi_process_run(chi_string *program, chi_list *arguments, chi_string *in
     for (int64_t i = 0; i <= count; i++) { free(argv[i]); }
     free(argv);
     free(folder);
+    free_environment(variables, chi_list_length(environment));
     captured[0] = output.bytes;
     captured_length[0] = output.length;
     captured[1] = errors.bytes;
@@ -1187,7 +1314,7 @@ typedef struct
     int64_t exit_code;
 } child_process;
 
-int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *directory, int64_t errors)
+int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *directory, chi_list *environment, int64_t errors)
 {
     last_status = status_ok;
     int64_t count = chi_list_length(arguments);
@@ -1200,12 +1327,17 @@ int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *di
         argv[i + 1] = copy_path(*(chi_string **)chi_list_at(arguments, i));
         if (!argv[i + 1]) { valid = 0; }
     }
+#ifdef _WIN32
+    wchar_t *variables = environment_with(environment, &valid);
+#else
+    char **variables = environment_with(environment, &valid);
+#endif
     char *folder = directory->byte_length > 0 ? copy_path(directory) : NULL;
     child_process *child = NULL;
     if (!valid)
     {
         last_status = status_other;
-        (void)snprintf(last_message, sizeof last_message, "the program name and its arguments can't be empty or contain NUL characters");
+        (void)snprintf(last_message, sizeof last_message, "the program name can't be empty, and no part of the command or its environment can contain NUL characters");
     }
     else if (directory->byte_length > 0 && (!folder || !is_directory(folder)))
     {
@@ -1258,14 +1390,9 @@ int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *di
         BOOL started = FALSE;
         if (ready)
         {
-            STARTUPINFOW startup = { 0 };
-            startup.cb = sizeof startup;
-            startup.dwFlags = STARTF_USESTDHANDLES;
-            startup.hStdInput = input_read;
-            startup.hStdOutput = output_write;
-            startup.hStdError = errors == errors_merge ? output_write : error_write;
             /* An attached program has the console of this one, if there is one. */
-            started = CreateProcessW(NULL, line, NULL, NULL, TRUE, errors == attached ? 0 : CREATE_NO_WINDOW, NULL, wide_folder, &startup, &process);
+            started = start_program(line, errors == attached ? 0 : CREATE_NO_WINDOW, variables, wide_folder,
+                input_read, output_write, errors == errors_merge ? output_write : error_write, &process);
         }
         DWORD failure = started ? 0 : GetLastError();
         if (input_read) { CloseHandle(input_read); }
@@ -1318,7 +1445,7 @@ int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *di
             else if (errors == errors_capture) { (void)posix_spawn_file_actions_adddup2(&actions, error_pipe[1], 2); }
             else if (errors == errors_discard) { (void)posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0); }
             if (folder) { (void)posix_spawn_file_actions_addchdir_np(&actions, folder); }
-            error = posix_spawnp(&pid, argv[0], &actions, NULL, argv, environ);
+            error = posix_spawnp(&pid, argv[0], &actions, NULL, argv, variables ? variables + chi_list_length(environment) + 1 : environ);
             (void)posix_spawn_file_actions_destroy(&actions);
         }
         if (input_pipe[0] >= 0) { (void)close(input_pipe[0]); }
@@ -1346,6 +1473,7 @@ int64_t chi_child_start(chi_string *program, chi_list *arguments, chi_string *di
     for (int64_t i = 0; i <= count; i++) { free(argv[i]); }
     free(argv);
     free(folder);
+    free_environment(variables, chi_list_length(environment));
     return (int64_t)(intptr_t)child;
 }
 

@@ -34,6 +34,32 @@ function main(arguments: string[]): int
         print("written by the attached program")
         return 4
     }
+    if (arguments == ["--variables"])
+    {
+        for (name in ["CHIMERA_ONE", "CHIMERA_TWO", "chimera_empty"])
+        {
+            print("{name}: {env.get(name) ?? "not set"}")
+        }
+        print("the rest: {env.get("PATH") != null}")
+        return 0
+    }
+    if (arguments == ["--nested"])
+    {
+        // What was set for this program is its own environment, which its programs get too.
+        try
+        {
+            print(process.run(
+                env.programPath,
+                ["--variables"],
+                environment: ["CHIMERA_ONE": null, "CHIMERA_TWO": "2, changed"],
+            ).output.trim())
+        }
+        catch (error: process.ProcessError)
+        {
+            print(error)
+        }
+        return 0
+    }
     if (arguments == ["--sleep"])
     {
         time.sleep(30_000)
@@ -77,6 +103,35 @@ function main(arguments: string[]): int
         // An attached program writes to this one's output, after what this one has written.
         print("attached:")
         print("exit code: {process.runAttached(env.programPath, ["--plain"])}")
+
+        // Environment variables: set, changed and left out.
+        var variables: Map<string, string?> = [
+            "CHIMERA_ONE": "first = ünö",
+            "CHIMERA_TWO": "two",
+            "chimera_empty": "",
+        ]
+        print(process.run(env.programPath, ["--variables"], environment: variables).output.trim())
+        var nested := process.start(env.programPath, ["--nested"], environment: variables)
+        mut var inner := nested.readLine()
+        while (inner != null)
+        {
+            print("nested {inner}")
+            inner = nested.readLine()
+        }
+        print("ended: {nested.wait()}")
+        print("here: {env.get("CHIMERA_ONE") ?? "not set"}")
+        print("attached: {process.runAttached(env.programPath, ["--variables"], environment: ["CHIMERA_ONE": "attached"])}")
+        for (name in ["", "A=B"])
+        {
+            try
+            {
+                process.run(env.programPath, environment: [name: "x"])
+            }
+            catch (error: process.ProcessError)
+            {
+                print(error.message.endsWith("can't be empty or contain `=`"))
+            }
+        }
 
         var sleeper := process.start(env.programPath, ["--sleep"])
         print("sleeping: {sleeper.running()}")

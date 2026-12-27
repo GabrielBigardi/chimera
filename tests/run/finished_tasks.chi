@@ -1,0 +1,87 @@
+/// A task that has finished lets go of what it was given, even while someone keeps the task, and a function that goes on
+/// spawning tasks keeps those that failed until it ends.
+import std.time
+
+shared class Ticket
+{
+    name: string
+
+    destructor() { print("{name} is gone") }
+}
+
+enum Problem impl Error
+{
+    Third
+}
+
+function read(ticket: Ticket): string => "read {ticket.name}"
+
+function countdown(i: int): int or Problem
+{
+    if (i == 3)
+    {
+        throw Problem.Third
+    }
+    return i
+}
+
+/// Spawns inside another function that has tasks of its own.
+function inner(from: int): int
+{
+    mut var last: Task<int>? = null
+    for (i in 0..<100)
+    {
+        last = spawn double(from + i)
+        if (i % 9 == 0)
+        {
+            time.sleep(1)
+        }
+    }
+    return last == null ? 0 : await last
+}
+
+function double(n: int): int => n * 2
+
+function many(): int
+{
+    mut var sum := 0
+    for (i in 0..<40)
+    {
+        var task := spawn double(i)
+        sum += inner(i)
+        sum += await task
+    }
+    return sum
+}
+
+/// Nobody awaits the third task, which fails long before the last one is spawned.
+function unwatched()
+{
+    for (i in 0..<200)
+    {
+        spawn countdown(i)
+        if (i % 20 == 0)
+        {
+            time.sleep(1)
+        }
+    }
+    print("spawned them all")
+}
+
+function main()
+{
+    var task := spawn read(Ticket(name: "first"))
+    var text := await task
+    print("awaited")
+    print(text)
+    print(await task)
+    print(many())
+    try
+    {
+        unwatched()
+    }
+    catch (problem: Problem)
+    {
+        print(problem)
+    }
+}

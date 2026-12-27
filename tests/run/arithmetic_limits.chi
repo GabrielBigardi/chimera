@@ -1,0 +1,123 @@
+/// Integer arithmetic up to its limits (6.3): what still fits, what wraps around when that's asked for, and how division
+/// and shifts round. The test suite checks that one step further traps.
+function show(name: string, values: string[]) => print("{name}: {values.join(" ")}")
+
+function i8s(high: i8, low: i8, one: i8)
+{
+    show(
+        "i8",
+        [
+            "{high - one + one}",
+            "{low + one - one}",
+            "{(high / 2) * 2 + one}",
+            "{(low / 2) * 2}",
+            "{low / one}",
+            "{low % one}",
+        ],
+    )
+    show(
+        "i8 wraps",
+        ["{high &+ one}", "{low &- one}", "{high &* high}", "{low &* low}", "{low &* -one}"],
+    )
+}
+
+function u8s(high: u8, low: u8, one: u8)
+{
+    show(
+        "u8",
+        [
+            "{high - one + one}",
+            "{low + one - one}",
+            "{(high / 5) * 5}",
+            "{high / one}",
+            "{high % 16}",
+        ],
+    )
+    show("u8 wraps", ["{high &+ one}", "{low &- one}", "{high &* high}"])
+}
+
+function i32s(high: i32, low: i32, one: i32)
+{
+    show(
+        "i32",
+        [
+            "{high - one + one}",
+            "{low + one - one}",
+            "{46340 * (46340 * one)}",
+            "{-65536 * (32768 * one)}",
+            "{low / one}",
+        ],
+    )
+    show("i32 wraps", ["{high &+ one}", "{low &- one}", "{high &* high}", "{low &* -one}"])
+}
+
+function u32s(high: u32, low: u32, one: u32)
+{
+    show(
+        "u32",
+        ["{high - one + one}", "{low + one - one}", "{65535 * (65537 * one)}", "{high / 2}"],
+    )
+    show("u32 wraps", ["{high &+ one}", "{low &- one}", "{high &* high}"])
+}
+
+function i64s(high: int, low: int, one: int)
+{
+    show(
+        "i64",
+        [
+            "{high - one + one}",
+            "{low + one - one}",
+            "{3037000499 * (3037000499 * one)}",
+            "{-4294967296 * (2147483648 * one)}",
+            "{low / one}",
+        ],
+    )
+    show("i64 wraps", ["{high &+ one}", "{low &- one}", "{high &* high}", "{low &* -one}"])
+}
+
+function u64s(high: u64, low: u64, one: u64)
+{
+    show(
+        "u64",
+        [
+            "{high - one + one}",
+            "{low + one - one}",
+            "{4294967295 * (4294967297 * one)}",
+            "{high / 2}",
+        ],
+    )
+    show("u64 wraps", ["{high &+ one}", "{low &- one}", "{high &* high}"])
+}
+
+function division(seven: int, two: int)
+{
+    show("division", ["{seven / two}", "{-seven / two}", "{seven / -two}", "{-seven / -two}"])
+    show("remainder", ["{seven % two}", "{-seven % two}", "{seven % -two}", "{-seven % -two}"])
+}
+
+function shifts(one: i32, minus: i32, byte: u8, most: int)
+{
+    show(
+        "shifts",
+        [
+            "{one << most}",
+            "{minus >> most}",
+            "{minus >> 0}",
+            "{(minus as i64) << 63}",
+            "{byte << 7}",
+            "{byte >> 7}",
+        ],
+    )
+}
+
+function main()
+{
+    i8s(127, -128, 1)
+    u8s(255, 0, 1)
+    i32s(2147483647, -2147483648, 1)
+    u32s(4294967295, 0, 1)
+    i64s(9223372036854775807, -9223372036854775808, 1)
+    u64s(18446744073709551615, 0, 1)
+    division(7, 2)
+    shifts(1, -1, 255, 31)
+}

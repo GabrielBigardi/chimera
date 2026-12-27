@@ -45,7 +45,7 @@ struct chi_task
     int32_t done;
     int32_t observed;
     chi_task **children;
-    int64_t child_count, child_capacity;
+    int64_t child_count, child_capacity, scope;
 };
 
 typedef struct chi_task_lock
@@ -70,6 +70,57 @@ static void destroy_task(void *object)
     free(task->children);
 }
 
+/* A task that has finished lets go of what it was given, such as a connection, though the task itself may be kept. */
+static void forget_arguments(chi_task *task)
+{
+    void *arguments = task->arguments;
+    task->arguments = NULL;
+    chi_release(arguments);
+}
+
+/* A function keeps the tasks it spawned until it returns, but one that goes on spawning them, as a server does, doesn't
+   need those that are done, unless they failed and nobody knows yet. */
+static void forget_finished(chi_task *parent)
+{
+    int64_t kept = parent->scope;
+    for (int64_t i = parent->scope; i < parent->child_count; i++)
+    {
+        chi_task *child = parent->children[i];
+        if (child->done && (!child->error || child->observed)) { continue; }
+        parent->children[i] = parent->children[kept];
+        parent->children[kept++] = child;
+    }
+    /* Releasing a task's result can run a destructor, which can spawn tasks of its own after these. */
+    while (parent->child_count > kept) { chi_release(parent->children[--parent->child_count]); }
+}
+
+static void add_child(chi_task *parent, chi_task *child)
+{
+    if (parent->child_count == parent->child_capacity)
+    {
+        forget_finished(parent);
+        if (parent->child_count >= parent->child_capacity / 2)
+        {
+            int64_t capacity = parent->child_capacity < 8 ? 8 : parent->child_capacity * 2;
+            chi_task **children = realloc(parent->children, (size_t)capacity * sizeof(chi_task *));
+            if (!children) { chi_trap("out of memory", 13); }
+            parent->children = children;
+            parent->child_capacity = capacity;
+        }
+    }
+    chi_retain(child);
+    parent->children[parent->child_count++] = child;
+}
+
+/* The functions of a task that spawn share its list of children. A function's own start where the list ended when it was
+   entered; what it gets for that also says where those of the function around it start. */
+static int64_t enter_scope(chi_task *me)
+{
+    int64_t marker = me->scope << 32 | me->child_count;
+    me->scope = me->child_count;
+    return marker;
+}
+
 static void deadlock(void)
 {
     static const char message[] = "deadlock: every task is waiting for another one (in WebAssembly, tasks wait on one stack)";
@@ -88,6 +139,7 @@ static int run_next(void)
     chi_task *outer = current;
     current = task;
     task->entry(task);
+    forget_arguments(task);
     current = outer;
     task->done = 1;
     return 1;
@@ -105,16 +157,7 @@ void *chi_task_spawn(void (*entry)(void *), void *arguments, int64_t result_size
         if (!task->result) { chi_trap("out of memory", 13); }
     }
     chi_task *parent = current;
-    if (parent->child_count == parent->child_capacity)
-    {
-        int64_t capacity = parent->child_capacity < 8 ? 8 : parent->child_capacity * 2;
-        chi_task **children = realloc(parent->children, (size_t)capacity * sizeof(chi_task *));
-        if (!children) { chi_trap("out of memory", 13); }
-        parent->children = children;
-        parent->child_capacity = capacity;
-    }
-    chi_retain(task);
-    parent->children[parent->child_count++] = task;
+    add_child(parent, task);
     if (queue_tail) { queue_tail->next = task; } else { queue_head = task; }
     queue_tail = task;
     return task;
@@ -142,20 +185,22 @@ void *chi_task_error(void *object)
     return task->error;
 }
 
-int64_t chi_scope_enter(void) { return current->child_count; }
+int64_t chi_scope_enter(void) { return enter_scope(current); }
 
 void *chi_scope_exit(int64_t marker)
 {
     chi_task *me = current;
     void *failure = NULL;
-    for (int64_t i = marker; i < me->child_count; i++)
+    int64_t first = me->scope;
+    for (int64_t i = first; i < me->child_count; i++)
     {
         chi_task *child = me->children[i];
         chi_task_await(child);
         if (child->error && !child->observed && !failure) { failure = child->error; chi_retain(failure); }
     }
-    for (int64_t i = marker; i < me->child_count; i++) { chi_release(me->children[i]); }
-    me->child_count = marker;
+    for (int64_t i = first; i < me->child_count; i++) { chi_release(me->children[i]); }
+    me->child_count = first;
+    me->scope = marker >> 32;
     return failure;
 }
 
@@ -265,7 +310,7 @@ struct chi_task
     chi_task **waiters;
     int64_t waiter_count, waiter_capacity;
     chi_task **children;
-    int64_t child_count, child_capacity;
+    int64_t child_count, child_capacity, scope;
 };
 
 typedef struct chi_task_lock
@@ -348,6 +393,57 @@ static void destroy_task(void *object)
     condition_destroy(&task->wake);
 }
 
+/* A task that has finished lets go of what it was given, such as a connection, though the task itself may be kept. */
+static void forget_arguments(chi_task *task)
+{
+    void *arguments = task->arguments;
+    task->arguments = NULL;
+    chi_release(arguments);
+}
+
+/* A function keeps the tasks it spawned until it returns, but one that goes on spawning them, as a server does, doesn't
+   need those that are done, unless they failed and nobody knows yet. */
+static void forget_finished(chi_task *parent)
+{
+    int64_t kept = parent->scope;
+    for (int64_t i = parent->scope; i < parent->child_count; i++)
+    {
+        chi_task *child = parent->children[i];
+        if (child->done && (!child->error || child->observed)) { continue; }
+        parent->children[i] = parent->children[kept];
+        parent->children[kept++] = child;
+    }
+    /* Releasing a task's result can run a destructor, which can spawn tasks of its own after these. */
+    while (parent->child_count > kept) { chi_release(parent->children[--parent->child_count]); }
+}
+
+static void add_child(chi_task *parent, chi_task *child)
+{
+    if (parent->child_count == parent->child_capacity)
+    {
+        forget_finished(parent);
+        if (parent->child_count >= parent->child_capacity / 2)
+        {
+            int64_t capacity = parent->child_capacity < 8 ? 8 : parent->child_capacity * 2;
+            chi_task **children = realloc(parent->children, (size_t)capacity * sizeof(chi_task *));
+            if (!children) { chi_trap("out of memory", 13); }
+            parent->children = children;
+            parent->child_capacity = capacity;
+        }
+    }
+    chi_retain(child);
+    parent->children[parent->child_count++] = child;
+}
+
+/* The functions of a task that spawn share its list of children. A function's own start where the list ended when it was
+   entered; what it gets for that also says where those of the function around it start. */
+static int64_t enter_scope(chi_task *me)
+{
+    int64_t marker = me->scope << 32 | me->child_count;
+    me->scope = me->child_count;
+    return marker;
+}
+
 static void finish(chi_task *task)
 {
     mutex_lock(&scheduler);
@@ -370,6 +466,7 @@ static void *thread_main(void *parameter)
     wait_baton(task);
     mutex_unlock(&scheduler);
     task->entry(task);
+    forget_arguments(task);
     finish(task);
 #ifdef _WIN32
     return 0;
@@ -392,16 +489,7 @@ void *chi_task_spawn(void (*entry)(void *), void *arguments, int64_t result_size
     }
     condition_init(&task->wake);
     chi_task *parent = self();
-    if (parent->child_count == parent->child_capacity)
-    {
-        int64_t capacity = parent->child_capacity < 8 ? 8 : parent->child_capacity * 2;
-        chi_task **children = realloc(parent->children, (size_t)capacity * sizeof(chi_task *));
-        if (!children) { chi_trap("out of memory", 13); }
-        parent->children = children;
-        parent->child_capacity = capacity;
-    }
-    chi_retain(task);
-    parent->children[parent->child_count++] = task;
+    add_child(parent, task);
     mutex_lock(&scheduler);
     push_ready(task);
 #ifdef _WIN32
@@ -459,21 +547,23 @@ void *chi_task_error(void *object)
     return task->error;
 }
 
-int64_t chi_scope_enter(void) { return self()->child_count; }
+int64_t chi_scope_enter(void) { return enter_scope(self()); }
 
 /* A function waits for every task it spawned; an unobserved failure is thrown from it (17.3, 17.5). */
 void *chi_scope_exit(int64_t marker)
 {
     chi_task *me = self();
     void *failure = NULL;
-    for (int64_t i = marker; i < me->child_count; i++)
+    int64_t first = me->scope;
+    for (int64_t i = first; i < me->child_count; i++)
     {
         chi_task *child = me->children[i];
         chi_task_await(child);
         if (child->error && !child->observed && !failure) { failure = child->error; chi_retain(failure); }
     }
-    for (int64_t i = marker; i < me->child_count; i++) { chi_release(me->children[i]); }
-    me->child_count = marker;
+    for (int64_t i = first; i < me->child_count; i++) { chi_release(me->children[i]); }
+    me->child_count = first;
+    me->scope = marker >> 32;
     return failure;
 }
 

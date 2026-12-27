@@ -170,6 +170,12 @@ export extension Emitter
             return
         }
         cleanUpScopes(loop.scopes)
+        // The statements around the jump hold values too: the error of a `catch`, or what a `switch` chooses by. What a
+        // pointer points into stays until the function returns.
+        for (held in current.temporaries.slice(loop.temporaries).reversed())
+        {
+            if (!current.kept.contains(held.code)) { releaseSlot(held) }
+        }
         out.jump(jump.isBreak ? loop.end : loop.next)
     }
 
