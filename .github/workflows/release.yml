@@ -169,7 +169,13 @@ jobs:
           foreach ($name in 'CHIMERA_CLANG', 'CHIMERA_LLVM_LIBRARY', 'CHIMERA_RUNTIME_LIBRARY', 'CHIMERA_AR', 'CHIMERA_STD', 'CHIMERA_TARGETS') { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
           $prefix = Join-Path $env:RUNNER_TEMP 'chimera'
           if ($IsWindows) {
-            ./scripts/release/install.ps1 -Archive 'artifacts/release/chi-${{ matrix.platform.rid }}.zip' -Prefix $prefix -NoPath
+            $archive = 'artifacts/release/chi-${{ matrix.platform.rid }}.zip'
+            # As people run it, in Windows PowerShell and in PowerShell 7, and then as a script.
+            foreach ($shell in 'powershell', 'pwsh') {
+              & $shell -NoProfile -ExecutionPolicy Bypass -File scripts/release/test-install.ps1 -Archive $archive -Prefix $prefix
+              if ($LASTEXITCODE -ne 0) { throw "test-install.ps1 failed in $shell" }
+            }
+            ./scripts/release/install.ps1 -Archive $archive -Prefix $prefix -NoPath
             $chi = Join-Path $prefix 'bin/chi.exe'
           } else {
             $env:CHIMERA_ARCHIVE = 'artifacts/release/chi-${{ matrix.platform.rid }}.tar.gz'
