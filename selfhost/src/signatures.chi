@@ -145,7 +145,8 @@ export extension Binder
                     "remove the body, or remove the attribute",
                 )
             }
-            if (isGeneric(symbol))
+            // The runtime takes any object the same way.
+            if (symbol.intrinsic == null && isGeneric(symbol))
             {
                 throw error(
                     written.span,

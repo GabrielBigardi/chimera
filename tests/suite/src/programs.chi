@@ -31,6 +31,7 @@ export function tests(settings: Settings): Test[]
     }
     all.append([
         { name: "programs/lines reach a pipe while the program runs", run: printsAtOnce },
+        { name: "programs/lines reach a file when the program waits", run: printsBeforeWaiting },
         { name: "programs/debug builds report the cycles that leak", run: reportsLeaks },
         { name: "programs/a list with a number that doesn't fit traps", run: listTraps },
         { name: "numbers/arithmetic past the limits traps", run: arithmeticTraps },
@@ -151,6 +152,61 @@ function printsAtOnce(work: Work)
     child.wait()
     expectText(line ?? "nothing", "ready", "what it printed first")
     expect(clock.seconds < 20.0, "the line took {clock.seconds} seconds")
+}
+
+/// Output to a file is kept in a buffer, which is written out whenever the program waits, also when it only waits for its
+/// own tasks (21.1). The tasks here are waiting for input before `main` prints.
+function printsBeforeWaiting(work: Work)
+{
+    work.write("main.chi", """
+        import std.io
+        import std.sync
+        import std.time
+
+        function read(lines: sync.Channel<string>)
+        {
+            lines.send(io.readLine() ?? "nothing")
+        }
+
+        function main()
+        {
+            var lines := sync.Channel<string>()
+            var first := spawn read(lines)
+            time.sleep(50)
+            print("waits for a task")
+            await first
+            var second := spawn read(lines)
+            time.sleep(50)
+            print("got {lines.receive()}, waits for a channel")
+            print("got {lines.receive()}")
+            await second
+        }
+        """)
+    var program := work.at(work.executable("program"))
+    work.chi(["build", "main.chi", "-o", program] + work.mode).succeeded()
+    var child := work.settings.isWindows ?
+        process.start("cmd", ["/c", ".\\program.exe > printed.txt"], directory: work.folder) :
+        process.start("sh", ["-c", "./program > printed.txt"], directory: work.folder)
+    defer child.kill()
+    waitForText(work.at("printed.txt"), "waits for a task\n")
+    child.writeText("one\n")
+    waitForText(work.at("printed.txt"), "waits for a task\ngot one, waits for a channel\n")
+    child.writeText("two\n")
+    child.closeInput()
+    expect(child.wait() == 0, "the program failed")
+    expectText(textOf(work.at("printed.txt")), "waits for a task\ngot one, waits for a channel\ngot two\n", "what it printed")
+}
+
+function waitForText(file: string, text: string)
+{
+    var clock := time.stopwatch()
+    mut var found := ""
+    while (found != text && clock.seconds < 20.0)
+    {
+        time.sleep(20)
+        found = fs.exists(file) ? textOf(file) : ""
+    }
+    expectText(found, text, "what's in the file while the program waits")
 }
 
 /// A parent and child that hold each other, an object that holds itself, and a label that only the cycle keeps alive (18.5).

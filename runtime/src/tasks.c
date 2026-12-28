@@ -220,7 +220,7 @@ static void lock_release(chi_task_lock *lock)
 void chi_global_lock(void) { lock_acquire(&global_lock); }
 void chi_global_unlock(void) { lock_release(&global_lock); }
 
-void chi_object_lock(void *object)
+static chi_task_lock *lock_of(void *object)
 {
     chi_object_extra *extra = chi_object_extra_of(object);
     if (!extra->lock)
@@ -228,9 +228,23 @@ void chi_object_lock(void *object)
         extra->lock = calloc(1, sizeof(chi_task_lock));
         if (!extra->lock) { chi_trap("out of memory", 13); }
     }
-    lock_acquire(extra->lock);
+    return extra->lock;
 }
-void chi_object_unlock(void *object) { lock_release(chi_object_extra_of(object)->lock); }
+void chi_object_lock(void *object) { lock_acquire(lock_of(object)); }
+void chi_object_unlock(void *object) { lock_release(lock_of(object)); }
+
+/* Another queued task runs, which may change the object, or may not: the caller looks again and waits again. When none
+   is queued, nothing could end the wait. */
+void chi_object_wait(void *object)
+{
+    chi_task_lock *lock = lock_of(object);
+    chi_task_lock held = *lock;
+    lock->owner = NULL;
+    lock->depth = 0;
+    if (!run_next()) { deadlock(); }
+    *lock = held;
+}
+void chi_object_wake(void *object, int32_t all) { (void)object; (void)all; }
 
 /* No other thread can run meanwhile, so waiting only flushes output first. */
 void chi_blocking_begin(void) { chi_flush_output(); }
@@ -246,13 +260,6 @@ void chi_time_sleep(int64_t milliseconds)
         while (nanosleep(&delay, &delay) != 0 && errno == EINTR) { }
         milliseconds = time_left(wake);
     }
-}
-
-/* A task waiting in a loop, such as for a channel: another queued task runs, and when none is
-   queued, nothing could end the wait. */
-void chi_task_yield(void)
-{
-    if (!run_next()) { deadlock(); }
 }
 #else
 
@@ -313,17 +320,24 @@ struct chi_task
     int64_t child_count, child_capacity, scope;
 };
 
+/* Tasks in the order they came. One is in at most one such line, since each waits for one thing. */
+typedef struct chi_tasks
+{
+    chi_task *head, *tail;
+} chi_tasks;
+
 typedef struct chi_task_lock
 {
     chi_task *owner;
     int64_t depth;
-    chi_task *head, *tail;
+    /* The tasks that want the lock, and those that wait until the object changes (chi_object_wait). */
+    chi_tasks wanting, sleeping;
 } chi_task_lock;
 
 static chi_task main_task;
 static int initialized;
 static chi_task *running;
-static chi_task *ready_head, *ready_tail;
+static chi_tasks ready;
 static int64_t external_waits;
 static int64_t blocked_tasks;
 static chi_task_lock global_lock;
@@ -345,22 +359,22 @@ static void ensure_initialized(void)
     condition_init(&main_task.wake);
     running = self();
 }
-static void push_ready(chi_task *task)
+static void push(chi_tasks *line, chi_task *task)
 {
     task->next = NULL;
-    if (ready_tail) { ready_tail->next = task; } else { ready_head = task; }
-    ready_tail = task;
+    if (line->tail) { line->tail->next = task; } else { line->head = task; }
+    line->tail = task;
 }
-static chi_task *pop_ready(void)
+static chi_task *pop(chi_tasks *line)
 {
-    chi_task *task = ready_head;
-    if (task) { ready_head = task->next; if (!ready_head) { ready_tail = NULL; } task->next = NULL; }
+    chi_task *task = line->head;
+    if (task) { line->head = task->next; if (!line->head) { line->tail = NULL; } task->next = NULL; }
     return task;
 }
 /* The caller stops running: hand the baton to the next ready task (scheduler locked). */
 static void give_baton(void)
 {
-    chi_task *next = pop_ready();
+    chi_task *next = pop(&ready);
     running = next;
     if (next) { condition_signal(&next->wake); return; }
     if (external_waits == 0 && blocked_tasks > 0)
@@ -376,8 +390,28 @@ static void wait_baton(chi_task *task)
 static void take_baton(chi_task *task)
 {
     if (!running) { running = task; return; }
-    push_ready(task);
+    push(&ready, task);
     wait_baton(task);
+}
+/* The caller, which something now holds that wakes it, stops until then (scheduler locked). */
+static void block(chi_task *me)
+{
+    if (!ready.head)
+    {
+        /* The whole program may wait now, so output that's in a buffer goes out first. The caller still has the baton, so
+           no task runs meanwhile. */
+        mutex_unlock(&scheduler);
+        chi_flush_output();
+        mutex_lock(&scheduler);
+    }
+    blocked_tasks++;
+    give_baton();
+    wait_baton(me);
+}
+static void unblock(chi_task *task)
+{
+    blocked_tasks--;
+    push(&ready, task);
 }
 
 static void destroy_task(void *object)
@@ -448,7 +482,7 @@ static void finish(chi_task *task)
 {
     mutex_lock(&scheduler);
     task->done = 1;
-    for (int64_t i = 0; i < task->waiter_count; i++) { push_ready(task->waiters[i]); blocked_tasks--; }
+    for (int64_t i = 0; i < task->waiter_count; i++) { unblock(task->waiters[i]); }
     task->waiter_count = 0;
     give_baton();
     mutex_unlock(&scheduler);
@@ -491,7 +525,7 @@ void *chi_task_spawn(void (*entry)(void *), void *arguments, int64_t result_size
     chi_task *parent = self();
     add_child(parent, task);
     mutex_lock(&scheduler);
-    push_ready(task);
+    push(&ready, task);
 #ifdef _WIN32
     HANDLE thread = CreateThread(NULL, 8u << 20, thread_main, task, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!thread) { mutex_unlock(&scheduler); chi_trap("could not start a task", 22); }
@@ -531,9 +565,7 @@ void chi_task_await(void *object)
             task->waiter_capacity = capacity;
         }
         task->waiters[task->waiter_count++] = me;
-        blocked_tasks++;
-        give_baton();
-        wait_baton(me);
+        block(me);
     }
     mutex_unlock(&scheduler);
 }
@@ -567,41 +599,36 @@ void *chi_scope_exit(int64_t marker)
     return failure;
 }
 
+/* Both with the scheduler locked. */
+static void lock_take(chi_task_lock *lock, chi_task *me, int64_t depth)
+{
+    while (lock->owner)
+    {
+        push(&lock->wanting, me);
+        block(me);
+    }
+    lock->owner = me;
+    lock->depth = depth;
+}
+static void lock_drop(chi_task_lock *lock)
+{
+    lock->owner = NULL;
+    lock->depth = 0;
+    for (chi_task *task = pop(&lock->wanting); task; task = pop(&lock->wanting)) { unblock(task); }
+}
+
 static void lock_acquire(chi_task_lock *lock)
 {
     chi_task *me = self();
     ensure_initialized();
     mutex_lock(&scheduler);
-    if (lock->owner == me) { lock->depth++; mutex_unlock(&scheduler); return; }
-    while (lock->owner)
-    {
-        me->next = NULL;
-        if (lock->tail) { lock->tail->next = me; } else { lock->head = me; }
-        lock->tail = me;
-        blocked_tasks++;
-        give_baton();
-        wait_baton(me);
-    }
-    lock->owner = me;
-    lock->depth = 1;
+    if (lock->owner == me) { lock->depth++; } else { lock_take(lock, me, 1); }
     mutex_unlock(&scheduler);
 }
 static void lock_release(chi_task_lock *lock)
 {
     mutex_lock(&scheduler);
-    if (--lock->depth == 0)
-    {
-        lock->owner = NULL;
-        chi_task *waiter = lock->head;
-        lock->head = lock->tail = NULL;
-        while (waiter)
-        {
-            chi_task *next = waiter->next;
-            push_ready(waiter);
-            blocked_tasks--;
-            waiter = next;
-        }
-    }
+    if (--lock->depth == 0) { lock_drop(lock); }
     mutex_unlock(&scheduler);
 }
 
@@ -610,7 +637,7 @@ void chi_global_lock(void) { lock_acquire(&global_lock); }
 void chi_global_unlock(void) { lock_release(&global_lock); }
 
 /* A shared class object's lock lives beside its weak cell (14.6). */
-void chi_object_lock(void *object)
+static chi_task_lock *lock_of(void *object)
 {
     chi_object_extra *extra = chi_object_extra_of(object);
     if (!extra->lock)
@@ -618,9 +645,40 @@ void chi_object_lock(void *object)
         extra->lock = calloc(1, sizeof(chi_task_lock));
         if (!extra->lock) { chi_trap("out of memory", 13); }
     }
-    lock_acquire(extra->lock);
+    return extra->lock;
 }
-void chi_object_unlock(void *object) { lock_release(chi_object_extra_of(object)->lock); }
+void chi_object_lock(void *object) { lock_acquire(lock_of(object)); }
+void chi_object_unlock(void *object) { lock_release(lock_of(object)); }
+
+/* A method of a shared class waits here for another task to change the object. The object's lock is free meanwhile, and
+   the task is in line before it lets go of the lock, so it can't miss the change. Someone else may be faster to use what
+   it was woken for, so the caller looks again and may have to wait again. A program without `spawn` takes no locks. */
+void chi_object_wait(void *object)
+{
+    chi_task_lock *lock = lock_of(object);
+    chi_task *me = self();
+    ensure_initialized();
+    mutex_lock(&scheduler);
+    int64_t depth = lock->owner == me ? lock->depth : 0;
+    push(&lock->sleeping, me);
+    if (depth > 0) { lock_drop(lock); }
+    block(me);
+    if (depth > 0) { lock_take(lock, me, depth); }
+    mutex_unlock(&scheduler);
+}
+/* Wakes the task that has waited longest for the object, or all of them. */
+void chi_object_wake(void *object, int32_t all)
+{
+    chi_task_lock *lock = lock_of(object);
+    mutex_lock(&scheduler);
+    chi_task *task = pop(&lock->sleeping);
+    while (task)
+    {
+        unblock(task);
+        task = all ? pop(&lock->sleeping) : NULL;
+    }
+    mutex_unlock(&scheduler);
+}
 
 /* Waiting outside the scheduler lets other tasks run (17.7). */
 void chi_blocking_begin(void)
@@ -648,22 +706,5 @@ void chi_time_sleep(int64_t milliseconds)
     sleep_milliseconds(milliseconds < 0 ? 0 : milliseconds);
     while ((milliseconds = time_left(wake)) > 0) { sleep_milliseconds(milliseconds); }
     chi_blocking_end();
-}
-void chi_task_yield(void)
-{
-    chi_task *me = self();
-    ensure_initialized();
-    mutex_lock(&scheduler);
-    if (ready_head)
-    {
-        push_ready(me);
-        give_baton();
-        wait_baton(me);
-        mutex_unlock(&scheduler);
-        return;
-    }
-    mutex_unlock(&scheduler);
-    /* Nothing else can run yet: let sleeping or blocked tasks make progress. */
-    chi_time_sleep(1);
 }
 #endif

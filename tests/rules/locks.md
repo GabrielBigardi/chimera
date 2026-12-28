@@ -120,6 +120,29 @@ local[slow()] = 1
 (local[await task], local[slow()], low) = (1, 2, 3)
 ```
 
+Receiving from a channel is such a call: the task that would send the value may need the lock.
+
+```chimera whole
+import std.sync
+
+mut var total := 0
+
+function add(values: sync.Channel<int>)
+{
+    total += values.receive() ?? 0 // warning CHI0303: `receive` can wait while this statement holds the lock of a protected variable
+    var value := values.receive() ?? 0
+    total += value
+}
+
+function main()
+{
+    var values := sync.Channel<int>()
+    spawn add(values)
+    values.send(1)
+    values.send(2)
+}
+```
+
 ## A tuple assignment is one step
 
 No other task can change a variable between its value and its places, unless a place awaits.

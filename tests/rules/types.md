@@ -504,3 +504,38 @@ struct P
 function main()
 { }
 ```
+
+## A generic type tells a generic function its type
+
+Inside the type, `this` and other values of it have its own type parameters.
+
+```chimera whole
+class Box<T>
+{
+    mut items: T[] = []
+
+    size(): int => sizeOf(this)
+
+    both(other: Box<T>): int => sizeOf(other) + sizeOf<T>(this)
+
+    firstOr(other: T): T => first(this, other)
+
+    wrongly(): string => first(this, "none") // error CHI0021: `string` can't convert automatically to `T`
+}
+
+struct Pair<A, B>
+{
+    left: A
+    right: B
+
+    turned(): Pair<B, A> => turn(this)
+
+    twice(): Pair<A, B> => turn(turn(this))
+}
+
+function sizeOf<T>(box: Box<T>): int => box.items.length
+
+function first<T>(box: Box<T>, other: T): T => box.items.first ?? other
+
+function turn<A, B>(pair: Pair<A, B>): Pair<B, A> => Pair(left: pair.right, right: pair.left)
+```

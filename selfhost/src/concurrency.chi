@@ -8,7 +8,7 @@ import places
 import { Span } from source
 import { BindError, FunctionId, TypeId, VariableId } from symbols
 
-/// Whether one of the runtime's functions can wait for something outside the program.
+/// Whether one of the runtime's functions can wait, for something outside the program or for another task.
 function isWaiting(name: string): bool => switch (name)
 {
     "chi_time_sleep" or "chi_fs_read" or "chi_fs_write" or "chi_fs_append" or "chi_fs_delete" or "chi_fs_exists" or "chi_io_read_line" => true
@@ -16,7 +16,7 @@ function isWaiting(name: string): bool => switch (name)
     "chi_fs_rename" or "chi_fs_copy" or "chi_process_run" or "chi_http_request" or "chi_fs_read_bytes" or "chi_fs_write_bytes" => true
     "chi_fs_append_bytes" or "chi_net_connect" or "chi_net_listen" or "chi_net_accept" or "chi_net_read" or "chi_net_read_line" => true
     "chi_net_write" or "chi_net_udp" or "chi_net_send_to" or "chi_net_receive_from" or "chi_net_connect_tls" => true
-    "chi_child_write" or "chi_child_read" or "chi_child_read_line" or "chi_child_wait" => true
+    "chi_child_write" or "chi_child_read" or "chi_child_read_line" or "chi_child_wait" or "chi_object_wait" => true
     _ => false
 }
 

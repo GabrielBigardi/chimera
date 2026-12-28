@@ -616,23 +616,14 @@ export extension Binder
         {
             unify(result, given, parameters, mut known)
         }
-        var definition := to.definition
-        if (definition == null)
+        // Inside a generic type, that type with its own parameters is the definition itself.
+        if ((from.definition ?? pattern) == (to.definition ?? actual))
         {
-            return
-        }
-        if (from.definition == definition)
-        {
-            for (i in 0..<from.arguments.length)
+            var wanted := from.definition == null ? from.typeParameters : from.arguments
+            var present := to.definition == null ? to.typeParameters : to.arguments
+            for (i in 0..<wanted.length.min(present.length))
             {
-                unify(from.arguments[i], to.arguments[i], parameters, mut known)
-            }
-        }
-        else if (definition == pattern)
-        {
-            for (i in 0..<from.typeParameters.length)
-            {
-                unify(from.typeParameters[i], to.arguments[i], parameters, mut known)
+                unify(wanted[i], present[i], parameters, mut known)
             }
         }
     }

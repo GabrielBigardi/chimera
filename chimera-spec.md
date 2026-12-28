@@ -2190,6 +2190,10 @@ function tryBackup(json: string): bool
 
 The standard library provides `Channel<T>` in `std.sync` for passing values between tasks: `send(value)`, `receive(): T?` (`null` once the channel is closed and empty) and `close()`. Channels are sendable.
 
+- Values arrive in the order they were sent, each at one task. A task that waits for one is woken when it's sent, those that came first before the others, and costs nothing until then. `close()` wakes all of them.
+- Sending never waits, and sending on a closed channel is a trap.
+- `receive` can wait, so calling it while holding a lock is warning CHI0303 (17.6). When every task waits, for channels or for each other, that's a deadlock (17.7).
+
 ---
 
 ## 18. Memory Model [Decided]

@@ -127,6 +127,7 @@ export extension Binder
             kind: definition.kind,
             isStatic: definition.isStatic,
             mutating: definition.mutating,
+            intrinsic: definition.intrinsic,
             definition: id,
             typeArguments: arguments,
             linkName: "{definition.linkName}<{listed(arguments)}>",

@@ -1,0 +1,1 @@
+trap: deadlock: every task is waiting for another one

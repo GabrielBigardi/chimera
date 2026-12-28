@@ -190,6 +190,8 @@ void chi_global_lock(void);
 void chi_global_unlock(void);
 void chi_object_lock(void *object);
 void chi_object_unlock(void *object);
+void chi_object_wait(void *object);
+void chi_object_wake(void *object, int32_t all);
 chi_string *chi_int_format(int64_t value, int64_t radix, int32_t is_unsigned);
 chi_string *chi_string_pad(chi_string *text, int64_t width, chi_string *fill, int32_t at_start);
 chi_list *chi_fs_list(chi_string *path);
@@ -297,7 +299,6 @@ void chi_flush_output(void);
 void chi_blocking_begin(void);
 void chi_blocking_end(void);
 void chi_time_sleep(int64_t milliseconds);
-void chi_task_yield(void);
 
 void *chi_json_reader_new(chi_string *text);
 void chi_json_reader_free(void *reader);

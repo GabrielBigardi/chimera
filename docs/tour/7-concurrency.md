@@ -175,7 +175,10 @@ function main()
 30
 ```
 
-Copies of a channel share the same queue, which is how both tasks use it.
+Copies of a channel share the same queue, which is how both tasks use it. Each value goes to one
+task, so several tasks can also take their work from one channel. Close a channel when nothing more
+will come, with `defer` as above so that it's never forgotten: a task that still waits for a value
+keeps its program from ending, and once every task waits, the program stops with a deadlock message.
 
 ## Sharing state
 

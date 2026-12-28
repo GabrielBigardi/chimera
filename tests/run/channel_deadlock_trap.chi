@@ -1,0 +1,27 @@
+// Two tasks that wait for values that nobody will send, while `main` waits for them (17.7).
+import std.sync
+
+function work(name: string, jobs: sync.Channel<int>)
+{
+    while (true)
+    {
+        var job := jobs.receive()
+        if (job == null)
+        {
+            break
+        }
+        print("{name} does {job}")
+    }
+}
+
+function main()
+{
+    var jobs := sync.Channel<int>()
+    var first := spawn work("the first", jobs)
+    var second := spawn work("the second", jobs)
+    jobs.send(1)
+    print("sent")
+    // The channel should have been closed here.
+    await first
+    await second
+}

@@ -1,0 +1,170 @@
+// Channels (17.8): tasks that wait for a value are woken when there is one, in the order they came.
+import std.sync
+import std.time
+
+shared class Parcel
+{
+    label: string
+
+    destructor()
+    {
+        print("{label} is gone")
+    }
+}
+
+function count(output: sync.Channel<int>, last: int)
+{
+    defer output.close()
+    for (value in 1..=last)
+    {
+        output.send(value)
+        // Now and then the reader catches up, so that it finds few values and many.
+        if (value % 4099 == 0)
+        {
+            time.sleep(1)
+        }
+    }
+}
+
+function inOrder()
+{
+    var numbers := sync.Channel<int>()
+    var task := spawn count(numbers, 50_000)
+    mut var due := 1
+    while (true)
+    {
+        var value := numbers.receive()
+        if (value == null)
+        {
+            break
+        }
+        assert(value == due, "got {value} instead of {due}")
+        due += 1
+    }
+    await task
+    print("{due - 1} values in order")
+}
+
+function work(jobs: sync.Channel<int>, results: sync.Channel<int>): int
+{
+    mut var done := 0
+    while (true)
+    {
+        var job := jobs.receive()
+        if (job == null)
+        {
+            return done
+        }
+        done += 1
+        results.send(job * job)
+    }
+    return done
+}
+
+// Every job is done once, whoever gets it, and closing the channel ends all workers.
+function manyWorkers()
+{
+    var jobs := sync.Channel<int>()
+    var results := sync.Channel<int>()
+    mut var workers: Task<int>[] = []
+    for (_ in 0..<20)
+    {
+        workers.push(spawn work(jobs, results))
+    }
+    time.sleep(20)
+    for (job in 0..<1000)
+    {
+        jobs.send(job)
+    }
+    mut var squares: int[] = []
+    for (_ in 0..<1000)
+    {
+        squares.push(results.receive() ?? -1)
+    }
+    jobs.close()
+    mut var done := 0
+    for (worker in workers)
+    {
+        done += await worker
+    }
+    print("{done} jobs, each once: {squares.sorted() == (0..<1000).map(job => job * job)}")
+}
+
+function wait(name: string, values: sync.Channel<string>)
+{
+    print("{name} gets {values.receive() ?? "nothing"}")
+}
+
+function firstComeFirstServed()
+{
+    var values := sync.Channel<string>()
+    for (name in ["Ada", "Bo", "Cy", "Di"])
+    {
+        spawn wait(name, values)
+    }
+    time.sleep(20)
+    values.send("apples")
+    values.send("pears")
+    values.close()
+}
+
+function answer(questions: sync.Channel<int>, answers: sync.Channel<int>)
+{
+    while (true)
+    {
+        var question := questions.receive()
+        if (question == null)
+        {
+            return
+        }
+        answers.send(question + 1)
+    }
+}
+
+function backAndForth()
+{
+    var questions := sync.Channel<int>()
+    var answers := sync.Channel<int>()
+    var task := spawn answer(questions, answers)
+    mut var value := 0
+    for (_ in 0..<1000)
+    {
+        questions.send(value)
+        value = answers.receive() ?? 0
+    }
+    questions.close()
+    await task
+    print("counted to {value} together")
+}
+
+// What was sent before it was closed still arrives, and then `null` as often as someone asks.
+function closed()
+{
+    var values := sync.Channel<int>()
+    values.send(1)
+    values.send(2)
+    values.close()
+    print("{values.receive()} {values.receive()} {values.receive()} {values.receive()}")
+}
+
+function parcels()
+{
+    var values := sync.Channel<Parcel>()
+    for (i in 1..=3)
+    {
+        values.send(Parcel(label: "parcel {i}"))
+    }
+    print("took {values.receive()?.label ?? "nothing"}")
+    print("two are left in the channel")
+}
+
+function main()
+{
+    inOrder()
+    manyWorkers()
+    firstComeFirstServed()
+    backAndForth()
+    closed()
+    parcels()
+    print("done")
+}

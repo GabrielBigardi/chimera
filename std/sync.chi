@@ -1,11 +1,19 @@
 /// `Channel<T>`, a queue that tasks use to pass values to each other in order.
 
-@intrinsic("chi_task_yield")
-function yieldTask()
+/// Waits until another task calls `wake` for the same object. The object's lock is free meanwhile.
+@intrinsic("chi_object_wait")
+function waitFor<T>(state: ChannelState<T>)
+
+/// Wakes the task that has waited longest for an object, or all of them.
+@intrinsic("chi_object_wake")
+function wake<T>(state: ChannelState<T>, all: bool)
 
 shared class ChannelState<T>
 {
+    /// The values in the order they came, after those in `next`.
     mut items: T[] = []
+    /// Values that came before those in `items`, in the opposite order.
+    mut next: T[] = []
     mut closed: bool = false
 
     put(value: T): bool
@@ -15,23 +23,38 @@ shared class ChannelState<T>
             return false
         }
         items.push(value)
+        wake(this, all: false)
         return true
     }
 
     take(): T?
     {
-        if (items.isEmpty)
+        while (next.isEmpty && items.isEmpty)
         {
-            return null
+            if (closed)
+            {
+                return null
+            }
+            waitFor(this)
         }
-        return items.removeAt(0)
+        if (next.isEmpty)
+        {
+            // Taking the first item moves all the others, which is quick for a few. Many are turned
+            // around once instead, so that each can be taken from the end.
+            if (items.length <= 32)
+            {
+                return items.removeAt(0)
+            }
+            next = items.reversed()
+            items = []
+        }
+        return next.pop()
     }
-
-    finished(): bool => closed && items.isEmpty
 
     close()
     {
         closed = true
+        wake(this, all: true)
     }
 }
 
@@ -49,23 +72,7 @@ export struct Channel<T>
     }
 
     /// The next value, waiting for one if needed; `null` once the channel is closed and empty.
-    receive(): T?
-    {
-        while (true)
-        {
-            var item := state.take()
-            if (item != null)
-            {
-                return item
-            }
-            if (state.finished())
-            {
-                return null
-            }
-            yieldTask()
-        }
-        return null
-    }
+    receive(): T? => state.take()
 
     close()
     {

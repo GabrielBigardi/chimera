@@ -50,7 +50,7 @@ export function tests(settings: Settings): Test[]
         for (name in [
             "hello", "tour", "concurrency", "standard_library", "value_collections", "index_trap", "json_round_trip", "sqlite_database",
             "language_features", "functions_values", "function_value_errors", "errors_through_calls", "changing_places", "held_places",
-            "held_place_trap", "nullable_pointers", "never_returns", "large_numbers",
+            "held_place_trap", "nullable_pointers", "never_returns", "large_numbers", "channel_stages",
         ])
         {
             all.push({ name: "kits/{name} runs in Node", run: work => runsInNode(work, name) })

@@ -1,0 +1,45 @@
+// Channels between tasks that each end by themselves, which also works where tasks share one stack, as in WebAssembly.
+import std.sync
+
+function count(output: sync.Channel<int>, last: int)
+{
+    for (value in 1..=last)
+    {
+        output.send(value)
+    }
+    output.close()
+}
+
+function double(input: sync.Channel<int>, output: sync.Channel<int>)
+{
+    while (true)
+    {
+        var value := input.receive()
+        if (value == null)
+        {
+            break
+        }
+        output.send(value * 2)
+    }
+    output.close()
+}
+
+function main()
+{
+    var numbers := sync.Channel<int>()
+    var doubled := sync.Channel<int>()
+    spawn double(numbers, doubled)
+    spawn count(numbers, 1000)
+    mut var due := 2
+    while (true)
+    {
+        var value := doubled.receive()
+        if (value == null)
+        {
+            break
+        }
+        assert(value == due, "got {value} instead of {due}")
+        due += 2
+    }
+    print("the last one was {due - 2}")
+}
