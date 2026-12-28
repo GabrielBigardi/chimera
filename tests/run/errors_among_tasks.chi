@@ -1,0 +1,41 @@
+// What went wrong in a call stays with the task that made it, whatever the scheduler does before the task goes on.
+import std.fs
+
+// A folder can't be read like a file. Some systems say so when it's opened, and others when it's read.
+function readFolder(number: int): Set<string>
+{
+    mut var said: Set<string> = []
+    for (i in 0..<5000)
+    {
+        // Now and then a little more work, so that another task comes back from its call meanwhile.
+        var text := (0..<1 + i * number % 60).map(part => "{part}").join("-")
+        try
+        {
+            var line := fs.open(".", .Read).readLine()
+            said.add("read {line} and {text.length} characters")
+        }
+        catch (error: fs.IoError)
+        {
+            said.add(error.message)
+        }
+    }
+    return said
+}
+
+function main()
+{
+    mut var tasks: Task<Set<string>>[] = []
+    for (number in [3, 4, 5])
+    {
+        tasks.push(spawn readFolder(number))
+    }
+    mut var all: Set<string> = []
+    for (task in tasks)
+    {
+        for (text in await task)
+        {
+            all.add(text)
+        }
+    }
+    print(all.length == 1 ? "always the same error" : "{all}")
+}
