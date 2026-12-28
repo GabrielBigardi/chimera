@@ -38,8 +38,9 @@ $look = {
     foreach ($item in Get-ChildItem Env:) { $seen["`$env:$($item.Name)"] = $item.Value }
     $seen
 }
-# This script's own, and those that PowerShell changes by itself.
-$ignored = '$before', '$after', '$seen', '$item', '$failure', '$file', '$name', '$changes', '$_', '$PSItem', '$Matches', '$foreach', '$input', '$args'
+# This script's own, and those that PowerShell keeps for itself: the last ones are the window's, where this may run.
+$ignored = '$before', '$after', '$seen', '$item', '$failure', '$file', '$name', '$changes', '$_', '$PSItem', '$Matches', '$foreach', '$input', '$args',
+    '$Error', '$StackTrace', '$LASTEXITCODE', '$?', '$^', '$$'
 $changes = @()
 foreach ($file in 'C:\not\there\chi.zip', $package) {
     $env:CHIMERA_ARCHIVE = $file
