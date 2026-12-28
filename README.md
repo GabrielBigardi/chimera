@@ -8,14 +8,13 @@ started](docs/getting-started.md), a [tour of the language](docs/tour/1-basics.m
 chapters, [recipes](docs/recipes.md) for common jobs, and the [API reference](docs/api/index.md)
 of the standard library. Every example in them is compiled and run by the test suite.
 
-The compiler implements the language described in the specification, from variables
-and functions through structs, enums, interfaces, generics, classes, errors and
-concurrency, plus modules, local packages, the `std` library and the `chi` tools.
-It's written in Chimera itself, in [`selfhost/`](selfhost), and uses the LLVM 20 C API. The
-runtime is C11. Each `chi` is built by the last one released before it. LLVM's major version is
-checked before code generation; Windows uses LLVM 20.1.8 and verifies downloaded archives
-against the official release's SHA-256 digest. Linux and macOS install the LLVM 20 packages, allowing patch updates
-within that major version.
+The compiler implements the language described in the specification, from variables and functions
+through structs, enums, interfaces, generics, classes, errors and concurrency, plus modules, local
+packages, the `std` library and the `chi` tools. It's written in Chimera itself, in
+[`selfhost/`](selfhost), and uses the LLVM 20 C API. The runtime is C11. Each `chi` is built by the
+last one released before it. LLVM's major version is checked before code generation; Windows uses
+LLVM 20.1.8 and verifies downloaded archives against the official release's SHA-256 digest. Linux
+and macOS install the LLVM 20 packages, allowing patch updates within that major version.
 
 Supported features include:
 
