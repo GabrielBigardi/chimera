@@ -180,7 +180,9 @@ function archive(objects: string[], output: string, cache: string): Linked
     return linked
 }
 
-/// Links with this computer's own toolchain: clang, and the C library it finds.
+/// Links with this computer's own toolchain: clang, and the C library it finds. A release build leaves out the functions and
+/// data of the runtime and of C libraries that nothing in the program reaches. The linkers for Windows and WebAssembly do
+/// that by themselves, others when they're told to.
 function linkHere(wanted: Build, objects: string[], cache: string): Linked
 {
     var options := wanted.native
@@ -215,10 +217,20 @@ function linkHere(wanted: Build, objects: string[], cache: string): Linked
         {
             arguments.append(["-Xlinker", "/entry:mainCRTStartup"])
         }
-        // The runtime uses the static C runtime; with the DLL one, its default library is replaced.
+        // Programs carry the start of the C runtime, but its library, ucrtbase.dll, is part of Windows 10 and later, as for
+        // programs linked with a kit. With the DLL runtime, the runtime's default library is replaced.
         if (options.hasDynamicRuntime)
         {
             arguments.append(["-fms-runtime-lib=dll", "-Xlinker", "/nodefaultlib:libcmt"])
+        }
+        else
+        {
+            arguments.append([
+                "-Xlinker",
+                "/nodefaultlib:libucrt.lib",
+                "-Xlinker",
+                "/defaultlib:ucrt.lib",
+            ])
         }
         arguments.append(["-Xlinker", "shell32.lib"])
         if (!wanted.isRelease)
@@ -230,6 +242,10 @@ function linkHere(wanted: Build, objects: string[], cache: string): Linked
     {
         // std.http loads libcurl with dlopen.
         arguments.append(env.os == "linux" ? ["-lm", "-pthread", "-ldl"] : ["-lm", "-pthread"])
+        if (wanted.isRelease)
+        {
+            arguments.push(env.os == "linux" ? "-Wl,--gc-sections" : "-Wl,-dead_strip")
+        }
         // As on Windows, a program finds the shared libraries that it brings next to itself.
         if (!options.libraryPaths.isEmpty)
         {
@@ -419,6 +435,10 @@ function elfArguments(wanted: Build, objects: string[], kit: string): string[]
     if (!wanted.native.libraryPaths.isEmpty)
     {
         arguments.append(["-rpath", "$ORIGIN"])
+    }
+    if (wanted.isRelease)
+    {
+        arguments.push("--gc-sections")
     }
     arguments.append(helpersIn(
         kit,

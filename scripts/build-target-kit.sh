@@ -41,7 +41,7 @@ if [[ $rid == wasi-wasm ]]; then
         -DBUILTINS_LIB="$WASI_BUILTINS" -DBUILD_SHARED=OFF -DBUILD_TESTS=OFF -DSETJMP=OFF -DCMAKE_INSTALL_PREFIX="$work/sysroot" > /dev/null
     cmake --build "$work/wasi-libc" > /dev/null
     cmake --install "$work/wasi-libc" > /dev/null
-    flags=(--target=wasm32-wasip1 --sysroot="$work/sysroot" -O2 -DNDEBUG -std=c11 -I "$repo/runtime/include" -I "$repo/runtime/third_party/sqlite")
+    flags=(--target=wasm32-wasip1 --sysroot="$work/sysroot" -O2 -DNDEBUG -std=c11 -ffunction-sections -fdata-sections -I "$repo/runtime/include" -I "$repo/runtime/third_party/sqlite")
     for source in "$repo"/runtime/src/*.c; do
         "$cc" "${flags[@]}" -Wall -Wextra -Wpedantic -Werror -c "$source" -o "$work/runtime/$(basename "$source" .c).o"
     done

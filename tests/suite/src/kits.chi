@@ -38,6 +38,11 @@ export function tests(settings: Settings): Test[]
             var program := work.at(target.executable("hello"))
             build(work, "hello", target.name, program)
             expectExecutable(program, target)
+            var size := fs.size(program)
+            expect(
+                !settings.isRelease || size < 100_000,
+                "a program that prints a line has {size} bytes for {target.name}",
+            )
         }
         })
     }

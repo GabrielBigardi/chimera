@@ -69,7 +69,7 @@ static void destroy_task(void *object)
     if (task->result && !task->error && task->release_result) { task->release_result(task->result); }
     chi_release(task->error);
     chi_release(task->arguments);
-    if (chi_leak_tracing_active) { return; }
+    if (chi_leak_tracer) { return; }
     free(task->result);
     free(task->children);
 }
@@ -646,7 +646,7 @@ static void destroy_task(void *object)
     if (task->result && !task->error && task->release_result) { task->release_result(task->result); }
     chi_release(task->error);
     chi_release(task->arguments);
-    if (chi_leak_tracing_active) { return; }
+    if (chi_leak_tracer) { return; }
     if (task->result != (unsigned char *)task->room) { free(task->result); }
     free(task->waiters);
     free(task->children);

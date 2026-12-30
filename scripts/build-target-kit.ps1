@@ -49,7 +49,7 @@ foreach ($folder in $work, $Output) { if (Test-Path $folder) { Remove-Item -Recu
 New-Item -ItemType Directory -Force $work, (Join-Path $Output 'lib') | Out-Null
 
 # The runtime, compiled as the native build compiles it, without stack protection.
-$flags = @("--target=$triple", '-O3', '-DNDEBUG', '-std=c11', '-D_MT', '-fno-stack-protector', '-Wall', '-Wextra', '-Wpedantic', '-Werror',
+$flags = @("--target=$triple", '-O3', '-DNDEBUG', '-std=c11', '-D_MT', '-fno-stack-protector', '-ffunction-sections', '-fdata-sections', '-Wall', '-Wextra', '-Wpedantic', '-Werror',
     '-I', (Join-Path $repo 'runtime\include'), '-I', (Join-Path $repo 'runtime\third_party\sqlite'))
 $objects = foreach ($source in Get-ChildItem (Join-Path $repo 'runtime\src') -Filter *.c | Sort-Object Name)
 {
@@ -61,7 +61,7 @@ $objects = foreach ($source in Get-ChildItem (Join-Path $repo 'runtime\src') -Fi
 $sqlite = Join-Path $work 'sqlite3.obj'
 $sqliteOptions = 'SQLITE_DQS=0', 'SQLITE_DEFAULT_MEMSTATUS=0', 'SQLITE_OMIT_DEPRECATED', 'SQLITE_OMIT_LOAD_EXTENSION', 'SQLITE_OMIT_SHARED_CACHE',
     'SQLITE_LIKE_DOESNT_MATCH_BLOBS', 'SQLITE_ENABLE_FTS5', 'SQLITE_ENABLE_MATH_FUNCTIONS', 'SQLITE_THREADSAFE=1' | ForEach-Object { "-D$_" }
-Invoke-Checked $clang (@("--target=$triple", '-O3', '-DNDEBUG', '-std=c11', '-D_MT', '-fno-stack-protector', '-w') + $sqliteOptions +
+Invoke-Checked $clang (@("--target=$triple", '-O3', '-DNDEBUG', '-std=c11', '-D_MT', '-fno-stack-protector', '-ffunction-sections', '-fdata-sections', '-w') + $sqliteOptions +
     @('-c', (Join-Path $repo 'runtime\third_party\sqlite\sqlite3.c'), '-o', $sqlite)) | Out-Null
 $objects = @($objects) + $sqlite
 Invoke-Checked (Join-Path $bin 'llvm-lib.exe') (@('/nologo', "/out:$(Join-Path $Output 'chimera_runtime.lib')") + $objects) | Out-Null

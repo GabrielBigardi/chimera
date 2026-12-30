@@ -122,6 +122,9 @@ void *chi_object_trim(void *object, size_t size)
     return block + block_prefix;
 }
 
+void (*chi_leak_tracer)(void *object);
+void (*chi_leak_reporter)(void);
+
 void *chi_data(void *object)
 {
     return (chi_header *)object + 1;
@@ -131,7 +134,7 @@ void chi_retain(void *object)
 {
     if (!object) { return; }
     chi_header *header = object;
-    if (header->references < 0 || chi_leak_tracing_active) { return; }
+    if (header->references < 0 || chi_leak_tracer) { return; }
     if (header->references == INT64_MAX) { chi_trap("reference count overflow", 24); }
     header->references++;
 }
@@ -142,7 +145,7 @@ void chi_release(void *object)
     chi_header *header = object;
     if (header->references < 0) { return; }
     /* While the leak report traces references, releasing only records them. */
-    if (chi_leak_tracing_active) { chi_leak_reach(object); return; }
+    if (chi_leak_tracer) { chi_leak_tracer(object); return; }
     if (--header->references == 0)
     {
         /* Retains and releases of the object during its own destruction are ignored. */

@@ -100,7 +100,8 @@ LLVM generates and optimizes native machine code. The C11 runtime provides
 allocation, reference counting, collection operations, UTF-8 I/O, errors and traps,
 as proposed in section 23.7. Clang links it statically into the executable. A compiled
 Chimera program needs neither LLVM nor .NET installed. Debug builds include source
-line information; Release builds optimize LLVM IR with the O2 pipeline.
+line information; Release builds optimize LLVM IR with the O3 pipeline
+and leave out the parts of the runtime and of C libraries that the program doesn't use.
 
 ## Installing chi
 

@@ -25,6 +25,14 @@ set_target_properties(chimera_runtime PROPERTIES
     POSITION_INDEPENDENT_CODE YES
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
+# Each function and variable in a section of its own, so that linking a release build leaves out what the program doesn't
+# use. scripts/build-target-kit.* does the same. Mach-O needs no option for that.
+if(CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    target_compile_options(chimera_runtime PRIVATE /Gy /Gw)
+elseif(NOT APPLE)
+    target_compile_options(chimera_runtime PRIVATE -ffunction-sections -fdata-sections)
+endif()
+
 if(CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     target_compile_options(chimera_runtime PRIVATE /W4 /WX)
 else()

@@ -13,17 +13,19 @@
 /* The leak report of debug builds (18.5). A debug build calls chi_leak_start before `main`,
    records each class instance it creates with its type and where it was created
    (chi_leak_track), and forgets it when it's freed (chi_leak_untrack). When `main` has returned,
-   every object should be freed; chi_leak_report describes those that weren't.
+   every object should be freed; the report describes those that weren't.
 
    To find the reference cycles that keep them alive, the report runs each leaked instance's
-   destroy function as a dry run (chi_leak_tracing_active): chi_release records a reference
+   destroy function as a dry run (chi_leak_tracer): chi_release records a reference
    instead of releasing, so the instance's fields, and the lists, maps and boxes they hold, show
    which other instances it holds. Destructors, weak clearing and frees are skipped meanwhile.
    Instances are tracked in an array; each remembers its position in its second hidden word,
    which only debug builds give class objects, so forgetting one takes constant time. Everything runs with the baton held. */
 
-int32_t chi_leak_tracing_active;
 static int tracking;
+
+static void reach(void *object);
+static void report(void);
 
 typedef struct
 {
@@ -50,6 +52,7 @@ static intptr_t *position_of(void *object) { return (intptr_t *)((void **)chi_da
 
 void chi_leak_start(void)
 {
+    chi_leak_reporter = report;
     /* CHIMERA_LEAK_REPORT=0 turns the report off. */
 #ifdef _WIN32
     char setting[4] = "";
@@ -72,7 +75,7 @@ void chi_leak_track(void *object, chi_string *type, chi_string *where)
 
 void chi_leak_untrack(void *object)
 {
-    if (!tracking || chi_leak_tracing_active) { return; }
+    if (!tracking || chi_leak_tracer) { return; }
     intptr_t position = *position_of(object) - 1;
     if (position < 0 || position >= tracked_count || tracked[position].object != object) { return; }
     tracked[position] = tracked[--tracked_count];
@@ -180,13 +183,13 @@ static int64_t pending_count, pending_capacity;
 
 void chi_leak_field(chi_string *name)
 {
-    if (chi_leak_tracing_active) { tracing_label = name; }
+    if (chi_leak_tracer) { tracing_label = name; }
 }
 
-int32_t chi_leak_tracing(void) { return chi_leak_tracing_active; }
+int32_t chi_leak_tracing(void) { return chi_leak_tracer != NULL; }
 
 /* chi_release's work during the dry run. */
-void chi_leak_reach(void *object)
+static void reach(void *object)
 {
     int64_t target = table_find(&instances, object);
     if (target >= 0)
@@ -354,7 +357,7 @@ static void add_to_groups(group **groups, int64_t *group_count, int64_t *capacit
 
 enum { shown_groups = 10 };
 
-void chi_leak_report(void)
+static void report(void)
 {
     int64_t live = chi_live_objects();
     if (!tracking || live <= 0) { return; }
@@ -363,7 +366,7 @@ void chi_leak_report(void)
 
     /* The dry run: which instances each leaked instance holds. */
     for (int64_t i = 0; i < count; i++) { table_put(&instances, tracked[i].object, i); }
-    chi_leak_tracing_active = 1;
+    chi_leak_tracer = reach;
     for (int64_t i = 0; i < count; i++)
     {
         tracing_from = i;
@@ -378,7 +381,7 @@ void chi_leak_report(void)
             ((chi_header *)item.object)->destroy(item.object);
         }
     }
-    chi_leak_tracing_active = 0;
+    chi_leak_tracer = NULL;
 
     /* References by the instance that holds them. */
     int64_t *offsets = calloc((size_t)count + 1, sizeof(int64_t));

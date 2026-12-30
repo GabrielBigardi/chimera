@@ -17,6 +17,7 @@ export function tests(settings: Settings): Test[]
         { name: "interop/only the application chooses the subsystem", run: subsystem },
         { name: "interop/a library path that doesn't exist", run: missingPath },
         { name: "interop/functions and variables with C names", run: exportedNames },
+        { name: "interop/what only C uses is still there", run: usedByC },
     ]
     if (!settings.isMac)
     {
@@ -270,6 +271,41 @@ function exportedNames(work: Work)
             """,
     ])
     work.chi(["run"] + work.mode).succeeded().printed("10\n9\n2\n")
+}
+
+/// A release build leaves out what nothing reaches, but C can reach more than the program does: what the program exports,
+/// functions in a table, and a library's own preparations.
+function usedByC(work: Work)
+{
+    work.write("c/total.c", """
+        int bonus(int value);
+        extern int limit;
+        static int ready;
+        __attribute__((constructor)) static void prepare(void) { ready = 100; }
+        static int first(int value) { return value + 1; }
+        static int second(int value) { return bonus(value) + limit; }
+        static int (*const steps[])(int) = { first, second };
+        int total(int value) { for (int i = 0; i < 2; i++) { value = steps[i](value); } return value + ready; }
+        int unused(int value) { return value; }
+        """)
+    work.cLibrary("c", "total", ["total.c"])
+    work.package("app", ["main": """
+        @extern("C", "total")
+        function total(value: i32): i32
+
+        @export("bonus")
+        function bonus(value: i32): i32 => value * 10
+
+        @export("limit")
+        var limit: i32 = 5
+
+        function main() { unsafe { print(total(1)) } }
+        """], more: "[native]\nlibraries = [\"total\"]\nlibrary-paths = [\"c\"]\n")
+    var modes: string[][] = [[], ["--release"]]
+    for (mode in modes)
+    {
+        work.chi(["run"] + mode).succeeded().printed("125\n")
+    }
 }
 
 function missingPath(work: Work)

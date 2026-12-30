@@ -38,7 +38,7 @@ int main(int argc, char **argv)
     chi_runtime_set_args(argc, argv);
 #endif
     int64_t exit_code = chi_main();
-    chi_leak_report();
+    if (chi_leak_reporter) { chi_leak_reporter(); }
 #ifdef _WIN32
     for (int index = 0; index < count; index++) { free(utf8[index]); }
     free(utf8);

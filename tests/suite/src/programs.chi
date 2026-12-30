@@ -33,6 +33,7 @@ export function tests(settings: Settings): Test[]
         { name: "programs/lines reach a pipe while the program runs", run: printsAtOnce },
         { name: "programs/lines reach a file when the program waits", run: printsBeforeWaiting },
         { name: "programs/debug builds report the cycles that leak", run: reportsLeaks },
+        { name: "programs/a release build has only what it uses", run: staysSmall },
         { name: "programs/a list with a number that doesn't fit traps", run: listTraps },
         { name: "numbers/arithmetic past the limits traps", run: arithmeticTraps },
         { name: "programs/a NUL in a text is printed", run: printsNul },
@@ -211,6 +212,23 @@ function waitForText(file: string, text: string)
 
 /// A parent and child that hold each other, an object that holds itself, and a label that only the cycle keeps alive (18.5).
 /// The destructors print, to show that the report runs none.
+/// The runtime has over two megabytes with SQLite, and Unicode's tables and the leak report alone are 60 KB.
+function staysSmall(work: Work)
+{
+    var parts := ["leak report: ", "SQLite format 3"]
+    work.write("main.chi", "function main() \{ print(\"Hello, world!\") \}\n")
+    var program := work.at(work.executable("small"))
+    work.chi(["build", "main.chi", "--release", "-o", program]).succeeded()
+    work.run(program).succeeded().printed("Hello, world!\n")
+    var bytes := fs.readBytes(program)
+    expect(bytes.length < 100_000, "a program that prints a line has {bytes.length} bytes")
+    var text := string.fromUtf8Lossy(bytes)
+    for (part in parts)
+    {
+        expect(!text.contains(part), "a program that prints a line has `{part}` in it")
+    }
+}
+
 var leaking := """
     class Label
     {

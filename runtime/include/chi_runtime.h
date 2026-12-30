@@ -75,14 +75,15 @@ int32_t chi_char_is_whitespace(int32_t code);
 chi_list *chi_range_list(int64_t first, int64_t last, int32_t inclusive);
 int64_t chi_range_length(int64_t first, int64_t last, int32_t inclusive);
 void chi_list_sort(chi_list *list, chi_list *keys, int32_t (*compare)(const void *, const void *), int32_t descending, int32_t kind);
-extern int32_t chi_leak_tracing_active;
+/* The leak report's functions: what chi_release does with an object instead while the report traces references, and what
+   writes the report when the program ends. Null unless chi_leak_start ran, so that release builds don't carry the report. */
+extern void (*chi_leak_tracer)(void *object);
+extern void (*chi_leak_reporter)(void);
 void chi_leak_start(void);
 void chi_leak_track(void *object, chi_string *type, chi_string *where);
 void chi_leak_untrack(void *object);
 void chi_leak_field(chi_string *name);
 int32_t chi_leak_tracing(void);
-void chi_leak_reach(void *object);
-void chi_leak_report(void);
 chi_string *chi_string_new(const char *bytes, int64_t length);
 chi_string *chi_string_concat(chi_string *left, chi_string *right);
 /* One piece of an interpolated string: text (a chi_string pointer), or a number or character
