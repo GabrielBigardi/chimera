@@ -210,9 +210,8 @@ function waitForText(file: string, text: string)
     expectText(found, text, "what's in the file while the program waits")
 }
 
-/// A parent and child that hold each other, an object that holds itself, and a label that only the cycle keeps alive (18.5).
-/// The destructors print, to show that the report runs none.
-/// The runtime has over two megabytes with SQLite, and Unicode's tables and the leak report alone are 60 KB.
+/// The runtime has over two megabytes with SQLite, and Unicode's tables and the leak report alone are 60 KB. The size only counts in a
+/// release run: in a debug one the runtime can be a debug build too, whose debugging information the program carries.
 function staysSmall(work: Work)
 {
     var parts := ["leak report: ", "SQLite format 3"]
@@ -221,7 +220,10 @@ function staysSmall(work: Work)
     work.chi(["build", "main.chi", "--release", "-o", program]).succeeded()
     work.run(program).succeeded().printed("Hello, world!\n")
     var bytes := fs.readBytes(program)
-    expect(bytes.length < 100_000, "a program that prints a line has {bytes.length} bytes")
+    expect(
+        !work.settings.isRelease || bytes.length < 100_000,
+        "a program that prints a line has {bytes.length} bytes",
+    )
     var text := string.fromUtf8Lossy(bytes)
     for (part in parts)
     {
@@ -229,6 +231,8 @@ function staysSmall(work: Work)
     }
 }
 
+/// A parent and child that hold each other, an object that holds itself, and a label that only the cycle keeps alive (18.5).
+/// The destructors print, to show that the report runs none.
 var leaking := """
     class Label
     {
