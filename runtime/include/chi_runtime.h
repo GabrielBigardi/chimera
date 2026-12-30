@@ -66,12 +66,14 @@ void chi_release(void *object);
 int64_t chi_live_objects(void);
 size_t chi_object_capacity(void *object);
 void *chi_object_resize(void *object, size_t size);
+void *chi_object_trim(void *object, size_t size);
 int32_t chi_char_upper(int32_t code);
 int32_t chi_char_lower(int32_t code);
 int32_t chi_char_is_upper(int32_t code);
 int32_t chi_char_is_lower(int32_t code);
 int32_t chi_char_is_whitespace(int32_t code);
 chi_list *chi_range_list(int64_t first, int64_t last, int32_t inclusive);
+int64_t chi_range_length(int64_t first, int64_t last, int32_t inclusive);
 void chi_list_sort(chi_list *list, chi_list *keys, int32_t (*compare)(const void *, const void *), int32_t descending, int32_t kind);
 extern int32_t chi_leak_tracing_active;
 void chi_leak_start(void);
@@ -121,6 +123,8 @@ int64_t chi_list_length(chi_list *list);
 void *chi_list_at(chi_list *list, int64_t index);
 void chi_list_unique(chi_list **list);
 void chi_list_push(chi_list **list, void *element);
+void chi_list_room(chi_list **place);
+void chi_list_reserve(chi_list *list, int64_t count);
 void chi_list_append(chi_list **list, chi_list *items);
 chi_list *chi_list_concat(chi_list *left, chi_list *right);
 void chi_list_insert(chi_list **list, int64_t index, void *element);
@@ -176,8 +180,14 @@ chi_string *chi_pointer_string(void *pointer);
 char *chi_string_bytes(chi_string *text);
 void *chi_list_data(chi_list *list);
 chi_string *chi_json_quote(chi_string *text);
-chi_string *chi_json_float(double value, int32_t bits);
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define chi_thread_local __declspec(thread)
+#else
+#define chi_thread_local _Thread_local
+#endif
+/* Where the main thread's stack starts; null on every other thread. */
+extern chi_thread_local const char *chi_main_stack;
 void *chi_task_spawn(void (*entry)(void *), void *arguments, int64_t result_size, chi_value_fn release_result);
 void *chi_task_arguments(void *task);
 void *chi_task_result(void *task);
@@ -284,6 +294,7 @@ chi_list *chi_decode_hex(chi_string *text);
 chi_string *chi_encode_base64(chi_list *bytes, int32_t url);
 chi_list *chi_decode_base64(chi_string *text);
 chi_string *chi_string_new_lossy(const char *bytes, int64_t length);
+int64_t chi_char_count(const char *bytes, int64_t length);
 int32_t chi_list_valid_utf8(chi_list *bytes);
 chi_string *chi_string_from_list(chi_list *bytes, int32_t lossy);
 chi_list *chi_bytes_new(const void *bytes, int64_t length);
@@ -318,9 +329,17 @@ int32_t chi_json_begin_array(void *reader);
 int32_t chi_json_begin_object(void *reader);
 int32_t chi_json_next_item(void *reader, int64_t index);
 chi_string *chi_json_next_key(void *reader, int64_t index);
+int64_t chi_json_next_field(void *reader, int64_t index, chi_string *const *names, int64_t count, int64_t expected);
 int32_t chi_json_next_member(void *reader, int64_t index);
 chi_string *chi_json_member_key(void *reader);
 int32_t chi_json_skip(void *reader);
 int32_t chi_json_finish(void *reader);
+void chi_json_write(void *writer, chi_string *text);
+void chi_json_write_int(void *writer, int64_t value, int32_t is_unsigned);
+void chi_json_write_float(void *writer, double value, int32_t bits);
+void chi_json_write_bool(void *writer, int32_t value);
+void chi_json_write_string(void *writer, chi_string *text);
+void chi_json_write_char(void *writer, uint32_t value);
+chi_string *chi_json_written(void *writer);
 
 #endif

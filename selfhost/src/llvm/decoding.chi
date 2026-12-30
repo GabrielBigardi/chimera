@@ -6,6 +6,7 @@ import llvm.aggregates
 import { highest, lowest } from llvm.arithmetic
 import { Place, Value, quoted } from llvm.code
 import llvm.constants
+import llvm.converting
 import { Emitter } from llvm.emitter
 import llvm.evaluation
 import llvm.failing
@@ -16,6 +17,7 @@ import llvm.maps
 import llvm.memory
 import llvm.runtime
 import llvm.tasks
+import llvm.values
 import { Span } from source
 import { EnumCaseSymbol, FieldSymbol, TypeId } from symbols
 
@@ -48,7 +50,7 @@ export extension Emitter
             var value := decode(type, failure)
             if (!out.isDead)
             {
-                out.emit("store {llvm(type)} {take(value)}, ptr %out")
+                put(take(value), type, "%out")
                 cleanUp()
                 out.emit("ret i1 true")
             }
@@ -64,7 +66,8 @@ export extension Emitter
     checkReader(failure: string)
     {
         var good := out.fresh("decode.ok")
-        var hasFailed := runtime("i32", "chi_json_failed", ["ptr %reader"])
+        // Whether it failed is the first thing in the reader.
+        var hasFailed := out.value("load i32, ptr %reader")
         out.branch(out.value("icmp ne i32 {hasFailed}, 0"), failure, good)
         out.mark(good)
     }
@@ -86,12 +89,12 @@ export extension Emitter
     /// Decodes a value inside another through its own decoder.
     decodePart(type: TypeId, failure: string): Value
     {
-        var slot := out.slot(llvm(type))
+        var slot := slotFor(type)
         var good := out.value("call i1 {decoderFor(type)}(ptr %reader, ptr {slot})")
         var next := out.fresh("decode.next")
         out.branch(good, next, failure)
         out.mark(next)
-        return own(load(Place(code: slot, type: type)), type)
+        return own(settled(Place(code: slot, type: type)), type)
     }
 
     decode(type: TypeId, failure: string): Value
@@ -197,7 +200,7 @@ export extension Emitter
     {
         var next := runtime("i64", "chi_json_peek", ["ptr %reader"])
         var isNull := out.value("icmp eq i64 {next}, 0")
-        var slot := out.slot(llvm(type))
+        var slot := slotFor(type)
         current.temporaries.push(Place(code: slot, type: type))
         var none := out.fresh("decode.none")
         var some := out.fresh("decode.some")
@@ -208,7 +211,7 @@ export extension Emitter
         out.jump(end)
         out.mark(some)
         var inner := decodePart(elementOf(type), failure)
-        out.emit("store {llvm(type)} {wrapped(take(inner), type)}, ptr {slot}")
+        put(wrapped(take(inner), type), type, slot)
         out.jump(end)
         out.mark(end)
         return Value(code: load(Place(code: slot, type: type)), type: type, owner: slot)
@@ -229,16 +232,15 @@ export extension Emitter
         out.branch(out.value("icmp ne i32 {more}, 0"), item, end)
         out.mark(item)
         var element := decodePart(elementOf(type), failure)
-        if (kindOf(type) == .List) { runtime(
-            "void",
-            "chi_list_push",
-            ["ptr {slot}", "ptr {addressOf(element)}"],
-        ) }
+        if (kindOf(type) == .List)
+        {
+            pushElement(slot, element)
+        }
         else
         {
             runtime("void", "chi_map_put", ["ptr {slot}", "ptr {addressOf(element)}", "ptr null"])
+            release(element)
         }
-        release(element)
         advance(index, at, check)
         out.mark(end)
         checkReader(failure)
@@ -266,24 +268,81 @@ export extension Emitter
         checkReader(failure)
     }
 
+    /// Visits the members of a JSON object that are fields, by their numbers, and skips the others.
+    eachField(fields: FieldSymbol[], failure: string, body: (int) => void)
+    {
+        var names := literalName("fields")
+        addGlobal("{names} = private constant [{fields.length} x ptr] [{fields.map(field => "ptr {text(field.name)}").join(", ")}]")
+        var index := out.slot("i64")
+        var expected := out.slot("i64")
+        var check := out.fresh("decode.member.check")
+        var unknown := out.fresh("decode.member.unknown")
+        var done := out.fresh("decode.member.done")
+        var end := out.fresh("decode.member.end")
+        var hits := fields.map(_ => out.fresh("decode.member"))
+        out.emit("store i64 0, ptr {index}")
+        out.emit("store i64 0, ptr {expected}")
+        out.jump(check)
+        out.mark(check)
+        var at := out.value("load i64, ptr {index}")
+        var likely := out.value("load i64, ptr {expected}")
+        var found := runtime(
+            "i64",
+            "chi_json_next_field",
+            ["ptr %reader", "i64 {at}", "ptr {names}", "i64 {fields.length}", "i64 {likely}"],
+        )
+        var targets := (0..<hits.length).map(i => "i64 {i}, label %{hits[i]}").join(" ")
+        out.emit("switch i64 {found}, label %{unknown} [ i64 -2, label %{end} {targets} ]")
+        for (hit, i in hits)
+        {
+            out.mark(hit)
+            body(i)
+            out.emit("store i64 {(i + 1) % fields.length}, ptr {expected}")
+            out.jump(done)
+        }
+        out.mark(unknown)
+        runtime("i32", "chi_json_skip", ["ptr %reader"])
+        out.jump(done)
+        out.mark(done)
+        checkReader(failure)
+        advance(index, at, check)
+        out.mark(end)
+        checkReader(failure)
+    }
+
     /// A tuple or fixed-size array, from a JSON array of exactly as many items.
     decodeMembersInOrder(type: TypeId, members: TypeId[], failure: string): Value
     {
         requireInt(runtime("i32", "chi_json_begin_array", ["ptr %reader"]), "decode.tuple", failure)
-        var slot := out.slot(llvm(type))
+        var slot := slotFor(type)
         current.temporaries.push(Place(code: slot, type: type))
         var message := "expected {members.length} elements"
-        for (member, i in members)
+        var next := (member: TypeId, index: string) =>
         {
-            var more := runtime("i32", "chi_json_next_item", ["ptr %reader", "i64 {i}"])
+            var more := runtime("i32", "chi_json_next_item", ["ptr %reader", "i64 {index}"])
             var item := out.fresh("decode.element")
             var missing := out.fresh("decode.short")
             out.branch(out.value("icmp ne i32 {more}, 0"), item, missing)
             out.mark(missing)
             failDecoding(message, failure)
             out.mark(item)
-            var element := decodePart(member, failure)
-            out.emit("store {llvm(member)} {take(element)}, ptr {memberAddress(slot, type, i)}")
+            return take(decodePart(member, failure))
+        }
+        if (kindOf(type) == .Array && isInMemory(type))
+        {
+            var element := elementOf(type)
+            eachIndex(
+                "decode",
+                "{members.length}",
+                at => put(next(element, at), element, elementOfArray(slot, type, at)),
+            )
+        }
+        else
+        {
+            for (member, i in members)
+            {
+                put(next(member, "{i}"), member, memberAddress(slot, type, i))
+            }
         }
         var extra := runtime("i32", "chi_json_next_item", ["ptr %reader", "i64 {members.length}"])
         var tooLong := out.fresh("decode.long")
@@ -309,7 +368,7 @@ export extension Emitter
             "decode.fields",
             failure,
         )
-        var slots := fields.map(field => Place(code: out.slot(llvm(field.type)), type: field.type))
+        var slots := fields.map(field => Place(code: slotFor(field.type), type: field.type))
         var seen := fields.map(_ => out.slot("i1"))
         for (slot in slots)
         {
@@ -318,24 +377,10 @@ export extension Emitter
                 current.temporaries.push(slot)
             }
         }
-        eachKey(failure, key =>
+        eachField(fields, failure, i =>
         {
-            var done := out.fresh("decode.field.done")
-            for (field, i in fields)
-            {
-                var hit := out.fresh("decode.field")
-                var next := out.fresh("decode.field.next")
-                out.branch(isNamed(key, field.name), hit, next)
-                out.mark(hit)
-                store(slots[i], decodePart(field.type, failure))
-                out.emit("store i1 true, ptr {seen[i]}")
-                out.jump(done)
-                out.mark(next)
-            }
-            runtime("i32", "chi_json_skip", ["ptr %reader"])
-            out.jump(done)
-            out.mark(done)
-            checkReader(failure)
+            store(slots[i], decodePart(fields[i].type, failure))
+            out.emit("store i1 true, ptr {seen[i]}")
         })
         for (field, i in fields)
         {
@@ -362,14 +407,12 @@ export extension Emitter
             out.mark(present)
         }
         // Every field is present before any value moves out of its slot, so a failure leaks nothing.
-        mut var result := "zeroinitializer"
-        for (slot, i in slots)
-        {
-            var value := load(slot)
-            out.emit("store {llvm(slot.type)} zeroinitializer, ptr {slot.code}")
-            result = out.value("insertvalue {llvm(type)} {result}, {llvm(slot.type)} {value}, {i}")
-        }
-        return own(result, type)
+        var values := slots.map(slot => Value(
+            code: settled(slot),
+            type: slot.type,
+            owner: needsRelease(slot.type) ? slot.code : null,
+        ))
+        return own(gathered(values, type), type)
     }
 
     isNamed(key: Value, name: string): string
@@ -448,7 +491,7 @@ export extension Emitter
         )
         var taken := take(payload)
         var data := runtime("ptr", "chi_data", ["ptr {box}"])
-        out.emit("store {llvm(fields)} {taken}, ptr {data}")
+        put(taken, fields, data)
         return enumValue(type, choice, box)
     }
 
@@ -487,7 +530,7 @@ export extension Emitter
         var text := evaluate(call.arguments[0])
         var type := call.typeArgument ?? types.nothing
         var reader := runtime("ptr", "chi_json_reader_new", ["ptr {text.code}"])
-        var place := Place(code: out.slot(llvm(type)), type: type)
+        var place := Place(code: slotFor(type), type: type)
         var good := out.value("call i1 {decoderFor(type)}(ptr {reader}, ptr {place.code})")
         var isFinished := choose(good, types.boolean, () =>
         {
@@ -505,7 +548,7 @@ export extension Emitter
         var skip := out.fresh("json.empty")
         out.branch(good, keep, skip)
         out.mark(keep)
-        releaseCode(load(place), type)
+        releaseCode(view(place), type)
         out.jump(skip)
         out.mark(skip)
         var errorType := binder.standardType("std.json", "JsonError") ?? types.nothing
@@ -517,6 +560,6 @@ export extension Emitter
         out.mark(ready)
         runtime("void", "chi_json_reader_free", ["ptr {reader}"])
         release(text)
-        return own(load(place), type)
+        return own(settled(place), type)
     }
 }

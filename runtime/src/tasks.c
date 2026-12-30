@@ -267,10 +267,15 @@ void chi_time_sleep(int64_t milliseconds)
 }
 #else
 
-/* Tasks (17.7). Each task runs on its own operating-system thread with a large reserved stack,
-   but only the task holding the scheduler's baton executes Chimera code. A task gives the baton
-   away only when it waits (await, a lock, sleep or blocking I/O), so programs behave exactly as on
-   a single thread, values need no atomic reference counts, and each statement is one step.
+/* Tasks (17.7). Each task runs on an operating-system thread with a large reserved stack, but only
+   the task holding the scheduler's baton executes Chimera code. A task gives the baton away only
+   when it waits (await, a lock, sleep or blocking I/O), so programs behave exactly as on a single
+   thread, values need no atomic reference counts, and each statement is one step.
+
+   A task gets a thread when its turn comes, not when it's spawned. One that runs to its end without
+   waiting leaves the thread to the next, so a few threads run any number of them. One that waits
+   keeps its thread, with all that's on its stack. A task that awaits one that hasn't started runs it
+   itself, on top of its own stack: it can't go on before the other is done anyway.
 
    What tasks and locks hold is therefore safe in the hands of the task that has the baton. Only the
    scheduler's own few variables are also used by tasks that come back from outside and want it. */
@@ -293,6 +298,7 @@ static chi_mutex scheduler = SRWLOCK_INIT;
 #include <pthread.h>
 #include <time.h>
 #include <errno.h>
+#include <sys/resource.h>
 #include <unistd.h>
 typedef pthread_mutex_t chi_mutex;
 static void mutex_lock(chi_mutex *mutex) { (void)pthread_mutex_lock(mutex); }
@@ -337,25 +343,34 @@ static void relax(void)
 }
 #endif
 
+/* What a task or an idle thread waits with. */
+typedef struct chi_sleeper
+{
+    /* Whether it was given the baton: nobody else sets it while the task has it. */
+    chi_word turn;
+    /* After looking for its turn in vain, it sleeps at once this many times, and then this many. */
+    int32_t rests, rest_length;
+#ifndef __linux__
+    chi_condition wake;
+#endif
+} chi_sleeper;
+
 typedef struct chi_task chi_task;
 struct chi_task
 {
     chi_header header;
-    chi_task *next;
+    chi_task *next, *previous;
     void (*entry)(chi_task *);
     void *arguments;
     void *error;
     unsigned char *result;
     chi_value_fn release_result;
+    int32_t started;
     int32_t done;
     int32_t observed;
-    /* Whether the task was given the baton: nobody else sets it while the task has it. */
-    chi_word turn;
-    /* After looking for its turn in vain, the task sleeps at once this many times, and then this many. */
-    int32_t rests, rest_length;
-#ifndef __linux__
-    chi_condition wake;
-#endif
+    chi_sleeper sleeper;
+    /* Small results are kept here. */
+    int64_t room[2];
     chi_task **waiters;
     int64_t waiter_count, waiter_capacity;
     chi_task **children;
@@ -376,21 +391,69 @@ typedef struct chi_task_lock
     chi_tasks wanting, sleeping;
 } chi_task_lock;
 
-/* The scheduler's lock guards these: who has the baton, who wants it, and how many are outside, such as in a read. */
-static chi_task *running;
+/* A thread that runs tasks. It's in the line of idle ones while it has none. */
+typedef struct chi_worker chi_worker;
+struct chi_worker
+{
+    chi_worker *next;
+    chi_task *task;
+    chi_sleeper sleeper;
+};
+
+/* The scheduler's lock guards these: whether someone has the baton, who wants it, and how many are outside, such as in
+   a read. */
+static int is_running;
 static chi_tasks ready;
 static int64_t external_waits;
+
+enum
+{
+    stack_size = 8 << 20,
+    /* With this much of its stack in use, a thread no longer runs one task on top of another. */
+    stack_share = 1 << 20,
+    /* This many idle threads are kept. */
+    idle_limit = 64,
+    /* With this many tasks waiting on threads of their own, awaited ones run at once, ahead of older ones, but no more
+       than so many in a row. */
+    busy_limit = 4,
+    ahead_limit = 1000
+};
 
 static chi_task main_task;
 static int initialized, can_look;
 static int64_t blocked_tasks;
+static chi_worker *idle;
+static int64_t idle_workers, busy_workers;
+static int ran_ahead;
 static chi_task_lock global_lock;
-#if defined(_MSC_VER) && !defined(__clang__)
-static __declspec(thread) chi_task *current_task;
-#else
-static _Thread_local chi_task *current_task;
-#endif
+static chi_thread_local chi_task *current_task;
+/* Below this address, too much of the thread's stack is in use for another task on top. 0 until it's known. */
+static chi_thread_local uintptr_t stack_mark;
 
+/* A thread that isn't a worker's: the main one, or one that C code made, whose stack could be any size. */
+static uintptr_t find_stack_mark(void)
+{
+    if (!chi_main_stack) { return UINTPTR_MAX; }
+    /* The main thread's stack may be smaller than a task may expect. */
+#ifdef _WIN32
+    ULONG_PTR low, high;
+    GetCurrentThreadStackLimits(&low, &high);
+    int is_enough = high - low >= stack_size;
+#else
+    struct rlimit limit;
+    int is_enough = getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur >= stack_size;
+#endif
+    return is_enough ? (uintptr_t)chi_main_stack - stack_share : UINTPTR_MAX;
+}
+
+static void sleeper_init(chi_sleeper *sleeper)
+{
+#ifdef __linux__
+    (void)sleeper;
+#else
+    condition_init(&sleeper->wake);
+#endif
+}
 static chi_task *self(void)
 {
     if (!current_task) { current_task = &main_task; }
@@ -401,21 +464,27 @@ static void ensure_initialized(void)
     if (initialized) { return; }
     initialized = 1;
     can_look = has_processors();
-#ifndef __linux__
-    condition_init(&main_task.wake);
-#endif
-    running = self();
+    sleeper_init(&main_task.sleeper);
+    main_task.started = 1;
+    is_running = 1;
 }
 static void push(chi_tasks *line, chi_task *task)
 {
     task->next = NULL;
+    task->previous = line->tail;
     if (line->tail) { line->tail->next = task; } else { line->head = task; }
     line->tail = task;
+}
+static void take_out(chi_tasks *line, chi_task *task)
+{
+    if (task->previous) { task->previous->next = task->next; } else { line->head = task->next; }
+    if (task->next) { task->next->previous = task->previous; } else { line->tail = task->previous; }
+    task->next = task->previous = NULL;
 }
 static chi_task *pop(chi_tasks *line)
 {
     chi_task *task = line->head;
-    if (task) { line->head = task->next; if (!line->head) { line->tail = NULL; } task->next = NULL; }
+    if (task) { take_out(line, task); }
     return task;
 }
 static void make_ready(chi_task *task)
@@ -427,7 +496,7 @@ static void make_ready(chi_task *task)
 
 enum { turn_none, turn_given, turn_asleep };
 
-/* Sleeps until the turn is given, or not at all if it is by now. `hand_over` gives it. */
+/* Sleeps until the turn is given, or not at all if it is by now. */
 #ifdef __linux__
 /* Waits while the word has this value (FUTEX_WAIT_PRIVATE), or wakes that many who do (FUTEX_WAKE_PRIVATE). A task may
    come here from a read or a write that failed, whose error stays as it was. */
@@ -437,13 +506,13 @@ static void futex(chi_word *word, int operation, int32_t value)
     (void)syscall(SYS_futex, word, operation, value, NULL, NULL, 0);
     errno = error;
 }
-static void sleep_until_turn(chi_task *me)
+static void sleep_until_turn(chi_sleeper *me)
 {
     if (word_swap(&me->turn, turn_asleep) == turn_given) { return; }
     while (word_read(&me->turn) != turn_given) { futex(&me->turn, 128, turn_asleep); }
 }
 #else
-static void sleep_until_turn(chi_task *me)
+static void sleep_until_turn(chi_sleeper *me)
 {
     mutex_lock(&scheduler);
     if (word_swap(&me->turn, turn_asleep) != turn_given)
@@ -454,35 +523,78 @@ static void sleep_until_turn(chi_task *me)
 }
 #endif
 
-/* The caller, which has locked the scheduler, stops running: the next ready task gets the baton. That one can run, end
-   and be freed as soon as it's its turn. This unlocks the scheduler. */
+/* Gives a sleeping or looking task or thread the baton. The caller has locked the scheduler, and this unlocks it. Whoever
+   gets the baton can go on, end and be freed at once. */
+static void give_turn(chi_sleeper *next)
+{
+#ifdef __linux__
+    /* Only the address is needed to wake it. If it's something else by now, that looks at its turn and sleeps on. */
+    chi_word *turn = &next->turn;
+    mutex_unlock(&scheduler);
+    if (word_swap(turn, turn_given) == turn_asleep) { futex(turn, 129, 1); }
+#else
+    /* A sleeping one needs the scheduler's lock to go on, so it's still there. */
+    if (word_swap(&next->turn, turn_given) == turn_asleep) { condition_signal(&next->wake); }
+    mutex_unlock(&scheduler);
+#endif
+}
+
+#ifdef _WIN32
+static DWORD WINAPI worker_main(LPVOID parameter);
+#else
+static void *worker_main(void *parameter);
+#endif
+
+/* The caller, which has locked the scheduler, stops running: the next ready task gets the baton, and a thread if it
+   doesn't have one yet. This unlocks the scheduler. */
 static void hand_over(void)
 {
     chi_task *next = pop(&ready);
-    running = next;
     if (!next)
     {
+        is_running = 0;
         int is_deadlock = external_waits == 0 && blocked_tasks > 0;
         mutex_unlock(&scheduler);
         if (is_deadlock) { chi_trap("deadlock: every task is waiting for another one", 47); }
         return;
     }
-#ifdef __linux__
-    /* Only the address is needed to wake it. If it's another task's by now, that one looks at its turn and sleeps on. */
-    chi_word *turn = &next->turn;
+    if (next->started) { give_turn(&next->sleeper); return; }
+    next->started = 1;
+    busy_workers++;
+    chi_worker *worker = idle;
+    if (worker)
+    {
+        idle = worker->next;
+        idle_workers--;
+        worker->task = next;
+        give_turn(&worker->sleeper);
+        return;
+    }
     mutex_unlock(&scheduler);
-    if (word_swap(turn, turn_given) == turn_asleep) { futex(turn, 129, 1); }
+    worker = calloc(1, sizeof *worker);
+    if (!worker) { chi_trap("out of memory", 13); }
+    worker->task = next;
+    sleeper_init(&worker->sleeper);
+#ifdef _WIN32
+    HANDLE thread = CreateThread(NULL, stack_size, worker_main, worker, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!thread) { chi_trap("could not start a task", 22); }
+    CloseHandle(thread);
 #else
-    /* A sleeping task needs the scheduler's lock to go on, so it's still there. */
-    if (word_swap(&next->turn, turn_given) == turn_asleep) { condition_signal(&next->wake); }
-    mutex_unlock(&scheduler);
+    pthread_attr_t attributes;
+    pthread_t thread;
+    (void)pthread_attr_init(&attributes);
+    (void)pthread_attr_setstacksize(&attributes, stack_size);
+    (void)pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    int failed = pthread_create(&thread, &attributes, worker_main, worker);
+    (void)pthread_attr_destroy(&attributes);
+    if (failed) { chi_trap("could not start a task", 22); }
 #endif
 }
 
 /* Putting a thread to sleep and waking it on another processor takes several microseconds, and dozens in a virtual
    machine, while the answer to a short question is often there sooner. So a task looks for its turn for a moment first.
    One that did so in vain doesn't the next time, then the next three times, and so on, so that long waits stay free. */
-static int look_for_turn(chi_task *me)
+static int look_for_turn(chi_sleeper *me)
 {
     if (!can_look) { return 0; }
     if (me->rests > 0) { me->rests--; return 0; }
@@ -499,7 +611,7 @@ static int look_for_turn(chi_task *me)
     me->rests = me->rest_length;
     return 0;
 }
-static void wait_for_turn(chi_task *me, int is_soon)
+static void wait_for_turn(chi_sleeper *me, int is_soon)
 {
     if (!is_soon || !look_for_turn(me)) { sleep_until_turn(me); }
     (void)word_swap(&me->turn, turn_none);
@@ -520,7 +632,7 @@ static void block(chi_task *me)
     }
     int is_soon = ready.head != NULL;
     hand_over();
-    wait_for_turn(me, is_soon);
+    wait_for_turn(&me->sleeper, is_soon);
 }
 static void unblock(chi_task *task)
 {
@@ -535,11 +647,11 @@ static void destroy_task(void *object)
     chi_release(task->error);
     chi_release(task->arguments);
     if (chi_leak_tracing_active) { return; }
-    free(task->result);
+    if (task->result != (unsigned char *)task->room) { free(task->result); }
     free(task->waiters);
     free(task->children);
 #ifndef __linux__
-    condition_destroy(&task->wake);
+    condition_destroy(&task->sleeper.wake);
 #endif
 }
 
@@ -594,32 +706,59 @@ static int64_t enter_scope(chi_task *me)
     return marker;
 }
 
-static void finish(chi_task *task)
+/* Runs a task to its end on this thread, which has the baton then too. */
+static void run(chi_task *task)
 {
+    chi_task *outer = current_task;
+    current_task = task;
+    task->entry(task);
+    forget_arguments(task);
+    current_task = outer;
     task->done = 1;
     for (int64_t i = 0; i < task->waiter_count; i++) { unblock(task->waiters[i]); }
     task->waiter_count = 0;
-    mutex_lock(&scheduler);
-    hand_over();
 }
 
+/* A worker runs its task, and then the next ones as long as they haven't started. When one that has is next, which
+   goes on on a thread of its own, the worker is idle until hand_over gives it a task. */
 #ifdef _WIN32
-static DWORD WINAPI thread_main(LPVOID parameter)
+static DWORD WINAPI worker_main(LPVOID parameter)
 #else
-static void *thread_main(void *parameter)
+static void *worker_main(void *parameter)
 #endif
 {
-    chi_task *task = parameter;
-    current_task = task;
-    wait_for_turn(task, 0);
-    task->entry(task);
-    forget_arguments(task);
-    finish(task);
-#ifdef _WIN32
-    return 0;
-#else
-    return NULL;
+    chi_worker *me = parameter;
+    char here;
+    stack_mark = (uintptr_t)&here - stack_share;
+    for (;;)
+    {
+        run(me->task);
+        mutex_lock(&scheduler);
+        chi_task *next = ready.head;
+        if (next && !next->started)
+        {
+            me->task = pop(&ready);
+            me->task->started = 1;
+            mutex_unlock(&scheduler);
+            continue;
+        }
+        busy_workers--;
+        int is_kept = idle_workers < idle_limit;
+        if (is_kept)
+        {
+            me->next = idle;
+            idle = me;
+            idle_workers++;
+        }
+        hand_over();
+        if (!is_kept) { break; }
+        wait_for_turn(&me->sleeper, next != NULL);
+    }
+#ifndef __linux__
+    condition_destroy(&me->sleeper.wake);
 #endif
+    free(me);
+    return 0;
 }
 
 void *chi_task_spawn(void (*entry)(void *), void *arguments, int64_t result_size, chi_value_fn release_result)
@@ -629,30 +768,15 @@ void *chi_task_spawn(void (*entry)(void *), void *arguments, int64_t result_size
     task->entry = (void (*)(chi_task *))entry;
     task->arguments = arguments;
     task->release_result = release_result;
-    if (result_size > 0)
+    if (result_size > (int64_t)sizeof task->room)
     {
         task->result = calloc(1, (size_t)result_size);
         if (!task->result) { chi_trap("out of memory", 13); }
     }
-#ifndef __linux__
-    condition_init(&task->wake);
-#endif
+    else if (result_size > 0) { task->result = (unsigned char *)task->room; }
+    sleeper_init(&task->sleeper);
     add_child(self(), task);
     make_ready(task);
-#ifdef _WIN32
-    HANDLE thread = CreateThread(NULL, 8u << 20, thread_main, task, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    if (!thread) { chi_trap("could not start a task", 22); }
-    CloseHandle(thread);
-#else
-    pthread_attr_t attributes;
-    pthread_t thread;
-    (void)pthread_attr_init(&attributes);
-    (void)pthread_attr_setstacksize(&attributes, (size_t)8 << 20);
-    (void)pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-    int failed = pthread_create(&thread, &attributes, thread_main, task);
-    (void)pthread_attr_destroy(&attributes);
-    if (failed) { chi_trap("could not start a task", 22); }
-#endif
     return task;
 }
 
@@ -660,10 +784,42 @@ void *chi_task_arguments(void *task) { return ((chi_task *)task)->arguments; }
 void *chi_task_result(void *task) { return ((chi_task *)task)->result; }
 void chi_task_fail(void *task, void *error) { ((chi_task *)task)->error = error; }
 
+/* Runs an awaited task that hasn't started on this thread, if its turn is next, or if so many tasks wait on threads of
+   their own that a tree of tasks that await each other would need too many. */
+static int run_awaited(chi_task *me, chi_task *task)
+{
+    char here;
+    if (!stack_mark) { stack_mark = find_stack_mark(); }
+    if (task->started || (uintptr_t)&here < stack_mark) { return 0; }
+    mutex_lock(&scheduler);
+    int is_next = ready.head == task;
+    if (!is_next && (busy_workers < busy_limit || ran_ahead >= ahead_limit))
+    {
+        mutex_unlock(&scheduler);
+        ran_ahead = 0;
+        return 0;
+    }
+    take_out(&ready, task);
+    mutex_unlock(&scheduler);
+    ran_ahead = is_next ? 0 : ran_ahead + 1;
+    task->started = 1;
+    run(task);
+    if (!is_next) { return 1; }
+    /* The others that are ready come before this one, as when the task had a thread of its own. */
+    mutex_lock(&scheduler);
+    if (!ready.head) { mutex_unlock(&scheduler); return 1; }
+    push(&ready, me);
+    hand_over();
+    wait_for_turn(&me->sleeper, 1);
+    return 1;
+}
+
 void chi_task_await(void *object)
 {
     chi_task *task = object;
     if (task->done) { return; }
+    chi_task *me = self();
+    if (run_awaited(me, task)) { return; }
     if (task->waiter_count == task->waiter_capacity)
     {
         int64_t capacity = task->waiter_capacity < 4 ? 4 : task->waiter_capacity * 2;
@@ -672,7 +828,6 @@ void chi_task_await(void *object)
         task->waiters = waiters;
         task->waiter_capacity = capacity;
     }
-    chi_task *me = self();
     task->waiters[task->waiter_count++] = me;
     block(me);
 }
@@ -792,10 +947,10 @@ void chi_blocking_end(void)
     chi_task *me = self();
     mutex_lock(&scheduler);
     external_waits--;
-    int is_free = running == NULL;
-    if (is_free) { running = me; } else { push(&ready, me); }
+    int is_free = !is_running;
+    if (is_free) { is_running = 1; } else { push(&ready, me); }
     mutex_unlock(&scheduler);
-    if (!is_free) { wait_for_turn(me, 1); }
+    if (!is_free) { wait_for_turn(&me->sleeper, 1); }
 }
 void chi_time_sleep(int64_t milliseconds)
 {

@@ -17,6 +17,7 @@ import llvm.running
 import llvm.runtime
 import { ModuleCode, Program, split } from llvm.splitting
 import llvm.tasks
+import llvm.values
 import { splitRelease } from llvm.units
 import { BindError, FunctionId, FunctionSymbol, TypeId, VariableId } from symbols
 
@@ -154,11 +155,11 @@ export extension Emitter
     /// given.
     signature(symbol: FunctionSymbol): string
     {
-        mut var parts := "ptr %env, ptr %error"
+        mut var parts := firstParameters(symbol.returnType)
         for (parameter, i in symbol.parameters)
         {
             var variable := variableOf(parameter)
-            parts += ", {variable.mutable ? "ptr" : llvm(variable.type)} %p{i}, i1 %has{i}"
+            parts += ", {variable.mutable ? "ptr" : passedType(variable.type)} %p{i}, i1 %has{i}"
         }
         return parts
     }
@@ -171,7 +172,7 @@ export extension Emitter
         {
             return
         }
-        var result := llvm(symbol.returnType)
+        var result := resultType(symbol.returnType)
         current = Context(
             symbol: id,
             out: Code(name: symbol.linkName, result: result, parameters: signature(symbol)),
@@ -242,7 +243,9 @@ export extension Emitter
         finish()
     }
 
-    /// Makes a parameter a variable of the function: its own copy, or the caller's place for a `mut` one.
+    /// Makes a parameter a variable of the function: the value it's given, or the caller's place for a `mut` one. The
+    /// caller keeps the value alive during the call, so the function only counts a reference of its own for a parameter
+    /// with a default, whose variable may have to release that.
     receive(parameter: VariableId, index: int)
     {
         var variable := variableOf(parameter)
@@ -252,9 +255,45 @@ export extension Emitter
             declareVariable(parameter, "%p{index}", atEntry: true)
             return
         }
-        var address := allocate(parameter)
-        retain("%p{index}", variable.type)
+        var symbol := current.symbol
+        var hasDefault := symbol == null || functionOf(symbol).defaults.get(index) != null
+        if (isInMemory(variable.type))
+        {
+            receiveLarge(parameter, index, hasDefault)
+            return
+        }
+        var address := hasDefault ? allocate(parameter) : allocateBorrowed(parameter)
+        if (hasDefault) { retain("%p{index}", variable.type) }
         out.emit("store {llvm(variable.type)} %p{index}, ptr {address}")
+    }
+
+    /// Whether a variable is a large parameter that the function only reads where its caller keeps it.
+    isLent(id: VariableId): bool
+    {
+        var symbol := current.symbol
+        if (symbol == null || !isInMemory(variableOf(id).type))
+        {
+            return false
+        }
+        var index := functionOf(symbol).parameters.indexOf(id)
+        return index != null && functionOf(symbol).defaults.get(index) == null
+    }
+
+    /// A large parameter is read where the caller keeps it. One with a default needs memory of its own.
+    receiveLarge(parameter: VariableId, index: int, hasDefault: bool)
+    {
+        var type := variableOf(parameter).type
+        if (!hasDefault)
+        {
+            current.places[parameter] = Place(code: "%p{index}", type: type)
+            declareVariable(parameter, "%p{index}", atEntry: true)
+            return
+        }
+        var address := allocate(parameter)
+        // Without an argument, the memory is copied to itself, and the default comes later.
+        var source := out.value("select i1 %has{index}, ptr %p{index}, ptr {address}")
+        retain(source, type)
+        put(source, type, address)
     }
 
     /// Whether a method holds its object's lock while it runs: one of a `shared class` (14.6).
@@ -305,7 +344,7 @@ export extension Emitter
         {
             runtime("void", "chi_object_unlock", ["ptr {object}"])
         }
-        out.emit(value == null ? "ret void" : "ret {llvm(type)} {value}")
+        returnValue(value ?? "zeroinitializer", type)
     }
 
     // Entries
@@ -349,7 +388,7 @@ export extension Emitter
         {
             runtime("void", "chi_leak_start")
         }
-        mut var arguments := "ptr null, ptr {error}"
+        mut var arguments := ""
         mut var given: Value? = null
         if (symbol.parameters.length == 1)
         {
@@ -358,16 +397,14 @@ export extension Emitter
             arguments += ", {llvm(type)} {value.code}, i1 true"
             given = value
         }
-        var call := "call {llvm(symbol.returnType)} {quoted(symbol.linkName)}({arguments})"
-        mut var result := "0"
-        if (kindOf(symbol.returnType) == .Void)
-        {
-            out.emit(call)
-        }
-        else
-        {
-            result = out.value(call)
-        }
+        var returned := callFunction(
+            quoted(symbol.linkName),
+            symbol.returnType,
+            "null",
+            error,
+            arguments,
+        )
+        var result := hasNoValue(symbol.returnType) ? "0" : returned
         releaseAll([given])
         var pending := out.value("load ptr, ptr {error}")
         var failed := out.fresh("failed")

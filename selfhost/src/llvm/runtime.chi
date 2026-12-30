@@ -156,6 +156,25 @@ var fastPaths: Map<string, string> = [
           ret void
         }
         """,
+    "chi_list_room": """
+        (ptr %place) alwaysinline {
+          %list = load ptr, ptr %place
+          %count = load i64, ptr %list
+          %only = icmp eq i64 %count, 1
+          %lengthField = getelementptr inbounds i8, ptr %list, i64 16
+          %length = load i64, ptr %lengthField
+          %capacityField = getelementptr inbounds i8, ptr %list, i64 24
+          %capacity = load i64, ptr %capacityField
+          %fits = icmp slt i64 %length, %capacity
+          %ready = and i1 %only, %fits
+          br i1 %ready, label %done, label %slow
+        slow:
+          call void @"chi_list_room"(ptr %place)
+          ret void
+        done:
+          ret void
+        }
+        """,
     "chi_retain": """
         (ptr %object) alwaysinline {
           %present = icmp ne ptr %object, null

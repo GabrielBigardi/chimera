@@ -320,7 +320,7 @@ function optimize(module: u8*, machine: u8*, target: Target): void or BackendErr
     {
         var options := createPassOptions()
         defer disposePassOptions(options)
-        checkPasses(runPasses(module, "default<O2>".cString, machine, options))
+        checkPasses(runPasses(module, "default<O3>".cString, machine, options))
         if (!target.isX64)
         {
             return

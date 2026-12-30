@@ -10,7 +10,7 @@ import llvm.lists
 import llvm.maps
 import llvm.memory
 import llvm.runtime
-import llvm.tasks
+import llvm.values
 import { EnumCaseSymbol, TypeId } from symbols
 
 export extension Emitter
@@ -40,8 +40,7 @@ export extension Emitter
         var slot := list.owner ?? list.code
         for (value in values)
         {
-            runtime("void", "chi_list_push", ["ptr {slot}", "ptr {addressOf(value)}"])
-            release(value)
+            pushElement(slot, value)
         }
         return list with { code: out.value("load ptr, ptr {slot}") }
     }
@@ -59,8 +58,7 @@ export extension Emitter
                 ["i64 {bytesOf(fields)}", "ptr {destroyHelper(fields)}"],
             )
             var data := runtime("ptr", "chi_data", ["ptr {payload}"])
-            var body := gathered(values, fields)
-            out.emit("store {llvm(fields)} {body}, ptr {data}")
+            gatherInto(data, values, fields)
         }
         return enumValue(type, choice, payload)
     }
@@ -80,9 +78,8 @@ export extension Emitter
             "chi_alloc",
             ["i64 {bytesOf(fields)}", "ptr {destroyHelper(fields)}"],
         )
-        var body := out.value("insertvalue {llvm(fields)} zeroinitializer, {llvm(field.type)} {take(field)}, 0")
         var data := runtime("ptr", "chi_data", ["ptr {payload}"])
-        out.emit("store {llvm(fields)} {body}, ptr {data}")
+        gatherInto(data, [field], fields)
         return enumValue(type, choice, payload)
     }
 
@@ -96,12 +93,8 @@ export extension Emitter
             .Map or .Set => return own(newMap(type), type)
             .Struct or .Tuple =>
             {
-                mut var result := "zeroinitializer"
-                for (member, i in memberTypes(type))
-                {
-                    result = out.value("insertvalue {llvm(type)} {result}, {llvm(member)} {take(defaultValue(member))}, {i}")
-                }
-                return own(result, type)
+                var members := memberTypes(type).map(member => defaultValue(member))
+                return own(gathered(members, type), type)
             }
             .Array => return filledArray(defaultValue(elementOf(type)), type)
             _ => return empty(type)

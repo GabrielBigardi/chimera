@@ -16,6 +16,7 @@ import llvm.placing
 import llvm.running
 import llvm.runtime
 import llvm.tasks
+import llvm.values
 import { Span } from source
 import stored
 import { FunctionId, TypeId } from symbols
@@ -45,7 +46,7 @@ export extension Emitter
             ["i64 {bytesOf(value.type)}", "ptr {destroyHelper(value.type)}"],
         )
         var data := runtime("ptr", "chi_data", ["ptr {payload}"])
-        out.emit("store {llvm(value.type)} {take(value)}, ptr {data}")
+        put(take(value), value.type, data)
         return runtime(
             "ptr",
             "chi_error_new",

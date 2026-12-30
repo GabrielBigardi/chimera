@@ -625,4 +625,5 @@ function main()
 }
 ```
 
-`io.readLine()` gives `null` at the end of input. `print` and `printError` need no import.
+`io.readLine()` gives `null` at the end of input. `print` and `printError` need no import;
+`io.write(text)` writes without a line break after it, and `io.writeBytes(bytes)` writes bytes.

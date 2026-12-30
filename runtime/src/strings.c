@@ -1,4 +1,5 @@
 #include "chi_runtime.h"
+#include "floats.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -154,7 +155,7 @@ chi_string *chi_string_from_list(chi_list *bytes, int32_t lossy)
     return lossy ? chi_string_new_lossy(data ? data : "", length) : chi_string_new(data ? data : "", length);
 }
 
-static int64_t char_count(const char *bytes, int64_t length)
+int64_t chi_char_count(const char *bytes, int64_t length)
 {
     int64_t offset = ascii_run(bytes, length);
     int64_t count = offset;
@@ -250,7 +251,7 @@ chi_string *chi_string_new(const char *bytes, int64_t length)
     if (length < 0 || length > INT64_MAX - 17) { chi_trap("string size overflow", 20); }
     chi_string *text = chi_alloc(16 + length + 1, NULL);
     text->byte_length = length;
-    text->char_length = char_count(bytes, length);
+    text->char_length = chi_char_count(bytes, length);
     if (length > 0) { memcpy(text->bytes, bytes, (size_t)length); }
     text->bytes[length] = 0;
     return text;
@@ -352,8 +353,7 @@ chi_string *chi_string_quote(chi_string *text)
 /* Writes `value` in decimal, preceded by `minus`, ending at `end`; returns where it starts. */
 static char *write_decimal(char *end, uint64_t value, int minus)
 {
-    char *start = end;
-    do { *--start = (char)('0' + value % 10); value /= 10; } while (value != 0);
+    char *start = chi_decimal_write(end, value);
     if (minus) { *--start = '-'; }
     return start;
 }
@@ -453,111 +453,12 @@ chi_string *chi_char_string(uint32_t value)
     return chi_string_new(bytes, length);
 }
 
-/* Most numbers that get printed are short decimals, like 12345.75. For those, the shortest text
-   that reads back as `value` has the fewest fractional digits k for which round(value * 10^k)
-   / 10^k is `value`, found with integer arithmetic instead of the search below. It's exact while
-   |value| * 10^k < 2^50: below that, no number halfway between two candidates can read back as
-   `value`, so rounding the product can't miss a shorter one. Returns the length written, or 0. */
-static int short_decimal(double value, char *out)
-{
-    static const double powers[] = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12,
-        1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22 };
-    const double limit = 1125899906842624.0; /* 2^50 */
-    double magnitude = fabs(value);
-    if (!(magnitude >= 1e-6 && magnitude < limit)) { return 0; }
-    for (int k = 0; k <= 22; k++)
-    {
-        double scaled = magnitude * powers[k];
-        if (scaled >= limit) { return 0; }
-        double rounded = floor(scaled + 0.5);
-        if (rounded / powers[k] != magnitude) { continue; }
-        uint64_t digits = (uint64_t)rounded;
-        uint64_t scale = (uint64_t)powers[k];
-        char *start = out;
-        if (value < 0) { *out++ = '-'; }
-        char integer[24];
-        char *at = write_decimal(integer + sizeof integer, digits / scale, 0);
-        memcpy(out, at, (size_t)(integer + sizeof integer - at));
-        out += integer + sizeof integer - at;
-        *out++ = '.';
-        if (k == 0) { *out++ = '0'; }
-        else
-        {
-            uint64_t fraction = digits % scale;
-            for (int i = k - 1; i >= 0; i--) { out[i] = (char)('0' + fraction % 10); fraction /= 10; }
-            out += k;
-        }
-        return (int)(out - start);
-    }
-    return 0;
-}
-
 chi_string *chi_float_string(double value, int32_t bits)
 {
     if (isnan(value)) { return chi_string_new("NaN", 3); }
     if (isinf(value)) { return chi_string_new(value < 0 ? "-Infinity" : "Infinity", value < 0 ? 9 : 8); }
-    if (bits == 64)
-    {
-        char quick[48];
-        int length = short_decimal(value, quick);
-        if (length > 0) { return chi_string_new(quick, length); }
-    }
-    char number[64];
-    int digits = bits == 32 ? 9 : 17;
-    for (int precision = 1; precision <= digits; precision++)
-    {
-        (void)snprintf(number, sizeof(number), "%.*g", precision, value);
-        double restored = strtod(number, NULL);
-        if (bits == 32 ? (float)restored == (float)value : restored == value) { break; }
-    }
-    char result[384];
-    char *exponent_text = strchr(number, 'e');
-    if (!exponent_text) { exponent_text = strchr(number, 'E'); }
-    if (exponent_text)
-    {
-        int exponent = atoi(exponent_text + 1);
-        *exponent_text = 0;
-        double magnitude = fabs(value);
-        if (magnitude >= 1e-6 && magnitude < 1e21)
-        {
-            const char *coefficient = number;
-            int offset = 0;
-            if (*coefficient == '-') { result[offset++] = '-'; coefficient++; }
-            char coefficient_digits[32];
-            int count = 0;
-            int point = -1;
-            for (; *coefficient; coefficient++)
-            {
-                if (*coefficient == '.') { point = count; }
-                else { coefficient_digits[count++] = *coefficient; }
-            }
-            if (point < 0) { point = count; }
-            point += exponent;
-            if (point <= 0)
-            {
-                result[offset++] = '0'; result[offset++] = '.';
-                for (int i = point; i < 0; i++) { result[offset++] = '0'; }
-                memcpy(result + offset, coefficient_digits, (size_t)count); offset += count;
-            }
-            else
-            {
-                for (int i = 0; i < count || i < point; i++)
-                {
-                    if (i == point) { result[offset++] = '.'; }
-                    result[offset++] = i < count ? coefficient_digits[i] : '0';
-                }
-            }
-            result[offset] = 0;
-        }
-        else { (void)snprintf(result, sizeof(result), "%se%+d", number, exponent); }
-    }
-    else { (void)snprintf(result, sizeof(result), "%s", number); }
-    if (!strchr(result, '.') && !strchr(result, 'e'))
-    {
-        size_t length = strlen(result);
-        result[length] = '.'; result[length + 1] = '0'; result[length + 2] = 0;
-    }
-    return chi_string_new(result, (int64_t)strlen(result));
+    char text[chi_float_room];
+    return chi_string_new(text, chi_float_write(value, bits, text));
 }
 
 chi_string *chi_float_format(double value, int64_t decimals)
@@ -680,7 +581,7 @@ int64_t chi_string_index(chi_string *text, chi_string *part)
 {
     if (part->byte_length == 0) { return 0; }
     int64_t offset = find(text, part, 0);
-    return offset < 0 || text->byte_length == text->char_length ? offset : char_count(text->bytes, offset);
+    return offset < 0 || text->byte_length == text->char_length ? offset : chi_char_count(text->bytes, offset);
 }
 
 int32_t chi_string_contains(chi_string *text, chi_string *part, int32_t mode)
@@ -809,6 +710,15 @@ chi_list *chi_string_chars(chi_string *text, int32_t bytes)
 
 int32_t chi_int_parse(chi_string *text, int64_t *result)
 {
+    /* Just digits, few enough to fit whatever they are: the usual case. */
+    const char *last = text->bytes + text->byte_length;
+    int is_negative = text->bytes[0] == '-';
+    uint64_t digits = 0;
+    if (text->byte_length > is_negative && text->byte_length <= 18 && chi_digits_read(text->bytes + is_negative, last, &digits) == last)
+    {
+        *result = is_negative ? -(int64_t)digits : (int64_t)digits;
+        return 1;
+    }
     if (memchr(text->bytes, 0, (size_t)text->byte_length)) { return 0; }
     errno = 0;
     char *end;
@@ -822,11 +732,16 @@ int32_t chi_int_parse(chi_string *text, int64_t *result)
 
 int32_t chi_float_parse(chi_string *text, double *result)
 {
+    chi_decimal decimal;
+    const char *stop = chi_decimal_read(text->bytes, text->bytes + text->byte_length, &decimal);
+    if (stop == text->bytes + text->byte_length && decimal.whole + decimal.fraction > 0 && chi_decimal_value(&decimal, result)) { return 1; }
+    /* Spaces around it, names such as `inf`, hexadecimal digits, and numbers at the edge of what a float holds. */
     if (memchr(text->bytes, 0, (size_t)text->byte_length)) { return 0; }
     errno = 0;
     char *end;
     double value = strtod(text->bytes, &end);
-    if (errno || end == text->bytes) { return 0; }
+    /* One too small for a float is 0, or as near as floats get to it. */
+    if ((errno && isinf(value)) || end == text->bytes) { return 0; }
     while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n' || *end == '\v' || *end == '\f') { end++; }
     if (*end != 0) { return 0; }
     *result = value;

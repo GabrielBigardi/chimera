@@ -7,6 +7,7 @@ import { Emitter } from llvm.emitter
 import llvm.helpers
 import llvm.layouts
 import llvm.runtime
+import llvm.values
 import { TypeId, VariableId } from symbols
 
 export extension Emitter
@@ -52,10 +53,11 @@ export extension Emitter
             runtime("void", operation, ["ptr {object}"])
             return
         }
-        // Others go through their type's helper, which takes the value's address: a slot each function keeps for
-        // that type, since the helper is done with it when it returns.
-        var address := out.scratch(llvm(type))
-        out.emit("store {llvm(type)} {code}, ptr {address}")
+        // Others go through their type's helper, which takes the value's address: that of a large one, or a slot each
+        // function keeps for that type, since the helper is done with it when it returns.
+        if (isInMemory(type) && code == "zeroinitializer") { return }
+        var address := isInMemory(type) ? code : out.scratch(llvm(type))
+        put(code, type, address)
         out.emit("call void {retaining ? retainHelper(type) : releaseHelper(type)}(ptr {address})")
     }
 
@@ -66,8 +68,8 @@ export extension Emitter
         {
             return Value(code: code, type: type)
         }
-        var slot := out.slot(llvm(type))
-        out.emit("store {llvm(type)} {code}, ptr {slot}")
+        var slot := slotFor(type)
+        put(code, type, slot)
         current.temporaries.push(Place(code: slot, type: type))
         return Value(code: code, type: type, owner: slot)
     }
@@ -76,7 +78,7 @@ export extension Emitter
     take(value: Value): string
     {
         var owner := value.owner
-        if (owner != null) { out.emit("store {llvm(value.type)} zeroinitializer, ptr {owner}") }
+        if (owner != null) { put("zeroinitializer", value.type, owner) }
         return value.code
     }
 
@@ -93,15 +95,19 @@ export extension Emitter
     /// Releases what a slot holds and leaves it empty.
     releaseSlot(slot: Place)
     {
-        releaseCode(out.value("load {llvm(slot.type)}, ptr {slot.code}"), slot.type)
-        out.emit("store {llvm(slot.type)} zeroinitializer, ptr {slot.code}")
+        if (isInMemory(slot.type) && !needsRelease(slot.type)) { return }
+        releaseCode(view(slot), slot.type)
+        put("zeroinitializer", slot.type, slot.code)
     }
 
     releaseAll(values: Value?[])
     {
         for (value in values)
         {
-            if (value != null) { release(value) }
+            if (value != null)
+            {
+                release(value)
+            }
         }
     }
 
@@ -109,21 +115,26 @@ export extension Emitter
     allocate(variable: VariableId): string
     {
         var type := variableOf(variable).type
-        var slot := out.slot(llvm(type))
+        var slot := isInMemory(type) && !needsRelease(type) ? out.memory(llvm(type)) : slotFor(type)
         current.places[variable] = Place(code: slot, type: type)
         current.scopes[current.scopes.length - 1].push(Place(code: slot, type: type))
         declareVariable(variable, slot, atEntry: true)
         return slot
     }
 
+    /// Room for a variable whose references are someone else's, so its scope doesn't release them.
+    allocateBorrowed(variable: VariableId): string
+    {
+        var address := allocate(variable)
+        current.scopes[current.scopes.length - 1].pop()
+        return address
+    }
+
     /// Puts a value in a place, in place of what's there.
     store(place: Place, value: Value)
     {
-        if (needsRelease(place.type)) { releaseCode(
-            out.value("load {llvm(place.type)}, ptr {place.code}"),
-            place.type,
-        ) }
-        out.emit("store {llvm(place.type)} {take(value)}, ptr {place.code}")
+        if (needsRelease(place.type)) { releaseCode(load(place), place.type) }
+        put(take(value), place.type, place.code)
     }
 
     /// What's in a place, with references of its own.
@@ -134,16 +145,14 @@ export extension Emitter
         return own(code, place.type)
     }
 
-    /// What's in a place, whose references stay the place's.
-    load(place: Place): string => out.value("load {llvm(place.type)}, ptr {place.code}")
-
     /// Where a value can be read: its slot, or a new one.
     addressOf(value: Value): string
     {
         var owner := value.owner
         if (owner != null) { return owner }
+        if (isInMemory(value.type)) { return addressIn(value.code, value.type) }
         var slot := out.slot(llvm(value.type))
-        out.emit("store {llvm(value.type)} {value.code}, ptr {slot}")
+        put(value.code, value.type, slot)
         return slot
     }
 
@@ -197,7 +206,7 @@ export extension Emitter
         var yes := out.fresh("yes")
         var no := out.fresh("no")
         var end := out.fresh("merge")
-        var slot := hasNoValue(type) ? null : out.slot(llvm(type))
+        var slot := hasNoValue(type) ? null : slotFor(type)
         if (slot != null &&
             needsRelease(type)) { current.temporaries.push(Place(code: slot, type: type)) }
         out.branch(condition, yes, no)
@@ -215,7 +224,7 @@ export extension Emitter
         }
         if (slot == null) { return empty(type) }
         return Value(
-            code: load(Place(code: slot, type: type)),
+            code: settled(Place(code: slot, type: type)),
             type: type,
             owner: needsRelease(type) ? slot : null,
         )
@@ -230,7 +239,7 @@ export extension Emitter
         }
         if (slot != null)
         {
-            out.emit("store {llvm(type)} {take(value)}, ptr {slot}")
+            put(take(value), type, slot)
         }
         out.jump(end)
         return true

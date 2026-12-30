@@ -55,7 +55,18 @@ static void end_line(FILE *stream)
     if (stream == stdout && flush_lines) { (void)fflush(stream); }
 }
 
+chi_thread_local const char *chi_main_stack;
+
 void chi_flush_output(void) { (void)fflush(stdout); }
+
+/* std.io's output: no line break after it, but as print's lines, it reaches a terminal or a pipe at once. */
+static void write_output(const void *bytes, int64_t length)
+{
+    if (length > 0) { (void)fwrite(bytes, 1, (size_t)length, stdout); }
+    if (flush_lines) { (void)fflush(stdout); }
+}
+void chi_io_write(chi_string *text) { write_output(text->bytes, text->byte_length); }
+void chi_io_write_bytes(chi_list *bytes) { write_output(bytes->elements, bytes->length); }
 
 void chi_print_text(const char *text, int64_t length, int32_t to_stderr)
 {

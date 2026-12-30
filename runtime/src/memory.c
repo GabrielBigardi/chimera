@@ -110,6 +110,18 @@ void *chi_object_resize(void *object, size_t size)
     return block + block_prefix;
 }
 
+/* The object, which was made larger than it needs to be, with room for `size` bytes, header included. */
+void *chi_object_trim(void *object, size_t size)
+{
+    unsigned char *old = (unsigned char *)object - block_prefix;
+    size_t used = ((block_head *)old)->size;
+    if (class_of(used) != large_block || class_of(block_prefix + size) != large_block || used - size < used / 4) { return object; }
+    unsigned char *block = realloc(old, block_prefix + size);
+    if (!block) { return object; }
+    ((block_head *)block)->size = block_prefix + size;
+    return block + block_prefix;
+}
+
 void *chi_data(void *object)
 {
     return (chi_header *)object + 1;

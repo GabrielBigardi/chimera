@@ -13,6 +13,7 @@ import llvm.memory
 import llvm.objects
 import { Formatter } from llvm.queues
 import llvm.runtime
+import llvm.values
 import { Span } from source
 import { EnumCaseSymbol, FieldSymbol, TypeId } from symbols
 
@@ -36,7 +37,7 @@ export extension Emitter
                 code: fieldAddress(value.code, type, field.index),
                 type: field.type,
             )) }
-            var text := out.value("extractvalue {llvm(type)} {value.code}, {field.index}")
+            var text := part(value.code, type, field.index, field.type)
             retain(text, field.type)
             return own(text, field.type)
         }
@@ -63,7 +64,7 @@ export extension Emitter
             formatterNames[key] = name
             formatters.push({ type: type, nested: nested, errorName: errorName, name: name })
         }
-        return own(out.value("call ptr {quoted(name)}({llvm(type)} {value.code})"), types.text)
+        return own(out.value("call ptr {quoted(name)}({passed(value.code, type)})"), types.text)
     }
 
     /// An error's own message can be a field as well as a property, as for any interface (13.2).
@@ -76,7 +77,7 @@ export extension Emitter
 
     emitFormatter(formatter: Formatter)
     {
-        begin(formatter.name, "ptr", "{llvm(formatter.type)} %value")
+        begin(formatter.name, "ptr", "{passedType(formatter.type)} %value")
         var written := writeText(
             Value(code: "%value", type: formatter.type),
             formatter.nested,
@@ -160,6 +161,11 @@ export extension Emitter
             }
             .Map or .Set => return writeMap(value)
             .List => return writeList(value)
+            .Array when isInMemory(type) => return writeItems(
+                "{item.length}",
+                elementOf(type),
+                at => elementOfArray(value.code, type, at),
+            )
             .Array =>
             {
                 mut var members: TypeId[] = []
@@ -225,8 +231,8 @@ export extension Emitter
             {
                 result = append(result, literal("{names[i]}: "))
             }
-            var part := out.value("extractvalue {llvm(type)} {code}, {i}")
-            result = append(result, asText(Value(code: part, type: member), nested: true))
+            var item := Value(code: part(code, type, i, member), type: member)
+            result = append(result, asText(item, nested: true))
         }
         return result
     }
@@ -250,7 +256,7 @@ export extension Emitter
                     result = append(result, literal("<weak>"))
                     continue
                 }
-                var stored := load(Place(code: fieldAddress(value.code, type, i), type: field.type))
+                var stored := view(Place(code: fieldAddress(value.code, type, i), type: field.type))
                 result = append(result, asText(Value(code: stored, type: field.type), nested: true))
             }
             runtime("void", "chi_format_leave", ["ptr {value.code}"])
@@ -276,7 +282,7 @@ export extension Emitter
             if (!choice.fields.isEmpty)
             {
                 var payload := payloadOf(choice)
-                var data := load(Place(code: payloadAddress(value.code, type), type: payload))
+                var data := view(Place(code: payloadAddress(value.code, type), type: payload))
                 result = writeMembers(
                     result,
                     data,
@@ -295,21 +301,26 @@ export extension Emitter
         return Value(code: out.value("load ptr, ptr {slot}"), type: types.text, owner: slot)
     }
 
-    writeList(value: Value): Value
+    writeList(value: Value): Value =>
+        writeItems(
+            listLength(value),
+            elementOf(value.type),
+            at => runtime("ptr", "chi_list_at", ["ptr {value.code}", "i64 {at}"]),
+        )
+
+    /// The text of the elements that `addressOf` gives the addresses of.
+    writeItems(length: string, element: TypeId, addressAt: (string) => string): Value
     {
-        var element := elementOf(value.type)
         var start := literal("[")
         var slot := out.slot("ptr")
         out.emit("store ptr {take(start)}, ptr {slot}")
         current.temporaries.push(Place(code: slot, type: types.text))
         var index := out.slot("i64")
         out.emit("store i64 0, ptr {index}")
-        var length := listLength(value)
         loopFrom(index, length, out.fresh("format.check"), out.fresh("format.item"), out.fresh("format.end"), at =>
         {
             var before := separated(slot, at, ", ")
-            var address := runtime("ptr", "chi_list_at", ["ptr {value.code}", "i64 {at}"])
-            var item := Value(code: load(Place(code: address, type: element)), type: element)
+            var item := Value(code: view(Place(code: addressAt(at), type: element)), type: element)
             var result := append(before, asText(item, nested: true))
             out.emit("store ptr {take(result)}, ptr {slot}")
         })
@@ -337,7 +348,7 @@ export extension Emitter
             )
             mut var result := append(
                 before,
-                asText(Value(code: load(keyPlace), type: key), nested: true),
+                asText(Value(code: view(keyPlace), type: key), nested: true),
             )
             if (held != null)
             {
@@ -346,7 +357,7 @@ export extension Emitter
                     code: runtime("ptr", "chi_map_value_at", ["ptr {value.code}", "i64 {at}"]),
                     type: held,
                 )
-                result = append(result, asText(Value(code: load(place), type: held), nested: true))
+                result = append(result, asText(Value(code: view(place), type: held), nested: true))
             }
             out.emit("store ptr {take(result)}, ptr {slot}")
         })

@@ -13,6 +13,8 @@ extern int64_t chi_main(void);
 
 int main(int argc, char **argv)
 {
+    char here;
+    chi_main_stack = &here;
     chi_runtime_init();
 #ifdef _WIN32
     /* CRT argv uses the active code page; Chimera arguments are UTF-8. */

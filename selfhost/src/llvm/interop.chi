@@ -5,13 +5,14 @@
 import { BoundCall } from bound
 import calls
 import llvm.calling
-import { Value, quoted } from llvm.code
+import { Place, Value, quoted } from llvm.code
 import { Emitter } from llvm.emitter
 import llvm.evaluation
 import llvm.layouts
 import { Layout } from llvm.layouts
 import llvm.memory
 import llvm.runtime
+import llvm.values
 import signatures
 import { FunctionId, TypeId } from symbols
 
@@ -68,7 +69,7 @@ export extension Emitter
         mut var resultSlot: string? = null
         if (crossing.result is .Indirect(_))
         {
-            var slot := out.slot(llvm(result))
+            var slot := slotFor(result)
             types.push(resultPointer(result))
             operands.push("{resultPointer(result)} {slot}")
             resultSlot = slot
@@ -94,7 +95,7 @@ export extension Emitter
                 .Coerced(parts) =>
                 {
                     var slot := coercionSlot(parameter, parts)
-                    out.emit("store {llvm(parameter)} {given}, ptr {slot}")
+                    put(given, parameter, slot)
                     for (part, number in parts)
                     {
                         types.push(part)
@@ -103,8 +104,8 @@ export extension Emitter
                 }
                 .Indirect(isByValue) =>
                 {
-                    var copy := out.slot(llvm(parameter))
-                    out.emit("store {llvm(parameter)} {given}, ptr {copy}")
+                    var copy := slotFor(parameter)
+                    put(given, parameter, copy)
                     types.push(argumentPointer(parameter, isByValue))
                     operands.push("{argumentPointer(parameter, isByValue)} {copy}")
                 }
@@ -118,13 +119,13 @@ export extension Emitter
         if (returned == "void")
         {
             out.emit(instruction)
-            if (resultSlot != null) { value = out.value("load {llvm(result)}, ptr {resultSlot}") }
+            if (resultSlot != null) { value = load(Place(code: resultSlot, type: result)) }
         }
         else if (crossing.result is .Coerced(parts))
         {
             var slot := coercionSlot(result, parts)
             out.emit("store {returned} {out.value(instruction)}, ptr {slot}")
-            value = out.value("load {llvm(result)}, ptr {slot}")
+            value = load(Place(code: slot, type: result))
         }
         else
         {
@@ -191,34 +192,30 @@ export extension Emitter
                     {
                         out.emit("store {part} %c{i}.{number}, ptr {partAddress(slot, number)}")
                     }
-                    values.push(out.value("load {llvm(type)}, ptr {slot}"))
+                    values.push(load(Place(code: slot, type: type)))
                 }
-                .Indirect(_) => values.push(out.value("load {llvm(type)}, ptr %c{i}"))
+                .Indirect(_) => values.push(load(Place(code: "%c{i}", type: type)))
             }
         }
         var error := out.slot("ptr")
         mut var arguments := ""
-        for (type, i in types) { arguments += ", {llvm(type)} {values[i]}, i1 true" }
-        var call := "call {llvm(result)} {quoted(symbol.linkName)}(ptr null, ptr {error}{arguments})"
-        if (kindOf(result) == .Void)
-        {
-            out.emit(call)
-            out.emit("ret void")
-        }
+        for (type, i in types) { arguments += ", {passed(values[i], type)}, i1 true" }
+        var given := callFunction(quoted(symbol.linkName), result, "null", error, arguments)
+        if (kindOf(result) == .Void) { out.emit("ret void") }
         else
         {
             switch (crossing.result)
             {
-                .Direct => out.emit("ret {llvm(sideOfC(result))} {out.value(call)}")
+                .Direct => out.emit("ret {llvm(sideOfC(result))} {given}")
                 .Coerced(parts) =>
                 {
                     var slot := coercionSlot(result, parts)
-                    out.emit("store {llvm(result)} {out.value(call)}, ptr {slot}")
+                    put(given, result, slot)
                     out.emit("ret {returned} {out.value("load {returned}, ptr {slot}")}")
                 }
                 .Indirect(_) =>
                 {
-                    out.emit("store {llvm(result)} {out.value(call)}, ptr %result")
+                    put(given, result, "%result")
                     out.emit("ret void")
                 }
             }

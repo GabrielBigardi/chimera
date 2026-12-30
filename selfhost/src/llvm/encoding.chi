@@ -1,5 +1,7 @@
-/// Generated `toJson()` (11.9): compact JSON with fields in the order they're declared.
+/// Generated `toJson()` (11.9): compact JSON with fields in the order they're declared. Every part is written into one
+/// text, by functions that get the runtime's writer as `%writer`.
 import { Place, Value, quoted } from llvm.code
+import llvm.constants
 import llvm.converting
 import { Emitter } from llvm.emitter
 import llvm.formatting
@@ -9,47 +11,88 @@ import llvm.lists
 import llvm.maps
 import llvm.memory
 import llvm.runtime
+import llvm.values
+import { TypeId } from symbols
 
 /// Text as it can stand between the quotes of a JSON string that a program has: names, which have few special characters.
 function inJson(text: string): string => text.replace("\\", "\\\\").replace("\"", "\\\"")
 
 export extension Emitter
 {
+    /// `value.toJson()`.
     asJson(value: Value): Value
+    {
+        // The runtime's chi_json_writer: the text so far, its length and the room it has.
+        var writer := out.slot("\{ ptr, i64, i64 \}")
+        writeJson(value, writer)
+        flushJson(writer)
+        return own(runtime("ptr", "chi_json_written", ["ptr {writer}"]), types.text)
+    }
+
+    /// Text that's JSON already. What comes one after another is written at once.
+    writeJsonText(text: string)
+    {
+        current.json += text
+    }
+
+    flushJson(writer: string)
+    {
+        if (!current.json.isEmpty)
+        {
+            runtime("void", "chi_json_write", ["ptr {writer}", "ptr {text(current.json)}"])
+        }
+        current.json = ""
+    }
+
+    writeJson(value: Value, writer: string)
     {
         var type := value.type
         var item := info(type)
+        flushJson(writer)
         switch (item.kind)
         {
-            .Boolean or .Integer => return writeText(value, nested: false, errorName: false)
-            .Float => return own(
-                runtime("ptr", "chi_json_float", ["double {wide(value)}", "i32 {item.bits}"]),
-                types.text,
-            )
-            .Character =>
+            .Boolean =>
             {
-                var text := own(runtime("ptr", "chi_char_string", ["i32 {value.code}"]), types.text)
-                var written := own(
-                    runtime("ptr", "chi_json_quote", ["ptr {text.code}"]),
-                    types.text,
-                )
-                release(text)
-                return written
+                var bit := out.value("zext i1 {value.code} to i32")
+                runtime("void", "chi_json_write_bool", ["ptr {writer}", "i32 {bit}"])
             }
-            .String => return own(
-                runtime("ptr", "chi_json_quote", ["ptr {value.code}"]),
-                types.text,
+            .Integer =>
+            {
+                var extended := item.bits == 64 ? value.code : out.value("{item.unsigned ? "zext" : "sext"} {llvm(type)} {value.code} to i64")
+                runtime(
+                    "void",
+                    "chi_json_write_int",
+                    ["ptr {writer}", "i64 {extended}", "i32 {item.unsigned ? 1 : 0}"],
+                )
+            }
+            .Float => runtime(
+                "void",
+                "chi_json_write_float",
+                ["ptr {writer}", "double {wide(value)}", "i32 {item.bits}"],
             )
-            _ => { }
+            .Character => runtime(
+                "void",
+                "chi_json_write_char",
+                ["ptr {writer}", "i32 {value.code}"],
+            )
+            .String => runtime(
+                "void",
+                "chi_json_write_string",
+                ["ptr {writer}", "ptr {value.code}"],
+            )
+            _ => out.emit("call void {encoderFor(type)}(ptr {writer}, {passed(value.code, type)})")
         }
+    }
+
+    encoderFor(type: TypeId): string
+    {
         var key := typeKey(type)
-        var name := encoderNames[key] ?? "chi.json.{encoderNames.length}"
-        if (!encoderNames.containsKey(key))
-        {
-            encoderNames[key] = name
-            encoders.push(type)
-        }
-        return own(out.value("call ptr {quoted(name)}({llvm(type)} {value.code})"), types.text)
+        var existing := encoderNames[key]
+        if (existing != null) { return quoted(existing) }
+        var name := "chi.json.{encoderNames.length}"
+        encoderNames[key] = name
+        encoders.push(type)
+        return quoted(name)
     }
 
     emitEncoders(): bool
@@ -62,16 +105,18 @@ export extension Emitter
         {
             var id := encodersDone
             encodersDone += 1
-            begin("chi.json.{id}", "ptr", "{llvm(encoders[id])} %value")
-            var result := take(writeJson(Value(code: "%value", type: encoders[id])))
+            begin("chi.json.{id}", "void", "ptr %writer, {passedType(encoders[id])} %value")
+            writeJsonParts(Value(code: "%value", type: encoders[id]))
+            flushJson("%writer")
             cleanUp()
-            out.emit("ret ptr {result}")
+            out.emit("ret void")
             finish()
         }
         return true
     }
 
-    writeJson(value: Value): Value
+    /// The parts of a value that's more than a number or a text.
+    writeJsonParts(value: Value)
     {
         var type := value.type
         var item := info(type)
@@ -79,63 +124,71 @@ export extension Emitter
         {
             .Optional =>
             {
-                var flag := hasValue(value.code, type)
-                return choose(
-                    flag,
-                    types.text,
-                    () => asJson(Value(code: unwrapped(value.code, type), type: elementOf(type))),
-                    () => literal("null"),
+                var some := out.fresh("json.some")
+                var none := out.fresh("json.none")
+                var end := out.fresh("json.optional")
+                out.branch(hasValue(value.code, type), some, none)
+                out.mark(some)
+                writeJson(
+                    Value(code: unwrapped(value.code, type), type: elementOf(type)),
+                    "%writer",
                 )
+                out.jump(end)
+                out.mark(none)
+                writeJsonText("null")
+                flushJson("%writer")
+                out.jump(end)
+                out.mark(end)
             }
             .Struct =>
             {
-                mut var result := literal("\{")
                 for (field, i in item.fields)
                 {
-                    result = append(result, literal("{i > 0 ? "," : ""}\"{inJson(field.name)}\":"))
-                    result = append(
-                        result,
-                        asJson(Value(
-                            code: out.value("extractvalue {llvm(type)} {value.code}, {i}"),
-                            type: field.type,
-                        )),
-                    )
+                    writeJsonText("{i > 0 ? "," : "\{"}\"{inJson(field.name)}\":")
+                    writeJsonMember(value, field.type, i)
                 }
-                return append(result, literal("\}"))
+                writeJsonText(item.fields.isEmpty ? "\{\}" : "\}")
             }
+            .Array when isInMemory(type) => writeJsonItems(value)
             .Tuple or .Array =>
             {
                 var count := item.kind == .Tuple ? item.elements.length : item.length
-                mut var result := literal("[")
+                writeJsonText("[")
                 for (i in 0..<count)
                 {
                     if (i > 0)
                     {
-                        result = append(result, literal(","))
+                        writeJsonText(",")
                     }
-                    var member := item.kind == .Tuple ? item.elements[i] : elementOf(type)
-                    result = append(
-                        result,
-                        asJson(Value(
-                            code: out.value("extractvalue {llvm(type)} {value.code}, {i}"),
-                            type: member,
-                        )),
+                    writeJsonMember(
+                        value,
+                        item.kind == .Tuple ? item.elements[i] : elementOf(type),
+                        i,
                     )
                 }
-                return append(result, literal("]"))
+                writeJsonText("]")
             }
-            .Enum => return writeJsonCase(value)
-            .List or .Set or .Map => return writeJsonItems(value)
+            .Enum => writeJsonCase(value)
+            .List or .Set or .Map => writeJsonItems(value)
             _ => panic("`{types.display(type)}` can't be written as JSON")
         }
     }
 
-    writeJsonCase(value: Value): Value
+    writeJsonMember(value: Value, type: TypeId, index: int)
+    {
+        writeJson(
+            Value(
+                code: part(value.code, value.type, index, type),
+                type: type,
+            ),
+            "%writer",
+        )
+    }
+
+    writeJsonCase(value: Value)
     {
         var type := value.type
         var isPlain := info(type).cases.all(choice => choice.fields.isEmpty)
-        var slot := out.slot("ptr")
-        current.temporaries.push(Place(code: slot, type: types.text))
         var tag := out.value("extractvalue {llvm(type)} {value.code}, 0")
         var end := out.fresh("json.enum")
         for (choice in info(type).cases)
@@ -145,69 +198,64 @@ export extension Emitter
             out.branch(out.value("icmp eq i32 {tag}, {choice.tag}"), body, next)
             out.mark(body)
             var name := "\"{inJson(choice.name)}\""
-            mut var result := literal(isPlain ? name : "\{\"case\":{name}")
+            writeJsonText(isPlain ? name : "\{\"case\":{name}")
             if (!choice.fields.isEmpty)
             {
                 var payload := payloadOf(choice)
-                var data := load(Place(code: payloadAddress(value.code, type), type: payload))
+                var data := view(Place(code: payloadAddress(value.code, type), type: payload))
                 for (field, i in choice.fields)
                 {
-                    result = append(result, literal(",\"{inJson(field.name)}\":"))
-                    result = append(
-                        result,
-                        asJson(Value(
-                            code: out.value("extractvalue {llvm(payload)} {data}, {i}"),
-                            type: field.type,
-                        )),
-                    )
+                    writeJsonText(",\"{inJson(field.name)}\":")
+                    writeJsonMember(Value(code: data, type: payload), field.type, i)
                 }
             }
-            if (!isPlain) { result = append(result, literal("\}")) }
-            out.emit("store ptr {take(result)}, ptr {slot}")
+            if (!isPlain) { writeJsonText("\}") }
+            flushJson("%writer")
             out.jump(end)
             out.mark(next)
         }
         trap("invalid enum tag")
         out.mark(end)
-        return Value(code: out.value("load ptr, ptr {slot}"), type: types.text, owner: slot)
     }
 
-    writeJsonItems(value: Value): Value
+    writeJsonItems(value: Value)
     {
         var type := value.type
         var kind := kindOf(type)
         var held := valueTypeOf(type)
-        var slot := textSlot(kind == .Map ? "\{" : "[")
+        writeJsonText(kind == .Map ? "\{" : "[")
+        flushJson("%writer")
         var index := out.slot("i64")
         out.emit("store i64 0, ptr {index}")
-        var length := kind == .List ? listLength(value) : mapLength(value.code)
+        var length := kind == .Array ? "{info(type).length}" :
+            kind == .List ? listLength(value) : mapLength(value.code)
         loopFrom(index, length, out.fresh("json.check"), out.fresh("json.item"), out.fresh("json.end"), at =>
         {
-            mut var result := separated(slot, at, ",")
+            var comma := out.fresh("json.comma")
+            var item := out.fresh("json.element")
+            out.branch(out.value("icmp eq i64 {at}, 0"), item, comma)
+            out.mark(comma)
+            writeJsonText(",")
+            flushJson("%writer")
+            out.jump(item)
+            out.mark(item)
             var element := keyTypeOf(type)
-            var address := runtime(
+            var address := kind == .Array ? elementOfArray(value.code, type, at) : runtime(
                 "ptr",
                 kind == .List ? "chi_list_at" : "chi_map_key_at",
                 ["ptr {value.code}", "i64 {at}"],
             )
-            result = append(
-                result,
-                asJson(Value(code: load(Place(code: address, type: element)), type: element)),
+            writeJson(
+                Value(code: view(Place(code: address, type: element)), type: element),
+                "%writer",
             )
             if (held != null)
             {
-                result = append(result, literal(":"))
+                writeJsonText(":")
                 var place := runtime("ptr", "chi_map_value_at", ["ptr {value.code}", "i64 {at}"])
-                result = append(
-                    result,
-                    asJson(Value(code: load(Place(code: place, type: held)), type: held)),
-                )
+                writeJson(Value(code: view(Place(code: place, type: held)), type: held), "%writer")
             }
-            out.emit("store ptr {take(result)}, ptr {slot}")
         })
-        return append(
-            Value(code: out.value("load ptr, ptr {slot}"), type: types.text, owner: slot),
-            literal(kind == .Map ? "\}" : "]"),
-        )
+        writeJsonText(kind == .Map ? "\}" : "]")
     }
 }

@@ -1,6 +1,8 @@
 /// How types are named and laid out in LLVM.
 import { escaped } from llvm.code
 import { Emitter } from llvm.emitter
+import llvm.helpers
+import llvm.values
 import { EnumCaseSymbol, TypeId } from symbols
 
 /// A value's size and alignment in bytes, and, for one with members, where each starts.
@@ -169,16 +171,28 @@ export extension Emitter
 
     /// Whether the optional `code` isn't null.
     hasValue(code: string, type: TypeId): string =>
-        isNullable(type) ? out.value("icmp ne ptr {code}, null") : out.value("extractvalue {llvm(type)} {code}, 0")
+        isNullable(type) ? out.value("icmp ne ptr {code}, null") : part(
+            code,
+            type,
+            0,
+            types.boolean,
+        )
 
     /// What the optional `code` holds.
     unwrapped(code: string, type: TypeId): string =>
-        isNullable(type) ? code : out.value("extractvalue {llvm(type)} {code}, 1")
+        isNullable(type) ? code : part(code, type, 1, elementOf(type))
 
     /// `code` as an optional that holds it and takes its references.
     wrapped(code: string, type: TypeId): string
     {
         if (isNullable(type)) { return code }
+        if (isInMemory(type))
+        {
+            var whole := room(type)
+            put("true", types.boolean, memberAddress(whole, type, 0))
+            put(code, elementOf(type), memberAddress(whole, type, 1))
+            return whole
+        }
         var present := out.value("insertvalue {llvm(type)} zeroinitializer, i1 true, 0")
         return out.value("insertvalue {llvm(type)} {present}, {llvm(elementOf(type))} {code}, 1")
     }
@@ -204,11 +218,12 @@ export extension Emitter
     layoutOf(type: TypeId): Layout
     {
         var item := info(type)
+        var pointer := target.pointerBytes
         switch (item.kind)
         {
             .Boolean => return { size: 1, align: 1 }
             .Integer or .Character or .Float => return { size: item.bits / 8, align: item.bits / 8 }
-            .Interface or .Function or .Enum => return { size: 16, align: 8 }
+            .Interface or .Function or .Enum => return { size: 2 * pointer, align: pointer }
             .Range => return { size: 24, align: 8 }
             .Array =>
             {
@@ -219,13 +234,13 @@ export extension Emitter
             {
                 if (isNullable(type))
                 {
-                    return { size: 8, align: 8 }
+                    return { size: pointer, align: pointer }
                 }
                 return together([types.boolean, elementOf(type)])
             }
             .Tuple => return together(item.elements)
             .Struct => return together(item.fields.map(field => field.type), isPacked(type))
-            _ => return { size: 8, align: 8 }
+            _ => return { size: pointer, align: pointer }
         }
     }
 

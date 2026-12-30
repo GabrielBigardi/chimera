@@ -1,0 +1,256 @@
+/// How values are held, stored and passed. Most are LLVM values of their own. LLVM takes an array, a struct, a tuple or an
+/// optional apart wherever it's loaded, stored or passed, though, which takes it ages for a large one: seconds for 2,000
+/// numbers, minutes for more. So the code of a large value isn't the value, but the address of memory that holds it and
+/// that nothing changes for as long as the value is used. An empty one is `zeroinitializer` like any other.
+import { Constant } from bound
+import { Place, Value, quoted } from llvm.code
+import { Emitter } from llvm.emitter
+import llvm.constants
+import llvm.helpers
+import llvm.layouts
+import llvm.memory
+import llvm.runtime
+import { TypeId } from symbols
+
+/// The most bytes that a value of several parts has as an LLVM value.
+var largestValue := 128
+
+export extension Emitter
+{
+    /// Whether values of a type are too large to be LLVM values, so that their code is an address.
+    isInMemory(type: TypeId): bool
+    {
+        var known := inMemory[type]
+        if (known != null) { return known }
+        var hasParts := switch (kindOf(type))
+        {
+            .Array or .Struct or .Tuple => true
+            .Optional => !isNullable(type)
+            _ => false
+        }
+        var result := hasParts && layoutOf(type).size > largestValue
+        inMemory[type] = result
+        return result
+    }
+
+    // Memory
+
+    /// Memory for a value of a type for as long as the function runs, empty at first.
+    slotFor(type: TypeId): string
+    {
+        if (!isInMemory(type))
+        {
+            return out.slot(llvm(type))
+        }
+        var slot := out.memory(llvm(type))
+        define(clearMemory, "declare void {quoted(clearMemory)}(ptr, i8, i64, i1)")
+        out.allocations.push("  call void {quoted(clearMemory)}(ptr {slot}, i8 0, i64 {layoutOf(type).size}, i1 false)")
+        return slot
+    }
+
+    /// Memory for a large value that's no longer used when the statement that's running ends, with anything in it. Later
+    /// statements use the same memory again.
+    room(type: TypeId): string
+    {
+        var name := llvm(type)
+        var free := current.freeRooms[name] ?? []
+        var address := free.last ?? out.memory(name)
+        if (!free.isEmpty) { current.freeRooms[name] = free.slice(0, to: free.length - 1) }
+        current.rooms.push({ type: name, address: address })
+        return address
+    }
+
+    /// Lets later statements use the memory that was taken since there were `count` rooms.
+    leaveRooms(count: int)
+    {
+        while (current.rooms.length > count)
+        {
+            var room := current.rooms.pop()
+            if (room != null)
+            {
+                current.freeRooms[room.type] = (current.freeRooms[room.type] ?? []) + [room.address]
+            }
+        }
+    }
+
+    // Storing and loading
+
+    /// Stores a value, whose references are the place's from now on.
+    put(code: string, type: TypeId, address: string)
+    {
+        if (!isInMemory(type)) { out.emit("store {llvm(type)} {code}, ptr {address}") }
+        else if (code == "zeroinitializer")
+        {
+            runtime(
+                "void",
+                clearMemory,
+                ["ptr {address}", "i8 0", "i64 {layoutOf(type).size}", "i1 false"],
+            )
+        }
+        else if (code != address)
+        {
+            runtime(
+                "void",
+                copyMemory,
+                ["ptr {address}", "ptr {code}", "i64 {layoutOf(type).size}", "i1 false"],
+            )
+        }
+    }
+
+    /// What's in a place, whose references stay the place's.
+    load(place: Place): string
+    {
+        if (!isInMemory(place.type))
+        {
+            return out.value("load {llvm(place.type)}, ptr {place.code}")
+        }
+        var copy := room(place.type)
+        put(place.code, place.type, copy)
+        return copy
+    }
+
+    /// What's in a place, for a use that's over before anything can change the place: a large value isn't copied.
+    view(place: Place): string => isInMemory(place.type) ? place.code : load(place)
+
+    /// What's in a slot that nothing stores into while the value is used. One that holds references is copied, since taking
+    /// those empties the slot.
+    settled(place: Place): string => needsRelease(place.type) ? load(place) : view(place)
+
+    /// The address of a large value.
+    addressIn(code: string, type: TypeId): string
+    {
+        if (code != "zeroinitializer")
+        {
+            return code
+        }
+        var empty := room(type)
+        put(code, type, empty)
+        return empty
+    }
+
+    /// A constant as the code of a value.
+    constantCode(constant: Constant): string
+    {
+        var written := this.constant(constant)
+        if (!isInMemory(constant.type) || written == "zeroinitializer")
+        {
+            return written
+        }
+        var text := "{llvm(constant.type)} {written}"
+        var existing := largeConstants[text]
+        if (existing != null)
+        {
+            return existing
+        }
+        var name := literalName("large.constant")
+        addGlobal("{name} = private constant {text}")
+        largeConstants[text] = name
+        return name
+    }
+
+    // Parts
+
+    /// A part of a struct, a tuple, an array or an optional. A large part stays in the memory of the whole.
+    part(code: string, type: TypeId, index: int, member: TypeId): string
+    {
+        if (!isInMemory(type)) { return out.value("extractvalue {llvm(type)} {code}, {index}") }
+        if (code == "zeroinitializer") { return code }
+        return view(Place(code: memberAddress(code, type, index), type: member))
+    }
+
+    /// The values as the members of a struct, a tuple or an array, which takes their references.
+    gathered(values: Value[], type: TypeId): string
+    {
+        if (isInMemory(type))
+        {
+            var whole := room(type)
+            gatherInto(whole, values, type)
+            return whole
+        }
+        mut var body := "zeroinitializer"
+        for (value, i in values)
+        {
+            body = out.value("insertvalue {llvm(type)} {body}, {llvm(value.type)} {take(value)}, {i}")
+        }
+        return body
+    }
+
+    /// Stores values as the members of what's at `address`.
+    gatherInto(address: string, values: Value[], type: TypeId)
+    {
+        if (!isInMemory(type))
+        {
+            put(gathered(values, type), type, address)
+            return
+        }
+        for (value, i in values)
+        {
+            put(take(value), value.type, memberAddress(address, type, i))
+        }
+    }
+
+    // Calls
+
+    /// The LLVM type that a value is passed as.
+    passedType(type: TypeId): string => isInMemory(type) ? "ptr" : llvm(type)
+
+    /// A value as an argument, with its LLVM type.
+    passed(code: string, type: TypeId): string =>
+        isInMemory(type) ? "ptr {addressIn(code, type)}" : "{llvm(type)} {code}"
+
+    /// What stands for an argument that isn't given, with its LLVM type.
+    notPassed(type: TypeId): string =>
+        isInMemory(type) ? "ptr null" : "{llvm(type)} zeroinitializer"
+
+    /// The LLVM type that a function returns. One with a large result returns none, but stores it at an address that the
+    /// caller gives it.
+    resultType(type: TypeId): string => isInMemory(type) ? "void" : llvm(type)
+
+    /// The first parameters of every function: its captured variables, where to leave an error, and where to store a
+    /// large result.
+    firstParameters(result: TypeId): string =>
+        isInMemory(result) ? "ptr %env, ptr %error, ptr %result" : "ptr %env, ptr %error"
+
+    /// Calls a function of the program with the arguments that follow the first ones, and gives its result, or the zero
+    /// value when it has none. A large result is stored at `target`, if that's given.
+    callFunction(
+        code: string,
+        result: TypeId,
+        environment: string,
+        error: string,
+        arguments: string,
+        target: string? = null,
+    ): string
+    {
+        if (hasNoValue(result))
+        {
+            out.emit("call void {code}(ptr {environment}, ptr {error}{arguments})")
+            return "zeroinitializer"
+        }
+        if (!isInMemory(result))
+        {
+            return out.value("call {llvm(result)} {code}(ptr {environment}, ptr {error}{arguments})")
+        }
+        var address := target ?? room(result)
+        out.emit("call void {code}(ptr {environment}, ptr {error}, ptr {address}{arguments})")
+        return address
+    }
+
+    /// Returns a value from the function that's being emitted.
+    returnValue(code: string, type: TypeId)
+    {
+        if (hasNoValue(type)) { out.emit("ret void") }
+        else if (isInMemory(type))
+        {
+            put(code, type, "%result")
+            out.emit("ret void")
+        }
+        else
+        {
+            out.emit("ret {llvm(type)} {code}")
+        }
+    }
+}
+
+var copyMemory := "llvm.memcpy.p0.p0.i64"
+var clearMemory := "llvm.memset.p0.i64"

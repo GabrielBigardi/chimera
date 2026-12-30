@@ -6,6 +6,7 @@ import llvm.layouts
 import llvm.maps
 import llvm.memory
 import llvm.runtime
+import llvm.values
 import { TypeId } from symbols
 
 export extension Emitter
@@ -43,8 +44,8 @@ export extension Emitter
         out.emit("ret void")
         finish()
         begin("chi.equal.{id}", "i1", "ptr %left, ptr %right")
-        var first := out.value("load {llvm(type)}, ptr %left")
-        var second := out.value("load {llvm(type)}, ptr %right")
+        var first := view(Place(code: "%left", type: type))
+        var second := view(Place(code: "%right", type: type))
         out.emit("ret i1 {equalParts(first, second, type)}")
         finish()
     }
@@ -118,10 +119,8 @@ export extension Emitter
             .Float => return out.value("fcmp oeq {llvm(type)} {left}, {right}")
             _ => { }
         }
-        var first := out.slot(llvm(type))
-        var second := out.slot(llvm(type))
-        out.emit("store {llvm(type)} {left}, ptr {first}")
-        out.emit("store {llvm(type)} {right}, ptr {second}")
+        var first := addressOf(Value(code: left, type: type))
+        var second := addressOf(Value(code: right, type: type))
         return out.value("call i1 {quoted("chi.equal.{helperId(type)}")}(ptr {first}, ptr {second})")
     }
 
@@ -145,6 +144,12 @@ export extension Emitter
             .Enum => return equalEnums(left, right, type)
             .List => return equalLists(left, right, type)
             .Map or .Set => return equalMaps(left, right, type)
+            .Array when isInMemory(type) => return equalElements(
+                "{info(type).length}",
+                elementOf(type),
+                at => elementOfArray(left, type, at),
+                at => elementOfArray(right, type, at),
+            )
             .Array =>
             {
                 mut var result := "true"
@@ -176,8 +181,8 @@ export extension Emitter
         index: int,
     ): string
     {
-        var first := out.value("extractvalue {llvm(type)} {left}, {index}")
-        var second := out.value("extractvalue {llvm(type)} {right}, {index}")
+        var first := part(left, type, index, member)
+        var second := part(right, type, index, member)
         return out.value("and i1 {before}, {equal(first, second, member)}")
     }
 
@@ -225,8 +230,8 @@ export extension Emitter
             var first := payloadAddress(left, type)
             var second := payloadAddress(right, type)
             var payload := payloadOf(choice)
-            var a := out.value("load {llvm(payload)}, ptr {first}")
-            var b := out.value("load {llvm(payload)}, ptr {second}")
+            var a := view(Place(code: first, type: payload))
+            var b := view(Place(code: second, type: payload))
             out.emit("store i1 {equal(a, b, payload)}, ptr {result}")
             out.jump(end)
             out.mark(next)
@@ -247,12 +252,23 @@ export extension Emitter
         return choose(
             out.value("icmp eq i64 {length}, {otherLength}"),
             types.boolean,
-            () => truth(equalElements(length, left, right, elementOf(type))),
+            () => truth(equalElements(
+                length,
+                elementOf(type),
+                at => runtime("ptr", "chi_list_at", ["ptr {left}", "i64 {at}"]),
+                at => runtime("ptr", "chi_list_at", ["ptr {right}", "i64 {at}"]),
+            )),
             () => truth("false"),
         ).code
     }
 
-    equalElements(length: string, left: string, right: string, element: TypeId): string
+    /// Compares the elements that the functions give the addresses of, until two differ.
+    equalElements(
+        length: string,
+        element: TypeId,
+        left: (string) => string,
+        right: (string) => string,
+    ): string
     {
         var index := out.slot("i64")
         var result := out.slot("i1")
@@ -265,10 +281,10 @@ export extension Emitter
         var at := out.value("load i64, ptr {index}")
         out.branch(out.value("icmp slt i64 {at}, {length}"), body, end)
         out.mark(body)
-        var first := runtime("ptr", "chi_list_at", ["ptr {left}", "i64 {at}"])
-        var second := runtime("ptr", "chi_list_at", ["ptr {right}", "i64 {at}"])
-        var a := out.value("load {llvm(element)}, ptr {first}")
-        var b := out.value("load {llvm(element)}, ptr {second}")
+        var first := left(at)
+        var second := right(at)
+        var a := view(Place(code: first, type: element))
+        var b := view(Place(code: second, type: element))
         var same := equal(a, b, element)
         out.emit("store i1 {same}, ptr {result}")
         var next := out.fresh("increment")
@@ -278,6 +294,10 @@ export extension Emitter
         out.mark(end)
         return out.value("load i1, ptr {result}")
     }
+
+    /// The address of an element of the array at `address`, whose index is one that it has.
+    elementOfArray(address: string, type: TypeId, index: string): string =>
+        out.value("getelementptr {llvm(type)}, ptr {address}, i64 0, i64 {index}")
 
     /// Ends a pass of a loop: adds one to its index and goes back to its check.
     advance(index: string, at: string, check: string)

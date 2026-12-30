@@ -12,6 +12,7 @@ import llvm.memory
 import llvm.objects
 import llvm.runtime
 import { mathInstructions } from llvm.runtime
+import llvm.values
 import std.math
 import { TypeId } from symbols
 
@@ -230,11 +231,7 @@ export extension Emitter
                 code: out.value("load {llvm(from)}, ptr {listElement(list.code, at, from)}"),
                 type: from,
             )
-            runtime(
-                "void",
-                "chi_list_push",
-                ["ptr {result}", "ptr {addressOf(convert(item, elementOf(to), isChecked))}"],
-            )
+            pushElement(result, convert(item, elementOf(to), isChecked))
         })
         release(list)
         return own(out.value("load ptr, ptr {result}"), to)
@@ -246,7 +243,7 @@ export extension Emitter
         var from := array.type
         var element := elementOf(from)
         var source := addressOf(array)
-        var result := out.slot(llvm(to))
+        var result := slotFor(to)
         eachIndex("convert", "{info(to).length}", at =>
         {
             var address := out.value("getelementptr {llvm(from)}, ptr {source}, i64 0, i64 {at}")
@@ -255,7 +252,7 @@ export extension Emitter
             var target := out.value("getelementptr {llvm(to)}, ptr {result}, i64 0, i64 {at}")
             out.emit("store {llvm(elementOf(to))} {converted.code}, ptr {target}")
         })
-        return Value(code: load(Place(code: result, type: to)), type: to)
+        return Value(code: settled(Place(code: result, type: to)), type: to)
     }
 
     /// Emits a loop over the numbers from 0 to before `length`, with labels that start with `prefix`.

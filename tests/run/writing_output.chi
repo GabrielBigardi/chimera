@@ -1,0 +1,19 @@
+// std.io's output: text and bytes as they are, in order with what `print` writes.
+import std.io
+
+function main()
+{
+    io.write("one, ")
+    io.write("two")
+    io.write("")
+    print("!")
+    io.writeBytes("caf\u{e9} ".bytes())
+    io.writeBytes([])
+    io.writeBytes([0xE2, 0x82, 0xAC, 10])
+    for (step in 1..=3)
+    {
+        io.write("{step}...")
+    }
+    print("done")
+    io.write("no line break at the end")
+}

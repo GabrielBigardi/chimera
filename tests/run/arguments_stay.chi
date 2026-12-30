@@ -1,0 +1,121 @@
+// A function can use its arguments until it ends, whatever happens to the variables they came from meanwhile.
+import std.time
+
+shared class Box
+{
+    mut items: string[]
+
+    destructor()
+    {
+        print("{items.length} items gone")
+    }
+}
+
+mut var shared1 := ["a", "b", "c"]
+mut var text := "first text"
+mut var box: Box? = null
+
+function replaceShared(items: string[], words: string): string
+{
+    shared1 = []
+    text = "second text"
+    mut var filler: string[] = []
+    for (i in 0..<100)
+    {
+        filler.push("filler {i}")
+    }
+    return "{items} {words} {filler.length}"
+}
+
+function clear(mut target: string[], other: string[]): string
+{
+    target.clear()
+    target.push("new")
+    return "{target} {other}"
+}
+
+function passOn(mut target: string[]): string => readWhileClearing(target)
+
+mut var global := ["x", "y"]
+
+function readWhileClearing(items: string[]): string
+{
+    global = ["replaced"]
+    return "{items}"
+}
+
+function useBox(given: Box): int
+{
+    box = null
+    print("still here")
+    return given.items.length
+}
+
+function throughPointer(items: int[], place: int[]*): string
+{
+    unsafe
+    {
+        *place = [9, 9, 9]
+    }
+    return "{items}"
+}
+
+function keep(items: string[]): () => string => () => items.join("+")
+
+function orElse(items: string[], fallback: string[] = ["default"]): string[] =>
+    items.isEmpty ? fallback : items
+
+function wait(items: string[]): string
+{
+    time.sleep(2)
+    return items.join(",")
+}
+
+struct Pair
+{
+    left: string
+    right: string[]
+
+    joined(more: string[]): string => "{left} {right + more}"
+}
+
+function main()
+{
+    print(replaceShared(shared1, text))
+    print("{shared1} {text}")
+
+    mut var list := ["one", "two"]
+    print(clear(mut list, list))
+    print(passOn(mut global))
+    print(global)
+
+    box = Box(items: ["p", "q"])
+    print(useBox(box ?? Box(items: [])))
+
+    mut var numbers := [1, 2, 3]
+    unsafe
+    {
+        print(throughPointer(numbers, &numbers))
+    }
+    print(numbers)
+
+    mut var kept := ["k1", "k2"]
+    var later := keep(kept)
+    kept = []
+    print(later())
+
+    print(orElse([]))
+    print(orElse([], fallback: ["given"]))
+    print(orElse(["own"]))
+
+    mut var changing := ["w"]
+    var waiting := spawn wait(changing)
+    changing.push("x")
+    changing = []
+    print(await waiting)
+
+    mut var pair := Pair(left: "l", right: ["r"])
+    print(pair.joined(pair.right))
+    var pairs := [pair, pair with { left: "m" }]
+    print(pairs.map(item => item.joined([item.left])))
+}

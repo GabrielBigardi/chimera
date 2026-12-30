@@ -7,6 +7,7 @@
 /// - `code` holds a function's text while it's written, and `queues` what's still to be emitted;
 /// - `layouts` names types and lays them out, and `constants` writes values known while compiling;
 /// - `functions` emits the program, its functions and its entry, and `runtime` calls of the runtime;
+/// - `values` stores, loads and passes values, the large ones by address;
 /// - `memory` keeps and releases references, and `helpers` retains, frees and compares whole values;
 /// - `evaluation`, `arithmetic`, `converting` and `aggregates` emit expressions, `calling` calls, and `placing`
 ///   finds where values are stored;
@@ -47,11 +48,13 @@ export class Emitter
     /// Numbers the constants that have no name of their own.
     mut literalCount: int = 0
     mut literals: Map<string, string> = [:]
+    mut largeConstants: Map<string, string> = [:]
 
     // Types: how LLVM writes them, their keys, and the structs and objects to define
     mut typeNames: Map<TypeId, string> = [:]
     mut typeKeys: Map<TypeId, string> = [:]
     mut releasing: Map<TypeId, bool> = [:]
+    mut inMemory: Map<TypeId, bool> = [:]
     mut structs: Map<string, TypeId> = [:]
     mut objects: Map<string, TypeId> = [:]
 

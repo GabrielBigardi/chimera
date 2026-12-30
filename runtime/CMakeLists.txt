@@ -1,4 +1,4 @@
-add_library(chimera_runtime STATIC src/runtime.c src/startup.c src/memory.c src/strings.c src/lists.c src/errors.c
+add_library(chimera_runtime STATIC src/runtime.c src/startup.c src/memory.c src/strings.c src/floats.c src/lists.c src/errors.c
     src/maps.c src/objects.c src/tasks.c src/stdlib.c src/json.c src/http.c src/net.c src/regex.c src/hash.c src/compress.c src/leaks.c
     src/sqlite.c third_party/sqlite/sqlite3.c)
 # SQLite as its authors ship it (third_party/sqlite/README.md), with its own warnings off, and the

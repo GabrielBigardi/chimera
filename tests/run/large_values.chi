@@ -1,0 +1,277 @@
+// Values of any size are values: a copy never changes with what it was copied from, wherever it's kept or passed.
+import std.json
+import std.time
+
+struct Block
+{
+    name: string
+    numbers: int[100]
+
+    total: int => sum(numbers)
+
+    replaced(at: int, value: int): Block
+    {
+        mut var changed := numbers
+        changed[at] = value
+        return this with { numbers: changed }
+    }
+}
+
+struct Grid
+{
+    rows: int[20][20]
+    label: string? = null
+}
+
+struct Table
+{
+    values: int[5000]
+}
+
+enum Shape
+{
+    Empty
+    Full(cells: int[60], name: string)
+}
+
+interface Measured
+{
+    size: int
+    measure(scale: int): int
+    whole(): Large
+}
+
+struct Large impl Measured
+{
+    size: int
+    values: int[50]
+
+    measure(scale: int): int => sumOf(values) * scale + size
+    whole(): Large => this
+}
+
+class Holder
+{
+    mut block: Block
+    mut maybe: Block? = null
+
+    destructor()
+    {
+        print("holder of {block.name} gone")
+    }
+}
+
+enum TooMuch impl Error
+{
+    Over(limit: int, values: int[20])
+
+    message: string => "too much"
+}
+
+mut var current: int[20] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+var fixed: int[20] = [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]
+
+function sum(numbers: int[100]): int
+{
+    mut var total := 0
+    for (number in numbers)
+    {
+        total += number
+    }
+    return total
+}
+
+function sumOf(numbers: int[50]): int
+{
+    mut var total := 0
+    for (number in numbers)
+    {
+        total += number
+    }
+    return total
+}
+
+// What a function was given stays what it was, though the variable that it came from changes.
+function changeGlobal(numbers: int[20]): int
+{
+    current[0] = 1000
+    current = .filled(7)
+    return numbers[0] + numbers[19]
+}
+
+function changeOther(mut target: int[100], source: int[100]): int
+{
+    target[5] = 500
+    return sum(source) + target[5]
+}
+
+function throughPointer(source: int[100], place: int[100]*): int
+{
+    unsafe
+    {
+        (*place)[0] = 99
+    }
+    return source[0]
+}
+
+function swapped(first: Block, second: Block): (Block, Block) => (second, first)
+
+function withDefault(start: int, numbers: int[100] = .filled(2), block: Block? = null): string =>
+    "{start + sum(numbers)} {block?.name ?? "none"}"
+
+function deep(block: Block, depth: int): int =>
+    depth == 0 ? block.total : deep(block.replaced(depth, depth), depth - 1)
+
+function checked(limit: int, values: int[20]): int[20]
+{
+    if (limit > 3)
+    {
+        throw TooMuch.Over(limit, values)
+    }
+    return values
+}
+
+function pick<T>(first: T, second: T, isFirst: bool): T => isFirst ? first : second
+
+function slow(block: Block): Block
+{
+    time.sleep(1)
+    return block.replaced(1, 1)
+}
+
+function describe(shape: Shape): string => switch (shape)
+{
+    .Empty => "empty"
+    .Full(cells, name) when cells[2] == 9 => "{name} with a nine"
+    .Full(cells, name) => "{name} {cells[59]}"
+}
+
+function main()
+{
+    // Copies
+    mut var numbers: int[100] = .filled(0)
+    for (i in 0..<100)
+    {
+        numbers[i] = i
+    }
+    var before := numbers
+    numbers[0] = 100
+    print("{sum(before)} {sum(numbers)} {before == numbers} {before == before}")
+    print("{changeGlobal(current)} {current[0]}")
+    print("{changeOther(mut numbers, numbers)} {numbers[5]}")
+    unsafe
+    {
+        print("{throughPointer(numbers, &numbers)} {numbers[0]}")
+    }
+    numbers = numbers
+    mut var turns := 0
+    for (number in numbers)
+    {
+        numbers[99 - turns] = -1
+        turns += number >= 0 ? 1 : 1000
+    }
+    print("{turns} {sum(numbers)}")
+
+    // Structs, tuples and optionals of them
+    var block := Block(name: "first", numbers: before)
+    mut var other := block.replaced(3, 1000)
+    print("{block.total} {other.total} {(other with { name: "renamed" }).name} {block == other}")
+    var (a, b) := swapped(block, other)
+    other = b
+    print("{a.total} {b.total} {other == block}")
+    mut var maybe: Block? = null
+    print("{maybe?.total} {maybe == null}")
+    maybe ??= a
+    print("{maybe?.total} {(maybe ?? block).name} {maybe == a}")
+    if (maybe != null)
+    {
+        maybe.numbers[0] = 5
+        print("{maybe.total} {a.total}")
+    }
+    print("{withDefault(1)} {withDefault(1, numbers: before)} {withDefault(1, block: block)}")
+    print("{deep(block, 60)} {block.total}")
+    print(pick(block, a, isFirst: turns < 0).total)
+
+    // In lists, maps, sets, enums and objects
+    mut var blocks := [block, a]
+    blocks.push(blocks[0])
+    blocks[0].numbers[0] = 77
+    blocks.insert(1, blocks[0])
+    print("{blocks.map(item => item.total)} {blocks.length} {blocks.contains(a)}")
+    print("{blocks.filter(item => item.numbers[0] == 77).length} {blocks.sortBy(item => -item.total).map(item => item.total)}")
+    print("{blocks.find(item => item.total > 5000)?.name} {blocks.pop()?.total} {blocks.removeAt(0).total}")
+    print(blocks.reduce(Block(name: "", numbers: .filled(0)), (sofar, item) => Block(
+        name: sofar.name + item.name.slice(0, to: 1),
+        numbers: item.numbers,
+    )).name)
+    mut var byNumbers: Map<int[100], Block> = [before: block]
+    byNumbers[numbers] = a
+    byNumbers[before] = other
+    print("{byNumbers.length} {byNumbers[before]?.total} {byNumbers.get(numbers)?.total} {byNumbers.containsKey(.filled(4))}")
+    var seen: Set<int[100]> = [before, numbers, before]
+    print("{seen.length} {seen.contains(numbers)}")
+    mut var cells: int[60] = .filled(1)
+    var full := Shape.Full(cells, name: "ones")
+    cells[2] = 9
+    print("{describe(full)}, {describe(.Full(cells, name: "nines"))}, {describe(.Empty)}, {full == .Full(cells, name: "ones")}")
+    var holder := Holder(block: block)
+    var taken := holder.block
+    holder.block.numbers[1] = 10_000
+    holder.maybe = holder.block
+    holder.block = other
+    print("{taken.total} {holder.maybe?.total} {holder.block.total}")
+
+    // Behind interfaces, in functions and in tasks
+    var measured: Measured = Large(size: 5, values: .filled(2))
+    print("{measured.measure(3)} {measured.size} {measured.whole().size}")
+    var later := () => sum(numbers) + block.total
+    numbers = .filled(1)
+    print(later())
+    mut var sent := block
+    var task := spawn slow(sent)
+    sent = other
+    sent.numbers[1] = 9
+    print("{(await task).total} {sent.total}")
+
+    // Errors
+    print(checked(3, fixed)[19])
+    try
+    {
+        print(checked(4, fixed)[0])
+    }
+    catch (error: TooMuch)
+    {
+        switch (error)
+        {
+            .Over(limit, values) => print("{error.message} {limit} {values[7]}")
+        }
+    }
+
+    // Arrays of arrays
+    mut var grid := Grid(rows: .filled(.filled(1)))
+    grid.rows[3][4] = 50
+    var row := grid.rows[3]
+    grid.rows[3] = grid.rows[0]
+    print("{row[4]} {grid.rows[3][4]} {grid.label}")
+    grid.rows[5] = row
+    print("{Grid.fromJson(grid.toJson()) == grid} {grid.toJson().length} {"{grid}".length}")
+
+    // Many elements are as quick to compile as few.
+    mut var table: int[5000] = .filled(4)
+    table[4999] = 5
+    var copy := table
+    table[0] = 1
+    var words: string[3000] = .filled("w")
+    print("{copy == table} {[copy: 1].length} {copy.toJson().length} {"{words}".length}")
+    print(Table.fromJson(Table(values: copy).toJson()) == Table(values: copy))
+    var narrow := copy as f32[5000]
+    print(narrow[4999])
+    try
+    {
+        print(Table.fromJson("\{\"values\":[1, 2]\}").values[0])
+    }
+    catch (error: json.JsonError)
+    {
+        print(error.message)
+    }
+}

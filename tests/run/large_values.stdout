@@ -1,0 +1,33 @@
+4950 5050 false true
+2 7
+5550 500
+100 99
+100 -100
+4950 5947 renamed false
+5947 4950 true
+null true
+5947 first true
+5952 5947
+201 none 4951 none 201 first
+4950 4950
+5947
+[5027, 5027, 5947, 4950] 4 true
+2 [5947, 5027, 5027, 4950]
+first 4950 5027
+ff
+2 4950 5947 false
+2 true
+ones 1, nines with a nine, empty, false
+4950 14949 4950
+305 5 5
+4850
+4950 4958
+3
+too much 4 3
+50 1 null
+true 864 1266
+false 1 10001 15000
+true
+5.0
+invalid JSON: expected 5000 elements at offset 16
+holder of first gone

@@ -204,7 +204,13 @@ function linkHere(wanted: Build, objects: string[], cache: string): Linked
     if (isWindows())
     {
         // A Windows program with no console still starts at `main`.
-        arguments.append(["-fuse-ld=lld", "-Xlinker", "/subsystem:{options.subsystem}"])
+        arguments.append([
+            "-fuse-ld=lld",
+            "-Xlinker",
+            "/subsystem:{options.subsystem}",
+            "-Xlinker",
+            windowsStack,
+        ])
         if (options.subsystem == "windows")
         {
             arguments.append(["-Xlinker", "/entry:mainCRTStartup"])
@@ -424,6 +430,9 @@ function elfArguments(wanted: Build, objects: string[], kit: string): string[]
 function unixLibraries(options: NativeOptions): string[] =>
     options.libraryPaths.map(folder => "-L{folder}") + options.libraries.map(name => "-l{name}")
 
+/// The main thread gets as large a stack as tasks do, and as on other systems, instead of 1 MB. Only what's used takes memory.
+var windowsStack := "/stack:8388608"
+
 function coffArguments(wanted: Build, objects: string[], kit: string): string[]
 {
     // The entry point (start.obj) calls the runtime's main; ucrtbase.dll, which comes with Windows 10 and later, is the C
@@ -433,6 +442,7 @@ function coffArguments(wanted: Build, objects: string[], kit: string): string[]
         "/out:{wanted.output}",
         "/machine:{wanted.program.binder.target.isX64 ? "x64" : "arm64"}",
         "/subsystem:{wanted.native.subsystem}",
+        windowsStack,
     ]
     arguments.append([
         "/entry:mainCRTStartup",

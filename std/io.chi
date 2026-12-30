@@ -1,5 +1,5 @@
-/// Standard input, by lines or bytes. Writing needs no import: `print` and `printError`, which are
-/// always available, write standard output and standard error.
+/// Standard input, by lines or bytes, and standard output, by any text or bytes. Whole lines need no
+/// import: `print` and `printError`, which are always available, write them.
 
 @intrinsic("chi_io_read_line")
 function readStandardLine(): string
@@ -10,6 +10,12 @@ function readStandardBytes(count: int): u8[]
 @intrinsic("chi_std_status")
 function status(): int
 
+@intrinsic("chi_io_write")
+function writeStandardText(text: string)
+
+@intrinsic("chi_io_write_bytes")
+function writeStandardBytes(bytes: u8[])
+
 /// The next line from standard input, or `null` at its end.
 export function readLine(): string?
 {
@@ -19,3 +25,9 @@ export function readLine(): string?
 
 /// The next `count` bytes from standard input, waiting for all of them, or fewer when it ends first.
 export function readBytes(count: int): u8[] => readStandardBytes(count)
+
+/// Writes text to standard output as it is, without a line break after it.
+export function write(text: string) => writeStandardText(text)
+
+/// Writes bytes to standard output, such as those of a picture that another program reads.
+export function writeBytes(bytes: u8[]) => writeStandardBytes(bytes)

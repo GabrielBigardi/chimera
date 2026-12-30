@@ -1,6 +1,7 @@
 /// Operators.
 import { Bound } from bound
 import generics
+import llvm.calling
 import { Place, Value, keyOf } from llvm.code
 import { Emitter } from llvm.emitter
 import llvm.evaluation
@@ -10,6 +11,7 @@ import llvm.memory
 import llvm.objects
 import llvm.placing
 import llvm.runtime
+import llvm.values
 import { TypeId } from symbols
 
 export extension Emitter
@@ -41,7 +43,8 @@ export extension Emitter
         // Comparing needs no reference to an operand while nothing can run between reading it and comparing it: only a
         // user's compareTo, which takes references of its own.
         var isComparison := ["==", "!=", "===", "!==", "<", ">", "<=", ">="].contains(operator)
-        var left := (isComparison && isInert(second) ? borrow(first) : null) ?? evaluate(first)
+        var left := (isComparison && isInert(second) ? borrowCompared(first) : null) ??
+            evaluate(first)
         if (operator == "&&")
         {
             return choose(left.code, types.boolean, () => evaluate(second), () => truth("false"))
@@ -54,7 +57,7 @@ export extension Emitter
         {
             return evaluateElse(left, second, node.type)
         }
-        var right := (isComparison ? borrow(second) : null) ?? evaluate(second)
+        var right := (isComparison ? borrowCompared(second) : null) ?? evaluate(second)
         if (out.isDead)
         {
             return empty(node.type)
@@ -83,6 +86,14 @@ export extension Emitter
         release(left)
         release(right)
         return own(result, node.type)
+    }
+
+    /// An operand of a comparison, without a reference if it needs none. A `compareTo` could change the variable that a large
+    /// one is read from.
+    borrowCompared(node: Bound): Value?
+    {
+        var id := isInMemory(node.type) ? lentVariable(node) : null
+        return id != null && !staysDuringCall(id, false) ? null : borrow(node)
     }
 
     /// `left ?? otherwise`.

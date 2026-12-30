@@ -17,6 +17,7 @@ import llvm.maps
 import llvm.memory
 import llvm.placing
 import llvm.runtime
+import llvm.values
 import { Span } from source
 import { TypeId } from symbols
 
@@ -105,15 +106,15 @@ export extension Emitter
     {
         if (isAddressable(node)) { return Value(code: placeOf(node).code, type: type) }
         var value := keepAll(node)
-        var slot := out.slot(llvm(value.type))
-        out.emit("store {llvm(value.type)} {value.code}, ptr {slot}")
+        var slot := slotFor(value.type)
+        put(value.code, value.type, slot)
         return Value(code: slot, type: type)
     }
 
     /// The case with a raw value, or null when none has it.
     caseFromRaw(raw: Value, subject: TypeId, type: TypeId): Value
     {
-        var slot := out.slot(llvm(type))
+        var slot := slotFor(type)
         var end := out.fresh("raw.end")
         for (choice in info(subject).cases)
         {
@@ -126,15 +127,13 @@ export extension Emitter
             )
             out.mark(hit)
             var value := out.value("insertvalue {llvm(subject)} zeroinitializer, i32 {choice.tag}, 0")
-            var present := out.value("insertvalue {llvm(type)} zeroinitializer, i1 true, 0")
-            var result := out.value("insertvalue {llvm(type)} {present}, {llvm(subject)} {value}, 1")
-            out.emit("store {llvm(type)} {result}, ptr {slot}")
+            put(wrapped(value, type), type, slot)
             out.jump(end)
             out.mark(next)
         }
         out.jump(end)
         out.mark(end)
-        return Value(code: load(Place(code: slot, type: type)), type: type)
+        return Value(code: settled(Place(code: slot, type: type)), type: type)
     }
 
     rawValue(value: Value): Value
@@ -322,9 +321,8 @@ export extension Emitter
             }
             "string.slice" =>
             {
-                var optional := llvm(arguments[1].type)
-                var isGiven := out.value("extractvalue {optional} {arguments[1].code}, 0")
-                var given := out.value("extractvalue {optional} {arguments[1].code}, 1")
+                var isGiven := hasValue(arguments[1].code, arguments[1].type)
+                var given := unwrapped(arguments[1].code, arguments[1].type)
                 var isNegative := out.value("icmp slt i64 {given}, 0")
                 trapIf(out.value("and i1 {isGiven}, {isNegative}"), "string slice out of range")
                 var end := out.value("select i1 {isGiven}, i64 {given}, i64 -1")
@@ -499,13 +497,7 @@ export extension Emitter
         out.emit("store ptr null, ptr {slot}")
         var code := out.value("extractvalue {addressPair} {action.code}, 0")
         var environment := out.value("extractvalue {addressPair} {action.code}, 1")
-        var instruction := "call {llvm(result)} {code}(ptr {environment}, ptr {slot})"
-        if (kindOf(result) == .Void)
-        {
-            out.emit(instruction)
-            return empty(result)
-        }
-        return own(out.value(instruction), result)
+        return own(callFunction(code, result, environment, slot, ""), result)
     }
 
     assertThrows(expected: Value, action: Value, span: Span)
@@ -546,7 +538,7 @@ export extension Emitter
                 return truth(same)
             }
             var data := runtime("ptr", "chi_error_payload", ["ptr {error.code}"])
-            var value := load(Place(code: data, type: expected.type))
+            var value := view(Place(code: data, type: expected.type))
             return truth(equal(value, expected.code, expected.type))
         }, () => truth("false"))
         var mismatch := out.fresh("error.mismatch")

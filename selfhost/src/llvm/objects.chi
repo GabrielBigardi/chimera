@@ -16,7 +16,7 @@ import { addressPair } from llvm.layouts
 import llvm.memory
 import { ClassDestroy, TableToWrite } from llvm.queues
 import llvm.runtime
-import llvm.tasks
+import llvm.values
 import { Span } from source
 import stored
 import { FieldSymbol, FunctionId, TypeId } from symbols
@@ -68,7 +68,7 @@ export extension Emitter
             var address := fieldAddress(object, type, i)
             var field := info(type).fields[i]
             var stored := field.isWeak ? take(weakValue(value)) : take(value)
-            out.emit("store {llvm(field.type)} {stored}, ptr {address}")
+            put(stored, field.type, address)
         }
         return owned
     }
@@ -172,7 +172,7 @@ export extension Emitter
             ["i64 {bytesOf(value.type)}", "ptr {destroyHelper(value.type)}"],
         )
         var data := runtime("ptr", "chi_data", ["ptr {box}"])
-        out.emit("store {llvm(value.type)} {take(value)}, ptr {data}")
+        put(take(value), value.type, data)
         var table := tableName(value.type, contract)
         var boxed := out.value("insertvalue {addressPair} zeroinitializer, ptr {box}, 0")
         return own(out.value("insertvalue {addressPair} {boxed}, ptr {table}, 1"), contract)
@@ -197,7 +197,7 @@ export extension Emitter
         var prefix := "chi.vtable.item.{item.index}"
         begin("{prefix}.format", "ptr", "ptr %box")
         var data := runtime("ptr", "chi_data", ["ptr %box"])
-        var text := asText(Value(code: load(Place(code: data, type: table.type)), type: table.type))
+        var text := asText(Value(code: view(Place(code: data, type: table.type)), type: table.type))
         var result := take(text)
         cleanUp()
         out.emit("ret ptr {result}")
@@ -231,10 +231,10 @@ export extension Emitter
         {
             // A `mut` parameter takes its argument's address, as the method behind it does (`signature`).
             var variable := variableOf(parameter)
-            arguments += ", {variable.mutable ? "ptr" : llvm(variable.type)} %a{i}, i1 %h{i}"
+            arguments += ", {variable.mutable ? "ptr" : passedType(variable.type)} %a{i}, i1 %h{i}"
         }
         var result := target.returnType
-        begin(name, llvm(result), "ptr %env, ptr %error{arguments}", error: "%error")
+        begin(name, resultType(result), "{firstParameters(result)}{arguments}", error: "%error")
         var data := runtime("ptr", "chi_data", ["ptr %env"])
         var owner := target.ownerType
         mut var receiver := ""
@@ -248,22 +248,26 @@ export extension Emitter
         else if (variableOf(target.parameters[0]).mutable) { receiver = "ptr {data}" }
         else
         {
-            receiver = "{llvm(type)} {load(Place(code: data, type: type))}"
+            receiver = passed(view(Place(code: data, type: type)), type)
         }
-        var output := callResult(
-            "call {llvm(result)} {quoted(target.linkName)}(ptr null, ptr %error, {receiver}, i1 true{arguments})",
+        var output := callFunction(
+            quoted(target.linkName),
             result,
+            "null",
+            "%error",
+            ", {receiver}, i1 true{arguments}",
+            target: "%result",
         )
-        out.emit(hasNoValue(result) ? "ret void" : "ret {llvm(result)} {output}")
+        returnValue(output, result)
         finish()
     }
 
     /// The function for `compareTo` of a type that's compared without one of its own.
     emitComparison(name: string, type: TypeId)
     {
-        begin(name, "i64", "ptr %env, ptr %error, {llvm(type)} %a0, i1 %h0", error: "%error")
+        begin(name, "i64", "ptr %env, ptr %error, {passedType(type)} %a0, i1 %h0", error: "%error")
         var data := runtime("ptr", "chi_data", ["ptr %env"])
-        var value := load(Place(code: data, type: type))
+        var value := view(Place(code: data, type: type))
         out.emit("ret i64 {ordering(value, "%a0", type, "i64")}")
         finish()
     }
@@ -271,21 +275,21 @@ export extension Emitter
     /// The function for a property that's a field.
     emitProperty(name: string, type: TypeId, field: FieldSymbol)
     {
-        begin(name, llvm(field.type), "ptr %env, ptr %error", error: "%error")
+        begin(name, resultType(field.type), firstParameters(field.type), error: "%error")
         var data := runtime("ptr", "chi_data", ["ptr %env"])
-        out.emit("ret {llvm(field.type)} {fieldInBox(data, type, field)}")
+        returnValue(fieldInBox(data, type, field), field.type)
         finish()
     }
 
     /// A property that's a field of the boxed value, with a reference for the caller.
     fieldInBox(data: string, type: TypeId, field: FieldSymbol): string
     {
-        var value := load(Place(code: data, type: type))
+        var value := view(Place(code: data, type: type))
         if (kindOf(type) == .Class) { return read(Place(
             code: fieldAddress(value, type, field.index),
             type: field.type,
         )).code }
-        var raw := out.value("extractvalue {llvm(type)} {value}, {field.index}")
+        var raw := part(value, type, field.index, field.type)
         retain(raw, field.type)
         return raw
     }
@@ -312,12 +316,16 @@ export extension Emitter
         var symbol := functionOf(member)
         var slot := out.slot("ptr")
         out.emit("store ptr null, ptr {slot}")
-        mut var written := "ptr null, ptr {slot}, {llvm(receiver.type)} {receiver.code}, i1 true"
-        for (argument in arguments)
-        {
-            written += ", {llvm(argument.type)} {argument.code}, i1 true"
-        }
-        var result := out.value("call {llvm(symbol.returnType)} {quoted(symbol.linkName)}({written})")
+        var written := ([receiver] + arguments)
+            .map(argument => ", {passed(argument.code, argument.type)}, i1 true")
+            .join("")
+        var result := callFunction(
+            quoted(symbol.linkName),
+            symbol.returnType,
+            "null",
+            slot,
+            written,
+        )
         var error := out.value("load ptr, ptr {slot}")
         trapIf(out.value("icmp ne ptr {error}, null"), "{symbol.name} threw an error")
         return own(result, symbol.returnType)

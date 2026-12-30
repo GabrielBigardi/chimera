@@ -12,6 +12,7 @@ import llvm.lists
 import llvm.memory
 import llvm.placing
 import llvm.runtime
+import llvm.values
 import { TypeId } from symbols
 
 export extension Emitter
@@ -43,12 +44,12 @@ export extension Emitter
             var type := hashes[id]
             hashesDone += 1
             begin("chi.hash.{id}", "i64", "ptr %address")
-            var value := load(Place(code: "%address", type: type))
+            var value := view(Place(code: "%address", type: type))
             out.emit("ret i64 {hash(value, type)}")
             finish()
             begin("chi.equal32.{id}", "i32", "ptr %left, ptr %right")
-            var left := load(Place(code: "%left", type: type))
-            var right := load(Place(code: "%right", type: type))
+            var left := view(Place(code: "%left", type: type))
+            var right := view(Place(code: "%right", type: type))
             var same := equal(left, right, type)
             out.emit("ret i32 {out.value("zext i1 {same} to i32")}")
             finish()
@@ -90,6 +91,21 @@ export extension Emitter
                 ).code
             }
             .Struct or .Tuple => return hashMembers(value, type, memberTypes(type))
+            .Array when isInMemory(type) =>
+            {
+                var slot := out.slot("i64")
+                out.emit("store i64 17, ptr {slot}")
+                eachArrayElement(
+                    value,
+                    type,
+                    address => addToHash(
+                        slot,
+                        view(Place(code: address, type: elementOf(type))),
+                        elementOf(type),
+                    ),
+                )
+                return out.value("load i64, ptr {slot}")
+            }
             .Array =>
             {
                 mut var members: TypeId[] = []
@@ -123,7 +139,7 @@ export extension Emitter
     hashMember(before: string, value: string, type: TypeId, member: TypeId, index: int): string =>
         combineHashes(
             before,
-            hashPart(out.value("extractvalue {llvm(type)} {value}, {index}"), member),
+            hashPart(part(value, type, index, member), member),
         )
 
     addToHash(slot: string, value: string, type: TypeId)
@@ -148,7 +164,7 @@ export extension Emitter
             var payload := payloadOf(choice)
             var data := payloadAddress(value, type)
             var before := out.value("load i64, ptr {slot}")
-            var fields := load(Place(code: data, type: payload))
+            var fields := view(Place(code: data, type: payload))
             out.emit("store i64 {combineHashes(before, hashPart(fields, payload))}, ptr {slot}")
             out.jump(end)
             out.mark(next)
@@ -166,9 +182,7 @@ export extension Emitter
             .Boolean or .Integer or .Character or .String or .Pointer => return hash(value, type)
             _ => { }
         }
-        var slot := out.slot(llvm(type))
-        out.emit("store {llvm(type)} {value}, ptr {slot}")
-        return out.value("call i64 {hashFunction(type)}(ptr {slot})")
+        return out.value("call i64 {hashFunction(type)}(ptr {addressOf(Value(code: value, type: type))})")
     }
 
     // Going through elements
@@ -191,7 +205,7 @@ export extension Emitter
                 isList ? "chi_list_at" : "chi_map_key_at",
                 ["ptr {collection}", "i64 {at}"],
             )
-            body(load(Place(code: address, type: isList ? elementOf(type) : keyTypeOf(type))))
+            body(view(Place(code: address, type: isList ? elementOf(type) : keyTypeOf(type))))
         })
     }
 
@@ -310,13 +324,13 @@ export extension Emitter
             )
             return truth(out.value("icmp ne i32 {removed}, 0"))
         }
-        var slot := out.slot(llvm(held))
+        var slot := slotFor(held)
         var removed := runtime(
             "i32",
             "chi_map_remove",
             ["ptr {place.code}", "ptr {addressOf(arguments[0])}", "ptr {slot}"],
         )
-        var value := Value(code: load(Place(code: slot, type: held)), type: held)
+        var value := Value(code: settled(Place(code: slot, type: held)), type: held)
         return choose(
             out.value("icmp ne i32 {removed}, 0"),
             type,
@@ -442,14 +456,14 @@ export extension Emitter
     /// An array with the same value everywhere.
     filledArray(element: Value, type: TypeId): Value
     {
-        var slot := out.slot(llvm(type))
+        var slot := isInMemory(type) ? room(type) : out.slot(llvm(type))
         eachIndex("fill", "{info(type).length}", at =>
         {
             retain(element.code, element.type)
             var address := out.value("getelementptr {llvm(type)}, ptr {slot}, i64 0, i64 {at}")
-            out.emit("store {llvm(element.type)} {element.code}, ptr {address}")
+            put(element.code, element.type, address)
         })
         release(element)
-        return own(load(Place(code: slot, type: type)), type)
+        return own(view(Place(code: slot, type: type)), type)
     }
 }

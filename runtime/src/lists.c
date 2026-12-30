@@ -65,6 +65,23 @@ void chi_list_unique(chi_list **place)
     *place = copy;
 }
 
+/* Makes sure that the list is nobody else's and has room for one more element, which the caller then puts there. */
+void chi_list_room(chi_list **place)
+{
+    if ((*place)->length == INT64_MAX) { chi_trap("list size overflow", 18); }
+    chi_list_unique(place);
+    reserve(*place, (*place)->length + 1);
+}
+/* Room for this many elements in a new list. */
+void chi_list_reserve(chi_list *list, int64_t count)
+{
+    if (count <= list->capacity || list->element_size == 0 || (uint64_t)count > SIZE_MAX / (uint64_t)list->element_size) { return; }
+    unsigned char *elements = realloc(list->elements, (size_t)count * (size_t)list->element_size);
+    if (!elements) { chi_trap("out of memory", 13); }
+    list->elements = elements;
+    list->capacity = count;
+}
+
 void *chi_list_at(chi_list *list, int64_t index)
 {
     if (index < 0 || index >= list->length) { chi_trap("list index out of range", 23); }
@@ -243,6 +260,13 @@ void chi_list_sort(chi_list *list, chi_list *keys, int32_t (*compare)(const void
 }
 
 /* The integers of a range, `first..<last` or `first..=last`, as a list. */
+int64_t chi_range_length(int64_t first, int64_t last, int32_t inclusive)
+{
+    if (inclusive ? last < first : last <= first) { return 0; }
+    uint64_t length = (uint64_t)last - (uint64_t)first;
+    if (length > INT64_MAX - 1) { chi_trap("range size overflow", 19); }
+    return (int64_t)length + (inclusive ? 1 : 0);
+}
 chi_list *chi_range_list(int64_t first, int64_t last, int32_t inclusive)
 {
     chi_list *list = chi_list_new((int64_t)sizeof(int64_t), NULL, NULL);

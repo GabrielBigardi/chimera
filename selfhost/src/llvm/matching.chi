@@ -10,6 +10,7 @@ import llvm.layouts
 import llvm.memory
 import llvm.placing
 import llvm.running
+import llvm.values
 import { TypeId } from symbols
 
 export extension Emitter
@@ -42,7 +43,7 @@ export extension Emitter
                 return "true"
             }
             .Binding(_) => return "true"
-            .Literal(constant) => return equal(value.code, this.constant(constant), value.type)
+            .Literal(constant) => return equal(value.code, constantCode(constant), value.type)
             .Range(start, end, inclusive) =>
             {
                 var first := compare(value.code, constant(start), value.type, ">=")
@@ -57,7 +58,7 @@ export extension Emitter
                     types.boolean,
                     () => truth(fields.isEmpty ? "true" : matchesMembers(
                         fields,
-                        load(Place(
+                        view(Place(
                             code: payloadAddress(value.code, value.type),
                             type: payloadOf(choice),
                         )),
@@ -82,8 +83,9 @@ export extension Emitter
         mut var result := "true"
         for (pattern, i in patterns)
         {
-            var member := out.value("extractvalue {llvm(type)} {code}, {i}")
-            result = out.value("and i1 {result}, {matches(pattern, Value(code: member, type: info(type).elements[i]))}")
+            var member := info(type).elements[i]
+            var item := Value(code: part(code, type, i, member), type: member)
+            result = out.value("and i1 {result}, {matches(pattern, item)}")
         }
         return result
     }
@@ -182,7 +184,7 @@ export extension Emitter
     evaluateSwitch(value: Bound, arms: BoundArm[], type: TypeId): Value
     {
         var subject := evaluate(value)
-        var slot := hasNoValue(type) ? null : out.slot(llvm(type))
+        var slot := hasNoValue(type) ? null : slotFor(type)
         if (slot != null && needsRelease(type))
         {
             current.temporaries.push(Place(code: slot, type: type))
@@ -199,7 +201,7 @@ export extension Emitter
             {
                 if (slot != null)
                 {
-                    out.emit("store {llvm(type)} {take(given)}, ptr {slot}")
+                    put(take(given), type, slot)
                 }
                 cleanUpScopes(current.scopes.length - 1)
                 isReachable = true
@@ -219,7 +221,7 @@ export extension Emitter
             return empty(type)
         }
         return Value(
-            code: load(Place(code: slot, type: type)),
+            code: settled(Place(code: slot, type: type)),
             type: type,
             owner: needsRelease(type) ? slot : null,
         )

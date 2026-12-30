@@ -107,6 +107,14 @@ export class Code
         return slot
     }
 
+    /// Memory for a value of an LLVM type, for as long as the function runs, with anything in it at first.
+    memory(type: string): string
+    {
+        var address := "%" + fresh("memory")
+        allocations.push("  {address} = alloca {type}")
+        return address
+    }
+
     /// A slot for a value that's only needed until the next call returns, shared by every use of that type
     /// in the function.
     scratch(type: string): string
@@ -149,6 +157,13 @@ export class Code
         var debug := described == null ? "" : " !dbg !{described}"
         return "define {result} {quoted(name)}({parameters}){debug} \{\nentry:\n{allocations.join("\n")}\n  br label %start\nstart:\n{instructions.join("\n")}\n\}\n"
     }
+}
+
+/// Memory for a large value of an LLVM type (`values`).
+export struct Room
+{
+    type: string
+    address: string
 }
 
 /// The labels of a loop that `break` and `continue` go to, and how many scopes are around it.
@@ -215,9 +230,16 @@ export class Context
     mut scopes: Place[][] = [[]]
     /// The slots of the running statements' values.
     mut temporaries: Place[] = []
+    /// The memory that holds the running statements' large values, and what statements that ended have left, by type.
+    mut rooms: Room[] = []
+    mut freeRooms: Map<string, string[]> = [:]
     /// Temporaries a pointer points into (`cString`, `pointer`), which stay until the function returns.
     mut kept: Set<string> = []
     mut cachedLists: Map<VariableId, CachedList> = [:]
+    /// The variables whose address the function takes, once a call needs to know.
+    mut addressed: Set<VariableId>? = null
+    /// JSON that `toJson()` writes next, once something else has to be written.
+    mut json: string = ""
     /// While the unchecked copy of a versioned loop is emitted: the element accesses that the check before
     /// the loop found always inside their lists, and the sums in their indexes that can't overflow.
     mut inRange: Set<NodeKey>? = null

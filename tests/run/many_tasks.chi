@@ -1,0 +1,108 @@
+// Tasks that never wait need no thread of their own, so there can be any number of them, and one that waits for another
+// that hasn't started runs it itself (17.7).
+import std.sync
+import std.time
+
+function square(value: int): int => value * value
+
+function sumOfTree(depth: int): int
+{
+    if (depth == 0)
+    {
+        return 1
+    }
+    var left := spawn sumOfTree(depth - 1)
+    var right := spawn sumOfTree(depth - 1)
+    return await right + await left
+}
+
+function chain(length: int): int => length == 0 ? 0 : 1 + await spawn chain(length - 1)
+
+// Needs most of a task's stack, whichever stack it runs on.
+function deep(depth: int): int => depth == 0 ? 0 : 1 + deep(depth - 1)
+
+function note(notes: sync.Channel<string>, text: string)
+{
+    notes.send("{text} starts")
+    time.sleep(1)
+    notes.send("{text} ends")
+}
+
+shared class Turns
+{
+    mut taken: int[] = []
+
+    take(turn: int) { taken.push(turn) }
+}
+
+function takeTurn(turns: Turns, turn: int) => turns.take(turn)
+
+function failing(value: int): int
+{
+    if (value % 1000 == 999)
+    {
+        throw Problem.Odd(value)
+    }
+    return value
+}
+
+enum Problem impl Error
+{
+    Odd(value: int)
+
+    message: string => "a problem"
+}
+
+function main()
+{
+    mut var tasks: Task<int>[] = []
+    for (i in 0..<100_000)
+    {
+        tasks.push(spawn square(i))
+    }
+    mut var total := 0
+    for (task in tasks)
+    {
+        total += await task
+    }
+    print("squares: {total == (0..<100_000).reduce(0, (sum, i) => sum + i * i)}")
+    print("tree: {sumOfTree(14)}")
+    print("chain: {chain(3000)}")
+    print("deep: {await spawn deep(50_000)}")
+
+    // They start in the order they were spawned.
+    var turns := Turns()
+    for (turn in 0..<1000)
+    {
+        spawn takeTurn(turns, turn)
+    }
+    time.sleep(1)
+    print("in order: {turns.taken == (0..<1000).toList()}")
+
+    // One that waits lets the next start.
+    var notes := sync.Channel<string>()
+    var first := spawn note(notes, "a")
+    var second := spawn note(notes, "b")
+    await first
+    await second
+    print("{notes.receive() ?? ""}, {notes.receive() ?? ""}")
+
+    mut var caught := 0
+    mut var others: Task<int>[] = []
+    for (i in 0..<5000)
+    {
+        others.push(spawn failing(i))
+    }
+    for (task in others)
+    {
+        try
+        {
+            await task
+        }
+        catch (_: Problem)
+        {
+            caught += 1
+        }
+    }
+    print("caught {caught}")
+}

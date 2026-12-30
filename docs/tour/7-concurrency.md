@@ -276,10 +276,11 @@ each connection, for example, so what it counts belongs in a `shared class`.
 
 ## How tasks run
 
-Each task runs on its own operating-system thread, and only one runs Chimera code at a time: a
-task hands over when it waits. So there are no data races inside Chimera code, and a waiting task
-costs no processor time, while C code, file and network operations and sleeping really do run in
-parallel. If every task ends up waiting on another, the runtime stops the program with a deadlock
+Only one task runs Chimera code at a time: a task hands over when it waits. So there are no data
+races inside Chimera code, and a waiting task costs no processor time, while C code, file and network
+operations and sleeping really do run in parallel. Tasks are cheap to start, and one that never waits
+doesn't need a thread of its own, so a program can have a hundred thousand of them. One that waits in
+the middle keeps an operating-system thread until it's done. If every task ends up waiting on another, the runtime stops the program with a deadlock
 message instead of hanging.
 
 Next: [Packages and tools](8-packages.md).

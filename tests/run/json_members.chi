@@ -1,0 +1,83 @@
+// JSON members match fields by name, in any order, and what `toJson()` writes reads back the same.
+import std.json
+
+enum Shape
+{
+    Point
+    Circle(radius: float, label: string?)
+}
+
+struct Item
+{
+    id: int
+    name: string
+    tags: string[]
+    price: float?
+    shape: Shape
+    counts: Map<string, u64>
+}
+
+struct Empty
+{ }
+
+struct Small
+{
+    a: u8
+    b: i64
+    c: u64
+    d: f32
+    e: char
+    f: (int, bool)
+}
+
+function attempt(text: string)
+{
+    try
+    {
+        print(Small.fromJson(text).toJson())
+    }
+    catch (error: json.JsonError)
+    {
+        print(error.message)
+    }
+}
+
+function main()
+{
+    var item := Item(
+        id: -7,
+        name: "quote \" slash \\ line\nbell \u{7} caf\u{e9} \u{1F600}",
+        tags: ["", "x"],
+        price: null,
+        shape: .Circle(radius: 0.1, label: "r"),
+        counts: ["big": 18446744073709551615, "none": 0],
+    )
+    print(item.toJson())
+    print(Item.fromJson(item.toJson()) == item)
+    var other := Item.fromJson("""
+         { "counts" : { } , "extra" : [ {"id": 1}, "a\"b" , -1.5e3 , null, true ] , "shape": {"case": "Point"},
+           "t\u0061gs" : [ ] , "price" : 2.50 , "\u0069d" : 12 , "name" : "\u0041\uD83D\uDE00\/" , "id" : 13 }
+        """)
+    print(other.toJson())
+    var empty := Empty.fromJson("\{ \}")
+    print("{Empty().toJson()} {empty == Empty()} {[Shape.Point].toJson()} {[[1], []].toJson()}")
+    print([1.0, 0.1, 1e21, 1e-7, 123456789.125, 5e-324, 1.7976931348623157e308].toJson())
+    print("{(0.1 as f32)} {([0.1 as f32, 16777216.0 as f32]).toJson()}")
+
+    attempt("""{"a":255,"b":-9223372036854775808,"c":18446744073709551615,"d":0.3,"e":"\u20ac","f":[1,true]}""")
+    attempt("""{"a":256,"b":0,"c":0,"d":0,"e":"x","f":[1,true]}""")
+    attempt("""{"a":1,"b":9223372036854775808,"c":0,"d":0,"e":"x","f":[1,true]}""")
+    attempt("""{"a":1,"b":1,"c":18446744073709551616,"d":0,"e":"x","f":[1,true]}""")
+    attempt("""{"a":1,"b":1,"c":-1,"d":0,"e":"x","f":[1,true]}""")
+    attempt("""{"a":1.0,"b":1,"c":1,"d":0,"e":"x","f":[1,true]}""")
+    attempt("""{"a":1,"b":1,"c":1,"d":1.,"e":"x","f":[1,true]}""")
+    attempt("""{"a":1,"b":1,"c":1,"d":1e,"e":"x","f":[1,true]}""")
+    attempt("""{"a":1,"b":1,"c":1,"d":1e999,"e":"x","f":[1,true]}""")
+    attempt("""{"a":1,"b":1,"c":1,"d":1,"e":"xy","f":[1,true]}""")
+    attempt("""{"a":1,"b":1,"c":1,"d":1,"e":"x","f":[1]}""")
+    attempt("""{"a":1,"b":1,"c":1,"d":1,"e":"x"}""")
+    attempt("""{"a" 1}""")
+    attempt("""{"a":1 "b":2}""")
+    attempt("""{a:1}""")
+    attempt("""{"a":1,"b":1,"c":1,"d":1,"e":"x","f":[1,true]} x""")
+}

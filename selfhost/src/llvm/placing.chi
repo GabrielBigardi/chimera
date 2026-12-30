@@ -12,6 +12,7 @@ import llvm.memory
 import llvm.objects
 import llvm.runtime
 import { bytesDiffer, followHeld } from llvm.runtime
+import llvm.values
 import { BindError, VariableId } from symbols
 
 /// How to find a `mut` argument's place, noting the lists held to reach it if anything but the call can change them. While
@@ -173,7 +174,7 @@ export extension Emitter
                 var optional := placeOf(value)
                 if (current.placeMayBeNull)
                 {
-                    var flag := hasValue(load(optional), optional.type)
+                    var flag := hasValue(view(optional), optional.type)
                     trapIf(out.value("xor i1 {flag}, true"), "a value being changed became null")
                 }
                 return Place(code: insideOptional(optional.code, optional.type), type: node.type)

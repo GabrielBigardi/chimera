@@ -17,6 +17,7 @@ import llvm.objects
 import llvm.placing
 import llvm.runtime
 import llvm.tasks
+import llvm.values
 import { TypeId, VariableId } from symbols
 import syntax
 
@@ -43,8 +44,10 @@ export extension Emitter
     {
         var before := out.location
         var temporaries := current.temporaries.length
+        var rooms := current.rooms.length
         locate(statement.span)
         runForm(statement)
+        leaveRooms(rooms)
         out.location = before
         var made := current.temporaries.slice(temporaries)
         current.temporaries = current.temporaries.slice(
@@ -62,7 +65,7 @@ export extension Emitter
             .Variable(id, initializer) =>
             {
                 var isLocked := lockFor([initializer])
-                store(placeOfVariable(id), evaluate(initializer))
+                storeFrom(placeOfVariable(id), initializer)
                 unlockAfter(isLocked)
             }
             .Destructure(variables, initializer) =>
@@ -101,6 +104,18 @@ export extension Emitter
         }
     }
 
+    /// Stores an expression's value in a place. A large one that's in a place too is copied straight from there.
+    storeFrom(place: Place, expression: Bound)
+    {
+        var source := !isInMemory(place.type) ||
+            needsRelease(place.type) ? null : readable(expression)
+        if (source == null) { store(place, evaluate(expression)) }
+        else
+        {
+            put(source.code, place.type, place.code)
+        }
+    }
+
     /// The value of an expression that's a step of its own, which takes the lock when it uses protected variables.
     evaluateLocked(expression: Bound): Value
     {
@@ -117,9 +132,9 @@ export extension Emitter
         {
             if (variable == null) { continue }
             var own := variableOf(variable).type
-            var part := out.value("extractvalue {llvm(type)} {code}, {i}")
-            retain(part, own)
-            store(placeOfVariable(variable), this.own(part, own))
+            var item := part(code, type, i, own)
+            retain(item, own)
+            store(placeOfVariable(variable), this.own(item, own))
         }
     }
 
@@ -235,7 +250,8 @@ export extension Emitter
         var finder := placeBefore(place, [value], usedAtOnce: true)
         inertAssignment = false
         var isWeak := place.form is .Field(_, field) && field.isWeak
-        if (operator == "=")
+        if (operator == "=" && !isWeak && isInert(value)) { storeFrom(find(finder), value) }
+        else if (operator == "=")
         {
             mut var result := evaluate(value)
             if (isWeak) { result = weakValue(result) }
@@ -273,7 +289,7 @@ export extension Emitter
     /// `place ??= value`: works the value out and stores it only when the place has none.
     fill(target: Place, finder: Finder, value: Bound, isWeak: bool)
     {
-        var flag := hasValue(load(target), target.type)
+        var flag := hasValue(view(target), target.type)
         var filled := out.fresh("filled")
         var missing := out.fresh("empty")
         out.branch(flag, filled, missing)

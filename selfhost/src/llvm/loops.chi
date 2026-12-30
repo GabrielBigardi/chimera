@@ -14,12 +14,13 @@ import { CachedList, LoopLabels, NodeKey, Place, Value, keyOf } from llvm.code
 import llvm.constants
 import { Emitter } from llvm.emitter
 import { Hoisted, Term, findHoistable, listsOf } from llvm.hoisting
+import llvm.helpers
 import llvm.layouts
 import llvm.memory
 import llvm.placing
 import llvm.running
 import llvm.runtime
-import llvm.tasks
+import llvm.values
 import { TypeId, VariableId } from symbols
 
 /// A number worked out before a loop, and whether that overflowed.
@@ -81,8 +82,10 @@ export extension Emitter
     {
         var type := collection.type
         var kind := kindOf(type)
-        var snapshot := out.slot(llvm(type))
-        out.emit("store {llvm(type)} {take(collection)}, ptr {snapshot}")
+        // A large array without references is a copy already, which nothing changes until the loop is done.
+        var isCopy := isInMemory(type) && !needsRelease(type)
+        var snapshot := isCopy ? addressIn(collection.code, type) : slotFor(type)
+        put(take(collection), type, snapshot)
         current.scopes.push([Place(code: snapshot, type: type)])
         var index := out.slot("i64")
         out.emit("store i64 0, ptr {index}")
@@ -151,7 +154,7 @@ export extension Emitter
         if (parts != null)
         {
             var place := placeOfVariable(loop.variable)
-            takeApart(load(place), place.type, parts)
+            takeApart(view(place), place.type, parts)
         }
         var counter := loop.index
         if (counter != null)
@@ -166,7 +169,7 @@ export extension Emitter
         switch (kindOf(type))
         {
             .Range => return integer(at)
-            .Array => return read(Place(code: out.value("getelementptr {llvm(type)}, ptr {snapshot}, i64 0, i64 {at}"), type: element))
+            .Array => return read(Place(code: elementOfArray(snapshot, type, at), type: element))
             .Set =>
             {
                 var set := out.value("load ptr, ptr {snapshot}")

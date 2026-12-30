@@ -1,0 +1,68 @@
+// Elements and fields are read where they are, without copying what they're in.
+struct Cell
+{
+    value: int
+    name: string
+}
+
+struct Board
+{
+    cells: Cell[]
+    counts: int[64]
+    corners: (int, int)
+}
+
+class Game
+{
+    mut board: Board
+    mut rows: int[][]
+    mut table: int[4096]
+}
+
+mut var calls := 0
+
+function next(): int
+{
+    calls += 1
+    return calls
+}
+
+function sum(table: int[4096], times: int): int
+{
+    mut var total := 0
+    for (i in 0..<times)
+    {
+        total += table[i % 4096]
+    }
+    return total
+}
+
+function main()
+{
+    mut var counts: int[64] = .filled(0)
+    counts[3] = 30
+    counts[next()] = 10
+    mut var board := Board(
+        cells: [Cell(value: 1, name: "one"), Cell(value: 2, name: "two")],
+        counts: counts,
+        corners: (5, 6),
+    )
+    print("{board.counts[3]} {board.counts[1]} {board.cells[1].name} {board.cells[0].value} {board.corners}")
+    print("{board.counts[next()]} {board.counts[counts[1] - 7]}")
+    board.cells[0].name = "changed"
+    board.counts[board.cells[1].value] = board.counts[3] + 1
+    print("{board.cells[0].name} {board.counts[2]}")
+
+    var game := Game(board: board, rows: [[1, 2], [3, 4]], table: .filled(7))
+    game.board.cells.push(Cell(value: 3, name: "three"))
+    game.rows[1][0] = game.rows[0][1] * 100
+    print("{game.board.cells[2].name} {game.rows} {game.board.counts[3]}")
+    print("{board.cells.length} {game.board.cells.length}")
+
+    // A million reads of a large array: copying it for each would take a minute.
+    print(sum(game.table, 1_000_000))
+
+    var names := game.board.cells.map(cell => cell.name)
+    print(names)
+    print(game.table[next() - 10])
+}

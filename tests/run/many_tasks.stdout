@@ -1,0 +1,7 @@
+squares: true
+tree: 16384
+chain: 3000
+deep: 50000
+in order: true
+a starts, b starts
+caught 5

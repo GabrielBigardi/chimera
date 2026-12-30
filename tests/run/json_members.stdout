@@ -1,0 +1,22 @@
+{"id":-7,"name":"quote \" slash \\ line\nbell \u0007 café 😀","tags":["","x"],"price":null,"shape":{"case":"Circle","radius":0.1,"label":"r"},"counts":{"big":18446744073709551615,"none":0}}
+true
+{"id":13,"name":"A😀/","tags":[],"price":2.5,"shape":{"case":"Point"},"counts":{}}
+{} true [{"case":"Point"}] [[1],[]]
+[1.0,0.1,1e+21,1e-7,123456789.125,5e-324,1.7976931348623157e+308]
+0.1 [0.1,16777216.0]
+{"a":255,"b":-9223372036854775808,"c":18446744073709551615,"d":0.3,"e":"€","f":[1,true]}
+invalid JSON: integer is out of range at offset 8
+invalid JSON: integer is out of range at offset 30
+invalid JSON: integer is out of range at offset 37
+invalid JSON: integer is out of range at offset 19
+invalid JSON: expected an integer at offset 5
+invalid JSON: expected a number at offset 23
+invalid JSON: expected a number at offset 23
+invalid JSON: number is out of range at offset 28
+invalid JSON: expected one character at offset 33
+invalid JSON: expected 2 elements at offset 40
+invalid JSON: missing field "f" at offset 33
+invalid JSON: expected : at offset 5
+invalid JSON: expected , or } at offset 7
+invalid JSON: expected a string at offset 1
+invalid JSON: unexpected text after the value at offset 47
