@@ -1,0 +1,16 @@
+level 1: 0 wrong
+level 2: 0 wrong
+level 3: 0 wrong
+level 4: 0 wrong
+level 5: 0 wrong
+level 6: 0 wrong
+level 7: 0 wrong
+level 8: 0 wrong
+level 9: 0 wrong
+harder is smaller: true
+a level of 6 is usual: true
+a row of one byte: true
+a repeat 32,768 back is found: true
+unnoticed: 0
+Failure(error: can't decompress: the data expands past the limit)
+100000

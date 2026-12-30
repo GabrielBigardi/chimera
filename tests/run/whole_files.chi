@@ -1,0 +1,79 @@
+// std.fs (21.3): whole files of sizes around those that are read in other ways, as text and bytes, and text that isn't UTF-8.
+import std.fs
+
+function main(): void or fs.IoError
+{
+    var path := "chimera-whole-files.txt"
+    mut var wrong := 0
+    for (piece in ["a", "é", "🎉", "ab€"])
+    {
+        for (count in [
+            0,
+            1,
+            7,
+            255,
+            256,
+            341,
+            342,
+            511,
+            512,
+            1023,
+            1024,
+            1025,
+            4095,
+            4096,
+            4097,
+            100_000,
+        ])
+        {
+            var text := piece.repeat(count)
+            fs.write(path, text)
+            var back := fs.read(path)
+            if (back != text || back.length != text.length || fs.readBytes(path) != text.bytes())
+            {
+                wrong += 1
+            }
+        }
+    }
+    print("{wrong} wrong")
+
+    // Text can go on growing after it was read.
+    fs.write(path, "é".repeat(2000))
+    mut var grown := fs.read(path)
+    for (index in 0..<1000)
+    {
+        grown += "{index % 10}"
+    }
+    print("{grown.length} {grown.slice(1998, 2004)}")
+
+    mut var refused := 0
+    var bad: u8[][] = [
+        [0xC3],
+        [0xC0, 0x80],
+        [0xE0, 0x9F, 0xBF],
+        [0xED, 0xA0, 0x80],
+        [0xF0, 0x8F, 0xBF, 0xBF],
+        [0xF4, 0x90, 0x80, 0x80],
+        [0xF5],
+        [0x80],
+        [0xE2, 0x82],
+    ]
+    for (bytes in bad)
+    {
+        for (before in [0, 1, 63, 64, 1100])
+        {
+            fs.writeBytes(
+                path,
+                "é".repeat(before).bytes() + bytes + "a".repeat(before % 63).bytes(),
+            )
+            var result := capture(() => fs.read(path))
+            if (result is .Failure(_) && string.fromUtf8(fs.readBytes(path)) == null)
+            {
+                refused += 1
+            }
+        }
+    }
+    print("{refused} of {bad.length * 5} refused")
+    print(capture(() => fs.read(path + "-none")) is .Failure(_))
+    fs.delete(path)
+}

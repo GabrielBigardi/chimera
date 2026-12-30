@@ -252,6 +252,16 @@ export extension Emitter
         {
             return read(place)
         }
+        var text := textOfBytes(list)
+        if (text != null)
+        {
+            var receiver := evaluateReceiver(text, [index])
+            var at := evaluate(index)
+            var byte := runtime("i8", "chi_string_byte", ["ptr {receiver.code}", "i64 {at.code}"])
+            release(at)
+            release(receiver)
+            return Value(code: byte, type: node.type)
+        }
         if (kindOf(list.type) == .Array)
         {
             var array := evaluate(list)
@@ -276,6 +286,10 @@ export extension Emitter
         release(receiver)
         return value
     }
+
+    /// The text of `text.bytes()`. One of its bytes, or how many there are, is read from the text itself, without a list.
+    textOfBytes(node: Bound): Bound? =>
+        node.form is .Builtin(call) && call.name == "string.bytes" && overridden(node) == null ? call.receiver : null
 
     /// `receiver?.access`: the access runs with the receiver's value, when there is one.
     evaluateAccess(receiver: Bound, access: Bound, type: TypeId): Value

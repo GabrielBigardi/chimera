@@ -1,0 +1,8 @@
+// A level outside 1 to 9 stops the program.
+import std.compress
+
+function main()
+{
+    print(compress.gzip("a".bytes(), level: 9).length > 0)
+    print(compress.gzip("a".bytes(), level: 10).length)
+}

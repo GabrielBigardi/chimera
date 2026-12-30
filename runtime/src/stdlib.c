@@ -112,8 +112,9 @@ static FILE *open_file(const char *path, const char *mode)
 #endif
 }
 
-/* Reads a whole file into a malloc'd buffer; reports a failure and returns NULL. */
-static char *read_whole_file(chi_string *path, int64_t *length)
+/* Reads a whole file into a malloc'd buffer, after `room` bytes and with room for one more; reports a failure and returns
+   NULL. */
+static char *read_whole_file(chi_string *path, size_t room, int64_t *length)
 {
     char *name = copy_path(path);
     last_status = status_ok;
@@ -128,7 +129,16 @@ static char *read_whole_file(chi_string *path, int64_t *length)
         if (!file) { error = errno; }
         else
         {
-            size_t capacity = 4096, used = 0;
+            size_t capacity = room + 4096, used = room;
+            /* An ordinary file says how large it is; one byte more shows that it ends there. */
+            if (fseek(file, 0, SEEK_END) == 0)
+            {
+                long size = ftell(file);
+                if (size > 0) { capacity = room + (size_t)size + 1; }
+                rewind(file);
+            }
+            clearerr(file);
+            errno = 0;
             buffer = malloc(capacity);
             while (buffer)
             {
@@ -145,7 +155,7 @@ static char *read_whole_file(chi_string *path, int64_t *length)
             }
             if (ferror(file)) { error = errno ? errno : EIO; }
             (void)fclose(file);
-            *length = (int64_t)used;
+            *length = (int64_t)(used - room);
         }
         chi_blocking_end();
         free(name);
@@ -159,27 +169,20 @@ static char *read_whole_file(chi_string *path, int64_t *length)
 chi_string *chi_fs_read(chi_string *path)
 {
     int64_t length;
-    char *buffer = read_whole_file(path, &length);
+    char *buffer = read_whole_file(path, chi_text_room, &length);
     if (!buffer) { return chi_string_new("", 0); }
-    if (!chi_utf8_valid(buffer, length))
-    {
-        free(buffer);
-        chi_set_status(status_other, "the file isn't UTF-8 text; read it with fs.readBytes");
-        return chi_string_new("", 0);
-    }
-    chi_string *text = chi_string_new(buffer, length);
-    free(buffer);
-    return text;
+    chi_string *text = chi_string_adopt(buffer, length);
+    if (text) { return text; }
+    chi_set_status(status_other, "the file isn't UTF-8 text; read it with fs.readBytes");
+    return chi_string_new("", 0);
 }
 
 chi_list *chi_fs_read_bytes(chi_string *path)
 {
     int64_t length;
-    char *buffer = read_whole_file(path, &length);
+    char *buffer = read_whole_file(path, 0, &length);
     if (!buffer) { return chi_bytes_new("", 0); }
-    chi_list *bytes = chi_bytes_new(buffer, length);
-    free(buffer);
-    return bytes;
+    return chi_bytes_adopt((unsigned char *)buffer, length);
 }
 
 static int64_t write_file(chi_string *path, const char *bytes, int64_t length, const char *mode)
@@ -284,15 +287,11 @@ chi_string *chi_file_read_line(int64_t handle)
     if (failed) { set_status_from_errno(errno ? errno : EIO); }
     else if (read == EOF && length == 0) { last_status = status_end; }
     if (length > 0 && buffer[length - 1] == '\r') { length--; }
-    if (!chi_utf8_valid(buffer, (int64_t)length))
-    {
-        free(buffer);
-        chi_set_status(status_other, "the line isn't UTF-8 text");
-        return chi_string_new("", 0);
-    }
-    chi_string *line = chi_string_new(buffer, (int64_t)length);
+    chi_string *line = chi_string_of_utf8(buffer, (int64_t)length);
     free(buffer);
-    return line;
+    if (line) { return line; }
+    chi_set_status(status_other, "the line isn't UTF-8 text");
+    return chi_string_new("", 0);
 }
 int64_t chi_file_write(int64_t handle, chi_string *text)
 {

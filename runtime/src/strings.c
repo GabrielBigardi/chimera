@@ -80,10 +80,17 @@ static uint32_t decode(const unsigned char *bytes, int64_t length, int64_t *offs
     return value;
 }
 
-/* How many bytes from the start are ASCII, eight at a time: most text is, all the way. */
+/* How many bytes from the start are ASCII, many at a time: most text is, all the way. */
 static int64_t ascii_run(const char *bytes, int64_t length)
 {
     int64_t run = 0;
+    /* A loop that compilers turn into one with vectors. */
+    for (; run + 64 <= length; run += 64)
+    {
+        unsigned char any = 0;
+        for (int i = 0; i < 64; i++) { any |= (unsigned char)bytes[run + i]; }
+        if (any & 0x80) { break; }
+    }
     for (; run + 8 <= length; run += 8)
     {
         uint64_t word;
@@ -115,21 +122,91 @@ static int utf8_sequence(const unsigned char *bytes, int64_t length, int64_t off
     return count + 1;
 }
 
+/* Checks UTF-8 with an automaton whose step is one shift: a state is how far to shift, and a byte's entry holds the next
+   state for each state at that place. State 0, for text that isn't valid, only leads to itself. */
+enum
+{
+    /* Between characters; then one, two or three more bytes to come; then after the first bytes whose second is limited. */
+    utf8_whole = 6, utf8_one = 12, utf8_two = 18, utf8_three = 24, utf8_e0 = 30, utf8_ed = 36, utf8_f0 = 42, utf8_f4 = 48,
+};
+#define to(state, next) ((uint64_t)(next) << (state))
+#define more (to(utf8_one, utf8_whole) | to(utf8_two, utf8_one) | to(utf8_three, utf8_two))
+#define four(entry) entry, entry, entry, entry
+#define sixteen(entry) four(entry), four(entry), four(entry), four(entry)
+#define starts(next) to(utf8_whole, next)
+static const uint64_t utf8_steps[256] =
+{
+    sixteen(starts(utf8_whole)), sixteen(starts(utf8_whole)), sixteen(starts(utf8_whole)), sixteen(starts(utf8_whole)),
+    sixteen(starts(utf8_whole)), sixteen(starts(utf8_whole)), sixteen(starts(utf8_whole)), sixteen(starts(utf8_whole)),
+    /* 80 to 8F, 90 to 9F, and A0 to BF. */
+    sixteen(more | to(utf8_ed, utf8_one) | to(utf8_f4, utf8_two)),
+    sixteen(more | to(utf8_ed, utf8_one) | to(utf8_f0, utf8_two)),
+    sixteen(more | to(utf8_e0, utf8_one) | to(utf8_f0, utf8_two)), sixteen(more | to(utf8_e0, utf8_one) | to(utf8_f0, utf8_two)),
+    /* C0 and C1 would be longer than needed. */
+    0, 0, starts(utf8_one), starts(utf8_one), four(starts(utf8_one)), four(starts(utf8_one)), four(starts(utf8_one)),
+    sixteen(starts(utf8_one)),
+    starts(utf8_e0), starts(utf8_two), starts(utf8_two), starts(utf8_two), four(starts(utf8_two)), four(starts(utf8_two)),
+    starts(utf8_two), starts(utf8_ed), starts(utf8_two), starts(utf8_two),
+    starts(utf8_f0), starts(utf8_three), starts(utf8_three), starts(utf8_three), starts(utf8_f4), 0, 0, 0, four(0), four(0),
+};
+#undef to
+#undef more
+#undef four
+#undef sixteen
+#undef starts
+
 int32_t chi_utf8_valid(const char *bytes, int64_t length)
 {
-    for (int64_t offset = ascii_run(bytes, length); offset < length; offset += ascii_run(bytes + offset, length - offset))
+    int64_t at = ascii_run(bytes, length);
+    uint64_t state = utf8_whole;
+    while (length - at >= 64)
     {
-        int step = utf8_sequence((const unsigned char *)bytes, length, offset);
-        if (step == 0) { return 0; }
-        offset += step;
+        for (int i = 0; i < 64; i++) { state = utf8_steps[(unsigned char)bytes[at + i]] >> (state & 63); }
+        at += 64;
+        if ((state & 63) == 0) { return 0; }
+        /* ASCII is skipped faster. */
+        if ((state & 63) == utf8_whole && (unsigned char)bytes[at - 1] < 128) { at += ascii_run(bytes + at, length - at); }
     }
-    return 1;
+    for (; at < length; at++) { state = utf8_steps[(unsigned char)bytes[at]] >> (state & 63); }
+    return (state & 63) == utf8_whole;
+}
+
+/* The text in bytes that may not be UTF-8, or NULL when they aren't. */
+chi_string *chi_string_of_utf8(const char *bytes, int64_t length)
+{
+    if (!chi_utf8_valid(bytes, length)) { return NULL; }
+    if (length > INT64_MAX - 17) { chi_trap("string size overflow", 20); }
+    chi_string *text = chi_alloc(16 + length + 1, NULL);
+    text->byte_length = length;
+    text->char_length = chi_text_count(bytes, length);
+    if (length > 0) { memcpy(text->bytes, bytes, (size_t)length); }
+    text->bytes[length] = 0;
+    return text;
+}
+
+/* The same without copying a long text: takes over memory from malloc, where the text starts after `chi_text_room` bytes, with
+   room for one more after it. */
+chi_string *chi_string_adopt(char *memory, int64_t length)
+{
+    const char *bytes = memory + chi_text_room;
+    chi_string *text = NULL;
+    if (length < 1024) { text = chi_string_of_utf8(bytes, length); free(memory); }
+    else if (!chi_utf8_valid(bytes, length)) { free(memory); }
+    else
+    {
+        text = chi_object_adopt(memory, sizeof(chi_string) + (size_t)length + 1);
+        text->byte_length = length;
+        text->char_length = chi_text_count(text->bytes, length);
+        text->bytes[length] = 0;
+    }
+    return text;
 }
 
 /* Text from bytes that may not be UTF-8: each invalid byte becomes U+FFFD. */
 chi_string *chi_string_new_lossy(const char *bytes, int64_t length)
 {
-    if (chi_utf8_valid(bytes, length)) { return chi_string_new(bytes, length); }
+    chi_string *valid = chi_string_of_utf8(bytes, length);
+    if (valid) { return valid; }
     if (length > (INT64_MAX - 17) / 3) { chi_trap("string size overflow", 20); }
     char *buffer = malloc((size_t)length * 3 + 1);
     if (!buffer) { chi_trap("out of memory", 13); }
@@ -153,6 +230,32 @@ chi_string *chi_string_from_list(chi_list *bytes, int32_t lossy)
     const char *data = (const char *)chi_list_data(bytes);
     int64_t length = chi_list_length(bytes);
     return lossy ? chi_string_new_lossy(data ? data : "", length) : chi_string_new(data ? data : "", length);
+}
+
+/* The characters in text that's known to be UTF-8: each has one byte that doesn't continue another. */
+int64_t chi_text_count(const char *bytes, int64_t length)
+{
+    int64_t count = 0, i = 0;
+#if defined(__clang__) || defined(__GNUC__)
+    typedef signed char block __attribute__((vector_size(16)));
+    while (length - i >= 64)
+    {
+        /* As many as fit in a byte. */
+        int64_t end = i + (length - i > 64 * 60 ? 64 * 60 : (length - i) / 64 * 64);
+        block counts = { 0 };
+        for (; i < end; i += 32)
+        {
+            block first, second;
+            memcpy(&first, bytes + i, 16);
+            memcpy(&second, bytes + i + 16, 16);
+            /* A comparison gives -1 where it holds. */
+            counts -= (block)(first > -65) + (block)(second > -65);
+        }
+        for (int k = 0; k < 16; k++) { count += (unsigned char)counts[k]; }
+    }
+#endif
+    for (; i < length; i++) { count += (signed char)bytes[i] > -65; }
+    return count;
 }
 
 int64_t chi_char_count(const char *bytes, int64_t length)
@@ -205,6 +308,20 @@ uint32_t chi_simple_case(uint32_t value, int32_t upper)
         case_mapping(value, lower_map, sizeof(lower_map) / sizeof(case_map));
     if (!mapping || mapping->length != 1) { return value; }
     return (upper ? upper_values : lower_values)[mapping->offset];
+}
+
+/* The characters with a simple case mapping, one for each call, starting with `*at` 0; -1 after the last. */
+int64_t chi_next_cased(int64_t *at)
+{
+    const int64_t lower_count = sizeof(lower_map) / sizeof(case_map), upper_count = sizeof(upper_map) / sizeof(case_map);
+    while (*at < lower_count + upper_count)
+    {
+        int64_t i = (*at)++;
+        const case_map *mapping = i < lower_count ? &lower_map[i] : &upper_map[i - lower_count];
+        if (mapping->length != 1 || (i >= lower_count && case_mapping(mapping->code, lower_map, (size_t)lower_count))) { continue; }
+        return mapping->code;
+    }
+    return -1;
 }
 
 chi_string *chi_string_case(chi_string *text, int32_t upper)
@@ -634,9 +751,20 @@ chi_string *chi_string_repeat(chi_string *text, int64_t count)
     return result;
 }
 
+/* A list that holds strings, empty. */
+chi_list *chi_string_list(void) { return chi_list_new((int64_t)sizeof(chi_string *), chi_string_value_retain, chi_string_value_release); }
+
+/* text.bytes().length and text.bytes()[index]. */
+int64_t chi_string_size(chi_string *text) { return text->byte_length; }
+uint8_t chi_string_byte(chi_string *text, int64_t index)
+{
+    if (index < 0 || index >= text->byte_length) { chi_trap("list index out of range", 23); }
+    return (uint8_t)text->bytes[index];
+}
+
 chi_list *chi_string_split(chi_string *text, chi_string *separator)
 {
-    chi_list *result = chi_list_new((int64_t)sizeof(chi_string *), chi_string_value_retain, chi_string_value_release);
+    chi_list *result = chi_string_list();
     int64_t start = 0;
     int64_t offset = 0;
     if (separator->byte_length == 0)

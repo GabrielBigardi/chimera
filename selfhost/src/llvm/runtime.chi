@@ -124,6 +124,38 @@ var fastPaths: Map<string, string> = [
           ret i64 %length
         }
         """,
+    "chi_string_length": """
+        (ptr %text, i32 %inBytes) alwaysinline {
+          %isBytes = icmp ne i32 %inBytes, 0
+          %offset = select i1 %isBytes, i64 16, i64 24
+          %field = getelementptr inbounds i8, ptr %text, i64 %offset
+          %length = load i64, ptr %field
+          ret i64 %length
+        }
+        """,
+    "chi_string_size": """
+        (ptr %text) alwaysinline {
+          %field = getelementptr inbounds i8, ptr %text, i64 16
+          %length = load i64, ptr %field
+          ret i64 %length
+        }
+        """,
+    "chi_string_byte": """
+        (ptr %text, i64 %index) alwaysinline {
+          %lengthField = getelementptr inbounds i8, ptr %text, i64 16
+          %length = load i64, ptr %lengthField
+          %inside = icmp ult i64 %index, %length
+          br i1 %inside, label %fast, label %slow
+        fast:
+          %bytes = getelementptr inbounds i8, ptr %text, i64 32
+          %address = getelementptr inbounds i8, ptr %bytes, i64 %index
+          %byte = load i8, ptr %address
+          ret i8 %byte
+        slow:
+          %none = call i8 @"chi_string_byte"(ptr %text, i64 %index) noreturn
+          unreachable
+        }
+        """,
     "chi_list_at": """
         (ptr %list, i64 %index) alwaysinline {
           %lengthField = getelementptr inbounds i8, ptr %list, i64 16

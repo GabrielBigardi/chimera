@@ -1,0 +1,71 @@
+// std.regex (21.4): what the search's shortcuts must not change: long texts, words found by one of their bytes, other
+// cases of letters outside ASCII, positions in characters, and assertions inside repeats.
+import std.regex
+
+function places(pattern: string, text: string): string or regex.RegexError
+{
+    mut var result: string[] = []
+    for (item in regex.compile(pattern).findAll(text))
+    {
+        result.push("{item.start}-{item.end}")
+    }
+    return result.join(" ")
+}
+
+function main(): void or regex.RegexError
+{
+    // A match at each place around the sizes of vectors, in ASCII and after characters of more bytes.
+    for (filler in ["-", "é", "🎉"])
+    {
+        mut var wrong := 0
+        for (before in 0..<140)
+        {
+            var text := filler.repeat(before) + "Sherlock 2026-12-30" + filler.repeat(before % 37)
+            for ((pattern, start, length) in [
+                ("Sherlock", 0, 8),
+                ("(?i)sHERLOCK", 0, 8),
+                ("Watson|Sherlock|Moriarty", 0, 8),
+                ("\\d+-\\d\\d-\\d\\d", 9, 10),
+                ("[a-z]+ck\\b", 1, 7),
+            ])
+            {
+                var found := regex.compile(pattern).find(text)
+                if (found == null || found.start != before + start ||
+                    found.end != before + start + length)
+                {
+                    wrong += 1
+                }
+            }
+        }
+        print("after {filler}: {wrong} wrong")
+    }
+
+    // Letters whose other cases have other sizes: ſ is an s, and the Kelvin sign a k.
+    print(places("(?i)s", "sSſ"))
+    print(places("(?i)k", "kK\u{212A}"))
+    print(places("(?i)éa", "ÉA éa Éa"))
+
+    print(places("(?:\\b\\w|-)+", "ab -c-d"))
+    print(places("(?:^a|b)+", "abab"))
+    print(places("(?m)(?:^x\\n?)+", "x\nx\nyx"))
+    print(places("(?m)$", "a\n\nb"))
+    print(places("a*", "baac"))
+    print(places("(?:a|ab)(?:c|bcd)?", "abcd"))
+    print(places("x*?y|x", "xxz"))
+    print(places("[^a]", "aé🎉a\n"))
+
+    // Rows of the byte that's looked for, with few matches, and none.
+    print(places("--x", "-".repeat(5000) + "x" + "-".repeat(5000)))
+    print(regex.compile("--x").isMatch("-".repeat(100_000)))
+    print(places("[^\"]\"end", "\"".repeat(3000) + "a\"end"))
+    print(regex.compile("(?:a?)\{30\}a\{30\}").isMatch("a".repeat(30)))
+    print(regex.compile("(?:a|b)*?a(?:a|b)\{12\}").findAll("abba".repeat(500)).length)
+
+    var word := regex.compile("w(or)(d)?")
+    print(word.isMatch("a sword") && !word.isMatch("a sward"))
+    var found := word.find("éé wor word", start: 5)
+    print(found == null ? "none" : "{found.start} {found.groups}")
+    print(word.fullMatch("word") != null && word.fullMatch("words") == null)
+    print(word.replace("wor, word", "<$1$2>"))
+    print(regex.compile(",\\s*").split("a, b,c,   é"))
+}

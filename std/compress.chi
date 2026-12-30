@@ -21,7 +21,7 @@ function status(): int
 function reason(): string
 
 @intrinsic("chi_compress")
-function compressBytes(bytes: u8[], format: int): u8[]
+function compressBytes(bytes: u8[], format: int, level: int): u8[]
 
 @intrinsic("chi_decompress")
 function decompressBytes(bytes: u8[], format: int, limit: int): u8[]
@@ -36,23 +36,23 @@ function decompress(bytes: u8[], format: int, limit: int): u8[] or CompressError
     return result
 }
 
-/// `bytes` in the gzip format.
-export function gzip(bytes: u8[]): u8[] => compressBytes(bytes, 2)
+/// `bytes` in the gzip format. A `level` from 1 to 9 says how hard to try: 1 is the fastest, and 9 makes the smallest data.
+export function gzip(bytes: u8[], level: int = 6): u8[] => compressBytes(bytes, 2, level)
 
 /// The bytes that gzip data holds, at most `limit` of them (1 GiB unless given), which guards
 /// against data that expands enormously.
 export function fromGzip(bytes: u8[], limit: int = 1_073_741_824): u8[] or CompressError =>
     decompress(bytes, 2, limit)
 
-/// `bytes` in the zlib format.
-export function zlib(bytes: u8[]): u8[] => compressBytes(bytes, 1)
+/// `bytes` in the zlib format, with a `level` as in `gzip`.
+export function zlib(bytes: u8[], level: int = 6): u8[] => compressBytes(bytes, 1, level)
 
 /// The bytes that zlib data holds, at most `limit` of them.
 export function fromZlib(bytes: u8[], limit: int = 1_073_741_824): u8[] or CompressError =>
     decompress(bytes, 1, limit)
 
-/// `bytes` as raw DEFLATE data, without a header or checksum.
-export function deflate(bytes: u8[]): u8[] => compressBytes(bytes, 0)
+/// `bytes` as raw DEFLATE data, without a header or checksum, with a `level` as in `gzip`.
+export function deflate(bytes: u8[], level: int = 6): u8[] => compressBytes(bytes, 0, level)
 
 /// The bytes that raw DEFLATE data holds, at most `limit` of them.
 export function fromDeflate(bytes: u8[], limit: int = 1_073_741_824): u8[] or CompressError =>

@@ -1,0 +1,23 @@
+line 1: ["id", "name"]
+line 2: ["1", "Ana"]
+line 5: ["2", "Bo\nJr."]
+line 7: ["3", "\"x\""]
+line 8: ["4", ""]
+done: true
+line 1: ["one field of more than sixteen bytes", "é and 🎉 in a field that isn't short either"]
+line 2: ["quoted, and longer than sixteen bytes", "\""]
+done: true
+line 1: ["a", "b,c", "d;e"]
+done: true
+done: true
+line 1: ["fine", "row"]
+line 2: a quoted field never ends
+line 1: ["fine", "row"]
+line 3: text follows a closing quote
+["a"]
+1000000
+["2", "b"] ["3", "c"] null
+["1", "long field field field field field "]
+WrongFieldCount(line: 2, expected: 2, found: 1)
+UnclosedQuote(line: 3)
+WrongFieldCount(line: 5, expected: 2, found: 3)

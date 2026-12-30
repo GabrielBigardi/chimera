@@ -1,0 +1,51 @@
+// One byte of a text, or how many there are, without a list of them: the same results, order and errors as with one.
+function text(value: string): string
+{
+    print("text")
+    return value
+}
+
+function place(value: int): int
+{
+    print("place")
+    return value
+}
+
+class Note
+{
+    mut body: string
+}
+
+function main()
+{
+    var word := "né🎉"
+    print(word.bytes().length)
+    print(word.bytes().isEmpty)
+    print("".bytes().isEmpty)
+    mut var sum := 0
+    for (index in 0..<word.bytes().length)
+    {
+        sum += word.bytes()[index] as int
+    }
+    print(sum)
+    print(text("abc").bytes()[place(1)])
+    print((word + "!").bytes()[word.byteLength])
+
+    // The index can change what the text comes from: the text is taken first.
+    var note := Note(body: "xyz")
+    var change := () =>
+    {
+        note.body = "a longer one".repeat(3)
+        return 2
+    }
+    print(note.body.bytes()[change()])
+    print(note.body.bytes().length)
+
+    var none: string? = null
+    print(none?.bytes()?.length)
+    var some: string? = "four"
+    print(some?.bytes()?.length)
+    var bytes := word.bytes()
+    print("{bytes[0]} {bytes.length} {word.bytes().first} {word.bytes() == bytes}")
+    print(word.bytes()[word.bytes().length])
+}

@@ -73,8 +73,8 @@ on top of C runtime functions:
 | `std.net` | TCP: `connect` (optionally over TLS, with certificate checks), `listen` (optionally as a TLS server, with a certificate and key), `accept`, and connections that read and write bytes or lines while other tasks run; UDP sockets with `udp` |
 | `std.sqlite` | SQLite databases, with SQLite 3.55 built in: `open`, `execute`, `query` and `first` with `?` parameters, rows that become structs through `row.json`, transactions, and connections shared by tasks |
 | `std.json` | `JsonValue`, `parse`, `format`, `JsonError` |
-| `std.compress` | gzip, zlib and raw deflate, both ways |
-| `std.csv` | RFC 4180 `parse`, `records` keyed by the header row, `format` and `formatRecords` |
+| `std.compress` | gzip, zlib and raw deflate, both ways, with levels 1 to 9 |
+| `std.csv` | RFC 4180 `parse`, `reader` for a row at a time, `records` keyed by the header row, `format` and `formatRecords` |
 | `std.regex` | linear-time regular expressions: `find`, `findAll`, named groups, `replace`, `split` |
 | `std.hash` | MD5, SHA-1, SHA-256, SHA-512, HMAC, CRC-32 and FNV-1a |
 | `std.encoding` | hexadecimal and base64 (standard and URL-safe) |

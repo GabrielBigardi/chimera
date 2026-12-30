@@ -1,35 +1,21 @@
 #include "chi_runtime.h"
+#include "regex.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* std.regex (21.4). Patterns compile to a program for a Pike VM, which runs every way a pattern
-   could match in step through the text at once. A match takes time in proportion to the text's
+   could match in step through the text at once. An automaton made from the program (automaton.c)
+   finds the matches much faster, so the program itself only runs for what groups captured, and
+   for the few patterns that the automaton is no good for. A match takes time in proportion to the text's
    length times the pattern's, never more, so no pattern can make a search run away; in exchange
    there are no backreferences or lookaround, as in RE2 and Go. Positions count characters
    (Unicode scalar values), as Chimera's strings do. */
 
-enum { op_char, op_any, op_any_but_newline, op_class, op_split, op_jump, op_save, op_assert, op_match };
-enum { at_text_start, at_text_end, at_line_start, at_line_end, at_word_boundary, at_not_word_boundary };
-enum { max_instructions = 100000, max_repeat = 1000, max_depth = 500 };
+enum { max_instructions = 100000, max_repeat = 1000, max_depth = 500, max_finder = 20000 };
 
-typedef struct { uint8_t op, fold; uint32_t value; int32_t x, y; } instruction;
-typedef struct { uint32_t first, last; } char_range;
-typedef struct { char_range *ranges; int count, capacity, negated; } char_class;
-
-typedef struct
-{
-    instruction *code;
-    int length, capacity;
-    char_class *classes;
-    int class_count, class_capacity;
-    int groups;
-    char **names;
-    int name_capacity;
-} regex_program;
-
-static void *grow(void *items, int *capacity, int needed, size_t size)
+void *chi_regex_grow(void *items, int *capacity, int needed, size_t size)
 {
     if (needed <= *capacity) { return items; }
     int count = *capacity ? *capacity : 8;
@@ -109,27 +95,27 @@ static node *make(parser *p, node_kind kind)
     n->index = -1;
     n->fold = p->fold;
     n->dotall = p->dotall;
-    p->nodes = grow(p->nodes, &p->node_capacity, p->node_count + 1, sizeof *p->nodes);
+    p->nodes = chi_regex_grow(p->nodes, &p->node_capacity, p->node_count + 1, sizeof *p->nodes);
     p->nodes[p->node_count++] = n;
     return n;
 }
 
 static void add_child(node *parent, node *child)
 {
-    parent->children = grow(parent->children, &parent->capacity, parent->count + 1, sizeof *parent->children);
+    parent->children = chi_regex_grow(parent->children, &parent->capacity, parent->count + 1, sizeof *parent->children);
     parent->children[parent->count++] = child;
 }
 
 static int new_class(regex_program *program)
 {
-    program->classes = grow(program->classes, &program->class_capacity, program->class_count + 1, sizeof *program->classes);
+    program->classes = chi_regex_grow(program->classes, &program->class_capacity, program->class_count + 1, sizeof *program->classes);
     memset(&program->classes[program->class_count], 0, sizeof *program->classes);
     return program->class_count++;
 }
 
 static void add_range(char_class *set, uint32_t first, uint32_t last)
 {
-    set->ranges = grow(set->ranges, &set->capacity, set->count + 1, sizeof *set->ranges);
+    set->ranges = chi_regex_grow(set->ranges, &set->capacity, set->count + 1, sizeof *set->ranges);
     set->ranges[set->count].first = first;
     set->ranges[set->count].last = last;
     set->count++;
@@ -270,7 +256,7 @@ static node *parse_class(parser *p)
 
 static void name_group(regex_program *program, int group, char *name)
 {
-    program->names = grow(program->names, &program->name_capacity, group + 1, sizeof *program->names);
+    program->names = chi_regex_grow(program->names, &program->name_capacity, group + 1, sizeof *program->names);
     program->names[group] = name;
 }
 
@@ -490,7 +476,7 @@ static node *parse_alternation(parser *p)
 static int emit(regex_program *program, uint8_t op, uint32_t value, int x, int y, int fold)
 {
     if (program->length >= max_instructions) { return -1; }
-    program->code = grow(program->code, &program->capacity, program->length + 1, sizeof *program->code);
+    program->code = chi_regex_grow(program->code, &program->capacity, program->length + 1, sizeof *program->code);
     instruction *step = &program->code[program->length];
     step->op = op;
     step->value = value;
@@ -577,6 +563,34 @@ static int compile_node(regex_program *program, node *n)
     return 0;
 }
 
+/* ---- Matching ---- */
+
+typedef struct { int *pcs; int64_t *caps; int count; } thread_list;
+typedef struct { int pc, slot; int64_t old, old_byte; } pending;
+
+/* Each thread's captures: `slots` character positions (start and end of each group), then the
+   same positions in bytes, so Chimera can cut the text without counting characters again. */
+struct machine
+{
+    const regex_program *program;
+    int slots;
+    int64_t *marks, generation;
+    pending *stack;
+    thread_list lists[2];
+    int64_t *scratch, *found;
+};
+
+static void free_machine(machine *m)
+{
+    if (!m) { return; }
+    for (int i = 0; i < 2; i++) { free(m->lists[i].pcs); free(m->lists[i].caps); }
+    free(m->marks);
+    free(m->stack);
+    free(m->scratch);
+    free(m->found);
+    free(m);
+}
+
 static void free_program(regex_program *program)
 {
     if (!program) { return; }
@@ -585,6 +599,8 @@ static void free_program(regex_program *program)
     free(program->classes);
     free(program->names);
     free(program->code);
+    chi_automaton_free(program->finder);
+    free_machine(program->matcher);
     free(program);
 }
 
@@ -640,22 +656,7 @@ chi_string *chi_regex_names(int64_t handle)
     return names;
 }
 
-/* ---- Matching ---- */
-
-typedef struct { int *pcs; int64_t *caps; int count; } thread_list;
-typedef struct { int pc, slot; int64_t old, old_byte; } pending;
-
-/* Each thread's captures: `slots` character positions (start and end of each group), then the
-   same positions in bytes, so Chimera can cut the text without counting characters again. */
-typedef struct
-{
-    const regex_program *program;
-    int slots;
-    int64_t *marks, generation;
-    pending *stack;
-    thread_list lists[2];
-    int64_t *scratch;
-} machine;
+/* ---- Searching ---- */
 
 static int is_word(int64_t c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; }
 
@@ -734,8 +735,9 @@ static void add_thread(machine *m, thread_list *list, int pc, int64_t *caps, int
 
 /* The leftmost match that starts at or after `index` (at `byte`, after the character
    `previous`), preferring earlier alternatives and greedy repeats as Perl does. With `whole`,
-   only a match from `index` to the end counts. */
-static int search(machine *m, const unsigned char *text, int64_t length, int64_t byte, int64_t index, int64_t previous, int whole, int64_t *found)
+   only a match from `index` to the end counts, and with an `end` that isn't -1, only one from
+   `index` that's known to end there. */
+static int search(machine *m, const unsigned char *text, int64_t length, int64_t byte, int64_t index, int64_t previous, int whole, int64_t end, int64_t *found)
 {
     const regex_program *program = m->program;
     thread_list *current = &m->lists[0], *following = &m->lists[1];
@@ -752,14 +754,15 @@ static int search(machine *m, const unsigned char *text, int64_t length, int64_t
             int64_t ahead = after;
             next = decode_at(text, length, &ahead);
         }
-        if (!matched && (first || !whole))
+        int is_fixed = whole || end >= 0;
+        if (!matched && (first || !is_fixed))
         {
             for (int i = 0; i < m->slots * 2; i++) { m->scratch[i] = -1; }
             add_thread(m, current, 0, m->scratch, index, byte, previous, code, generation);
         }
         first = 0;
         /* No thread left: done, unless a later position can still start a match. */
-        if (current->count == 0 && (matched || whole)) { break; }
+        if (current->count == 0 && (matched || is_fixed)) { break; }
         int64_t next_generation = ++m->generation;
         following->count = 0;
         for (int i = 0; i < current->count; i++)
@@ -775,7 +778,7 @@ static int search(machine *m, const unsigned char *text, int64_t length, int64_t
                 matched = 1;
                 break; /* Threads after this one have lower priority. */
             }
-            if (code >= 0)
+            if (code >= 0 && byte != end)
             {
                 switch (step->op)
                 {
@@ -792,12 +795,69 @@ static int search(machine *m, const unsigned char *text, int64_t length, int64_t
         current = following;
         following = swap;
         generation = next_generation;
-        if (code < 0) { break; }
+        if (code < 0 || byte == end) { break; }
         previous = code;
         byte = after;
         index++;
     }
     return matched;
+}
+
+static void *room(size_t count, size_t size)
+{
+    void *memory = calloc(count, size);
+    if (!memory) { chi_trap("out of memory", 13); }
+    return memory;
+}
+
+static machine *machine_of(regex_program *program)
+{
+    if (program->matcher) { return program->matcher; }
+    machine *m = room(1, sizeof *m);
+    m->program = program;
+    m->slots = program->groups * 2;
+    size_t steps = (size_t)program->length, marks = (size_t)m->slots * 2;
+    m->marks = room(steps, sizeof *m->marks);
+    m->stack = room(2 * steps + 2, sizeof *m->stack);
+    m->scratch = room(marks, sizeof *m->scratch);
+    m->found = room(marks, sizeof *m->found);
+    for (int i = 0; i < 2; i++)
+    {
+        m->lists[i].pcs = room(steps, sizeof *m->lists[i].pcs);
+        m->lists[i].caps = room(steps * marks, sizeof *m->lists[i].caps);
+    }
+    return program->matcher = m;
+}
+
+/* The automaton, or NULL when the program has to do without. */
+static automaton *finder_of(regex_program *program)
+{
+    if (!program->finder && program->length <= max_finder) { program->finder = chi_automaton_new(program); }
+    return program->finder;
+}
+
+/* A position in a text, in characters and bytes. Moving it on counts only what's in between. */
+typedef struct { const chi_string *text; int64_t index, byte; } cursor;
+
+static void move_to_byte(cursor *c, int64_t byte)
+{
+    c->index += c->text->byte_length == c->text->char_length ? byte - c->byte : chi_text_count(c->text->bytes + c->byte, byte - c->byte);
+    c->byte = byte;
+}
+
+static void move_to_index(cursor *c, int64_t index)
+{
+    if (c->text->byte_length == c->text->char_length) { c->byte += index - c->index; c->index = index; return; }
+    while (c->index < index) { (void)decode_at((const unsigned char *)c->text->bytes, c->text->byte_length, &c->byte); c->index++; }
+}
+
+/* The character before a position, or -1 at the start. */
+static int64_t before(const cursor *c)
+{
+    if (c->byte == 0) { return -1; }
+    int64_t at = c->byte - 1;
+    while (at > 0 && ((unsigned char)c->text->bytes[at] & 0xC0) == 0x80) { at--; }
+    return decode_at((const unsigned char *)c->text->bytes, c->text->byte_length, &at);
 }
 
 /* Matches from character `start` on, at most `limit` of them (0 for all), as a flat list: for
@@ -806,54 +866,87 @@ static int search(machine *m, const unsigned char *text, int64_t length, int64_t
    previous one ended is skipped. */
 chi_list *chi_regex_search(int64_t handle, chi_string *text, int64_t start, int64_t limit, int32_t whole)
 {
-    const regex_program *program = (const regex_program *)(intptr_t)handle;
+    regex_program *program = (regex_program *)(intptr_t)handle;
     chi_list *result = chi_list_new(8, NULL, NULL);
     if (start < 0 || start > text->char_length) { return result; }
-    machine m = { 0 };
-    m.program = program;
-    m.slots = program->groups * 2;
-    size_t steps = (size_t)program->length;
-    m.marks = calloc(steps, sizeof *m.marks);
-    m.stack = malloc(sizeof *m.stack * (2 * steps + 2));
-    m.scratch = malloc(sizeof(int64_t) * (size_t)m.slots * 2);
-    int64_t *found = malloc(sizeof(int64_t) * (size_t)m.slots * 2);
-    for (int i = 0; i < 2; i++)
-    {
-        m.lists[i].pcs = malloc(sizeof(int) * steps);
-        m.lists[i].caps = malloc(sizeof(int64_t) * steps * (size_t)m.slots * 2);
-        if (!m.lists[i].pcs || !m.lists[i].caps) { chi_trap("out of memory", 13); }
-    }
-    if (!m.marks || !m.stack || !m.scratch || !found) { chi_trap("out of memory", 13); }
-
     const unsigned char *bytes = (const unsigned char *)text->bytes;
-    int64_t length = text->byte_length, byte = 0, index = 0, previous = -1, last_end = -1, count = 0;
-    /* Moves to character `target`, which is never before the current one. */
-#define ADVANCE_TO(target) while (index < (target)) { previous = decode_at(bytes, length, &byte); index++; }
-    ADVANCE_TO(start);
+    int64_t length = text->byte_length, last_end = -1, count = 0, width = program->groups * 4;
+    automaton *finder = finder_of(program);
+    cursor at = { text, 0, 0 };
+    move_to_index(&at, start);
+    int64_t own[4], *found = own;
     while (limit <= 0 || count < limit)
     {
-        if (!search(&m, bytes, length, byte, index, previous, whole, found)) { break; }
-        int64_t first = found[0], end = found[1];
+        int64_t first = -1, end = -1;
+        int answer = -1;
+        if (finder) { answer = whole ? chi_automaton_covers(finder, bytes, length) : chi_automaton_find(finder, bytes, length, at.byte, 0, &first, &end); }
+        if (answer == 0) { break; }
+        if (answer < 0)
+        {
+            machine *m = machine_of(program);
+            if (!search(m, bytes, length, at.byte, at.index, before(&at), whole, -1, m->found)) { break; }
+            found = m->found;
+            finder = NULL;
+            first = found[width / 2];
+            end = found[width / 2 + 1];
+        }
+        else if (whole) { first = 0; end = length; }
         if (first == end && first == last_end)
         {
-            if (first >= text->char_length) { break; }
-            ADVANCE_TO(first + 1);
+            if (at.index >= text->char_length) { break; }
+            move_to_byte(&at, first);
+            if (at.index >= text->char_length) { break; }
+            move_to_index(&at, at.index + 1);
             continue;
         }
-        for (int i = 0; i < m.slots * 2; i++) { chi_list_push(&result, &found[i]); }
+        if (answer > 0)
+        {
+            move_to_byte(&at, first);
+            if (program->groups > 1)
+            {
+                machine *m = machine_of(program);
+                found = m->found;
+                if (!search(m, bytes, length, first, at.index, before(&at), whole, end, found)) { chi_trap("a pattern matched in two ways", 29); }
+            }
+            else
+            {
+                own[0] = at.index;
+                own[2] = first;
+                move_to_byte(&at, end);
+                own[1] = at.index;
+                own[3] = end;
+                found = own;
+            }
+        }
+        chi_list_reserve(result, result->length + width > result->capacity ? 2 * result->length + width : result->length + width);
+        memcpy(result->elements + result->length * 8, found, sizeof(int64_t) * (size_t)width);
+        result->length += width;
         count++;
         last_end = end;
-        int64_t target = end > first ? end : end + 1;
-        if (whole || target > text->char_length) { break; }
-        ADVANCE_TO(target);
+        if (whole) { break; }
+        /* On from the end, or after an empty match, from the next character. */
+        at.index = found[1];
+        at.byte = end;
+        if (end == first)
+        {
+            if (at.index >= text->char_length) { break; }
+            move_to_index(&at, at.index + 1);
+        }
     }
-#undef ADVANCE_TO
-    for (int i = 0; i < 2; i++) { free(m.lists[i].pcs); free(m.lists[i].caps); }
-    free(m.marks);
-    free(m.stack);
-    free(m.scratch);
-    free(found);
     return result;
+}
+
+/* Whether there's a match anywhere. */
+int32_t chi_regex_test(int64_t handle, chi_string *text)
+{
+    regex_program *program = (regex_program *)(intptr_t)handle;
+    automaton *finder = finder_of(program);
+    const unsigned char *bytes = (const unsigned char *)text->bytes;
+    int64_t start, end;
+    int answer = finder ? chi_automaton_find(finder, bytes, text->byte_length, 0, 1, &start, &end) : -1;
+    if (answer >= 0) { return answer; }
+    machine *m = machine_of(program);
+    return search(m, bytes, text->byte_length, 0, 0, -1, 0, -1, m->found);
 }
 
 /* The text between two byte positions from chi_regex_search; -1 for the end. */

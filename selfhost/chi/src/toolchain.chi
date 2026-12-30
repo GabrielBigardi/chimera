@@ -14,7 +14,7 @@ export var version := "0.9.0"
 
 /// A short hash of the runtime's interface (runtime/include/chi_runtime.h) that chi generates code for. Target kits record
 /// that of the runtime they hold, so a kit from other sources isn't linked. The tests check that it's up to date.
-export var runtimeFingerprint := "5ed79231a0900e7d"
+export var runtimeFingerprint := "180e562e5d0a43fd"
 
 /// A part of the toolchain, and how it was found.
 export struct Tool

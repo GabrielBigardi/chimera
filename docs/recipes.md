@@ -188,7 +188,33 @@ item,price
 "tea, green",3
 ```
 
-`csv.parse` gives the rows as `string[][]`; `records` uses the first row as the keys.
+`csv.parse` gives the rows as `string[][]`; `records` uses the first row as the keys. For large files, `csv.reader` gives
+one row at a time, so only the rows you keep take memory:
+
+```chimera
+import std.csv
+
+function main(): void or csv.CsvError
+{
+    var rows := csv.reader("item,price\ntea,3\ncake,5\n")
+    rows.next()
+    mut var total := 0
+    while (true)
+    {
+        var row := rows.next()
+        if (row == null)
+        {
+            break
+        }
+        total += int.parse(row[1]) ?? 0
+    }
+    print(total)
+}
+```
+
+```output
+8
+```
 
 ## Command-line arguments
 
@@ -545,8 +571,9 @@ function main(): void or compress.CompressError
 true
 ```
 
-`zlib`, `deflate` and their `from` functions work the same way. Decompressing stops at a limit
-(a gigabyte unless you pass one), so damaged or hostile data can't fill your memory.
+`zlib`, `deflate` and their `from` functions work the same way. `compress.gzip(bytes, level: 9)` tries harder for smaller
+data, and `level: 1` is the fastest. Decompressing stops at a limit (a gigabyte unless you pass one), so damaged or hostile
+data can't fill your memory.
 
 ## Dates and times
 

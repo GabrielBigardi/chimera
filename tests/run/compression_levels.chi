@@ -1,0 +1,87 @@
+// std.compress (21.3): levels, data that changes on the way, repeats of every length and distance, and what's damaged.
+import std.compress
+import std.random
+
+function texts(): u8[][]
+{
+    mut var numbers := random.Generator(seed: 7)
+    mut var words: string[] = []
+    for (_ in 0..<30_000)
+    {
+        words.push([
+            "compress",
+            "level",
+            "the",
+            "of",
+            "a",
+            "line\n",
+            "{numbers.below(5000)}",
+        ][numbers.below(7)])
+    }
+    var text := words.join(" ").bytes()
+    mut var noise: u8[] = []
+    for (_ in 0..<50_000)
+    {
+        noise.push(numbers.below(256) as u8)
+    }
+    mut var steps: u8[] = []
+    for (length in 1..<300)
+    {
+        steps += "ab{length}".repeat(length).bytes()
+    }
+    var far := noise.slice(0, 32_768)
+    return [
+        text,
+        noise,
+        text + noise + text,
+        steps,
+        far + far,
+        "x".repeat(100_000).bytes(),
+        "a".bytes(),
+    ]
+}
+
+function main(): void or compress.CompressError
+{
+    var data := texts()
+    for (level in 1..<10)
+    {
+        mut var wrong := 0
+        for (bytes in data)
+        {
+            if (
+                compress.fromGzip(compress.gzip(bytes, level: level)) != bytes ||
+                compress.fromZlib(compress.zlib(bytes, level: level)) != bytes ||
+                compress.fromDeflate(compress.deflate(bytes, level: level)) != bytes
+            )
+            {
+                wrong += 1
+            }
+        }
+        print("level {level}: {wrong} wrong")
+    }
+    var quick := compress.gzip(data[0], level: 1).length
+    var usual := compress.gzip(data[0]).length
+    var small := compress.gzip(data[0], level: 9).length
+    print("harder is smaller: {small <= usual && usual < quick}")
+    print("a level of 6 is usual: {usual == compress.gzip(data[0], level: 6).length}")
+    print("a row of one byte: {compress.deflate(data[5]).length < 200}")
+    print("a repeat 32,768 back is found: {compress.deflate(data[4]).length < 34_000}")
+
+    // One changed byte is noticed, by the codes or the checksum.
+    var packed := compress.zlib(data[3])
+    mut var unnoticed := 0
+    for (place in 2..<packed.length)
+    {
+        mut var damaged := packed
+        damaged[place] = damaged[place] ^ 0x10
+        var back := capture(() => compress.fromZlib(damaged, limit: 1_000_000))
+        if (back is .Success(bytes) && bytes != data[3])
+        {
+            unnoticed += 1
+        }
+    }
+    print("unnoticed: {unnoticed}")
+    print(capture(() => compress.fromGzip(compress.gzip(data[5]), limit: 99_999)))
+    print(compress.fromGzip(compress.gzip(data[5]), limit: 100_000).length)
+}

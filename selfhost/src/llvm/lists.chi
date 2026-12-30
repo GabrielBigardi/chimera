@@ -72,6 +72,14 @@ export extension Emitter
         if (list == null) { panic("a list was expected") }
         var isMeasure := operation == "length" || operation == "isEmpty"
         var cached := isMeasure ? cachedList(list) : null
+        var text := isMeasure ? textOfBytes(list) : null
+        if (text != null)
+        {
+            var bytes := evaluateReceiver(text, [])
+            var length := runtime("i64", "chi_string_size", ["ptr {bytes.code}"])
+            release(bytes)
+            return operation == "length" ? integer(length) : truth(out.value("icmp eq i64 {length}, 0"))
+        }
         if (cached != null) { return operation == "length" ? integer(cached.length) : truth(out.value("icmp eq i64 {cached.length}, 0")) }
         var anchors := current.anchors.length
         if (["push", "append", "pop", "insert", "removeAt", "clear"].contains(operation))

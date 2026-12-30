@@ -32,6 +32,9 @@ function names(handle: int): string
 @intrinsic("chi_regex_search")
 function search(handle: int, text: string, start: int, limit: int, whole: bool): int[]
 
+@intrinsic("chi_regex_test")
+function test(handle: int, text: string): bool
+
 @intrinsic("chi_regex_piece")
 function piece(text: string, start: int, end: int): string
 
@@ -88,7 +91,7 @@ export struct Regex
     groupNames: string[]
 
     /// Whether the pattern matches anywhere in `text`.
-    isMatch(text: string): bool => !search(program.handle, text, 0, 1, false).isEmpty
+    isMatch(text: string): bool => test(program.handle, text)
 
     /// The first match at or after character `start`.
     find(text: string, start: int = 0): Match?

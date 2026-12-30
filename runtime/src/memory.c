@@ -85,6 +85,20 @@ void *chi_alloc(int64_t size, chi_value_fn destroy)
     return header;
 }
 
+/* An object of `size` bytes, header included, in memory from malloc that has its contents after the first 8 bytes. It must be
+   too large for the lists. */
+void *chi_object_adopt(void *memory, size_t size)
+{
+    unsigned char *block = realloc(memory, block_prefix + size);
+    if (!block) { block = memory; }
+    ((block_head *)block)->size = block_prefix + size;
+    chi_header *header = (chi_header *)(block + block_prefix);
+    header->references = 1;
+    header->destroy = NULL;
+    live_objects++;
+    return header;
+}
+
 /* How many bytes the object, header included, can grow to without moving. */
 size_t chi_object_capacity(void *object)
 {

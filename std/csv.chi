@@ -21,29 +21,108 @@ export enum CsvError impl Error
     }
 }
 
+@intrinsic("chi_csv_open")
+function open(text: string, separator: int): int
+
+@intrinsic("chi_csv_next")
+function nextRow(handle: int): string[]
+
+@intrinsic("chi_csv_state")
+function state(handle: int, which: int): int
+
+@intrinsic("chi_csv_close")
+function close(handle: int)
+
+// The text that's read, and how far. It goes when the last copy of its `Reader` does.
+shared class Source
+{
+    handle: int
+
+    destructor()
+    {
+        close(handle)
+    }
+}
+
+/// Reads rows one at a time, so that only the rows you keep take memory. `reader` makes one. Copies of a reader share their
+/// place in the text.
+export struct Reader
+{
+    private source: Source
+
+    /// The next row's fields, or `null` after the last row.
+    next(): string[]? or CsvError
+    {
+        var row := nextRow(source.handle)
+        if (state(source.handle, 0) != 0)
+        {
+            var place := state(source.handle, 1)
+            throw state(source.handle, 0) == 1 ? CsvError.UnclosedQuote(place) : CsvError.TextAfterQuote(place)
+        }
+        return row.isEmpty ? null : row
+    }
+
+    /// The line that the last row started on, from 1.
+    line: int => state(source.handle, 2)
+}
+
+/// A reader of the rows of `text`, from the first one.
+export function reader(text: string, separator: string = ","): Reader
+{
+    if (separator.byteLength != 1 || separator == "\"" || separator == "\n" || separator == "\r")
+    {
+        panic("a CSV separator is one ASCII character other than a quote or line break")
+    }
+    return Reader(source: Source(handle: open(text, separator.bytes()[0] as int)))
+}
+
 /// The rows of `text`, each a list of fields.
 export function parse(text: string, separator: string = ","): string[][] or CsvError
 {
-    var (rows, _) := parseRows(text, separator)
-    return rows
+    var source := reader(text, separator: separator)
+    mut var rows: string[][] = []
+    while (true)
+    {
+        var row := source.next()
+        if (row == null)
+        {
+            return rows
+        }
+        rows.push(row)
+    }
 }
 
 /// The rows after the first, each a map from the first row's names to its fields.
 export function records(text: string, separator: string = ","): Map<string, string>[] or CsvError
 {
-    var (rows, lines) := parseRows(text, separator)
+    // An unclosed quote anywhere is reported before a wrong number of fields, wherever that is.
+    var source := reader(text, separator: separator)
     mut var result: Map<string, string>[] = []
-    if (rows.isEmpty)
+    var header := source.next()
+    if (header == null)
     {
         return result
     }
-    var header := rows[0]
-    for (index in 1..<rows.length)
+    mut var problem: CsvError? = null
+    while (true)
     {
-        var row := rows[index]
+        var row := source.next()
+        if (row == null)
+        {
+            if (problem != null)
+            {
+                throw problem
+            }
+            return result
+        }
+        if (problem != null)
+        {
+            continue
+        }
         if (row.length != header.length)
         {
-            throw CsvError.WrongFieldCount(lines[index], header.length, row.length)
+            problem = CsvError.WrongFieldCount(source.line, header.length, row.length)
+            continue
         }
         mut var record: Map<string, string> = [:]
         for (column in 0..<header.length)
@@ -52,7 +131,6 @@ export function records(text: string, separator: string = ","): Map<string, stri
         }
         result.push(record)
     }
-    return result
 }
 
 /// CSV text for `rows`, quoting only the fields that need it, with `lineBreak` after each row.
@@ -109,116 +187,3 @@ export function quote(field: string, separator: string = ","): string
     }
     return field
 }
-
-// The rows, and the line each one starts on. The separator and quotes are ASCII, so scanning
-// bytes finds them, and each field is decoded once.
-function parseRows(text: string, separator: string): (string[][], int[]) or CsvError
-{
-    if (separator.byteLength != 1 || separator == "\"" || separator == "\n" || separator == "\r")
-    {
-        panic("a CSV separator is one ASCII character other than a quote or line break")
-    }
-    var split := separator.bytes()[0]
-    var bytes := text.bytes()
-    var count := bytes.length
-    mut var rows: string[][] = []
-    mut var lines: int[] = []
-    mut var row: string[] = []
-    mut var line := 1
-    mut var rowLine := 1
-    // A UTF-8 byte order mark.
-    mut var index := count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0
-    while (index < count)
-    {
-        if (row.isEmpty && (bytes[index] == 10 || bytes[index] == 13))
-        {
-            // A blank line.
-            index += bytes[index] == 13 && index + 1 < count && bytes[index + 1] == 10 ? 2 : 1
-            line += 1
-            continue
-        }
-        if (row.isEmpty)
-        {
-            rowLine = line
-        }
-        mut var field := ""
-        if (bytes[index] == 34)
-        {
-            var opened := line
-            mut var parts: string[] = []
-            index += 1
-            mut var start := index
-            mut var closed := false
-            while (!closed)
-            {
-                if (index >= count)
-                {
-                    throw CsvError.UnclosedQuote(opened)
-                }
-                var byte := bytes[index]
-                if (byte == 34)
-                {
-                    if (index + 1 < count && bytes[index + 1] == 34)
-                    {
-                        // A doubled quote stands for one: keep the first.
-                        parts.push(string.fromUtf8Lossy(bytes.slice(start, index + 1)))
-                        index += 2
-                        start = index
-                        continue
-                    }
-                    parts.push(string.fromUtf8Lossy(bytes.slice(start, index)))
-                    index += 1
-                    closed = true
-                    continue
-                }
-                if (byte == 10)
-                {
-                    line += 1
-                }
-                index += 1
-            }
-            field = parts.join("")
-            if (index < count && !ends(bytes[index], split))
-            {
-                throw CsvError.TextAfterQuote(line)
-            }
-        }
-        else
-        {
-            var start := index
-            while (index < count && !ends(bytes[index], split))
-            {
-                index += 1
-            }
-            field = string.fromUtf8Lossy(bytes.slice(start, index))
-        }
-        row.push(field)
-        if (index < count && bytes[index] == split)
-        {
-            index += 1
-            if (index == count)
-            {
-                // A separator at the very end leaves one more, empty field.
-                row.push("")
-            }
-            continue
-        }
-        if (index < count)
-        {
-            index += bytes[index] == 13 && index + 1 < count && bytes[index + 1] == 10 ? 2 : 1
-            line += 1
-        }
-        rows.push(row)
-        lines.push(rowLine)
-        row = []
-    }
-    if (!row.isEmpty)
-    {
-        rows.push(row)
-        lines.push(rowLine)
-    }
-    return (rows, lines)
-}
-
-// Whether `byte` ends a field: the separator, or a line break.
-function ends(byte: u8, split: u8): bool => byte == split || byte == 10 || byte == 13

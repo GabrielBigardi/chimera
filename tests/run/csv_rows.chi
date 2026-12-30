@@ -1,0 +1,59 @@
+// std.csv (21.3): rows one at a time, the line each starts on, errors on the way, and copies of a reader.
+import std.csv
+
+function show(text: string, separator: string = ",")
+{
+    try
+    {
+        var rows := csv.reader(text, separator: separator)
+        while (true)
+        {
+            var row := rows.next()
+            if (row == null)
+            {
+                break
+            }
+            print("line {rows.line}: {row}")
+        }
+        print("done: {rows.next() == null}")
+    }
+    catch (error: csv.CsvError)
+    {
+        print(error.message)
+    }
+}
+
+function main(): void or csv.CsvError
+{
+    show("id,name\n1,Ana\n\n\r\n2,\"Bo\nJr.\"\r\n3,\"\"\"x\"\"\"\r4,\n")
+    show("one field of more than sixteen bytes,é and 🎉 in a field that isn't short either\n\"quoted, and longer than sixteen bytes\",\"\"\"\"")
+    show("a;b,c;\"d;e\"", separator: ";")
+    show("\u{FEFF}\n\n")
+    show("fine,row\n\"never\nends")
+    show("fine,row\n\"two\nlines\"no,row\n")
+
+    // More fields than the row before it, and a million of them.
+    var wide := csv.reader("a\n" + ",".repeat(999_999))
+    print(wide.next())
+    print((wide.next() ?? []).length)
+
+    // Copies go on from the same place, and what a row holds outlives the reader and the text.
+    var first := csv.reader("1,{"long " + "field ".repeat(5)}\n2,b\n3,c\n")
+    var second := first
+    var kept := first.next()
+    print("{second.next()} {first.next()} {second.next()}")
+    print(kept)
+
+    // The first unclosed quote is reported, even after a row of another length.
+    for (text in ["a,b\n1\n2,3\n", "a,b\n1\n\"2,3\n", "a,b\n\n1,\"x\ny\"\n1,2,3\n"])
+    {
+        try
+        {
+            print(csv.records(text))
+        }
+        catch (error: csv.CsvError)
+        {
+            print(error)
+        }
+    }
+}

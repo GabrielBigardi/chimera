@@ -354,6 +354,17 @@ chi_list *chi_bytes_new(const void *bytes, int64_t length)
     return list;
 }
 
+/* A list of bytes that takes over memory from malloc, which can have been made larger than needed. */
+chi_list *chi_bytes_adopt(unsigned char *bytes, int64_t length)
+{
+    chi_list *list = chi_list_new(1, NULL, NULL);
+    if (length == 0) { free(bytes); return list; }
+    unsigned char *fitting = realloc(bytes, (size_t)length);
+    list->elements = fitting ? fitting : bytes;
+    list->length = list->capacity = length;
+    return list;
+}
+
 chi_list *chi_list_slice(chi_list *list, int64_t from, int64_t to)
 {
     if (from < 0 || to < from || to > list->length) { chi_trap("list slice out of range", 23); }
