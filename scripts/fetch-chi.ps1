@@ -18,14 +18,14 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$version = '0.8.1'
+$version = '0.9.0'
 # As the release's SHA256SUMS has them.
 $hashes = @{
-    'win-x64' = '38c3e72d93497bbb7e51f8b5e587dbd1949ff73c7ba778040e98c75468734ed5'
-    'win-arm64' = '403c0d6fa263f10c0fb2f80723dd827d15ffc27fb80e5f7f1ede69a06c6c6ae1'
-    'linux-x64' = '1f0ce34784540776cc343ef88d454855f64cbf5ebc0d0098b19fc2f60b441841'
-    'linux-arm64' = 'bd92dbba9c34fe28584c36b761a911ce00d91f223a3911c43eeac8a0a4116891'
-    'osx-arm64' = '47d80219c34a04da66228b80c9953048dcd2e9e47fab5b3df1c8c44ec19fb30a'
+    'win-x64' = '03acd463f8efd5bf4da35e6a2bafdcb2695400090130a1169e18a8974a93eb7b'
+    'win-arm64' = 'bf64722e3da472103d53a0172859313740c244fb2f09347127f9d2298d5db26c'
+    'linux-x64' = '4672a78edc34dd4b302e0e93b8c7941df736e17e9c89e63805ac5c49120a4d4a'
+    'linux-arm64' = 'b55ddfb79b58325603c6315ade365d6a2fed416966c0b44c8a1997c3b77f36b6'
+    'osx-arm64' = 'c074dec721d3a24cbe8d98b84f605c7d073f360b750558b8f39b9424868d18d4'
 }
 if (!$RuntimeIdentifier) {
     $os = if ($PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows) { 'win' } elseif ($IsMacOS) { 'osx' } else { 'linux' }
